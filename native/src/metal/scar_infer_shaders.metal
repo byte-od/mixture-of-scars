@@ -8237,21 +8237,24 @@ inline void msl_qw4_simd32_unit_row_2e(VecPtr vec, uint dim, uint lane) {
     }
 }
 
-/* Wave 2J-1a DRY: 32-lane SIMDgroup Walsh-Rademacher H_8 bucket routing (0 TG barriers inside! Used by BOTH 6a & 6b for exact chunked/single-token parity). */
+/* Wave 2J-1a/2K-1 DRY: 32-lane SIMDgroup SO(2)-time-invariant NoPE Walsh-Rademacher H_8 bucket routing
+ * (0 TG barriers inside! Used by BOTH 6a & 6b for exact chunked/single-token & C99/Metal/CUDA parity). */
 inline uint msl_qw4_simd32_biorth_route_bucket_tg(
     threadgroup const float* ku,
+    uint c_start,
     uint hd,
     uint kb,
     uint tid,
     uint tg_size
 ) {
-    if (kb <= 1u) return 0u;
+    if (kb <= 1u || hd == 0u) return 0u;
+    uint cs = (c_start < hd) ? c_start : 0u;
     if (tg_size < 32u) {
-        return (tid == 0u) ? scar_core_qw4_biorth_route_bucket_f32(ku, hd, kb) : 0u;
+        return (tid == 0u) ? scar_core_qw4_biorth_route_bucket_ex_f32(ku, cs, hd, kb) : 0u;
     }
     if (tid < 32u) {
         float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f, s4 = 0.0f, s5 = 0.0f, s6 = 0.0f;
-        for (uint c = tid; c < hd; c += 32u) {
+        for (uint c = cs + tid; c < hd; c += 32u) {
             float kc = ku[c];
             s0 += kc * scar_core_qw4_walsh_sign0_f32(c);
             if (kb > 2u)  s1 += kc * scar_core_qw4_walsh_sign1_f32(c);
@@ -12420,29 +12423,6 @@ inline void msl_qw4_biorth_woodbury_update(
     threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
 }
 
-/* Single-source 2^E FTZ-safe fold mean across q_fold tiles of stride D (Law 1 / Law 7 immune to +-FLT_MAX & 1e-42f) */
-static inline float msl_qw4_fold_mean_2e(
-    device const float* src,
-    uint c,
-    uint D,
-    uint o_in,
-    uint q_fold
-) {
-    if (q_fold <= 1u) {
-        return msl_sanitize_f32(src[ulong(c)]);
-    }
-    uint inv_qf_u = as_type<uint>(1.0f / float(q_fold));
-    float ym = 0.0f;
-    int   ye = 0;
-    for (uint f = 0u; f < q_fold; ++f) {
-        ulong src_i = ulong(f) * ulong(D) + ulong(c);
-        if (src_i < ulong(o_in)) {
-            msl_qw4_fma_2e_bits(as_type<uint>(msl_sanitize_f32(src[src_i])), inv_qf_u, ym, ye);
-        }
-    }
-    return (ym != 0.0f) ? msl_ldexp_2e_ftz_safe(ym, ye) : 0.0f;
-}
-
 /* Wave 2G-1 DRY: Shared Law-7/8 W_fast row dot product (float4 fast-normal + exact 2^E fallback). */
 template <typename BPtr>
 inline void msl_qw4_wfast_dot_2e(
@@ -12923,7 +12903,8 @@ kernel void k_qw4_scache_mh_update(
                             rec_ku[ulong(h_lo + c)] = s_ku[c];
                         }
                         uint bk_routed = (kn_u32 != 0u && kb > 1u)
-                            ? msl_qw4_simd32_biorth_route_bucket_tg(s_ku, hd, kb, tid, tg_size)
+                            ? msl_qw4_simd32_biorth_route_bucket_tg(
+                                  s_ku, scar_core_qw4_biorth_route_c_start(hd, rot_dim), hd, kb, tid, tg_size)
                             : 0u;
                         if (tid == 0u) {
                             uint meta0 = scar_core_qw4_sc_meta_kv_off(hkv, 0u, kb);
@@ -13054,8 +13035,7 @@ kernel void k_qw4_scache_mh_update(
                 }
                 uint s_lo = w_blk << SCAR_QW4_HIER_BLOCK_SHIFT;
                 uint s_hi = s_lo + SCAR_QW4_HIER_BLOCK_SIZE;
-                bool should_seal = ((gslot & SCAR_QW4_HIER_BLOCK_MASK) == SCAR_QW4_HIER_BLOCK_MASK && !elastic_evict);
-                if (should_seal && s_lo >= b_off && s_hi <= b_off + rval_now) {
+                if (scar_core_qw4_hier_should_seal_block(gslot, elastic_evict ? 1 : 0, s_lo, s_hi, b_off, rval_now) != 0) {
                     threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
                     for (uint hkv = 0u; hkv < n_kv; ++hkv) {
                         device float* ball = hier_balls + (ulong(hkv) * ulong(n_hblk) + ulong(w_blk)) * ulong(h_stride);
@@ -13191,9 +13171,9 @@ kernel void k_qw4_scache_mh_update(
 
     /* 4. Compute full D-dim unit-normalized qu_D at d_work_sc[0..D-1] ONLY when query or remember capture needs it */
     if (!chunk_en && (sp.has_uscar & SCAR_QW4_SC_USCAR_BIT_QUERY) != 0u) {
-        uint q_fold = max(o_in / D, 1u);
+        uint q_fold = scar_core_qw4_uscar_q_fold(o_in, D);
         for (uint c = tid; c < D; c += tg_size) {
-            qu_D[c] = msl_qw4_fold_mean_2e(q_raw, c, D, o_in, q_fold);
+            qu_D[c] = scar_core_qw4_fold_mean_2e_f32(q_raw, c, D, o_in, q_fold);
         }
         threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
         (void)msl_qw4_unit_row_2e_generic<true>(qu_D, D, s_red, s_ured, tid, tg_size);
@@ -13320,7 +13300,8 @@ kernel void k_qw4_scache_mh_biorth_update(
                 return;
             }
             if (kb > 1u) {
-                uint bk_r = msl_qw4_simd32_biorth_route_bucket_tg(s_ku, hd, kb, tid, tg_size);
+                uint bk_r = msl_qw4_simd32_biorth_route_bucket_tg(
+                    s_ku, scar_core_qw4_biorth_route_c_start(hd, rot_dim), hd, kb, tid, tg_size);
                 if (tid == 0u) s_bk = bk_r;
                 threadgroup_barrier(mem_flags::mem_threadgroup);
                 bk = s_bk;
@@ -13482,13 +13463,14 @@ kernel void k_qw4_scache_mh_biorth_update(
             }
 
             uint local_ginv_bad = (ginv_valid == 0u) ? 1u : 0u;
-            float lam_adm = scar_core_qw4_biorth_ridge_f32(bc, hd);
-            float2 proj_l = float2(0.0f, 0.0f);
-            float2 g2_l   = float2(0.0f, 0.0f);
+            float lam_adm  = scar_core_qw4_biorth_ridge_f32(bc, hd);
+            float2 proj_l  = float2(0.0f, 0.0f);
+            float g2_max_l = 0.0f;
             for (uint i = tid; i < bc; i += tg_size) {
                 float2 gi = float2(s_g[i], s_u[i]);
-                float2 g2_t = msl_two_prod(gi.x, gi.x);
-                g2_l = msl_dd_add(g2_l, msl_dd_add(g2_t, float2(msl_sanitize_f32(2.0f * gi.x * gi.y), 0.0f)));
+                float g2_v = (scar_core_isfinite_f32(gi.x) && scar_core_isfinite_f32(gi.y))
+                    ? scar_core_qw4_biorth_fallback_g2_f32(gi.x + gi.y) : 1.0f;
+                if (g2_v > g2_max_l) g2_max_l = g2_v;
                 if (ginv_valid != 0u) {
                     ulong row_off = ulong(i) * ulong(b_sub);
                     float g_ii = ginv_h[row_off + ulong(i)];
@@ -13516,11 +13498,11 @@ kernel void k_qw4_scache_mh_biorth_update(
             }
             uint any_ginv_bad = msl_tg_reduce_max_uint(local_ginv_bad, s_ured, tid, tg_size);
             float2 proj_dd    = msl_tg_reduce_sum_dd(proj_l, s_red, tid, tg_size);
-            float2 g2_dd      = msl_tg_reduce_sum_dd(g2_l, s_red, tid, tg_size);
+            uint g2_max_u     = msl_tg_reduce_max_uint(as_type<uint>(g2_max_l) & 0x7FFFFFFFu, s_ured, tid, tg_size);
             if (tid == 0u) {
                 float p_val = proj_dd.x + proj_dd.y;
                 if (any_ginv_bad != 0u || scar_core_qw4_biorth_proj_sq_ok_f32(p_val) == 0) {
-                    s_proj_sq = g2_dd.x + g2_dd.y;
+                    s_proj_sq = as_type<float>(g2_max_u);
                     d_sc_meta[meta_h + SCAR_QW4_SC_META_KV_GINV_VALID_OFF] = 0u;
                 } else {
                     s_proj_sq = p_val;
@@ -16138,14 +16120,14 @@ kernel void k_qw4_elem_op(
          *   [D..2*D-1] = folded mean of y_sc (from buf_b = d_work_e + o_off, length o_in = ep.group_dim)
          *   [2*D]      = surp/innov (from aux_meta[SCAR_QW4_SC_META_INNOV_IDX]) */
         uint D      = ep.dim;
-        uint o_in   = max(ep.group_dim, D);
-        uint q_fold = max(ep.aux0, 1u);
+        uint o_in   = ep.group_dim;
+        uint q_fold = (ep.aux0 > 0u) ? ep.aux0 : scar_core_qw4_uscar_q_fold(o_in, D);
         uint obs_i  = ep.aux1;
         uint c      = tg_pos.x * tg_size + tid;
         if (c < D) {
             ulong dst_base = ulong(obs_i) * ulong(scar_core_qw4_uscar_cap_row_floats(D));
             buf_out[dst_base + ulong(c)] = msl_sanitize_f32(buf_a[ulong(c)]);
-            buf_out[dst_base + ulong(D) + ulong(c)] = msl_qw4_fold_mean_2e(buf_b, c, D, o_in, q_fold);
+            buf_out[dst_base + ulong(D) + ulong(c)] = scar_core_qw4_fold_mean_2e_f32(buf_b, c, D, o_in, q_fold);
             if (c == 0u) {
                 buf_out[dst_base + 2UL * ulong(D)] = msl_sanitize_f32(as_type<float>(aux_meta[SCAR_QW4_SC_META_INNOV_IDX]));
             }

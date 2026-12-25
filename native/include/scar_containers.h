@@ -15,6 +15,7 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include <string.h>
 #include "scar_gpu_abi_structs.inc"
 
 #ifdef __cplusplus
@@ -52,6 +53,19 @@ typedef struct {
     int      writable;
 } ScarMmapView;
 
+#ifdef __cplusplus
+#define SCAR_MMAP_VIEW_INIT { nullptr, 0u, -1, 0 }
+#else
+#define SCAR_MMAP_VIEW_INIT { NULL, 0u, -1, 0 }
+#endif
+
+static inline void scar_mmap_view_init(ScarMmapView* v) {
+    if (v == NULL) return;
+    memset(v, 0, sizeof(*v));
+    v->fd = -1;
+}
+
+int  scar_mmap_adopt_fd(int fd, uint64_t sz64, int writable, ScarMmapView* out_view);
 int  scar_mmap_open(const char* path, int writable, ScarMmapView* out_view);
 void scar_mmap_close(ScarMmapView* view);
 

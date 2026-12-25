@@ -718,32 +718,37 @@ static inline int scar_qw4_validate_qsa_gqa_geom(
     return 0;
 }
 
-/* Single-source O(1) SCARENG1 multi-head N-gram decode into out_cat[num_heads * row_dim] (shared by C99 & Metal).
- * Matches official Qwen4MoeTextNGramEmbedding: heads split across orders 2..ngram_size, head_seed = 0. */
-static inline int scar_qw4_decode_engram_step_f32(
-    const ScarEngramView* ev,
+/* Single-source O(1) SCARENG1 step decoder (shared by C99, Metal & CUDA).
+ * Matches official Qwen4MoeTextNGramEmbedding: heads split across orders 2..ngram_size, head_seed = 0,
+ * and delegates row decoding uniformly to scar_engram_reader_decode_row_o1_f32 (fail-closed on malformed cache state). */
+static inline int scar_qw4_decode_engram_reader_step_f32(
+    const ScarEngramReader* er,
     const uint32_t tok_hist[3],
     float* out_cat
 ) {
-    if (ev == NULL || tok_hist == NULL || out_cat == NULL) return -1;
+    if (er == NULL || tok_hist == NULL || out_cat == NULL) return -1;
+    const ScarEngramView* ev = &er->view;
     const uint32_t nh = ev->hdr.num_heads;
     const uint32_t rd = ev->hdr.row_dim;
-    if (nh == 0u || nh > SCAR_ENGRAM_MAX_HEADS || rd == 0u) return -1;
+    if (nh == 0u || nh > SCAR_ENGRAM_MAX_HEADS || !scar_engram_row_dim_valid(rd)) return -1;
     const uint32_t n_orders = (ev->hdr.ngram_size > 1u) ? (ev->hdr.ngram_size - 1u) : 1u;
     const uint32_t heads_per_ngram = (nh >= n_orders) ? (nh / n_orders) : 1u;
     for (uint32_t h = 0u; h < nh; ++h) {
-        if (ev->head_offsets[h] < 0 || ev->head_vocab_sizes[h] <= 0) return -1;
+        if (!scar_engram_head_span_valid(ev->head_offsets[h], ev->head_vocab_sizes[h], ev->hdr.num_entries)) {
+            return -1;
+        }
+        uint64_t base_off = (uint64_t)ev->head_offsets[h];
+        uint64_t hvoc_u64 = (uint64_t)ev->head_vocab_sizes[h];
         uint32_t ngram_n = 2u + (h / heads_per_ngram);
         if (ngram_n > ev->hdr.ngram_size) ngram_n = ev->hdr.ngram_size;
         uint64_t rel_idx = scar_core_engram_ngram_hash_u64(
             tok_hist[0], tok_hist[1], tok_hist[2],
             ngram_n,
             (uint64_t)ev->multipliers[0], (uint64_t)ev->multipliers[1], (uint64_t)ev->multipliers[2],
-            0ULL, (uint64_t)ev->head_vocab_sizes[h]);
-        uint64_t base_off = (uint64_t)ev->head_offsets[h];
-        if (rel_idx > UINT64_MAX - base_off) return -1;
-        uint64_t row_idx = base_off + rel_idx;
-        if (scar_engram_decode_row_o1_f32(ev, row_idx, out_cat + (size_t)h * (size_t)rd) != 0) return -1;
+            0ULL, hvoc_u64);
+        if (scar_engram_reader_decode_row_o1_f32(er, base_off + rel_idx, out_cat + (size_t)h * (size_t)rd) != 0) {
+            return -1;
+        }
     }
     return 0;
 }
@@ -828,6 +833,10 @@ static inline uint32_t scar_qw4_step_flags_route_bank(uint32_t step_flags) {
     return (step_flags & SCAR_QW4_STEP_ROUTE_MASK) >> SCAR_QW4_STEP_ROUTE_SHIFT;
 }
 
+static inline uint32_t scar_qw4_step_flags_pack_route_bank(uint32_t bank) {
+    return (bank << SCAR_QW4_STEP_ROUTE_SHIFT) & SCAR_QW4_STEP_ROUTE_MASK;
+}
+
 /* Single-source fail-closed validator for step_flags + write_bank < num_banks + out_logits_opt across C99, Metal & CUDA. */
 static inline int scar_qw4_validate_step_flags_ex(uint32_t step_flags, uint32_t num_banks, const float* out_logits_opt) {
     uint32_t nb = (num_banks > 0u) ? num_banks : 1u;
@@ -835,10 +844,6 @@ static inline int scar_qw4_validate_step_flags_ex(uint32_t step_flags, uint32_t 
     if ((step_flags & SCAR_QW4_STEP_SKIP_READOUT) != 0u && out_logits_opt != NULL) return -1;
     if (scar_qw4_step_flags_route_bank(step_flags) >= nb) return -1;
     return 0;
-}
-
-static inline int scar_qw4_validate_step_flags(uint32_t step_flags, const float* out_logits_opt) {
-    return scar_qw4_validate_step_flags_ex(step_flags, 1u, out_logits_opt);
 }
 
 /* Single-source atomic fail-closed pre-validator for batched prefill_tokens across C99, Metal & CUDA.
@@ -857,16 +862,6 @@ static inline int scar_qw4_validate_prefill_args_ex(
         if (token_ids[i] >= vocab_size) return -1;
     }
     return 0;
-}
-
-static inline int scar_qw4_validate_prefill_args(
-    const uint32_t* token_ids,
-    uint32_t count,
-    uint32_t vocab_size,
-    uint32_t step_flags,
-    const float* out_last_logits_opt
-) {
-    return scar_qw4_validate_prefill_args_ex(token_ids, count, vocab_size, step_flags, 1u, out_last_logits_opt);
 }
 
 /* Wave 2J-3 DRY: Single-source fail-closed validator for speculative batch verification across C99, Metal & CUDA.

@@ -279,8 +279,6 @@ typedef struct {
 
 ScarQw4PrefixCache* scar_qw4_prefix_cache_create(uint32_t max_entries, uint64_t max_total_bytes);
 void scar_qw4_prefix_cache_destroy(ScarQw4PrefixCache* cache);
-void scar_qw4_prefix_cache_clear(ScarQw4PrefixCache* cache);
-void scar_qw4_prefix_cache_bump_uscar_epoch(ScarQw4PrefixCache* cache);
 /* Configures intermediate disk-only stride checkpoint interval inside scar_qw4_cached_prefill_routed().
  * Accepts 0 (disabled, default on create) or [SCAR_QW4_MIN_PREFIX_STRIDE, SCAR_QW4_PREFIX_CACHE_MAX_TOKENS]. */
 int  scar_qw4_prefix_cache_set_stride(ScarQw4PrefixCache* cache, uint32_t stride_tokens);
@@ -413,22 +411,6 @@ uint32_t scar_qw4_resolve_prefix_token_len(
     const uint32_t* ptoks,
     uint32_t n_toks,
     size_t boundary_bytes
-);
-
-/* Wave B3: Captures a 0.0-ULP turn-closed post-generation snapshot into cache (called AFTER flushing HTTP/SSE).
- * Steps any unstepped generated tail token (gen_toks[stepped_gen..n_gen-1]) plus encoded "<|im_end|>\n"
- * with SCAR_QW4_STEP_SKIP_READOUT, clears recent_tokens (generation-only anti-loop hygiene), saves SCARQW4S,
- * and inserts exact full_toks[0..n_prompt+n_gen+close_n-1] (step_idx == total tokens).
- * Returns 1 if cached, 0 if skipped (ineligible/over cap/empty close), -1 on engine error. */
-int scar_qw4_cache_capture_post_turn(
-    const ScarQw4BackendOps* ops,
-    ScarQw4PrefixCache* cache,
-    const ScarBpeView* bpe,
-    const uint32_t* prompt_toks,
-    uint32_t n_prompt,
-    const uint32_t* gen_toks,
-    uint32_t n_gen,
-    uint32_t stepped_gen
 );
 
 /* Single-source stop-token predicate (ALWAYS check metrics.is_vacuum != 0u BEFORE calling!).
@@ -601,17 +583,6 @@ int scar_qw4_format_chat_prompt_spans_ex(
     uint32_t* out_num_spans_opt
 );
 
-/* Wave 2D-1 compatible wrapper (span_flags = 0u: emits SCAR_QW4_SPAN_ROLE_TOOL for role=="tool" only). */
-int scar_qw4_format_chat_prompt_spans(
-    const ScarQw4ChatRequest* req,
-    char** out_prompt,
-    size_t* out_prompt_len,
-    size_t* out_sys_prefix_bytes_opt,
-    size_t* out_turn_prefix_bytes_opt,
-    ScarQw4PromptSpan** out_spans_opt,
-    uint32_t* out_num_spans_opt
-);
-
 /* Maps structural byte spans -> per-token ScarRingBank IDs (& optional ArtifactRing tags) in O(n_toks).
  * Stamps CLEAR_BEFORE on first overlapping token of each DIAG span and SUPERSEDE_BEFORE on first
  * overlapping token of each tagged ARTIFACT span; caps GOAL tokens at roles->goal_cap. */
@@ -628,7 +599,7 @@ int scar_qw4_map_spans_to_token_routes(
     uint32_t* out_route_tags_opt
 );
 
-/* Wave B3 wrapper delegating to scar_qw4_format_chat_prompt_spans(..., NULL, NULL). */
+/* Wave B3 wrapper delegating to scar_qw4_format_chat_prompt_spans_ex(..., 0u, ..., NULL, NULL). */
 int scar_qw4_format_chat_prompt_ex(
     const ScarQw4ChatRequest* req,
     char** out_prompt,
@@ -645,7 +616,10 @@ int scar_qw4_format_chat_prompt(
     size_t* out_sys_prefix_bytes_opt
 );
 
-/* Full-control parser allowing callers (e.g. tool_choice == "none") to disable <tool_call> extraction. */
+/* Full-control parser: extracts reasoning_content (<think>), structured tool_calls (<tool_call>,
+ * supporting both Hermes JSON and Qwen4 native XML <function=...><parameter=...>...</parameter></function>),
+ * and visible content. When tools_raw_json_opt != NULL, XML parameters declared as "type":"string" stay strings;
+ * callers with tool_choice == "none" pass allow_tool_calls == 0 to disable <tool_call> extraction. */
 int scar_qw4_parse_assistant_output_opts(
     const char* raw_text,
     size_t raw_len,
@@ -654,18 +628,7 @@ int scar_qw4_parse_assistant_output_opts(
     ScarQw4ParsedOutput* out_parsed
 );
 
-/* Parses raw assistant generation text into reasoning_content (<think>), structured tool_calls (<tool_call>,
- * supporting both Hermes JSON and Qwen4 native XML <function=...><parameter=...>...</parameter></function>),
- * and visible content. When tools_raw_json_opt != NULL, XML parameters declared as "type":"string" in the
- * tool schema stay strings without JSON coercion. */
-int scar_qw4_parse_assistant_output_ex(
-    const char* raw_text,
-    size_t raw_len,
-    const char* tools_raw_json_opt,
-    ScarQw4ParsedOutput* out_parsed
-);
-
-/* Convenience wrapper calling scar_qw4_parse_assistant_output_ex(..., NULL, out_parsed). */
+/* Convenience wrapper calling scar_qw4_parse_assistant_output_opts(..., NULL, 1, out_parsed). */
 int scar_qw4_parse_assistant_output(
     const char* raw_text,
     size_t raw_len,
@@ -784,7 +747,13 @@ static inline void scar_qw4_live_think_router_configure_brake(
     }
 }
 
+#define SCAR_QW4_THINK_OPEN_TAG       "<think>"
+#define SCAR_QW4_THINK_OPEN_TAG_LEN   7u
+#define SCAR_QW4_THINK_CLOSE_TAG      "</think>"
+#define SCAR_QW4_THINK_CLOSE_TAG_LEN  8u
 #define SCAR_QW4_THINK_CLOSE_MAX_TOKS 16u
+typedef char scar_assert_qw4_think_open_len[(sizeof(SCAR_QW4_THINK_OPEN_TAG) - 1u == SCAR_QW4_THINK_OPEN_TAG_LEN) ? 1 : -1];
+typedef char scar_assert_qw4_think_close_len[(sizeof(SCAR_QW4_THINK_CLOSE_TAG) - 1u == SCAR_QW4_THINK_CLOSE_TAG_LEN) ? 1 : -1];
 
 static inline uint8_t scar_qw4_live_think_router_advance(
     ScarQw4LiveThinkRouter* rt,
@@ -841,7 +810,7 @@ static inline int scar_qw4_live_think_router_step_token(
     if (ops == NULL || ops->ctx == NULL || ops->step_token_ex == NULL) return -1;
     int clear_rec_around = 0;
     uint8_t wbank = scar_qw4_live_think_router_advance(rt, tok_bytes, tok_len, &clear_rec_around);
-    uint32_t sflags = (((uint32_t)wbank << SCAR_QW4_STEP_ROUTE_SHIFT) & SCAR_QW4_STEP_ROUTE_MASK);
+    uint32_t sflags = scar_qw4_step_flags_pack_route_bank((uint32_t)wbank);
     if (clear_rec_around && ops->clear_recent_tokens != NULL) {
         (void)ops->clear_recent_tokens(ops->ctx);
     }
@@ -873,10 +842,19 @@ static inline int scar_qw4_live_think_router_check_brake(
     return 0;
 }
 
-/* Stage 2D-3: Deterministically steps "</think>\n\n" (fallback "</think>") into the active think bank (or ctx_bank
- * on single), bounded by max_emit_toks (0 => SCAR_QW4_THINK_CLOSE_MAX_TOKS), clears recent_tokens before & after,
- * accumulates all step uscar_hits into out_metrics->batch_uscar_hits, and locks think_closed = think_brake_fired = 1.
- * Returns 1 if injected (*out_n_close in [1..max_emit]), 0 if BPE cannot round-trip "</think>", -1 on engine error. */
+static inline void scar_qw4_live_think_router_lock_closed(ScarQw4LiveThinkRouter* rt) {
+    if (rt == NULL) return;
+    scar_qw4_stream_decoder_init_ex(&rt->sdec, 0, 1);
+    rt->think_closed      = 1u;
+    rt->think_brake_fired = 1u;
+}
+
+/* Stage 2D-3 / Wave 2K-1: Deterministically steps "</think>\n\n" (fallback "</think>") bounded strictly by
+ * max_emit_toks (0 => immediate clean lock with 0 steps; never exceeds remaining generation budget!), routes
+ * "</think>" tokens (byte_off < 8) to active think_bank (or ctx_bank on single) and trailing "\n\n" (byte_off >= 8)
+ * to ctx_bank, clears recent_tokens before & after, accumulates all step uscar_hits into out_metrics->batch_uscar_hits,
+ * resets rt->sdec, and locks think_closed = think_brake_fired = 1.
+ * Returns 1 if injected (*out_n_close in [1..max_emit_toks]), 0 if max_emit_toks == 0 or BPE cannot round-trip, -1 on error. */
 static inline int scar_qw4_live_think_router_force_close_think(
     ScarQw4LiveThinkRouter* rt,
     const ScarQw4BackendOps* ops,
@@ -892,10 +870,14 @@ static inline int scar_qw4_live_think_router_force_close_think(
         return -1;
     }
     if (rt->think_closed != 0u || rt->think_brake_fired != 0u) return 0;
+    if (max_emit_toks == 0u) {
+        scar_qw4_live_think_router_lock_closed(rt);
+        return 0;
+    }
 
-    const uint32_t emit_lim = (max_emit_toks == 0u || max_emit_toks > SCAR_QW4_THINK_CLOSE_MAX_TOKS)
+    const uint32_t emit_lim = (max_emit_toks > SCAR_QW4_THINK_CLOSE_MAX_TOKS)
         ? SCAR_QW4_THINK_CLOSE_MAX_TOKS : max_emit_toks;
-    static const char* const k_cands[2] = { "</think>\n\n", "</think>" };
+    static const char* const k_cands[2] = { SCAR_QW4_THINK_CLOSE_TAG "\n\n", SCAR_QW4_THINK_CLOSE_TAG };
     uint32_t n_close = 0u;
     for (int ci = 0; ci < 2; ++ci) {
         const size_t clen = strlen(k_cands[ci]);
@@ -904,30 +886,33 @@ static inline int scar_qw4_live_think_router_force_close_think(
         if (n == 0u || n > (size_t)emit_lim) continue;
         uint8_t dec_buf[64];
         size_t dn = scar_bpe_decode_tokens(bpe, tmp_ids, n, dec_buf, sizeof(dec_buf) - 1u);
-        if (dn >= 8u && dn < sizeof(dec_buf)) {
-            dec_buf[dn] = 0u;
-            if (strstr((const char*)dec_buf, "</think>") != NULL) {
-                memcpy(out_close_toks, tmp_ids, n * sizeof(uint32_t));
-                n_close = (uint32_t)n;
-                break;
-            }
+        if (dn == clen && memcmp(dec_buf, k_cands[ci], clen) == 0) {
+            memcpy(out_close_toks, tmp_ids, n * sizeof(uint32_t));
+            n_close = (uint32_t)n;
+            break;
         }
     }
     if (n_close == 0u) {
-        /* Fixture BPE lacks "</think>": mark fired cleanly without corrupting stream. */
-        rt->think_closed      = 1u;
-        rt->think_brake_fired = 1u;
+        /* Fixture BPE lacks "</think>" or budget too tight: mark fired cleanly without corrupting stream. */
+        scar_qw4_live_think_router_lock_closed(rt);
         return 0;
     }
 
     const int has_think_bank = (rt->think_bank != (uint8_t)SCAR_QW4_BANK_NONE) ? 1 : 0;
-    const uint8_t wbank      = has_think_bank ? rt->think_bank : rt->ctx_bank;
-    const uint32_t base_fl   = (((uint32_t)wbank << SCAR_QW4_STEP_ROUTE_SHIFT) & SCAR_QW4_STEP_ROUTE_MASK);
+    const uint8_t think_wb   = has_think_bank ? rt->think_bank : rt->ctx_bank;
 
     if (ops->clear_recent_tokens != NULL) (void)ops->clear_recent_tokens(ops->ctx);
     uint64_t sum_hits = 0ULL;
+    size_t   byte_off = 0u;
     for (uint32_t i = 0u; i < n_close; ++i) {
-        uint32_t sf = base_fl | ((i + 1u < n_close) ? SCAR_QW4_STEP_SKIP_READOUT : 0u);
+        const uint8_t* t_ptr = NULL;
+        uint32_t       t_len = 0u;
+        (void)scar_bpe_token_bytes(bpe, out_close_toks[i], &t_ptr, &t_len);
+        const uint8_t step_wb = (byte_off < (size_t)SCAR_QW4_THINK_CLOSE_TAG_LEN) ? think_wb : rt->ctx_bank;
+        if (has_think_bank && step_wb == rt->think_bank) rt->live_think_touched = 1u;
+        byte_off += (size_t)t_len;
+        const uint32_t base_fl = scar_qw4_step_flags_pack_route_bank((uint32_t)step_wb);
+        const uint32_t sf      = base_fl | ((i + 1u < n_close) ? SCAR_QW4_STEP_SKIP_READOUT : 0u);
         ScarQw4StepMetrics sm;
         ScarQw4StepMetrics* mp = (i + 1u == n_close && out_metrics != NULL) ? out_metrics : &sm;
         if (ops->step_token_ex(ops->ctx, out_close_toks[i], sf, NULL, mp) != 0) return -1;
@@ -936,9 +921,7 @@ static inline int scar_qw4_live_think_router_force_close_think(
     if (out_metrics != NULL) out_metrics->batch_uscar_hits = sum_hits;
     if (ops->clear_recent_tokens != NULL) (void)ops->clear_recent_tokens(ops->ctx);
 
-    rt->think_closed      = 1u;
-    rt->think_brake_fired = 1u;
-    if (has_think_bank) rt->live_think_touched = 1u;
+    scar_qw4_live_think_router_lock_closed(rt);
     *out_n_close = n_close;
     return 1;
 }
@@ -1031,25 +1014,6 @@ int scar_qw4_build_chat_response_json_ex(
     const ScarQw4ParsedOutput* parsed,
     const char* finish_reason,
     const ScarQw4UsageMetrics* usage,
-    char** out_json,
-    size_t* out_len
-);
-
-/* Legacy positional wrapper delegating to scar_qw4_build_chat_response_json_ex (uscar_hits = 0). */
-int scar_qw4_build_chat_response_json(
-    const char* req_id,
-    const char* model_name,
-    uint64_t created_ts,
-    const ScarQw4ParsedOutput* parsed,
-    const char* finish_reason,
-    uint32_t prompt_tokens,
-    uint32_t cached_prefix_tokens,
-    uint32_t completion_tokens,
-    double restore_ms,
-    double prefill_ms,
-    double decode_tps,
-    uint64_t scache_state_bytes,
-    int64_t delta_bytes,
     char** out_json,
     size_t* out_len
 );

@@ -22,6 +22,16 @@ extern "C" {
  * 0. Alignment-Safe Load/Store, Overflow-Safe Size/Arena & Shared Micro-Helpers
  * ============================================================================ */
 
+#ifndef SCAR_NOINLINE
+#if defined(__GNUC__) || defined(__clang__)
+#define SCAR_NOINLINE __attribute__((noinline))
+#elif defined(_MSC_VER)
+#define SCAR_NOINLINE __declspec(noinline)
+#else
+#define SCAR_NOINLINE
+#endif
+#endif
+
 static inline int scar_checked_add_sz(size_t a, size_t b, size_t* out) {
     if (out == NULL) return -1;
     if (b > SIZE_MAX - a) return -1;
@@ -40,6 +50,12 @@ static inline int scar_checked_mul_u64(uint64_t a, uint64_t b, uint64_t* out) {
     if (a != 0ULL && b > UINT64_MAX / a) return -1;
     *out = a * b;
     return 0;
+}
+
+static inline int scar_checked_mul3_u64(uint64_t a, uint64_t b, uint64_t c, uint64_t* out) {
+    uint64_t t = 0ULL;
+    if (scar_checked_mul_u64(a, b, &t) != 0) return -1;
+    return scar_checked_mul_u64(t, c, out);
 }
 
 static inline int scar_checked_align_pow2_u64(uint64_t n, uint64_t align_pow2, uint64_t* out) {
@@ -298,6 +314,10 @@ static inline void scar_st_le64(uint8_t* p, uint64_t v) {
         p[i] = (uint8_t)((v >> (i * 8u)) & 0xFFULL);
     }
 }
+
+/* Single-source POSIX read/pread/write chunk ceiling (256 MiB: avoids macOS Darwin EINVAL on >= 2 GiB I/O while keeping
+ * <= 256 MiB LayerMoESlab F_NOCACHE prefetches in 1 contiguous NVMe DMA syscall). */
+#define SCAR_POSIX_IO_MAX_CHUNK ((size_t)1u << 28)
 
 static inline void scar_pack_f32_to_le16_finite_bytes(const float* src, size_t count, uint8_t* dst) {
     for (size_t i = 0u; i < count; ++i) {
@@ -716,11 +736,21 @@ size_t scar_zarr3_nd_decode_f32_contiguous_internal(
 
 int scar_write_all_fd(int fd, const void* buf, size_t len);
 int scar_read_exact_fd(int fd, void* dst, size_t len);
+int scar_pread_exact_fd(int fd, void* dst, size_t len, uint64_t off64, uint64_t file_len);
+int scar_fd_enable_direct_nocache(int fd);
 int scar_verify_eof_fd(int fd);
 int scar_dst_path_reject_nonreg(const char* dst_path);
 int scar_open_regular_fd(const char* path, int writable, uint64_t* out_size);
 int scar_open_regular_nofollow_at_fd(int dir_fd, const char* rel_name, int require_single_link, uint64_t* out_size);
 int scar_open_regular_nofollow_fd(const char* path, uint64_t* out_size);
+int scar_read_regular_file_bounded_ex(
+    const char* path,
+    size_t min_bytes,
+    size_t max_bytes,
+    int nofollow,
+    uint8_t** out_buf,
+    size_t* out_len
+);
 int scar_read_regular_file_bounded(
     const char* path,
     size_t min_bytes,

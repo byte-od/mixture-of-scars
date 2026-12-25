@@ -280,9 +280,7 @@ static int cmd_train(int argc, char** argv) {
     cfg.enable_proper_time_phase = prop_time ? 1u : 0u;
     cfg.enable_point_3d          = enable_3d ? 1u : 0u;
 
-    ScarMmapView shard_mv;
-    memset(&shard_mv, 0, sizeof(shard_mv));
-    shard_mv.fd = -1;
+    ScarMmapView shard_mv = SCAR_MMAP_VIEW_INIT;
     int has_shard = 0;
     if (shard_path != NULL && shard_path[0] != '\0') {
         if (scar_mmap_open(shard_path, 0, &shard_mv) != 0 || scar_shard_verify_mmap(&shard_mv) != 0) {
@@ -293,9 +291,7 @@ static int cmd_train(int argc, char** argv) {
         has_shard = 1;
     }
 
-    ScarMmapView stel_mv;
-    memset(&stel_mv, 0, sizeof(stel_mv));
-    stel_mv.fd = -1;
+    ScarMmapView stel_mv = SCAR_MMAP_VIEW_INIT;
     int has_stel = 0;
     if (stel_path != NULL && stel_path[0] != '\0') {
         uint32_t stel_cap = (steps > 64u) ? steps : 64u;
@@ -1832,18 +1828,14 @@ static int cmd_eval(int argc, char** argv) {
         return 1;
     }
 
-    ScarMmapView val_mv;
-    memset(&val_mv, 0, sizeof(val_mv));
-    val_mv.fd = -1;
+    ScarMmapView val_mv = SCAR_MMAP_VIEW_INIT;
     if (scar_mmap_open(val_path, 0, &val_mv) != 0 || scar_shard_verify_mmap(&val_mv) != 0) {
         fprintf(stderr, "Error: invalid validation .scarshard '%s'\n", val_path);
         scar_mmap_close(&val_mv);
         return 1;
     }
 
-    ScarMmapView ref_mv;
-    memset(&ref_mv, 0, sizeof(ref_mv));
-    ref_mv.fd = -1;
+    ScarMmapView ref_mv = SCAR_MMAP_VIEW_INIT;
     int has_ref = 0;
     if (ref_path != NULL && ref_path[0] != '\0') {
         if (scar_mmap_open(ref_path, 0, &ref_mv) != 0 || scar_shard_verify_mmap(&ref_mv) != 0) {

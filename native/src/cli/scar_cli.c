@@ -48,9 +48,7 @@ static void print_usage(const char* prog) {
 }
 
 static int cmd_info(const char* path) {
-    ScarMmapView mv;
-    memset(&mv, 0, sizeof(mv));
-    mv.fd = -1;
+    ScarMmapView mv = SCAR_MMAP_VIEW_INIT;
     if (scar_mmap_open(path, 0, &mv) != 0 || mv.byte_len < 32u) {
         scar_mmap_close(&mv);
         fprintf(stderr, "Error: failed to open container '%s'\n", path);
@@ -252,7 +250,7 @@ static void cli_loaded_input_free(ScarCliLoadedInput* inp) {
     scar_mmap_close(&inp->mv);
     scar_physics_tensor_free(&inp->tensor);
     memset(inp, 0, sizeof(*inp));
-    inp->mv.fd = -1;
+    scar_mmap_view_init(&inp->mv);
 }
 
 static int cli_load_input_array(
@@ -263,7 +261,7 @@ static int cli_load_input_array(
 ) {
     if (path == NULL || out == NULL) return -1;
     memset(out, 0, sizeof(*out));
-    out->mv.fd = -1;
+    scar_mmap_view_init(&out->mv);
 
     if (scar_mmap_open(path, 0, &out->mv) != 0 || out->mv.byte_len == 0u) {
         scar_mmap_close(&out->mv);
@@ -1293,9 +1291,7 @@ int main(int argc, char** argv) {
                     argv[2], argv[3]);
             return 1;
         }
-        ScarMmapView mv;
-        memset(&mv, 0, sizeof(mv));
-        mv.fd = -1;
+        ScarMmapView mv = SCAR_MMAP_VIEW_INIT;
         if (scar_mmap_open(argv[2], 0, &mv) != 0 || mv.byte_len < 32u) {
             scar_mmap_close(&mv);
             fprintf(stderr, "Error: failed opening container '%s'\n", argv[2]);
@@ -1396,9 +1392,7 @@ int main(int argc, char** argv) {
                     in_path, out_path);
             return 1;
         }
-        ScarMmapView mv;
-        memset(&mv, 0, sizeof(mv));
-        mv.fd = -1;
+        ScarMmapView mv = SCAR_MMAP_VIEW_INIT;
         if (scar_mmap_open(in_path, 0, &mv) != 0 || mv.byte_len < 64u) {
             scar_mmap_close(&mv);
             fprintf(stderr, "Error: failed opening container '%s'\n", in_path);
@@ -1532,9 +1526,7 @@ int main(int argc, char** argv) {
                     argv[2], argv[3]);
             return 1;
         }
-        ScarMmapView mv;
-        memset(&mv, 0, sizeof(mv));
-        mv.fd = -1;
+        ScarMmapView mv = SCAR_MMAP_VIEW_INIT;
         if (scar_mmap_open(argv[2], 0, &mv) != 0) {
             scar_mmap_close(&mv);
             fprintf(stderr, "Error: failed opening '%s'\n", argv[2]);

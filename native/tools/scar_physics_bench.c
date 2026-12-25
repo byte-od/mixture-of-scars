@@ -31,10 +31,6 @@
 #include <time.h>
 #include <unistd.h>
 
-#ifndef PATH_MAX
-#define PATH_MAX 4096
-#endif
-
 /* ============================================================================
  * 1. Timing, Strict CLI & Metric Helpers
  * ============================================================================ */
@@ -864,9 +860,7 @@ static int bench_metal_gather_fits(const char* data_dir, const char* filename, c
             free(q_rows); free(q_cblks); free(q_out); scar_physics_tensor_free(&sp);
             return -1;
         }
-        ScarMmapView mv;
-        memset(&mv, 0, sizeof(mv));
-        mv.fd = -1;
+        ScarMmapView mv = SCAR_MMAP_VIEW_INIT;
         ScarBlockViewV6 bv;
         if (scar_mmap_open(tmp_p, 0, &mv) != 0 ||
             scar_block_view_v6_bind_mmap(&mv, 1, &bv) != 0 || bv.blocks_per_row == 0u) {
@@ -1522,9 +1516,7 @@ static int bench_sol6_mitbih_pvc_and_uscar_gdpr(const char* data_dir, Sol6ExtRes
             uscar_v2_create_file(upath, 16u, 16u, 4u, 16u, 4u) != 0) {
             return -1;
         }
-        ScarMmapView umv;
-        memset(&umv, 0, sizeof(umv));
-        umv.fd = -1;
+        ScarMmapView umv = SCAR_MMAP_VIEW_INIT;
         if (scar_mmap_open(upath, 1, &umv) != 0) {
             remove(upath);
             return -1;
@@ -3057,9 +3049,7 @@ static int run_bench_all(const char* data_dir, const char* out_txt_path, const c
             fprintf(stderr, "[FAIL] Failed creating SCARTEL1 file: %s\n", out_stel_path);
             return 1;
         }
-        ScarMmapView stel_mv;
-        memset(&stel_mv, 0, sizeof(stel_mv));
-        stel_mv.fd = -1;
+        ScarMmapView stel_mv = SCAR_MMAP_VIEW_INIT;
         if (scar_mmap_open(out_stel_path, 1, &stel_mv) != 0) {
             fprintf(stderr, "[FAIL] Failed opening SCARTEL1 file for write: %s\n", out_stel_path);
             return 1;

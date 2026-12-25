@@ -2730,12 +2730,6 @@ SCAR_M2E_FN SCAR_M2E_U64 scar_core_align64_u64(SCAR_M2E_U64 n) {
     return (n + (SCAR_M2E_U64)63ULL) & ~(SCAR_M2E_U64)63ULL;
 }
 
-/* Packed INT4 codes bytes per row for Block-64 padded dimension dim (32 B per 64-elem block). */
-SCAR_M2E_FN SCAR_M2E_U64 scar_core_int4_blk64_row_code_bytes(SCAR_M2E_U32 dim) {
-    SCAR_M2E_U64 blks = ((SCAR_M2E_U64)dim + (SCAR_M2E_U64)63ULL) >> (SCAR_M2E_U64)6u;
-    return blks * (SCAR_M2E_U64)32ULL;
-}
-
 /* Relative byte offset of co-located FP16 block scales inside an INT4-B64 slab [rows, dim]: align64(rows * blks * 32). */
 SCAR_M2E_FN SCAR_M2E_U64 scar_core_int4_blk64_scales_off(SCAR_M2E_U32 rows, SCAR_M2E_U32 dim) {
     SCAR_M2E_U64 blks = ((SCAR_M2E_U64)dim + (SCAR_M2E_U64)63ULL) >> (SCAR_M2E_U64)6u;
@@ -2924,7 +2918,6 @@ SCAR_M2E_FN SCAR_M2E_U32 scar_core_ple_conv_ring_len(SCAR_M2E_U32 conv_k, SCAR_M
 #define SCAR_QW4_BANK_SUPERSEDE          0x08u /* Stage 2D-2: ArtifactRing hole-free tag supersede */
 #define SCAR_QW4_BANK_FREEZE_ONCE        0x10u /* Stage 2D-2: GoalPin write-once bank */
 #define SCAR_QW4_BANK_ACTIVE_MASK        (SCAR_QW4_BANK_EPHEMERAL | SCAR_QW4_BANK_PROMOTE | SCAR_QW4_BANK_ELASTIC | SCAR_QW4_BANK_SUPERSEDE | SCAR_QW4_BANK_FREEZE_ONCE) /* Stage 2D-3 active policies */
-#define SCAR_QW4_BANK_KNOWN_MASK         0x1Fu
 /* Stage 2D-2: Per-token route_ids[] byte encoding (bits [0..2]=bank 0..7; bit6=SUPERSEDE_BEFORE; bit7=CLEAR_BEFORE). */
 #define SCAR_QW4_ROUTE_BANK_MASK         0x07u
 #define SCAR_QW4_ROUTE_SUPERSEDE_BEFORE  0x40u
@@ -3059,7 +3052,6 @@ SCAR_M2E_FN SCAR_M2E_U32 scar_core_qw4_raw_gemv_rows_per_tg(SCAR_M2E_U32 rows) {
 #define SCAR_QW4_SC_META_BSPEC_OFFSET_OFF    0u
 #define SCAR_QW4_SC_META_BSPEC_CAP_OFF       1u
 #define SCAR_QW4_SC_META_BSPEC_POL_OFF       2u
-#define SCAR_QW4_SC_META_BSPEC_PAD_OFF       3u
 #define SCAR_QW4_BIORTH_WOODBURY_REFRESH_PERIOD       64u
 #define SCAR_QW4_BIORTH_WOODBURY_ALPHA_MIN_RATIO_F32  0.25f
 #define SCAR_QW4_BIORTH_WOODBURY_DIAG_MAX_RATIO_F32   1.25f
@@ -3635,6 +3627,29 @@ SCAR_M2E_FN SCAR_M2E_U32 scar_core_qw4_hier_ball_stride(SCAR_M2E_U32 hd) {
     return hd + (SCAR_M2E_U32)SCAR_QW4_HIER_BALL_META_FLOATS;
 }
 
+/* Wave 2K-1 DRY: Single-source overflow-safe MasterCtrlRing bounding-ball seal trigger (C99 == Metal == CUDA).
+ * Re-seals a full 32-slot block both on natural block-end writes ((gslot & 31) == 31) AND whenever elastic
+ * eviction replaces an interior slot of an already-populated block (fixing Metal's inverted !elastic_evict). */
+SCAR_M2E_FN int scar_core_qw4_hier_should_seal_block(
+    SCAR_M2E_U32 gslot,
+    int elastic_evict,
+    SCAR_M2E_U32 s_lo,
+    SCAR_M2E_U32 s_hi,
+    SCAR_M2E_U32 b_off,
+    SCAR_M2E_U32 rval_now
+) {
+    int trigger = (((gslot & (SCAR_M2E_U32)SCAR_QW4_HIER_BLOCK_MASK) ==
+                    (SCAR_M2E_U32)SCAR_QW4_HIER_BLOCK_MASK) || (elastic_evict != 0)) ? 1 : 0;
+    if (!trigger || s_lo < b_off || s_hi <= s_lo) return 0;
+    return ((SCAR_M2E_U64)s_hi <= (SCAR_M2E_U64)b_off + (SCAR_M2E_U64)rval_now) ? 1 : 0;
+}
+
+/* Wave 2K-1 DRY: Single-source .uscar v2 GQA query/observation fold factor (C99 == Metal == CUDA).
+ * Floor division o_in / d_model clamped >= 1u (guards d_model == 0 and o_in < d_model without ceiling OOB). */
+SCAR_M2E_FN SCAR_M2E_U32 scar_core_qw4_uscar_q_fold(SCAR_M2E_U32 o_in, SCAR_M2E_U32 d_model) {
+    return (d_model > (SCAR_M2E_U32)0u && o_in > d_model) ? (o_in / d_model) : (SCAR_M2E_U32)1u;
+}
+
 /* Wave 2D-4 DRY: Provably 0.0-ULP fail-closed Cauchy-Schwarz upper bound on scale * <q, k_j> for k_j in ball(c, r_nope, r_rot).
  * Includes c_norm anti-cancellation error guard, rejects saturated dot >= 1e37, and rejects subnormal operands (AGX FTZ safety). */
 SCAR_M2E_FN float scar_core_cs_ball_upper_bound_f32(
@@ -3809,20 +3824,39 @@ SCAR_M2E_FN SCAR_M2E_U32 scar_core_qw4_biorth_bucket_from_proj(
             (b5 << (SCAR_M2E_U32)5u) | (b6 << (SCAR_M2E_U32)6u)) % kb;
 }
 
-/* Wave 2G-2/2H-2 DRY: Single-source complete 7-character H_8 Walsh-Rademacher bucket router (C99 == Metal MSL == CUDA).
- * Short-circuits to bucket 0 when kb <= 1; sequential 0..hd-1 order guarantees 0.0-ULP cross-backend identity. */
-SCAR_M2E_FN SCAR_M2E_U32 scar_core_qw4_biorth_route_bucket_f32(
+/* Wave 2K-1 DRY: SO(2)-time-invariant NoPE start channel for H_8 Walsh-Rademacher bucket routing.
+ * Skips proper-time rotated channels [0..rot_dim-1] whenever an active NoPE subspace exists (hd - rot_dim >= MIN_NOPE_DIM),
+ * falling back cleanly to 0u on full-rotary synthetic fixtures (e.g. hd == rot_dim == 64). */
+SCAR_M2E_FN SCAR_M2E_U32 scar_core_qw4_biorth_route_c_start(SCAR_M2E_U32 hd, SCAR_M2E_U32 rot_dim) {
+    return (rot_dim > (SCAR_M2E_U32)0u && scar_core_qw4_biorth_nope_enabled(hd, rot_dim) != 0)
+        ? rot_dim : (SCAR_M2E_U32)0u;
+}
+
+/* Wave 2K-1 DRY: Fail-closed single-key squared projection bound for !ginv_ok Biorth admission fallback.
+ * Poisons NaN/+-Inf or |g| >= 1.0f to 1.0f (r_perp_sq == 0.0f fail-closed); otherwise returns g^2 in [+0.0f, 1.0f). */
+SCAR_M2E_FN float scar_core_qw4_biorth_fallback_g2_f32(float g_val) {
+    if (!scar_core_isfinite_f32(g_val) || g_val <= -1.0f || g_val >= 1.0f) return 1.0f;
+    float g2 = g_val * g_val;
+    if (!scar_core_isfinite_f32(g2) || g2 >= 1.0f) return 1.0f;
+    return (g2 > 0.0f) ? g2 : 0.0f;
+}
+
+/* Wave 2G-2/2H-2/2K-1 DRY: Single-source complete 7-character H_8 Walsh-Rademacher bucket router over [c_start..hd-1]
+ * (C99 == Metal MSL == CUDA). Evaluates characters at exact channel index c for 0.0-ULP sequential/SIMD32 identity. */
+SCAR_M2E_FN SCAR_M2E_U32 scar_core_qw4_biorth_route_bucket_ex_f32(
 #ifdef __METAL_VERSION__
     threadgroup const float* ku,
 #else
     const float* ku,
 #endif
+    SCAR_M2E_U32 c_start,
     SCAR_M2E_U32 hd,
     SCAR_M2E_U32 kb
 ) {
-    if (kb <= (SCAR_M2E_U32)1u) return (SCAR_M2E_U32)0u;
+    if (kb <= (SCAR_M2E_U32)1u || hd == (SCAR_M2E_U32)0u) return (SCAR_M2E_U32)0u;
+    SCAR_M2E_U32 cs = (c_start < hd) ? c_start : (SCAR_M2E_U32)0u;
     float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f, s4 = 0.0f, s5 = 0.0f, s6 = 0.0f;
-    for (SCAR_M2E_U32 c = (SCAR_M2E_U32)0u; c < hd; ++c) {
+    for (SCAR_M2E_U32 c = cs; c < hd; ++c) {
         float kc = ku[c];
         s0 += kc * scar_core_qw4_walsh_sign0_f32(c);
         if (kb > (SCAR_M2E_U32)2u)  s1 += kc * scar_core_qw4_walsh_sign1_f32(c);
@@ -3909,6 +3943,28 @@ SCAR_M2E_FN int scar_core_qw4_biorth_geom_valid(
     SCAR_M2E_U32 b_sub = biorth_slots / biorth_buckets;
     return (b_sub >= (SCAR_M2E_U32)SCAR_QW4_MIN_BIORTH_SLOTS &&
             b_sub <= (SCAR_M2E_U32)SCAR_QW4_MAX_BIORTH_BUCKET_SLOTS) ? 1 : 0;
+}
+
+/* Wave 2K-1 DRY: Power-of-2 Biorth bucket auto-derivation for CLI --biorth-slots > 256 when --biorth-buckets is omitted.
+ * Preserves kb == 1 for slots <= 256; for slots > 256, prefers the largest valid power-of-2 kb with b_sub >= 64
+ * (e.g. 4096 -> 64, 8192 -> 128), falling back to the largest valid kb <= 128 (e.g. 300 -> 4, b_sub = 75);
+ * returns 1u if no valid power-of-2 bucket count exists so scar_qw4_validate_engine_config fails closed. */
+SCAR_M2E_FN SCAR_M2E_U32 scar_core_qw4_auto_biorth_buckets(SCAR_M2E_U32 biorth_slots) {
+    if (biorth_slots <= (SCAR_M2E_U32)SCAR_QW4_MAX_BIORTH_BUCKET_SLOTS) {
+        return (SCAR_M2E_U32)1u;
+    }
+    for (SCAR_M2E_U32 kb = (SCAR_M2E_U32)SCAR_QW4_MAX_BIORTH_BUCKETS; kb >= (SCAR_M2E_U32)2u; kb >>= (SCAR_M2E_U32)1u) {
+        if (scar_core_qw4_biorth_geom_valid(biorth_slots, kb, (SCAR_M2E_U32)SCAR_QW4_MAX_BIORTH_TOTAL_SLOTS) &&
+            (biorth_slots / kb) >= (SCAR_M2E_U32)64u) {
+            return kb;
+        }
+    }
+    for (SCAR_M2E_U32 kb = (SCAR_M2E_U32)SCAR_QW4_MAX_BIORTH_BUCKETS; kb >= (SCAR_M2E_U32)2u; kb >>= (SCAR_M2E_U32)1u) {
+        if (scar_core_qw4_biorth_geom_valid(biorth_slots, kb, (SCAR_M2E_U32)SCAR_QW4_MAX_BIORTH_TOTAL_SLOTS)) {
+            return kb;
+        }
+    }
+    return (SCAR_M2E_U32)1u;
 }
 
 SCAR_M2E_FN float scar_core_qw4_adaptive_inv_temp_f32(float inv_temp_base, float cap_gain, float m8) {
@@ -4433,6 +4489,33 @@ SCAR_M2E_FN void scar_core_fma_2e_bits(
     SCAR_M2E_THR_PTR(int) acc_e
 ) {
     scar_core_fma_2e_bits_exp(x_u, y_u, 0, acc_m, acc_e);
+}
+
+/* Single-source 2^E FTZ-safe .uscar v2 query/observation fold mean across q_fold tiles of stride D (C11/C++20/CUDA/MSL). */
+SCAR_M2E_FN float scar_core_qw4_fold_mean_2e_f32(
+#ifdef __METAL_VERSION__
+    device const float* src,
+#else
+    const float* src,
+#endif
+    SCAR_M2E_U32 c,
+    SCAR_M2E_U32 D,
+    SCAR_M2E_U32 o_in,
+    SCAR_M2E_U32 q_fold
+) {
+    if (q_fold <= (SCAR_M2E_U32)1u) {
+        return (c < o_in) ? scar_core_sanitize_f32(src[c]) : 0.0f;
+    }
+    SCAR_M2E_U32 inv_qf_u = SCAR_M2E_F32_BITS(1.0f / (float)q_fold);
+    float ym = 0.0f;
+    int   ye = 0;
+    for (SCAR_M2E_U32 f = (SCAR_M2E_U32)0u; f < q_fold; ++f) {
+        SCAR_M2E_U64 src_i = (SCAR_M2E_U64)f * (SCAR_M2E_U64)D + (SCAR_M2E_U64)c;
+        if (src_i < (SCAR_M2E_U64)o_in) {
+            scar_core_fma_2e_bits(SCAR_M2E_F32_BITS(scar_core_sanitize_f32(src[src_i])), inv_qf_u, &ym, &ye);
+        }
+    }
+    return (ym != 0.0f) ? scar_core_qw4_ldexp_bits_f32(ym, ye) : 0.0f;
 }
 
 /* Wave 2H-1 (Stage A-1): Bit-exact 32-bit 2^E Biorth key norm pack/unpack/validate (0.0-ULP mantissa, Law-7 exact across [-255,+255]). */

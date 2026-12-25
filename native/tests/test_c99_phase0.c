@@ -37,6 +37,7 @@
 #include "scar_qw4_test_fixture.h"
 
 #include <errno.h>
+#include <fcntl.h>
 #include <float.h>
 #include <math.h>
 #include <stddef.h>
@@ -7078,8 +7079,7 @@ static int test_gate16_m72_dry_raw_bypass_and_interop(void) {
                  "%s compress %s %s --rows 32 --cols 64 --sci2d --codec e8 --scar-rank 4 --abs-tol 0.05 >/dev/null 2>&1",
                  cli_bin, p_in2d, p_sci2d);
         CHECK_TRUE(system(cmd) == 0, "Gate 16d: scar-cli compress --sci2d failed");
-        ScarMmapView mv_s2;
-        memset(&mv_s2, 0, sizeof(mv_s2)); mv_s2.fd = -1;
+        ScarMmapView mv_s2 = SCAR_MMAP_VIEW_INIT;
         ScarBlockViewV6 bv_s2;
         CHECK_TRUE(scar_mmap_open(p_sci2d, 0, &mv_s2) == 0 &&
                    scar_block_view_v6_bind((const uint8_t*)mv_s2.base_ptr, mv_s2.byte_len, 1, &bv_s2) == 0 &&
@@ -7235,8 +7235,7 @@ static int test_gate17_v7_tri_role_audit_regressions(void) {
         CHECK_TRUE(scar_build_crystal_model_v9(p_v9, &cfg, (const uint8_t*)seed17, strlen(seed17)) == 0,
                    "Gate 17b: build rank-5 v9 failed");
 
-        ScarMmapView mv;
-        memset(&mv, 0, sizeof(mv)); mv.fd = -1;
+        ScarMmapView mv = SCAR_MMAP_VIEW_INIT;
         CHECK_TRUE(scar_mmap_open(p_v9, 0, &mv) == 0 && mv.byte_len >= 128u, "Gate 17b: mmap v9 failed");
         size_t fsz = mv.byte_len;
         uint8_t* orig = (uint8_t*)malloc(fsz);
@@ -7856,8 +7855,7 @@ static int test_gate18_v701_r2_tri_role_regressions(void) {
             unlink(p_fifo);
             unlink(p_fifo_dst);
             if (mkfifo(p_fifo, 0644) == 0) {
-                ScarMmapView mv_f;
-                memset(&mv_f, 0, sizeof(mv_f)); mv_f.fd = -1;
+                ScarMmapView mv_f = SCAR_MMAP_VIEW_INIT;
                 struct stat st_fchk;
                 FILE* fp_f = scar_fopen_regular_ro(p_fifo);
                 int fifo_ok = (scar_mmap_open(p_fifo, 0, &mv_f) != 0 &&
@@ -8816,9 +8814,7 @@ static int test_gate19_dry_waves1to4_p0_regressions(void) {
                     c_nd.mos_top_k = 2u;
                     CHECK_TRUE(scar_build_crystal_model_v9(p_g19_sf, &c_nd, (const uint8_t*)"r22_nd", 6u) == 0,
                                "Gate 19g ADV-R22-01 non-default build failed");
-                    ScarMmapView mv_nd;
-                    memset(&mv_nd, 0, sizeof(mv_nd));
-                    mv_nd.fd = -1;
+                    ScarMmapView mv_nd = SCAR_MMAP_VIEW_INIT;
                     CHECK_TRUE(scar_mmap_open(p_g19_sf, 0, &mv_nd) == 0, "Gate 19g ADV-R22-01 mmap failed");
                     ScarFieldHeaderV9 h_nd;
                     memcpy(&h_nd, mv_nd.base_ptr, sizeof(h_nd));
@@ -8843,8 +8839,7 @@ static int test_gate19_dry_waves1to4_p0_regressions(void) {
                     c_e0.mos_top_k = 0u;
                     CHECK_TRUE(scar_build_crystal_model_v9(p_g19_sf, &c_e0, (const uint8_t*)"r22_e0", 6u) == 0,
                                "Gate 19g ADV-R22-01 E==0 build failed");
-                    memset(&mv_nd, 0, sizeof(mv_nd));
-                    mv_nd.fd = -1;
+                    scar_mmap_view_init(&mv_nd);
                     CHECK_TRUE(scar_mmap_open(p_g19_sf, 0, &mv_nd) == 0, "Gate 19g ADV-R22-01 E==0 mmap failed");
                     memcpy(&h_nd, mv_nd.base_ptr, sizeof(h_nd));
                     b_nd = (const uint8_t*)mv_nd.base_ptr;
@@ -10043,8 +10038,7 @@ static int test_gate23_wave6a_strang_symh8_polar3d_dualcone(void) {
             c_nomos.num_mos_experts = 0u; c_nomos.mos_top_k = 0u; c_nomos.mos_rank = 0u;
             CHECK_TRUE(scar_build_crystal_model_v9(p_f0, &c_nomos, (const uint8_t*)"nomos_seed", 10u) == 0,
                        "Gate 23d build no-MoS crystal failed");
-            ScarMmapView mv_f;
-            memset(&mv_f, 0, sizeof(mv_f)); mv_f.fd = -1;
+            ScarMmapView mv_f = SCAR_MMAP_VIEW_INIT;
             CHECK_TRUE(scar_mmap_open(p_f0, 1, &mv_f) == 0, "Gate 23d mmap rw forged crystal");
             uint8_t* bf = (uint8_t*)mv_f.base_ptr;
             ScarFieldHeaderV9 hf;
@@ -10119,8 +10113,7 @@ static int test_gate24_titan_phase1_contracts(void) {
         corpus[160] = SCAR_CTRL_DOC_END_U8; /* t==0 of [160..191] -> triggers reset at [160..191] */
         corpus[161] = 0x00u;                /* vacuum byte -> ooc_mask MUST be 1 only here */
         CHECK_TRUE(scar_shard_pack_utf8(sh_path, corpus, sizeof(corpus), 64u) == 0, "Gate 24a pack failed");
-        ScarMmapView mv;
-        memset(&mv, 0, sizeof(mv)); mv.fd = -1;
+        ScarMmapView mv = SCAR_MMAP_VIEW_INIT;
         CHECK_TRUE(scar_mmap_open(sh_path, 0, &mv) == 0, "Gate 24a mmap failed");
 
         uint64_t curs[1] = {UINT64_MAX};
@@ -10389,8 +10382,7 @@ static int test_gate24_titan_phase1_contracts(void) {
         CHECK_TRUE(scar_build_crystal_model_v9(p_n3, &cn3, (const uint8_t*)seed3, strlen(seed3)) == 0,
                    "Gate 24e build Titan no-3D failed");
 
-        ScarMmapView mv3;
-        memset(&mv3, 0, sizeof(mv3)); mv3.fd = -1;
+        ScarMmapView mv3 = SCAR_MMAP_VIEW_INIT;
         CHECK_TRUE(scar_mmap_open(p_n3, 0, &mv3) == 0, "Gate 24e mmap no-3D");
         CHECK_TRUE(scar_sfield_v9_verify_layout_bytes_ex((const uint8_t*)mv3.base_ptr, mv3.byte_len, 1) == 0,
                    "Gate 24e verify no-3D failed");
@@ -10703,7 +10695,7 @@ static int test_gate25_iso_mh4_c99(void) {
 
         /* Valid SCACHE_MH crystal loaded with cfg_override->lean_mode == 1 must fail closed (-9) */
         {
-            ScarMmapView mvb = {NULL, 0, -1, 0};
+            ScarMmapView mvb = SCAR_MMAP_VIEW_INIT;
             CHECK_TRUE(scar_mmap_open(p_base, 0, &mvb) == 0, "Gate 25c: mmap base ro");
             ScarEngineConfig ov;
             scar_lean_default_config(&ov, 128u);
@@ -10723,7 +10715,7 @@ static int test_gate25_iso_mh4_c99(void) {
 
         /* Forge MH flag off on p_base (which has CYCLE_MEM_QKV) -> verify_ex must fail (-9) */
         CHECK_TRUE(scar_copy_file_atomic(p_base, p_bad) == 0, "Gate 25c: copy base");
-        ScarMmapView mv = {NULL, 0, -1, 0};
+        ScarMmapView mv = SCAR_MMAP_VIEW_INIT;
         CHECK_TRUE(scar_mmap_open(p_bad, 1, &mv) == 0, "Gate 25c: mmap rw");
         ScarFieldHeaderV9 fh;
         memcpy(&fh, mv.base_ptr, sizeof(fh));
@@ -10882,7 +10874,7 @@ static int test_gate26_scarfd10_multishell_c99(void) {
                    "Gate 26b: build SCARFD10 base failed");
 
         /* Inspect header, verify SCARFD10 + >=2 distinct shells populated, then force all 4 shells into BUS_QKV & FLOW_F */
-        ScarMmapView mv = {NULL, 0, -1, 0};
+        ScarMmapView mv = SCAR_MMAP_VIEW_INIT;
         CHECK_TRUE(scar_mmap_open(p_base, 1, &mv) == 0, "Gate 26b: mmap base rw");
         uint8_t* img = (uint8_t*)mv.base_ptr;
         ScarFieldHeaderV9 hdr;
@@ -10952,7 +10944,7 @@ static int test_gate26_scarfd10_multishell_c99(void) {
         /* Adversarial Law-1 rejections: SCARFDv9 (-6), unknown flag 0x100u (-8), truncated slab (-9), code=241 (-9) */
         CHECK_TRUE(scar_build_crystal_model_v9(p_bad, &cfg, (const uint8_t*)seed, strlen(seed)) == 0,
                    "Gate 26b: build bad copy failed");
-        ScarMmapView mb = {NULL, 0, -1, 0};
+        ScarMmapView mb = SCAR_MMAP_VIEW_INIT;
         CHECK_TRUE(scar_mmap_open(p_bad, 1, &mb) == 0, "Gate 26b: mmap bad rw");
         uint8_t* bi = (uint8_t*)mb.base_ptr;
         ScarFieldHeaderV9 bh;
@@ -11057,7 +11049,7 @@ static int test_gate27_qw4_containers_and_safetensors(void) {
                    "Gate 27: SCARQW41 duplicate tensor_id must fail");
         CHECK_TRUE(scar_qw4_writer_commit(&w) == 0, "Gate 27: SCARQW41 commit failed");
 
-        ScarMmapView mm = {NULL, 0, -1, 0};
+        ScarMmapView mm = SCAR_MMAP_VIEW_INIT;
         CHECK_TRUE(scar_mmap_open(p_qw4, 0, &mm) == 0, "Gate 27: SCARQW41 mmap failed");
         CHECK_TRUE((mm.byte_len & (SCAR_QW4_PAGE_ALIGN - 1u)) == 0u,
                    "Gate 27: SCARQW41 16 KiB Apple Silicon alignment check");
@@ -11120,7 +11112,7 @@ static int test_gate27_qw4_containers_and_safetensors(void) {
     for (int ms = 0; ms < 2; ++ms) {
         const uint32_t dim = 128u;
         const uint64_t n_rows = 5ULL; /* odd rows exercise 4B-aligned 20B stride under UBSan alignment! */
-        const uint32_t stride = (dim / 64u) * (ms ? 12u : 10u);
+        const uint32_t stride = scar_engram_row_stride_bytes(dim, ms);
         float src_rows[5 * 128];
         uint8_t packed[5 * 24];
         memset(packed, 0, sizeof(packed));
@@ -11506,7 +11498,7 @@ static int test_gate28_marco2_qw4_streaming_and_cli(void) {
                    scar_engram_writer_commit(&ew) == 0,
                    "Gate 28: SCARENG1 stream append+commit failed");
 
-        ScarMmapView mm = {NULL, 0, -1, 0};
+        ScarMmapView mm = SCAR_MMAP_VIEW_INIT;
         CHECK_TRUE(scar_mmap_open(p_eng, 0, &mm) == 0, "Gate 28: SCARENG1 stream mmap failed");
         ScarEngramView ev;
         CHECK_TRUE(scar_engram_view_bind((const uint8_t*)mm.base_ptr, mm.byte_len, 1, &ev) == 0 &&
@@ -11543,7 +11535,7 @@ static int test_gate28_marco2_qw4_streaming_and_cli(void) {
                        scar_engram_writer_append_rows_f32(&ew_ext, ext_row, 1ULL) == 0 &&
                        scar_engram_writer_commit(&ew_ext) == 0,
                        "Gate 28: SCARENG1 IEEE-754 extremes write ok");
-            ScarMmapView mm_e = {NULL, 0, -1, 0};
+            ScarMmapView mm_e = SCAR_MMAP_VIEW_INIT;
             ScarEngramView ev_e;
             CHECK_TRUE(scar_mmap_open(p_eng, 0, &mm_e) == 0 &&
                        scar_engram_view_bind((const uint8_t*)mm_e.base_ptr, mm_e.byte_len, 1, &ev_e) == 0 &&
@@ -12117,23 +12109,22 @@ static int test_gate29_marco3_qw4_c99_engine_and_cli(void) {
         CHECK_TRUE(h_step[0] == 2u && h_step[1] == 15u && h_step[2] == 10u &&
                    h_com[0] == 2u && h_com[1] == 2u && h_com[2] == 2u,
                    "Gate 29: PLE EOS segment-reset mismatch");
-        /* Standalone adversarial bounds on public scar_qw4_decode_engram_step_f32 */
-        ScarEngramView bad_ev;
-        memset(&bad_ev, 0, sizeof(bad_ev));
-        float dummy_cat[8] = {0};
-        bad_ev.hdr.num_heads = SCAR_ENGRAM_MAX_HEADS + 1u;
-        bad_ev.hdr.row_dim = 4u;
-        CHECK_TRUE(scar_qw4_decode_engram_step_f32(&bad_ev, h_step, dummy_cat) != 0,
+        /* Standalone adversarial bounds on public scar_qw4_decode_engram_reader_step_f32 */
+        ScarEngramReader bad_er = SCAR_ENGRAM_READER_INIT;
+        float dummy_cat[256] = {0};
+        bad_er.view.hdr.num_heads = SCAR_ENGRAM_MAX_HEADS + 1u;
+        bad_er.view.hdr.row_dim = 64u;
+        CHECK_TRUE(scar_qw4_decode_engram_reader_step_f32(&bad_er, h_step, dummy_cat) != 0,
                    "Gate 29: decode_engram must reject num_heads > MAX");
-        bad_ev.hdr.num_heads = 1u;
-        bad_ev.hdr.ngram_size = 2u;
-        bad_ev.head_offsets[0] = -1;
-        bad_ev.head_vocab_sizes[0] = 8;
-        CHECK_TRUE(scar_qw4_decode_engram_step_f32(&bad_ev, h_step, dummy_cat) != 0,
+        bad_er.view.hdr.num_heads = 1u;
+        bad_er.view.hdr.ngram_size = 2u;
+        bad_er.view.head_offsets[0] = -1;
+        bad_er.view.head_vocab_sizes[0] = 8;
+        CHECK_TRUE(scar_qw4_decode_engram_reader_step_f32(&bad_er, h_step, dummy_cat) != 0,
                    "Gate 29: decode_engram must reject negative head_offsets");
-        bad_ev.head_offsets[0] = 0;
-        bad_ev.head_vocab_sizes[0] = 0;
-        CHECK_TRUE(scar_qw4_decode_engram_step_f32(&bad_ev, h_step, dummy_cat) != 0,
+        bad_er.view.head_offsets[0] = 0;
+        bad_er.view.head_vocab_sizes[0] = 0;
+        CHECK_TRUE(scar_qw4_decode_engram_reader_step_f32(&bad_er, h_step, dummy_cat) != 0,
                    "Gate 29: decode_engram must reject non-positive head_vocab_sizes");
         /* Single-source Native GQA validator checks (Qwen4-35B real + absent-norm small kv_out + adversarial rejections) */
         uint32_t g_gate = 0u, g_hd = 0u, g_nq = 0u, g_nkv = 0u, g_sub = 0u, g_hkv = 0u;
@@ -12596,8 +12587,9 @@ static int test_gate30_wavea1_state_snapshot_and_agent(void) {
         CHECK_TRUE(m_exact < 27u, "Gate 30: m < n strictly enforced");
 
         /* GDPR epoch bump invalidates all cached snapshots! */
-        scar_qw4_prefix_cache_bump_uscar_epoch(cache);
-        CHECK_TRUE(scar_qw4_prefix_cache_find_longest(cache, seq2, 30u, &sp, &sl) == 0u, "Gate 30: GDPR epoch clears cache");
+        CHECK_TRUE(scar_qw4_prefix_cache_purge(cache, 1, 0, 0ULL, 0ULL) == 0 &&
+                   scar_qw4_prefix_cache_find_longest(cache, seq2, 30u, &sp, &sl) == 0u,
+                   "Gate 30: GDPR epoch clears cache");
         scar_qw4_prefix_cache_destroy(cache);
     }
 
@@ -12664,12 +12656,13 @@ static int test_gate30_wavea1_state_snapshot_and_agent(void) {
                        "Gate 30: parse embedded NUL preserves exact lengths");
             char* rj = NULL;
             size_t rjl = 0u;
-            CHECK_TRUE(scar_qw4_build_chat_response_json(
-                           "id0", "m0", 1ULL, &po, "stop", 1u, 0u, 1u, 0.0, 0.0, 0.0, 64ULL, 0LL, &rj, &rjl) == 0 &&
+            ScarQw4UsageMetrics um0 = { 1u, 0u, 1u, 0.0, 0.0, 0.0, 64ULL, 0LL, 0ULL };
+            CHECK_TRUE(scar_qw4_build_chat_response_json_ex(
+                           "id0", "m0", 1ULL, &po, "stop", &um0, &rj, &rjl) == 0 &&
                        rj != NULL &&
                        strstr(rj, "\\u0000thought") != NULL &&
                        strstr(rj, "\\u0000hello") != NULL,
-                       "Gate 30: build_chat_response_json escapes embedded NUL matching SSE");
+                       "Gate 30: build_chat_response_json_ex escapes embedded NUL matching SSE");
             free(rj);
             scar_qw4_parsed_output_free(&po);
         }
@@ -12799,7 +12792,7 @@ static int test_gate30_wavea1_state_snapshot_and_agent(void) {
                 "<parameter=line>9007199254740993</parameter>\n"
                 "</function>\n"
                 "</tool_call>";
-            CHECK_TRUE(scar_qw4_parse_assistant_output_ex(xml_ok, strlen(xml_ok), tools_schema, &po) == 0 &&
+            CHECK_TRUE(scar_qw4_parse_assistant_output_opts(xml_ok, strlen(xml_ok), tools_schema, 1, &po) == 0 &&
                        po.num_tool_calls == 2u &&
                        po.reasoning_content != NULL && strcmp(po.reasoning_content, "Applying edit.") == 0 &&
                        strcmp(po.tool_calls[0].name, "edit_file") == 0 &&
@@ -12915,7 +12908,7 @@ static int test_gate30_wavea1_state_snapshot_and_agent(void) {
                 CHECK_TRUE(bad_many != NULL, "Gate 30 A1.1: alloc bad_many");
                 for (size_t bi = 0u; bi < n_bad_blks; ++bi) memcpy(bad_many + bi * bl, bad65_blk, bl);
                 bad_many[n_bad_blks * bl] = '\0';
-                CHECK_TRUE(scar_qw4_parse_assistant_output_ex(bad_many, n_bad_blks * bl, big_sch, &po) == 0 &&
+                CHECK_TRUE(scar_qw4_parse_assistant_output_opts(bad_many, n_bad_blks * bl, big_sch, 1, &po) == 0 &&
                            po.num_tool_calls == 0u,
                            "Gate 30 A1.1: zero-schema-scan anti-DoS on 500 malformed XML blocks + 128KiB schema");
                 scar_qw4_parsed_output_free(&po);
@@ -12988,16 +12981,16 @@ static int test_gate30_wavea1_state_snapshot_and_agent(void) {
             uint64_t ufp0   = scar_qw4_cpu_uscar_fingerprint(eng);
             CHECK_TRUE(ghash0 != 0ULL && ufp0 != 0ULL, "Gate 30 A2: live geom_hash & uscar_fingerprint non-zero");
 
-            size_t pfx_sz = scar_qw4_disk_prefix_calc_total_bytes(8u, snap_sz);
+            size_t pfx_sz = scar_qw4_disk_prefix_calc_total_bytes_ex(8u, 0, 0, snap_sz);
             CHECK_TRUE(pfx_sz > snap_sz && (pfx_sz & 63u) == 0u &&
-                       scar_qw4_disk_prefix_calc_total_bytes(0u, snap_sz) == 0u,
+                       scar_qw4_disk_prefix_calc_total_bytes_ex(0u, 0, 0, snap_sz) == 0u,
                        "Gate 30 A2: SCARQW4P total size 64B-aligned & rejects n_tokens=0");
             uint8_t* pfx_buf = (uint8_t*)malloc(pfx_sz);
             CHECK_TRUE(pfx_buf != NULL, "Gate 30 A2: alloc SCARQW4P buffer");
             size_t pfx_w = 0u;
             ScarQw4DiskPrefixHeaderV1 dh;
             ScarQw4StateHeaderV1 sh;
-            CHECK_TRUE(scar_qw4_disk_prefix_pack_buf(a2_toks, 8u, snap, snap_sz, ufp0, pfx_buf, pfx_sz, &pfx_w) == 0 &&
+            CHECK_TRUE(scar_qw4_disk_prefix_pack_buf_ex(a2_toks, NULL, NULL, 8u, snap, snap_sz, ufp0, pfx_buf, pfx_sz, &pfx_w) == 0 &&
                        pfx_w == pfx_sz &&
                        scar_qw4_disk_prefix_validate_buf(pfx_buf, pfx_sz, 1, &dh, &sh) == 0 &&
                        dh.n_tokens == 8u && dh.model_geom_hash == ghash0 && dh.uscar_fingerprint == ufp0 &&
@@ -13024,7 +13017,7 @@ static int test_gate30_wavea1_state_snapshot_and_agent(void) {
                 CHECK_TRUE(scar_qw4_disk_prefix_validate_buf(pfx_buf, pfx_sz, 1, NULL, NULL) != 0,
                            "Gate 30 A2: SCARQW4P rejects forged inner SCARQW4S.payload_crc32");
             }
-            CHECK_TRUE(scar_qw4_disk_prefix_pack_buf(a2_toks, 7u, snap, snap_sz, ufp0, pfx_buf, pfx_sz, &pfx_w) != 0,
+            CHECK_TRUE(scar_qw4_disk_prefix_pack_buf_ex(a2_toks, NULL, NULL, 7u, snap, snap_sz, ufp0, pfx_buf, pfx_sz, &pfx_w) != 0,
                        "Gate 30 A2: SCARQW4P rejects n_tokens != step_idx");
             free(pfx_buf);
 
@@ -13293,9 +13286,10 @@ static int test_gate30_wavea1_state_snapshot_and_agent(void) {
                     ScarQw4StepMetrics gm;
                     CHECK_TRUE(ops.step_token_ex(ops.ctx, gen_w[gi], 0u, NULL, &gm) == 0, "Gate 30 B3: step gen_w");
                 }
-                CHECK_TRUE(scar_qw4_cache_capture_post_turn(&ops, mt_pc, bpe_b3, t1_ids, (uint32_t)t1_n,
-                                                            gen_w, (uint32_t)gen_w_n, step_cnt) == 1,
-                           "Gate 30 B3: capture_post_turn");
+                CHECK_TRUE(scar_qw4_cache_capture_post_turn_ex(
+                               &ops, mt_pc, bpe_b3, t1_ids, (uint32_t)t1_n, turn1_t,
+                               gen_w, (uint32_t)gen_w_n, step_cnt, 0, "World", 5u, NULL, 0u) == 1,
+                           "Gate 30 B3: capture_post_turn_ex");
 
                 ScarQw4PrefillResult* pfr = (mode == 0) ? &pf_t2_len : &pf_t2_stop;
                 CHECK_TRUE(scar_qw4_cached_prefill_ex(&ops, mt_pc, t2_ids, (uint32_t)t2_n, sys2_t, turn2_t, pfr) == 0,
@@ -13344,17 +13338,19 @@ static int test_gate30_wavea1_state_snapshot_and_agent(void) {
                 CHECK_TRUE(tiny_pc != NULL, "Gate 30 B3: create sub-snapshot tiny cache");
                 CHECK_TRUE(scar_qw4_cached_prefill_ex(&ops, tiny_pc, t1_ids, (uint32_t)t1_n, sys1_t, turn1_t, &pf_t1) == 0,
                            "Gate 30 B3: tiny cache prefill");
-                CHECK_TRUE(scar_qw4_cache_capture_post_turn(&ops, tiny_pc, bpe_b3, t1_ids, (uint32_t)t1_n,
-                                                            gen_w, (uint32_t)gen_w_n, (uint32_t)gen_w_n) == 0,
-                           "Gate 30 B3: over-cap capture_post_turn returns 0 (skipped, no false-positive 1)");
+                CHECK_TRUE(scar_qw4_cache_capture_post_turn_ex(
+                               &ops, tiny_pc, bpe_b3, t1_ids, (uint32_t)t1_n, turn1_t,
+                               gen_w, (uint32_t)gen_w_n, (uint32_t)gen_w_n, 0, "World", 5u, NULL, 0u) == 0,
+                           "Gate 30 B3: over-cap capture_post_turn_ex returns 0 (skipped, no false-positive 1)");
                 scar_qw4_prefix_cache_destroy(tiny_pc);
 
-                /* Stale engine step_idx (reset to 0 before capture_post_turn) MUST return 0 and NOT store poisoned snapshot */
+                /* Stale engine step_idx (reset to 0 before capture_post_turn_ex) MUST return 0 and NOT store poisoned snapshot */
                 ScarQw4PrefixCache* mis_pc = scar_qw4_prefix_cache_create(2u, (uint64_t)(3u * snap_sz));
                 CHECK_TRUE(mis_pc != NULL && ops.reset_state(ops.ctx) == 0, "Gate 30 B3: reset for mismatch test");
-                CHECK_TRUE(scar_qw4_cache_capture_post_turn(&ops, mis_pc, bpe_b3, t1_ids, (uint32_t)t1_n,
-                                                            gen_w, (uint32_t)gen_w_n, (uint32_t)gen_w_n) == 0,
-                           "Gate 30 B3: step_idx-misaligned capture_post_turn returns 0 & refuses to poison cache");
+                CHECK_TRUE(scar_qw4_cache_capture_post_turn_ex(
+                               &ops, mis_pc, bpe_b3, t1_ids, (uint32_t)t1_n, turn1_t,
+                               gen_w, (uint32_t)gen_w_n, (uint32_t)gen_w_n, 0, "World", 5u, NULL, 0u) == 0,
+                           "Gate 30 B3: step_idx-misaligned capture_post_turn_ex returns 0 & refuses to poison cache");
                 ScarQw4PrefixCacheStats mis_st;
                 CHECK_TRUE(scar_qw4_prefix_cache_get_stats(mis_pc, &mis_st) == 0 && mis_st.active_entries == 0u,
                            "Gate 30 B3: misaligned capture left 0 entries in cache");
@@ -13560,8 +13556,7 @@ static int test_gate30_wavea1_state_snapshot_and_agent(void) {
                 CHECK_TRUE(uscar_v2_verify_or_create_for_dim(p_u2k, 2048u, 2048u, 4u, 8u, 8u, 1, 1) == 0,
                            "Gate 30 D1: verify_or_create_for_dim created D=2048 .uscar v2 via O_EXCL");
 
-                ScarMmapView mm2k;
-                memset(&mm2k, 0, sizeof(mm2k)); mm2k.fd = -1;
+                ScarMmapView mm2k = SCAR_MMAP_VIEW_INIT;
                 CHECK_TRUE(scar_mmap_open(p_u2k, 1, &mm2k) == 0, "Gate 30 D1: mmap D=2048 uscar");
                 const uint32_t d2k = 2048u, n2k = 16u;
                 float* q2k = (float*)calloc((size_t)n2k * d2k, sizeof(float));
@@ -13849,7 +13844,7 @@ static int test_gate30_wavea1_state_snapshot_and_agent(void) {
                     "<tool_call>\n<function=edit>\n<parameter=a>true</parameter>\n"
                     "<parameter=b>null</parameter>\n<parameter=c>42</parameter>\n</function>\n</tool_call>";
                 ScarQw4ParsedOutput po2a;
-                CHECK_TRUE(scar_qw4_parse_assistant_output_ex(ns_xml, strlen(ns_xml), ns_tools, &po2a) == 0 &&
+                CHECK_TRUE(scar_qw4_parse_assistant_output_opts(ns_xml, strlen(ns_xml), ns_tools, 1, &po2a) == 0 &&
                            po2a.num_tool_calls == 1u &&
                            strstr(po2a.tool_calls[0].arguments_json, "\"a\":\"true\"") != NULL &&
                            strstr(po2a.tool_calls[0].arguments_json, "\"b\":null") != NULL &&
@@ -14220,9 +14215,9 @@ static int test_gate31_wave2d0_ring_banks_and_v2(void) {
                    "Gate 31: discontinuous bank offset must fail");
 
         /* step_flags route_bank >= num_banks forbidden */
-        CHECK_TRUE(scar_qw4_validate_step_flags_ex(2u << SCAR_QW4_STEP_ROUTE_SHIFT, 3u, NULL) == 0 &&
-                   scar_qw4_validate_step_flags_ex(3u << SCAR_QW4_STEP_ROUTE_SHIFT, 3u, NULL) != 0 &&
-                   scar_qw4_validate_step_flags_ex(1u << SCAR_QW4_STEP_ROUTE_SHIFT, 1u, NULL) != 0,
+        CHECK_TRUE(scar_qw4_validate_step_flags_ex(scar_qw4_step_flags_pack_route_bank(2u), 3u, NULL) == 0 &&
+                   scar_qw4_validate_step_flags_ex(scar_qw4_step_flags_pack_route_bank(3u), 3u, NULL) != 0 &&
+                   scar_qw4_validate_step_flags_ex(scar_qw4_step_flags_pack_route_bank(1u), 1u, NULL) != 0,
                    "Gate 31: step_flags route_bank bounds check");
     }
 
@@ -14285,7 +14280,7 @@ static int test_gate31_wave2d0_ring_banks_and_v2(void) {
         for (uint32_t i = 0u; i < 12u; ++i) {
             ScarQw4StepMetrics sm;
             CHECK_TRUE(scar_qw4_cpu_step_token_ex(e3, 3u + (i % 60u),
-                                                  (2u << SCAR_QW4_STEP_ROUTE_SHIFT) | SCAR_QW4_STEP_SKIP_READOUT,
+                                                  (scar_qw4_step_flags_pack_route_bank(2u)) | SCAR_QW4_STEP_SKIP_READOUT,
                                                   NULL, &sm) == 0 && sm.delta_bytes == 0,
                        "Gate 31: ephemeral Bank 2 wrap step failed");
         }
@@ -14308,21 +14303,21 @@ static int test_gate31_wave2d0_ring_banks_and_v2(void) {
         for (uint32_t i = 0u; i < 14u; ++i) {
             ScarQw4StepMetrics sm;
             CHECK_TRUE(scar_qw4_cpu_step_token_ex(e3, 10u + ((i * 7u) % 90u),
-                                                  (0u << SCAR_QW4_STEP_ROUTE_SHIFT) | SCAR_QW4_STEP_SKIP_READOUT,
+                                                  (scar_qw4_step_flags_pack_route_bank(0u)) | SCAR_QW4_STEP_SKIP_READOUT,
                                                   NULL, &sm) == 0,
                        "Gate 31: Bank 0 step failed");
         }
         for (uint32_t i = 0u; i < 10u; ++i) {
             ScarQw4StepMetrics sm;
             CHECK_TRUE(scar_qw4_cpu_step_token_ex(e3, 20u + ((i * 5u) % 80u),
-                                                  (1u << SCAR_QW4_STEP_ROUTE_SHIFT) | SCAR_QW4_STEP_SKIP_READOUT,
+                                                  (scar_qw4_step_flags_pack_route_bank(1u)) | SCAR_QW4_STEP_SKIP_READOUT,
                                                   NULL, &sm) == 0,
                        "Gate 31: Bank 1 step failed");
         }
         for (uint32_t i = 0u; i < 6u; ++i) {
             ScarQw4StepMetrics sm;
             CHECK_TRUE(scar_qw4_cpu_step_token_ex(e3, 30u + ((i * 3u) % 70u),
-                                                  (2u << SCAR_QW4_STEP_ROUTE_SHIFT) | SCAR_QW4_STEP_SKIP_READOUT,
+                                                  (scar_qw4_step_flags_pack_route_bank(2u)) | SCAR_QW4_STEP_SKIP_READOUT,
                                                   NULL, &sm) == 0,
                        "Gate 31: Bank 2 step failed");
         }
@@ -14335,13 +14330,13 @@ static int test_gate31_wave2d0_ring_banks_and_v2(void) {
 
         float lg_live[128], lg_load[128];
         ScarQw4StepMetrics m_live, m_load;
-        CHECK_TRUE(scar_qw4_cpu_step_token_ex(e3, 42u, 0u << SCAR_QW4_STEP_ROUTE_SHIFT, lg_live, &m_live) == 0,
+        CHECK_TRUE(scar_qw4_cpu_step_token_ex(e3, 42u, scar_qw4_step_flags_pack_route_bank(0u), lg_live, &m_live) == 0,
                    "Gate 31: live post-clear step failed");
 
         /* Reset + load v2 -> must reproduce exact 0.0-ULP logits */
         CHECK_TRUE(scar_qw4_cpu_reset_state(e3) == 0 &&
                    scar_qw4_cpu_load_state_mem(e3, snap3, wr3, 1) == 0 &&
-                   scar_qw4_cpu_step_token_ex(e3, 42u, 0u << SCAR_QW4_STEP_ROUTE_SHIFT, lg_load, &m_load) == 0 &&
+                   scar_qw4_cpu_step_token_ex(e3, 42u, scar_qw4_step_flags_pack_route_bank(0u), lg_load, &m_load) == 0 &&
                    memcmp(lg_live, lg_load, sizeof(lg_live)) == 0 &&
                    m_live.chosen_token == m_load.chosen_token,
                    "Gate 31: SCARQW4S v2 round-trip must be 0.0-ULP bit-identical after ephemeral Bank 2 clear");
@@ -14453,16 +14448,16 @@ static int test_gate31_wave2d0_ring_banks_and_v2(void) {
             CHECK_TRUE(scar_qw4_cpu_bank_clear_mask(e3, 1u << 0) == 0,
                        "Gate 31: bank_clear_mask(Bank 0) post-promotion failed");
             ScarQw4StepMetrics sm_c;
-            CHECK_TRUE(scar_qw4_cpu_step_token_ex(e3, 19u, (0u << SCAR_QW4_STEP_ROUTE_SHIFT) | SCAR_QW4_STEP_SKIP_READOUT,
+            CHECK_TRUE(scar_qw4_cpu_step_token_ex(e3, 19u, (scar_qw4_step_flags_pack_route_bank(0u)) | SCAR_QW4_STEP_SKIP_READOUT,
                                                   NULL, &sm_c) == 0,
                        "Gate 31: step after Bank 0 clear failed");
             size_t wr_c = 0u;
             CHECK_TRUE(scar_qw4_cpu_save_state_mem(e3, bad_buf, ssz3, &wr_c) == 0 && wr_c == ssz3,
                        "Gate 31: save_state_mem after Bank 0 clear failed");
-            CHECK_TRUE(scar_qw4_cpu_step_token_ex(e3, 21u, 0u << SCAR_QW4_STEP_ROUTE_SHIFT, lg_live, &m_live) == 0 &&
+            CHECK_TRUE(scar_qw4_cpu_step_token_ex(e3, 21u, scar_qw4_step_flags_pack_route_bank(0u), lg_live, &m_live) == 0 &&
                        scar_qw4_cpu_reset_state(e3) == 0 &&
                        scar_qw4_cpu_load_state_mem(e3, bad_buf, wr_c, 1) == 0 &&
-                       scar_qw4_cpu_step_token_ex(e3, 21u, 0u << SCAR_QW4_STEP_ROUTE_SHIFT, lg_load, &m_load) == 0 &&
+                       scar_qw4_cpu_step_token_ex(e3, 21u, scar_qw4_step_flags_pack_route_bank(0u), lg_load, &m_load) == 0 &&
                        memcmp(lg_live, lg_load, sizeof(lg_live)) == 0,
                        "Gate 31: SCARQW4S v2 round-trip after Bank 0 clear must be 0.0-ULP identical");
         }
@@ -14607,7 +14602,7 @@ static int test_gate32_wave2d1_profiles_routing_and_v2_prefix_cache(void) {
 
         /* (a) enable_thinking = 0 -> always ctx_bank */
         scar_qw4_live_think_router_init(&rt, &ag_roles, 0);
-        CHECK_TRUE(scar_qw4_live_think_router_advance(&rt, (const uint8_t*)"<think>", 7u, &clr) == 0u &&
+        CHECK_TRUE(scar_qw4_live_think_router_advance(&rt, (const uint8_t*)SCAR_QW4_THINK_OPEN_TAG, SCAR_QW4_THINK_OPEN_TAG_LEN, &clr) == 0u &&
                    clr == 0 && rt.live_think_touched == 0u,
                    "Gate 32: router disabled when enable_thinking=0");
 
@@ -14616,7 +14611,7 @@ static int test_gate32_wave2d1_profiles_routing_and_v2_prefix_cache(void) {
         CHECK_TRUE(scar_qw4_live_think_router_advance(&rt, (const uint8_t*)"\n\n", 2u, &clr) == 0u &&
                    clr == 0 && rt.live_think_touched == 0u && rt.think_closed == 0u,
                    "Gate 32: leading WS before <think> stays ctx and does not lock Phase 2");
-        CHECK_TRUE(scar_qw4_live_think_router_advance(&rt, (const uint8_t*)"<think>", 7u, &clr) == 2u &&
+        CHECK_TRUE(scar_qw4_live_think_router_advance(&rt, (const uint8_t*)SCAR_QW4_THINK_OPEN_TAG, SCAR_QW4_THINK_OPEN_TAG_LEN, &clr) == 2u &&
                    clr == 0 && rt.live_think_touched == 1u && rt.sdec.in_think == 1,
                    "Gate 32: <think> enters ThinkRing (bank 2)");
         CHECK_TRUE(scar_qw4_live_think_router_advance(&rt, (const uint8_t*)"step 1", 6u, &clr) == 2u && clr == 0,
@@ -14628,7 +14623,7 @@ static int test_gate32_wave2d1_profiles_routing_and_v2_prefix_cache(void) {
                    "Gate 32: closing think> routes to ThinkRing, sets clear_recent=1, locks Phase 2");
         CHECK_TRUE(scar_qw4_live_think_router_advance(&rt, (const uint8_t*)"Answer ", 7u, &clr) == 0u && clr == 0,
                    "Gate 32: Phase 2 prose routes to CtxRing (bank 0)");
-        CHECK_TRUE(scar_qw4_live_think_router_advance(&rt, (const uint8_t*)"<think>", 7u, &clr) == 0u && clr == 0,
+        CHECK_TRUE(scar_qw4_live_think_router_advance(&rt, (const uint8_t*)SCAR_QW4_THINK_OPEN_TAG, SCAR_QW4_THINK_OPEN_TAG_LEN, &clr) == 0u && clr == 0,
                    "Gate 32: quoted <think> in Phase 2 MUST NOT re-open ThinkRing");
 
         /* (c) Direct prose merged with <think> ("Hi <think>") -> immediate Phase 2 lockout */
@@ -14647,7 +14642,7 @@ static int test_gate32_wave2d1_profiles_routing_and_v2_prefix_cache(void) {
                    clr == 1 && rt.think_closed == 1u && rt.live_think_touched == 1u,
                    "Gate 32: single-token <think>x</think>Hi routes to ThinkRing, sets clear_recent=1, locks Phase 2");
         scar_qw4_live_think_router_init(&rt, &ag_roles, 1);
-        CHECK_TRUE(scar_qw4_live_think_router_advance(&rt, (const uint8_t*)"<think>", 7u, &clr) == 2u &&
+        CHECK_TRUE(scar_qw4_live_think_router_advance(&rt, (const uint8_t*)SCAR_QW4_THINK_OPEN_TAG, SCAR_QW4_THINK_OPEN_TAG_LEN, &clr) == 2u &&
                    scar_qw4_live_think_router_advance(&rt, (const uint8_t*)"</think><think>", 15u, &clr) == 2u &&
                    clr == 1 && rt.think_closed == 1u && rt.live_think_touched == 1u &&
                    scar_qw4_live_think_router_advance(&rt, (const uint8_t*)"later", 5u, &clr) == 0u,
@@ -14692,7 +14687,7 @@ static int test_gate32_wave2d1_profiles_routing_and_v2_prefix_cache(void) {
         size_t plen = 0u, sys_b = 0u, turn_b = 0u;
         ScarQw4PromptSpan* spans = NULL;
         uint32_t n_spans = 0u;
-        CHECK_TRUE(scar_qw4_format_chat_prompt_spans(&req, &prompt, &plen, &sys_b, &turn_b, &spans, &n_spans) == 0 &&
+        CHECK_TRUE(scar_qw4_format_chat_prompt_spans_ex(&req, 0u, &prompt, &plen, &sys_b, &turn_b, &spans, &n_spans) == 0 &&
                    n_spans == 1u && spans != NULL && spans[0].span_role == SCAR_QW4_SPAN_ROLE_TOOL &&
                    spans[0].byte_lo < spans[0].byte_hi && spans[0].byte_hi <= plen,
                    "Gate 32: exactly 1 structural tool span emitted (spoofed user tag ignored)");
@@ -14781,7 +14776,7 @@ static int test_gate32_wave2d1_profiles_routing_and_v2_prefix_cache(void) {
         ScarQw4StepMetrics m_cold;
         CHECK_TRUE(ops3.reset_state(ops3.ctx) == 0, "Gate 32: reset cold");
         for (uint32_t k = 0u; k < (uint32_t)ntok; ++k) {
-            uint32_t flg = ((uint32_t)routes[k] << SCAR_QW4_STEP_ROUTE_SHIFT)
+            uint32_t flg = scar_qw4_step_flags_pack_route_bank((uint32_t)routes[k])
                          | ((k + 1u < (uint32_t)ntok) ? SCAR_QW4_STEP_SKIP_READOUT : 0u);
             if (k + 1u == (uint32_t)ntok) CHECK_TRUE(ops3.clear_recent_tokens(ops3.ctx) == 0, "Gate 32: clr rec");
             CHECK_TRUE(ops3.step_token_ex(ops3.ctx, ptoks[k], flg, NULL, &m_cold) == 0,
@@ -14840,8 +14835,8 @@ static int test_gate32_wave2d1_profiles_routing_and_v2_prefix_cache(void) {
         /* Simulate live_think_touched=1 (step 2 tokens into Bank 2 ThinkRing, wipe Bank 2, call capture_post_turn_routed) */
         const uint32_t sim_gen[3] = { (uint32_t)'A', (uint32_t)'X', (uint32_t)'Z' };
         ScarQw4StepMetrics gm;
-        CHECK_TRUE(ops3.step_token_ex(ops3.ctx, sim_gen[0], 2u << SCAR_QW4_STEP_ROUTE_SHIFT, NULL, &gm) == 0 &&
-                   ops3.step_token_ex(ops3.ctx, sim_gen[1], 2u << SCAR_QW4_STEP_ROUTE_SHIFT, NULL, &gm) == 0 &&
+        CHECK_TRUE(ops3.step_token_ex(ops3.ctx, sim_gen[0], scar_qw4_step_flags_pack_route_bank(2u), NULL, &gm) == 0 &&
+                   ops3.step_token_ex(ops3.ctx, sim_gen[1], scar_qw4_step_flags_pack_route_bank(2u), NULL, &gm) == 0 &&
                    ops3.bank_clear_mask(ops3.ctx, 1u << 2) == 0,
                    "Gate 32: simulate live ThinkRing tokens + turn-exit clear");
         const char* vis_ans = "Final OK.";
@@ -14866,7 +14861,7 @@ static int test_gate32_wave2d1_profiles_routing_and_v2_prefix_cache(void) {
         char* prk1 = NULL; size_t plk1 = 0u, sbk1 = 0u, tbk1 = 0u;
         ScarQw4PromptSpan* spk1 = NULL; uint32_t nspk1 = 0u;
         CHECK_TRUE(scar_qw4_parse_chat_request_json((const uint8_t*)req_k1_j, strlen(req_k1_j), 16u, &rk1, NULL, 0u) == 0 &&
-                   scar_qw4_format_chat_prompt_spans(&rk1, &prk1, &plk1, &sbk1, &tbk1, &spk1, &nspk1) == 0,
+                   scar_qw4_format_chat_prompt_spans_ex(&rk1, 0u, &prk1, &plk1, &sbk1, &tbk1, &spk1, &nspk1) == 0,
                    "Gate 32: format Turn k+1");
         uint32_t* tk1 = (uint32_t*)malloc((plk1 + 1u) * sizeof(uint32_t));
         uint8_t*  rtk1 = (uint8_t*)malloc(plk1 + 1u);
@@ -14915,7 +14910,7 @@ static int test_gate32_wave2d1_profiles_routing_and_v2_prefix_cache(void) {
                        "Gate 32: pack & validate genuine SCARQW4P v2");
 
             /* (a) Forged SCARQW4P v1 wrapping SCARQW4S v2 */
-            size_t p1_sz = scar_qw4_disk_prefix_calc_total_bytes(turn_toks, snap_wr);
+            size_t p1_sz = scar_qw4_disk_prefix_calc_total_bytes_ex(turn_toks, 0, 0, snap_wr);
             uint8_t* p1_bad = (uint8_t*)calloc(1u, p1_sz);
             CHECK_TRUE(p1_bad != NULL, "Gate 32: alloc p1_bad");
             {
@@ -15318,23 +15313,23 @@ static int test_gate33_wave2d2_agent_pro_supersede_ring_fp16_and_v3_prefix_cache
         ScarQw4StepMetrics m5;
         /* Over-fill GoalPin (gcap + 3 tokens): excess 3 MUST spill into Bank 0 without dropping! */
         for (uint32_t i = 0u; i < gcap + 3u; ++i) {
-            CHECK_TRUE(scar_qw4_cpu_step_token_ex(eng5, 10u + i, 3u << SCAR_QW4_STEP_ROUTE_SHIFT, NULL, &m5) == 0 &&
-                       scar_qw4_cpu_step_token_ex(eng5_f32, 10u + i, 3u << SCAR_QW4_STEP_ROUTE_SHIFT, NULL, &m5) == 0,
+            CHECK_TRUE(scar_qw4_cpu_step_token_ex(eng5, 10u + i, scar_qw4_step_flags_pack_route_bank(3u), NULL, &m5) == 0 &&
+                       scar_qw4_cpu_step_token_ex(eng5_f32, 10u + i, scar_qw4_step_flags_pack_route_bank(3u), NULL, &m5) == 0,
                        "Gate 33: GoalPin spill step");
         }
         /* Unwrapped ArtifactRing supersede: write 2x tagA, 2x tagB, then supersede tagA (unwrapped!) */
         CHECK_TRUE(scar_qw4_cpu_bank_set_tag(eng5, 1u, tagA, 0) == 0 &&
                    scar_qw4_cpu_bank_set_tag(eng5_f32, 1u, tagA, 0) == 0, "Gate 33: set tagA");
         for (uint32_t i = 0u; i < 2u; ++i) {
-            CHECK_TRUE(scar_qw4_cpu_step_token_ex(eng5, 30u + i, 1u << SCAR_QW4_STEP_ROUTE_SHIFT, NULL, &m5) == 0 &&
-                       scar_qw4_cpu_step_token_ex(eng5_f32, 30u + i, 1u << SCAR_QW4_STEP_ROUTE_SHIFT, NULL, &m5) == 0,
+            CHECK_TRUE(scar_qw4_cpu_step_token_ex(eng5, 30u + i, scar_qw4_step_flags_pack_route_bank(1u), NULL, &m5) == 0 &&
+                       scar_qw4_cpu_step_token_ex(eng5_f32, 30u + i, scar_qw4_step_flags_pack_route_bank(1u), NULL, &m5) == 0,
                        "Gate 33: write tagA unwrapped");
         }
         CHECK_TRUE(scar_qw4_cpu_bank_set_tag(eng5, 1u, tagB, 0) == 0 &&
                    scar_qw4_cpu_bank_set_tag(eng5_f32, 1u, tagB, 0) == 0, "Gate 33: set tagB");
         for (uint32_t i = 0u; i < 2u; ++i) {
-            CHECK_TRUE(scar_qw4_cpu_step_token_ex(eng5, 40u + i, 1u << SCAR_QW4_STEP_ROUTE_SHIFT, NULL, &m5) == 0 &&
-                       scar_qw4_cpu_step_token_ex(eng5_f32, 40u + i, 1u << SCAR_QW4_STEP_ROUTE_SHIFT, NULL, &m5) == 0,
+            CHECK_TRUE(scar_qw4_cpu_step_token_ex(eng5, 40u + i, scar_qw4_step_flags_pack_route_bank(1u), NULL, &m5) == 0 &&
+                       scar_qw4_cpu_step_token_ex(eng5_f32, 40u + i, scar_qw4_step_flags_pack_route_bank(1u), NULL, &m5) == 0,
                        "Gate 33: write tagB unwrapped");
         }
         CHECK_TRUE(scar_qw4_cpu_bank_set_tag(eng5, 1u, tagA, 1) == 0 &&
@@ -15345,8 +15340,8 @@ static int test_gate33_wave2d2_agent_pro_supersede_ring_fp16_and_v3_prefix_cache
             uint32_t tg = ((i & 1u) == 0u) ? tagA : tagC;
             CHECK_TRUE(scar_qw4_cpu_bank_set_tag(eng5, 1u, tg, 0) == 0 &&
                        scar_qw4_cpu_bank_set_tag(eng5_f32, 1u, tg, 0) == 0 &&
-                       scar_qw4_cpu_step_token_ex(eng5, 50u + (i % 40u), 1u << SCAR_QW4_STEP_ROUTE_SHIFT, NULL, &m5) == 0 &&
-                       scar_qw4_cpu_step_token_ex(eng5_f32, 50u + (i % 40u), 1u << SCAR_QW4_STEP_ROUTE_SHIFT, NULL, &m5) == 0,
+                       scar_qw4_cpu_step_token_ex(eng5, 50u + (i % 40u), scar_qw4_step_flags_pack_route_bank(1u), NULL, &m5) == 0 &&
+                       scar_qw4_cpu_step_token_ex(eng5_f32, 50u + (i % 40u), scar_qw4_step_flags_pack_route_bank(1u), NULL, &m5) == 0,
                        "Gate 33: wrap ArtifactRing");
         }
         CHECK_TRUE(scar_qw4_cpu_bank_set_tag(eng5, 1u, tagA, 1) == 0 &&
@@ -15399,7 +15394,7 @@ static int test_gate33_wave2d2_agent_pro_supersede_ring_fp16_and_v3_prefix_cache
             CHECK_TRUE(scar_qw4_state_calc_layer_layout(&bh, &ld5_open, &tmp_lay) != 0, "Gate 33: forged version");
             bh = sh5; bh.version = SCAR_QW4_STATE_VERSION; bh.reserved[0] = 0u; bh.reserved[1] = 0u;
             CHECK_TRUE(scar_qw4_state_calc_layer_layout(&bh, &ld5_open, &tmp_lay) != 0, "Gate 33: v1 with RING_FP16");
-            bh = sh5; bh.flags |= (SCAR_QW4_STATE_FLAG_V2_KNOWN_MASK + 1u);
+            bh = sh5; bh.flags |= (SCAR_QW4_STATE_FLAG_V2_ACTIVE_MASK + 1u);
             CHECK_TRUE(scar_qw4_state_calc_layer_layout(&bh, &ld5_open, &tmp_lay) != 0, "Gate 33: v2 unknown/inactive flag");
             bh = sh5; bh.flags = SCAR_QW4_STATE_FLAG_BIORTH_SLIM;
             bh.reserved[0] = scar_qw4_state_v2_pack_rsv0(1u, bh.ring_len, 1u);
@@ -16182,9 +16177,9 @@ static int test_gate34_wave2d3_elastic_biorth_m8_reactive_brake(void) {
         ScarQw4LiveThinkRouter rt;
         scar_qw4_live_think_router_init(&rt, &r_single, 1);
         scar_qw4_live_think_router_configure_brake(&rt, 2u, 0, 1);
-        const char* open_tag = "<think>";
+        const char* open_tag = SCAR_QW4_THINK_OPEN_TAG;
         ScarQw4StepMetrics mb;
-        CHECK_TRUE(scar_qw4_live_think_router_step_token(&rt, &ops_s, 10u, (const uint8_t*)open_tag, 7u, &mb) == 0 &&
+        CHECK_TRUE(scar_qw4_live_think_router_step_token(&rt, &ops_s, 10u, (const uint8_t*)open_tag, SCAR_QW4_THINK_OPEN_TAG_LEN, &mb) == 0 &&
                    rt.sdec.in_think != 0 &&
                    scar_qw4_live_think_router_check_brake(&rt, 10u) == 0 &&
                    scar_qw4_live_think_router_step_token(&rt, &ops_s, 11u, (const uint8_t*)"a", 1u, &mb) == 0 &&
@@ -16386,7 +16381,7 @@ static int test_gate35_wave2d4_hier_prune_exact(void) {
                            scar_qw4_cpu_bank_clear_mask(e1, 1u << 2) == 0, "Gate 35C: clear bank 2");
             }
             uint32_t tok = 5u + ((s * 13u) % (i0.vocab_size - 8u));
-            uint32_t sf  = bank << SCAR_QW4_STEP_ROUTE_SHIFT;
+            uint32_t sf  = scar_qw4_step_flags_pack_route_bank(bank);
             int need_lg  = (s == 109u) ? 1 : 0;
             CHECK_TRUE(scar_qw4_cpu_step_token_ex(e0, tok, sf, need_lg ? lg0 : NULL, &m0) == 0 &&
                        scar_qw4_cpu_step_token_ex(e1, tok, sf, need_lg ? lg1 : NULL, &m1) == 0 &&
@@ -16650,9 +16645,9 @@ static int test_gate36_wave2e1_bpe_nlogn_prompt_file_and_256k_cap(void) {
     /* 3. Gate 36C: SCAR_QW4_PREFIX_CACHE_MAX_TOKENS == 262144u boundary checks */
     {
         CHECK_TRUE(SCAR_QW4_PREFIX_CACHE_MAX_TOKENS == 262144u, "Gate 36C: 256K prefix cache cap");
-        size_t b128k = scar_qw4_disk_prefix_calc_total_bytes(131072u, 1024u);
-        size_t b256k = scar_qw4_disk_prefix_calc_total_bytes(262144u, 1024u);
-        size_t bover = scar_qw4_disk_prefix_calc_total_bytes(262145u, 1024u);
+        size_t b128k = scar_qw4_disk_prefix_calc_total_bytes_ex(131072u, 0, 0, 1024u);
+        size_t b256k = scar_qw4_disk_prefix_calc_total_bytes_ex(262144u, 0, 0, 1024u);
+        size_t bover = scar_qw4_disk_prefix_calc_total_bytes_ex(262145u, 0, 0, 1024u);
         size_t bv3_256k = scar_qw4_disk_prefix_calc_total_bytes_ex(262144u, 1, 1, 1024u);
         CHECK_TRUE(b128k > 131072u * 4u && b256k > 262144u * 4u &&
                    bv3_256k > 262144u * 9u && bover == 0u,
@@ -16839,8 +16834,8 @@ static int test_gate37_wave2e2_biorth_kb8_squared_energy_and_coherent_drain(void
                    passive_novel > SCAR_QW4_BIORTH_RECALL_CAP_F32 * SCAR_QW4_BIORTH_AGE_FLOOR_F32 &&
                    scar_core_qw4_biorth_base_sal_f32(FLT_MAX, 1.0f) == SCAR_QW4_BIORTH_SAL_CAP_F32 &&
                    scar_core_qw4_walsh_mask8_f32(0x100u, 0x100u) == 1.0f &&
-                   scar_core_qw4_biorth_route_bucket_f32(w_probe, 8u, 1u) == 0u &&
-                   scar_core_qw4_biorth_route_bucket_f32(w_probe, 8u, 32u) < 32u,
+                   scar_core_qw4_biorth_route_bucket_ex_f32(w_probe, 0u, 8u, 1u) == 0u &&
+                   scar_core_qw4_biorth_route_bucket_ex_f32(w_probe, 0u, 8u, 32u) < 32u,
                    "Gate 37A/2G-2: passive novel fact outscores popular filler and aged recall cap (1.40*0.85=1.19 < 1.3725) + walsh mask8/route");
 
         /* Squared Behrens-Scharf cand/slot score IEEE-754 & FTZ/overflow safety */
@@ -17386,7 +17381,7 @@ static int test_gate38_wave2j3_speculative_decode_c99(void) {
                    "Gate 38b: SKIP_READOUT must be rejected");
         CHECK_TRUE(scar_qw4_validate_spec_verify_args(tids, 4u, 4u, 0u, 1u, ms, &nacc) != 0,
                    "Gate 38b: token >= vocab_size rejected");
-        CHECK_TRUE(scar_qw4_validate_spec_verify_args(tids, 4u, 64u, (1u << SCAR_QW4_STEP_ROUTE_SHIFT), 1u, ms, &nacc) != 0,
+        CHECK_TRUE(scar_qw4_validate_spec_verify_args(tids, 4u, 64u, (scar_qw4_step_flags_pack_route_bank(1u)), 1u, ms, &nacc) != 0,
                    "Gate 38b: invalid route bank rejected");
     }
 
@@ -18041,7 +18036,7 @@ static int test_gate39_wave2j4_calibrated_sc2d_and_qw4cal_c99(void) {
                      "--ring-len 32 --biorth-slots 16 --sink-len 2 --collect-calib '%s' >/dev/null 2>&1",
                      cli_bin, pm, pe, pb, p_pf39, p_cal39);
             CHECK_TRUE(system(cmd39) == 0, "Gate 39e: scar-qw4-infer --collect-calib happy path");
-            ScarMmapView mv39 = { NULL, 0u, -1, 0 };
+            ScarMmapView mv39 = SCAR_MMAP_VIEW_INIT;
             ScarQw4CalibView cv39;
             CHECK_TRUE(scar_mmap_open(p_cal39, 0, &mv39) == 0 &&
                        scar_qw4_calib_view_bind((const uint8_t*)mv39.base_ptr, mv39.byte_len, 1, &cv39) == 0 &&
@@ -18055,6 +18050,686 @@ static int test_gate39_wave2j4_calibrated_sc2d_and_qw4cal_c99(void) {
     }
 
     printf("[PASS] Gate 39: Wave 2J-4 Calibrated SC2DSCAR v2 (0.0-ULP D4 Shell, Weighted Ruiz, 2-Pass Scar, 16x FWHT-1024 & SCARQW4C)\n");
+    return 0;
+}
+
+typedef struct {
+    const ScarEngramReader* reader;
+    const ScarEngramView*   ref_view;
+    uint32_t                dim;
+    uint64_t                n_rows;
+    volatile int            failed;
+} Gate40EngramMtCtx;
+
+static void gate40_engram_mt_worker(size_t start, size_t end, void* raw_ctx) {
+    Gate40EngramMtCtx* ctx = (Gate40EngramMtCtx*)raw_ctx;
+    float r_got[128], r_ref[128];
+    for (size_t q = start; q < end; ++q) {
+        if (ctx->failed) return;
+        uint64_t ridx = (scar_core_splitmix64((uint64_t)q * 0x9E3779B97F4A7C15ULL + 17ULL)) % ctx->n_rows;
+        if (scar_engram_reader_decode_row_o1_f32(ctx->reader, ridx, r_got) != 0 ||
+            scar_engram_decode_row_o1_f32(ctx->ref_view, ridx, r_ref) != 0 ||
+            memcmp(r_got, r_ref, (size_t)ctx->dim * sizeof(float)) != 0) {
+            ctx->failed = 1;
+            return;
+        }
+    }
+}
+
+typedef struct {
+    uint32_t n_calls;
+    uint32_t clear_calls;
+    uint32_t toks[16];
+    uint32_t flags[16];
+} Gate40MockStepCtx;
+
+static int gate40_mock_step_ex(void* raw, uint32_t tok, uint32_t step_flags, float* out_logits, ScarQw4StepMetrics* out_m) {
+    Gate40MockStepCtx* c = (Gate40MockStepCtx*)raw;
+    if (out_logits != NULL) out_logits[0] = 0.0f;
+    if (c->n_calls < 16u) {
+        c->toks[c->n_calls]  = tok;
+        c->flags[c->n_calls] = step_flags;
+    }
+    c->n_calls++;
+    if (out_m != NULL) {
+        memset(out_m, 0, sizeof(*out_m));
+        out_m->chosen_token = tok;
+        out_m->uscar_hits   = 2u;
+        out_m->delta_bytes  = 0;
+        out_m->step_idx     = (uint64_t)c->n_calls;
+    }
+    return 0;
+}
+
+static int gate40_mock_clear_recent(void* raw) {
+    Gate40MockStepCtx* c = (Gate40MockStepCtx*)raw;
+    c->clear_calls++;
+    return 0;
+}
+
+static int test_gate40_wave2k1_engram_reader_biorth_nope_and_dry(void) {
+    const int pid = (int)getpid();
+
+    /* 1. ScarEngramReader (mmap fast path vs F_NOCACHE 4-way cached pread + MT stress + Law-1/CRC fail-closed) */
+    {
+        const uint32_t dim = 128u;
+        const int      ms  = 1;
+        const uint32_t stride = scar_engram_row_stride_bytes(dim, ms);
+        const uint64_t n_rows = 512ULL;
+        uint8_t* packed = (uint8_t*)calloc((size_t)n_rows, stride);
+        CHECK_TRUE(packed != NULL, "Gate 40a: alloc packed rows");
+        float row_tmp[128];
+        for (uint64_t r = 0ULL; r < n_rows; ++r) {
+            for (uint32_t c = 0u; c < dim; ++c) {
+                row_tmp[c] = 0.65f * sinf(0.13f * (float)(c + 1u) + 0.37f * (float)(r + 1ULL))
+                           + 0.25f * cosf(0.29f * (float)(c * 3u + (uint32_t)r));
+            }
+            CHECK_TRUE(scar_engram_encode_row_f32(row_tmp, dim, ms, packed + (size_t)r * stride) == 0,
+                       "Gate 40a: encode engram row");
+        }
+        const int64_t mults[3]  = { 1000003LL, 1000033LL, 1000037LL };
+        const int64_t h_offs[4] = { 0LL, 128LL, 256LL, 384LL };
+        const int64_t h_vocs[4] = { 128LL, 128LL, 128LL, 128LL };
+        size_t need = scar_engram_pack_to_buf(dim, ms, 4u, 3u, n_rows, mults, h_offs, h_vocs, NULL, NULL, 0u);
+        uint8_t* buf = (uint8_t*)malloc(need);
+        CHECK_TRUE(need > 4096u && buf != NULL &&
+                   scar_engram_pack_to_buf(dim, ms, 4u, 3u, n_rows, mults, h_offs, h_vocs, packed, buf, need) == need,
+                   "Gate 40a: pack 512-row SCARENG1");
+        free(packed);
+
+        char p_ok[512], p_badcrc[512], p_badhdr[512], p_trunc[512];
+        (void)scar_fmt_tmp_path(p_ok,     sizeof(p_ok),     "scar_g40_eng_ok_%d.eng.scar",  pid);
+        (void)scar_fmt_tmp_path(p_badcrc, sizeof(p_badcrc), "scar_g40_eng_crc_%d.eng.scar", pid);
+        (void)scar_fmt_tmp_path(p_badhdr, sizeof(p_badhdr), "scar_g40_eng_hdr_%d.eng.scar", pid);
+        (void)scar_fmt_tmp_path(p_trunc,  sizeof(p_trunc),  "scar_g40_eng_trn_%d.eng.scar", pid);
+        (void)unlink(p_ok); (void)unlink(p_badcrc); (void)unlink(p_badhdr); (void)unlink(p_trunc);
+        CHECK_TRUE(scar_write_buffer_atomic(p_ok, buf, need) == 0, "Gate 40a: write SCARENG1");
+
+        ScarEngramView ev_ref;
+        CHECK_TRUE(scar_engram_view_bind(buf, need, 1, &ev_ref) == 0, "Gate 40a: bind ref view");
+
+        ScarEngramReader er_mm, er_ca;
+        scar_engram_reader_init(&er_mm);
+        scar_engram_reader_init(&er_ca);
+        CHECK_TRUE(SCAR_ENGRAM_READER_DEFAULT_MMAP_MAX_BYTES == (64ULL * 1024ULL * 1024ULL) &&
+                   SCAR_ENGRAM_READER_DEFAULT_CACHE_BYTES == (32ULL * 1024ULL * 1024ULL),
+                   "Gate 40a: ScarEngramReader canonical defaults (64 MiB mmap / 32 MiB cache)");
+        CHECK_TRUE(scar_engram_reader_open(p_ok, 1, &er_mm) == 0 &&
+                   er_mm.use_cache == 0 && er_mm.view.data_ptr != NULL && er_mm.fd < 0,
+                   "Gate 40a: small file uses zero-alloc mmap fast path");
+        /* Force cached F_NOCACHE pread mode with tiny 384 B 4-way cache (4 sets * 4 ways = 16 rows << 512 rows) */
+        CHECK_TRUE(scar_engram_reader_open_ex(p_ok, 1, 64ULL, 384u, &er_ca) == 0 &&
+                   er_ca.use_cache == 1 && er_ca.view.data_ptr == NULL && er_ca.fd >= 0 && er_ca.cache_impl != NULL,
+                   "Gate 40a: file > mmap_max_bytes opens F_NOCACHE 4-way cached pread reader");
+
+        float d_ref[128], d_mm[128], d_ca[128];
+        for (uint32_t pass = 0u; pass < 2u; ++pass) {
+            for (uint64_t r = 0ULL; r < n_rows; ++r) {
+                CHECK_TRUE(scar_engram_decode_row_o1_f32(&ev_ref, r, d_ref) == 0 &&
+                           scar_engram_reader_decode_row_o1_f32(&er_mm, r, d_mm) == 0 &&
+                           scar_engram_reader_decode_row_o1_f32(&er_ca, r, d_ca) == 0 &&
+                           memcmp(d_ref, d_mm, sizeof(d_ref)) == 0 &&
+                           memcmp(d_ref, d_ca, sizeof(d_ref)) == 0,
+                           "Gate 40a: 0.0-ULP parity across view, mmap reader & 4-way pread cache");
+            }
+        }
+        CHECK_TRUE(scar_engram_reader_decode_row_o1_f32(&er_ca, n_rows, d_ca) != 0 &&
+                   scar_engram_reader_decode_row_o1_f32(&er_mm, UINT64_MAX, d_mm) != 0,
+                   "Gate 40a: OOB row_idx rejected fail-closed");
+
+        /* Step decoder parity & malformed use_cache==1/cache_impl==NULL fail-closed check */
+        const uint32_t thist[3] = { 17u, 42u, 99u };
+        float cat_v[4 * 128], cat_m[4 * 128], cat_c[4 * 128];
+        ScarEngramReader er_raw = SCAR_ENGRAM_READER_INIT;
+        er_raw.view = ev_ref;
+        ScarEngramReader er_mal = er_raw;
+        er_mal.use_cache = 1;
+        CHECK_TRUE(scar_qw4_decode_engram_reader_step_f32(&er_raw, thist, cat_v) == 0 &&
+                   scar_qw4_decode_engram_reader_step_f32(&er_mm, thist, cat_m) == 0 &&
+                   scar_qw4_decode_engram_reader_step_f32(&er_ca, thist, cat_c) == 0 &&
+                   scar_qw4_decode_engram_reader_step_f32(&er_mal, thist, cat_c) != 0 &&
+                   memcmp(cat_v, cat_m, sizeof(cat_v)) == 0 &&
+                   memcmp(cat_v, cat_c, sizeof(cat_v)) == 0,
+                   "Gate 40a: scar_qw4_decode_engram_reader_step_f32 0.0-ULP parity & fail-closed cache check");
+
+        /* Multi-thread concurrent 4-way cache stress (4096 queries across worker threads) */
+        Gate40EngramMtCtx mt_ctx = { &er_ca, &ev_ref, dim, n_rows, 0 };
+        scar_parallel_chunks_run(4096u, 64u, gate40_engram_mt_worker, &mt_ctx);
+        CHECK_TRUE(mt_ctx.failed == 0, "Gate 40a: multi-thread concurrent ScarEngramReader 4-way cache stress 0.0-ULP");
+
+        scar_engram_reader_close(&er_ca);
+        scar_engram_reader_close(&er_mm);
+
+        /* Insufficient cache_budget_bytes (< 1 4-way set = 128 B for stride=24) MUST fail closed; exact 128 B succeeds (packed 2-bit hand)! */
+        ScarEngramReader er_bad, er_1set;
+        scar_engram_reader_init(&er_bad);
+        scar_engram_reader_init(&er_1set);
+        CHECK_TRUE(scar_engram_reader_open_ex(p_ok, 1, 64ULL, 127u, &er_bad) != 0 &&
+                   er_bad.mm.base_ptr == NULL && er_bad.fd < 0 &&
+                   scar_engram_reader_open_ex(p_ok, 0, 64ULL, 128u, &er_1set) == 0 &&
+                   er_1set.use_cache == 1,
+                   "Gate 40a: exact 128B per-set budget (packed 2-bit FIFO hand) & <128B fail-closed check");
+        for (uint64_t r = 0ULL; r < 16ULL; ++r) {
+            CHECK_TRUE(scar_engram_decode_row_o1_f32(&ev_ref, r, d_ref) == 0 &&
+                       scar_engram_reader_decode_row_o1_f32(&er_1set, r, d_ca) == 0 &&
+                       memcmp(d_ref, d_ca, sizeof(d_ref)) == 0,
+                       "Gate 40a: 1-set 4-way packed-hand FIFO eviction & hit round-trip 0.0-ULP");
+        }
+        scar_engram_reader_close(&er_1set);
+
+        /* Wide-row cold path (row_dim=2048, stride=266 > 256 -> SCAR_NOINLINE scar_engram_reader_decode_cached_wide_f32) */
+        {
+            const uint32_t w_dim = 2048u;
+            const uint64_t w_rows = 8ULL;
+            const size_t w_stride = scar_engram_row_stride_bytes(w_dim, 1);
+            CHECK_TRUE(w_stride == 384u && w_stride > 256u, "Gate 40a: wide-row stride=384 > 256");
+            uint8_t* w_packed = (uint8_t*)malloc((size_t)w_rows * w_stride);
+            float* w_src = (float*)malloc((size_t)w_dim * sizeof(float));
+            float* w_ref = (float*)malloc((size_t)w_dim * sizeof(float));
+            float* w_got = (float*)malloc((size_t)w_dim * sizeof(float));
+            CHECK_TRUE(w_packed != NULL && w_src != NULL && w_ref != NULL && w_got != NULL,
+                       "Gate 40a: alloc wide-row test buffers");
+            for (uint64_t r = 0ULL; r < w_rows; ++r) {
+                for (uint32_t c = 0u; c < w_dim; ++c) {
+                    w_src[c] = 0.5f * sinf(0.07f * (float)(c + 1u) + 0.41f * (float)(r + 1ULL));
+                }
+                CHECK_TRUE(scar_engram_encode_row_f32(w_src, w_dim, 1, w_packed + (size_t)r * w_stride) == 0,
+                           "Gate 40a: encode wide engram row");
+            }
+            const int64_t w_offs[1] = { 0LL };
+            const int64_t w_vocs[1] = { 8LL };
+            size_t w_need = scar_engram_pack_to_buf(w_dim, 1, 1u, 3u, w_rows, mults, w_offs, w_vocs, NULL, NULL, 0u);
+            uint8_t* w_buf = (uint8_t*)malloc(w_need);
+            CHECK_TRUE(w_need > 1024u && w_buf != NULL &&
+                       scar_engram_pack_to_buf(w_dim, 1, 1u, 3u, w_rows, mults, w_offs, w_vocs, w_packed, w_buf, w_need) == w_need,
+                       "Gate 40a: pack wide SCARENG1");
+            char p_wide[512];
+            (void)scar_fmt_tmp_path(p_wide, sizeof(p_wide), "scar_g40_eng_wide_%d.eng.scar", pid);
+            (void)unlink(p_wide);
+            CHECK_TRUE(scar_write_buffer_atomic(p_wide, w_buf, w_need) == 0, "Gate 40a: write wide SCARENG1");
+            ScarEngramView w_ev;
+            ScarEngramReader w_er = SCAR_ENGRAM_READER_INIT;
+            CHECK_TRUE(scar_engram_view_bind(w_buf, w_need, 1, &w_ev) == 0 &&
+                       scar_engram_reader_open_ex(p_wide, 1, 64ULL, 4u * (8u + w_stride), &w_er) == 0 &&
+                       w_er.use_cache == 1,
+                       "Gate 40a: open wide SCARENG1 cached reader");
+            for (uint32_t pass = 0u; pass < 2u; ++pass) {
+                for (uint64_t r = 0ULL; r < w_rows; ++r) {
+                    CHECK_TRUE(scar_engram_decode_row_o1_f32(&w_ev, r, w_ref) == 0 &&
+                               scar_engram_reader_decode_row_o1_f32(&w_er, r, w_got) == 0 &&
+                               memcmp(w_ref, w_got, (size_t)w_dim * sizeof(float)) == 0,
+                               "Gate 40a: wide-row (>256B) SCAR_NOINLINE cached decode 0.0-ULP");
+                }
+            }
+            scar_engram_reader_close(&w_er);
+            (void)unlink(p_wide);
+            free(w_buf); free(w_got); free(w_ref); free(w_src); free(w_packed);
+        }
+
+        /* Single-source geometry helpers check */
+        CHECK_TRUE(SCAR_ENGRAM_MAX_META_BYTES == ((3u + 2u * SCAR_ENGRAM_MAX_HEADS) * 8u) &&
+                   SCAR_ENGRAM_MAX_ROW_STRIDE_BYTES == ((SCAR_ENGRAM_MAX_ROW_DIM / 64u) * 12u) &&
+                   scar_engram_row_stride_bytes(128u, 1) == 24u &&
+                   scar_engram_row_stride_bytes(128u, 0) == 20u &&
+                   scar_engram_meta_bytes(4u) == 88ULL,
+                   "Gate 40a: single-source SCARENG1 stride & meta byte helpers");
+
+        /* Adversarial cached-open rejections: payload bit-flip, Law-1 header bounds, unaligned meta_offset, and truncation */
+        uint8_t* bad = (uint8_t*)malloc(need);
+        CHECK_TRUE(bad != NULL, "Gate 40a: alloc tamper buf");
+        memcpy(bad, buf, need);
+        bad[need - 7u] ^= 0x5Au;
+        CHECK_TRUE(scar_write_buffer_atomic(p_badcrc, bad, need) == 0, "Gate 40a: write badcrc");
+        CHECK_TRUE(scar_engram_reader_open_ex(p_badcrc, 1, 64ULL, 512u, &er_bad) != 0,
+                   "Gate 40a: streaming payload CRC32 rejects corrupted row on cached path");
+
+        memcpy(bad, buf, need);
+        ScarEngramHeaderV1 bad_hdr;
+        memcpy(&bad_hdr, bad, sizeof(bad_hdr));
+        bad_hdr.num_heads = 99u;
+        scar_seal_header64_crc32(bad, need, &bad_hdr, &bad_hdr.payload_crc32, &bad_hdr.hdr_crc32);
+        CHECK_TRUE(scar_write_buffer_atomic(p_badhdr, bad, need) == 0 &&
+                   scar_engram_reader_open_ex(p_badhdr, 1, 64ULL, 512u, &er_bad) != 0,
+                   "Gate 40a: Law-1 header bounds rejected on cached path via scar_seal_header64_crc32");
+
+        memcpy(bad, buf, need);
+        memcpy(&bad_hdr, bad, sizeof(bad_hdr));
+        bad_hdr.meta_offset = 3ULL; /* unaligned & overlapping 64B header: Law-1 rejects BEFORE pread(meta_offset)! */
+        scar_seal_header64_crc32(bad, need, &bad_hdr, &bad_hdr.payload_crc32, &bad_hdr.hdr_crc32);
+        CHECK_TRUE(scar_write_buffer_atomic(p_badhdr, bad, need) == 0 &&
+                   scar_engram_reader_open_ex(p_badhdr, 1, 64ULL, 512u, &er_bad) != 0,
+                   "Gate 40a: Law-1 unaligned/overlapping meta_offset rejected before pread");
+
+        CHECK_TRUE(scar_write_buffer_atomic(p_trunc, buf, need - 16u) == 0 &&
+                   scar_engram_reader_open_ex(p_trunc, 0, 64ULL, 512u, &er_bad) != 0,
+                   "Gate 40a: truncated SCARENG1 rejected even with verify_crc=0");
+
+        /* ADV-01: scar_mmap_adopt_fd rejects sz64 != st.st_size (zero SIGBUS), non-regular /dev/null, and preserves non-regular STDIN_FILENO */
+        {
+            ScarMmapView mm_adv = SCAR_MMAP_VIEW_INIT;
+            uint64_t ok_sz = 0ULL;
+            int fd_oversz = scar_open_regular_fd(p_ok, 0, &ok_sz);
+            CHECK_TRUE(fd_oversz >= 0 && ok_sz == (uint64_t)need &&
+                       scar_mmap_adopt_fd(fd_oversz, ok_sz + 65536ULL, 0, &mm_adv) != 0 &&
+                       mm_adv.base_ptr == NULL && mm_adv.fd < 0,
+                       "Gate 40a: scar_mmap_adopt_fd rejects sz64 > st.st_size (prevents past-EOF SIGBUS)");
+            int fd_null = open("/dev/null", O_RDONLY);
+            if (fd_null >= 0) {
+                CHECK_TRUE(scar_mmap_adopt_fd(fd_null, 4096ULL, 0, &mm_adv) != 0 &&
+                           mm_adv.base_ptr == NULL && mm_adv.fd < 0,
+                           "Gate 40a: scar_mmap_adopt_fd rejects non-regular /dev/null fd");
+            }
+            struct stat st_in;
+            if (fstat(STDIN_FILENO, &st_in) == 0 && !S_ISREG(st_in.st_mode)) {
+                CHECK_TRUE(scar_mmap_adopt_fd(STDIN_FILENO, 4096ULL, 0, &mm_adv) != 0 &&
+                           fcntl(STDIN_FILENO, F_GETFD) >= 0,
+                           "Gate 40a: scar_mmap_adopt_fd never clobbers live non-regular STDIN_FILENO");
+            }
+        }
+
+        /* Forged unvalidated ScarEngramView / ScarEngramReader rejected fail-closed without OOB struct/stack read */
+        ScarEngramView forged_ev = ev_ref;
+        ScarEngramReader forged_er = SCAR_ENGRAM_READER_INIT;
+        const uint32_t forged_th[3] = { 1u, 2u, 3u };
+        float forged_out[4 * 128];
+        forged_er.view = ev_ref;
+        forged_er.view.hdr.num_heads = 64u; /* > SCAR_ENGRAM_MAX_HEADS (32) */
+        CHECK_TRUE(scar_qw4_decode_engram_reader_step_f32(&forged_er, forged_th, forged_out) != 0 &&
+                   scar_qw4_calib_geom_valid(1u, 64u, 0u, 1u) == 1 &&
+                   scar_qw4_calib_geom_valid(0u, 64u, 0u, 1u) == 0 &&
+                   scar_qw4_calib_geom_valid(1u, 65u, 0u, 1u) == 0,
+                   "Gate 40a: scar_qw4_decode_engram_reader_step_f32 & scar_qw4_calib_geom_valid bounds");
+        forged_ev = ev_ref;
+        forged_ev.hdr.row_stride_bytes = 0u;
+        CHECK_TRUE(scar_engram_decode_row_o1_f32(&forged_ev, 0ULL, forged_out) != 0,
+                   "Gate 40a: scar_engram_decode_row_o1_f32 rejects mismatched row_stride_bytes");
+        forged_ev = ev_ref;
+        forged_ev.hdr.row_dim = 131072u; /* > SCAR_ENGRAM_MAX_ROW_DIM */
+        CHECK_TRUE(scar_engram_decode_row_o1_f32(&forged_ev, 0ULL, forged_out) != 0 &&
+                   !scar_engram_row_dim_valid(131072ULL) &&
+                   !scar_engram_row_dim_valid(65ULL) &&
+                   scar_engram_row_dim_valid(128ULL),
+                   "Gate 40a: scar_engram_decode_row_o1_f32 & scar_engram_row_dim_valid reject oversized/unaligned row_dim");
+
+        free(bad);
+        free(buf);
+        (void)unlink(p_ok); (void)unlink(p_badcrc); (void)unlink(p_badhdr); (void)unlink(p_trunc);
+    }
+
+    /* 2. Single-source cross-backend SCache / Biorth / MasterCtrlRing / validator helpers */
+    {
+        /* scar_core_qw4_hier_should_seal_block: natural end, interior elastic, incomplete block, wrapped s_hi<=s_lo & 64-bit overflow */
+        CHECK_TRUE(scar_core_qw4_hier_should_seal_block(31u, 0, 0u, 32u, 0u, 32u) == 1 &&
+                   scar_core_qw4_hier_should_seal_block(5u,  0, 0u, 32u, 0u, 64u) == 0 &&
+                   scar_core_qw4_hier_should_seal_block(5u,  1, 0u, 32u, 0u, 64u) == 1 &&
+                   scar_core_qw4_hier_should_seal_block(5u,  1, 0u, 32u, 0u, 31u) == 0 &&
+                   scar_core_qw4_hier_should_seal_block(31u, 1, 0u, 32u, 16u, 64u) == 0 &&
+                   scar_core_qw4_hier_should_seal_block(0xFFFFFFFFu, 1, 0xFFFFFFE0u, 0u, 0xFFFFFFE0u, 0u) == 0 &&
+                   scar_core_qw4_hier_should_seal_block(0xFFFFFFFFu, 1, 0xFFFFFFE0u, 0xFFFFFFFFu, 0xFFFFFFE0u, 64u) == 1,
+                   "Gate 40b: scar_core_qw4_hier_should_seal_block elastic, wrapped s_hi<=s_lo & 64-bit overflow guards");
+
+        /* scar_core_qw4_uscar_q_fold & scar_core_qw4_fold_mean_2e_f32: floor fold >= 1u, OOB tail guard & IEEE-754 extremes */
+        CHECK_TRUE(scar_core_qw4_uscar_q_fold(0u, 0u) == 1u &&
+                   scar_core_qw4_uscar_q_fold(128u, 256u) == 1u &&
+                   scar_core_qw4_uscar_q_fold(384u, 256u) == 1u &&
+                   scar_core_qw4_uscar_q_fold(512u, 256u) == 2u &&
+                   scar_core_qw4_uscar_q_fold(4096u, 2048u) == 2u,
+                   "Gate 40b: scar_core_qw4_uscar_q_fold floor division & OOB safety");
+        {
+            const float fm_snan = scar_bits_to_f32(0x7F800001u);
+            const float fm_pinf = scar_bits_to_f32(0x7F800000u);
+            const float fm_ninf = scar_bits_to_f32(0xFF800000u);
+            const float fm_sub  = 1.0e-42f;
+            const float fm_buf[8] = {
+                1.5f, -2.0f, fm_snan, fm_sub,
+                3.5f,  6.0f, 4.0f,    fm_sub
+            };
+            const float fm_ext[8] = {
+                FLT_MAX, fm_pinf, -FLT_MAX, fm_ninf,
+                FLT_MAX, -FLT_MAX, -FLT_MAX, fm_pinf
+            };
+            CHECK_TRUE(scar_core_qw4_fold_mean_2e_f32(fm_buf, 0u, 4u, 8u, 1u) == 1.5f &&
+                       scar_core_qw4_fold_mean_2e_f32(fm_buf, 0u, 4u, 8u, 2u) == 2.5f &&
+                       scar_core_qw4_fold_mean_2e_f32(fm_buf, 1u, 4u, 8u, 2u) == 2.0f &&
+                       scar_core_qw4_fold_mean_2e_f32(fm_buf, 2u, 4u, 8u, 2u) == 2.0f &&
+                       scar_core_qw4_fold_mean_2e_f32(fm_buf, 3u, 4u, 8u, 2u) == fm_sub &&
+                       scar_core_qw4_fold_mean_2e_f32(fm_buf, 3u, 4u, 6u, 2u) == (0.5f * fm_sub) &&
+                       scar_core_qw4_fold_mean_2e_f32(fm_buf, 3u, 4u, 3u, 1u) == 0.0f &&
+                       scar_core_qw4_fold_mean_2e_f32(fm_ext, 0u, 4u, 8u, 2u) == FLT_MAX &&
+                       scar_core_qw4_fold_mean_2e_f32(fm_ext, 1u, 4u, 8u, 2u) == 0.0f &&
+                       scar_core_qw4_fold_mean_2e_f32(fm_ext, 2u, 4u, 8u, 2u) == -FLT_MAX &&
+                       scar_core_qw4_fold_mean_2e_f32(fm_ext, 3u, 4u, 8u, 2u) == 0.0f,
+                       "Gate 40b: scar_core_qw4_fold_mean_2e_f32 2^E mean, OOB tail guard, subnormals & IEEE-754 extremes");
+        }
+
+        /* scar_core_qw4_biorth_route_c_start & SO(2) time-invariance of scar_core_qw4_biorth_route_bucket_ex_f32 */
+        CHECK_TRUE(scar_core_qw4_biorth_route_c_start(128u, 64u) == 64u &&
+                   scar_core_qw4_biorth_route_c_start(96u,  64u) == 64u &&
+                   scar_core_qw4_biorth_route_c_start(95u,  64u) == 0u &&
+                   scar_core_qw4_biorth_route_c_start(64u,  64u) == 0u &&
+                   scar_core_qw4_biorth_route_c_start(128u, 0u)  == 0u,
+                   "Gate 40b: scar_core_qw4_biorth_route_c_start NoPE subspace activation");
+        float k_t1[128], k_t2[128];
+        for (uint32_t c = 0u; c < 128u; ++c) {
+            float v = 0.25f * sinf(0.31f * (float)(c + 1u)) + 0.15f * cosf(0.19f * (float)(c + 3u));
+            k_t1[c] = v;
+            k_t2[c] = v;
+        }
+        /* Rotate [0..63] by large proper-time angles t1=3 vs t2=50000 while keeping NoPE [64..127] identical */
+        for (uint32_t p = 0u; p < 32u; ++p) {
+            float inv_f = scar_core_so2_inv_freq_base_f32(p, 64u, SCAR_QW4_SO2_BASE_FREQ_F32);
+            float a1 = 3.0f * inv_f, a2 = 50000.0f * inv_f;
+            float x0 = k_t1[2u * p], x1 = k_t1[2u * p + 1u];
+            k_t1[2u * p]      = x0 * cosf(a1) - x1 * sinf(a1);
+            k_t1[2u * p + 1u] = x0 * sinf(a1) + x1 * cosf(a1);
+            k_t2[2u * p]      = x0 * cosf(a2) - x1 * sinf(a2);
+            k_t2[2u * p + 1u] = x0 * sinf(a2) + x1 * cosf(a2);
+        }
+        const uint32_t cs128 = scar_core_qw4_biorth_route_c_start(128u, 64u);
+        CHECK_TRUE(scar_core_qw4_biorth_route_bucket_ex_f32(k_t1, cs128, 128u, 64u) ==
+                   scar_core_qw4_biorth_route_bucket_ex_f32(k_t2, cs128, 128u, 64u) &&
+                   scar_core_qw4_biorth_route_bucket_ex_f32(k_t1, 0u, 128u, 32u) < 32u,
+                   "Gate 40b: SO(2) proper-time invariance of NoPE H_8 bucket routing");
+
+        /* scar_core_qw4_biorth_fallback_g2_f32, scar_qw4_biorth_fallback_g2_f64 & scar_core_qw4_auto_biorth_buckets */
+        const float s_nan = scar_bits_to_f32(0x7F800001u);
+        const float p_inf = scar_bits_to_f32(0x7F800000u);
+        const float n_inf = scar_bits_to_f32(0xFF800000u);
+        const double s_nan64 = scar_bits_to_f64(0x7FF0000000000001ULL);
+        const double p_inf64 = scar_bits_to_f64(0x7FF0000000000000ULL);
+        CHECK_TRUE(scar_core_qw4_biorth_fallback_g2_f32(s_nan) == 1.0f &&
+                   scar_core_qw4_biorth_fallback_g2_f32(p_inf) == 1.0f &&
+                   scar_core_qw4_biorth_fallback_g2_f32(n_inf) == 1.0f &&
+                   scar_core_qw4_biorth_fallback_g2_f32(1.0f)  == 1.0f &&
+                   scar_core_qw4_biorth_fallback_g2_f32(-1.0f) == 1.0f &&
+                   scar_core_qw4_biorth_fallback_g2_f32(1.5f)  == 1.0f &&
+                   scar_f32_to_bits(scar_core_qw4_biorth_fallback_g2_f32(-0.0f)) == 0u &&
+                   scar_core_qw4_biorth_fallback_g2_f32(-0.5f) == 0.25f &&
+                   scar_qw4_biorth_fallback_g2_f64(5.4e39)     == 1.0f &&
+                   scar_qw4_biorth_fallback_g2_f64(-5.4e39)    == 1.0f &&
+                   scar_qw4_biorth_fallback_g2_f64(s_nan64)    == 1.0f &&
+                   scar_qw4_biorth_fallback_g2_f64(p_inf64)    == 1.0f &&
+                   scar_f32_to_bits(scar_qw4_biorth_fallback_g2_f64(-0.0)) == 0u &&
+                   scar_qw4_biorth_fallback_g2_f64(-0.5)       == 0.25f,
+                   "Gate 40b: scar_core_qw4_biorth_fallback_g2_f32 & scar_qw4_biorth_fallback_g2_f64 IEEE-754/FLT_MAX bounds");
+        ScarMmapView mm_chk = SCAR_MMAP_VIEW_INIT;
+        ScarMmapView mm_chk2;
+        scar_mmap_view_init(&mm_chk2);
+        ScarEngramReader er_init_chk = SCAR_ENGRAM_READER_INIT;
+        CHECK_TRUE(mm_chk.fd == -1 && mm_chk.base_ptr == NULL && mm_chk2.fd == -1 && mm_chk2.base_ptr == NULL &&
+                   er_init_chk.fd == -1 && er_init_chk.mm.fd == -1 &&
+                   scar_qw4_step_flags_route_bank(scar_qw4_step_flags_pack_route_bank(5u)) == 5u,
+                   "Gate 40b: SCAR_MMAP_VIEW_INIT, SCAR_ENGRAM_READER_INIT & scar_qw4_step_flags_pack_route_bank");
+        uint32_t rt_inter = 0u;
+        CHECK_TRUE(scar_qw4_validate_routed_expert_proj_dims(1u, 128u, 64u, 128u, &rt_inter) == 0 &&
+                   rt_inter == 64u &&
+                   scar_qw4_validate_routed_expert_proj_dims(0u, 128u, 128u, 128u, &rt_inter) == 0 &&
+                   scar_qw4_validate_routed_expert_proj_dims(0u, 127u, 128u, 128u, &rt_inter) != 0 &&
+                   scar_qw4_validate_routed_expert_proj_dims(0u, 256u, 128u, 128u, &rt_inter) != 0,
+                   "Gate 40b: scar_qw4_validate_routed_expert_proj_dims order-independent routed MoE validation");
+        CHECK_TRUE(scar_core_qw4_auto_biorth_buckets(64u)   == 1u &&
+                   scar_core_qw4_auto_biorth_buckets(256u)  == 1u &&
+                   scar_core_qw4_auto_biorth_buckets(300u)  == 4u &&
+                   scar_core_qw4_auto_biorth_buckets(512u)  == 8u &&
+                   scar_core_qw4_auto_biorth_buckets(4096u) == 64u &&
+                   scar_core_qw4_auto_biorth_buckets(8192u) == 128u &&
+                   scar_core_qw4_auto_biorth_buckets(257u)  == 1u,
+                   "Gate 40b: scar_core_qw4_auto_biorth_buckets deterministic geometry");
+
+        /* scar_qw4_validate_shared_expert_proj_dims, scar_qw4_validate_shared_expert_blob & scar_qw4_validate_ple_layer_geom */
+        uint32_t sh_dim = 0u;
+        CHECK_TRUE(scar_qw4_validate_shared_expert_proj_dims(2u, 64u, 128u, 128u, &sh_dim) == 0 && sh_dim == 64u &&
+                   scar_qw4_validate_shared_expert_proj_dims(3u, 64u, 128u, 128u, &sh_dim) == 0 &&
+                   scar_qw4_validate_shared_expert_proj_dims(4u, 128u, 64u, 128u, &sh_dim) == 0 &&
+                   scar_qw4_validate_shared_expert_proj_dims(4u, 64u, 128u, 128u, &sh_dim) != 0,
+                   "Gate 40b: scar_qw4_validate_shared_expert_proj_dims order-independent geometry");
+        size_t sh_len = 0u;
+        uint8_t* sh_g = scar_test_qw4_encode_mat(64u, 128u, SCAR_SCI2D_CODEC_INT4_BLK64, 1, 0, 8u, 0, 0, 0u, 811u, 0.2f, &sh_len);
+        uint32_t sh_inter = 0u;
+        ScarBlockViewV6 sh_bv;
+        ScarGpuBlockGemvParams sh_gp;
+        CHECK_TRUE(sh_g != NULL &&
+                   scar_qw4_validate_shared_expert_blob(sh_g, sh_len, 2u, 128u, 1, &sh_inter, &sh_bv, &sh_gp) == 0 &&
+                   sh_inter == 64u &&
+                   scar_qw4_validate_shared_expert_blob(sh_g, sh_len, 4u, 128u, 1, &sh_inter, NULL, NULL) != 0,
+                   "Gate 40b: scar_qw4_validate_shared_expert_blob shape consistency");
+        free(sh_g);
+
+        ScarEngramHeaderV1 eh;
+        memset(&eh, 0, sizeof(eh));
+        eh.num_heads  = 4u;
+        eh.row_dim    = 64u;
+        eh.ngram_size = 3u;
+        int has_ple = 0;
+        uint32_t p_rows = 0u, p_ck = 0u, p_dil = 0u, p_rlen = 0u;
+        CHECK_TRUE(scar_qw4_validate_ple_layer_geom(128u, 4u,
+                       1, 512u, 256u, 1, 128u, 256u, 1, 512u, 4u,
+                       1, 512u, 1, 512u, 1, 512u,
+                       1, &eh, &has_ple, &p_rows, &p_ck, &p_dil, &p_rlen) == 0 &&
+                   has_ple == 1 && p_rows == 512u && p_ck == 4u && p_dil == 3u && p_rlen > 0u &&
+                   scar_qw4_validate_ple_layer_geom(128u, 4u,
+                       1, 512u, 256u, 1, 128u, 256u, 1, 512u, 4u,
+                       1, 512u, 1, 512u, 1, 512u,
+                       0, NULL, &has_ple, &p_rows, &p_ck, &p_dil, &p_rlen) == 0 &&
+                   has_ple == 0 &&
+                   scar_qw4_validate_ple_layer_geom(128u, 4u,
+                       1, 512u, 256u, 1, 512u, 256u, 0, 0u, 0u,
+                       0, 0u, 0, 0u, 0, 0u,
+                       0, NULL, &has_ple, &p_rows, &p_ck, &p_dil, &p_rlen) != 0 &&
+                   scar_qw4_validate_ple_layer_geom(128u, 4u,
+                       1, 512u, 256u, 1, 128u, 256u, 0, 0u, 0u,
+                       0, 0u, 0, 0u, 0, 0u,
+                       1, NULL, &has_ple, &p_rows, &p_ck, &p_dil, &p_rlen) != 0,
+                   "Gate 40b: scar_qw4_validate_ple_layer_geom fail-closed checks");
+    }
+
+    /* 3. force_close_think max_emit_toks==0u + "</think>\n\n" bank split + stepped_gen>n_gen post-turn capture + I/O helpers */
+    {
+        const char* mtoks[17] = {
+            "<", "/", "t", "h", "i", "n", "k", ">", "\n",
+            "</", "</t", "</th", "</thi", "</thin", "</think", "</think>", "\n\n"
+        };
+        uint32_t moffs[18];
+        uint8_t  mstrs[128];
+        uint32_t mcur = 0u;
+        moffs[0] = 0u;
+        for (uint32_t i = 0u; i < 17u; ++i) {
+            uint32_t l = (uint32_t)strlen(mtoks[i]);
+            memcpy(mstrs + mcur, mtoks[i], l);
+            mcur += l;
+            moffs[i + 1u] = mcur;
+        }
+        ScarBpeMergeEntry mmerges[8] = {
+            { 0u,  1u,  9u },  /* </ */
+            { 9u,  2u, 10u },  /* </t */
+            { 10u, 3u, 11u },  /* </th */
+            { 11u, 4u, 12u },  /* </thi */
+            { 12u, 5u, 13u },  /* </thin */
+            { 13u, 6u, 14u },  /* </think */
+            { 14u, 7u, 15u },  /* </think> */
+            { 8u,  8u, 16u }   /* \n\n */
+        };
+        size_t bsz = scar_bpe_pack_to_buf(17u, 8u, 0u, SCAR_QW4_VACUUM_TOKEN_SENTINEL, moffs, mstrs, mcur, mmerges, NULL, 0u);
+        uint8_t* bbuf = (uint8_t*)malloc(bsz);
+        ScarBpeView bv;
+        CHECK_TRUE(bsz > 64u && bbuf != NULL &&
+                   scar_bpe_pack_to_buf(17u, 8u, 0u, SCAR_QW4_VACUUM_TOKEN_SENTINEL, moffs, mstrs, mcur, mmerges, bbuf, bsz) == bsz &&
+                   scar_bpe_view_bind(bbuf, bsz, 1, &bv) == 0,
+                   "Gate 40c: build SCARBPE1 with </think> (15) + \\n\\n (16)");
+
+        Gate40MockStepCtx mctx;
+        memset(&mctx, 0, sizeof(mctx));
+        ScarQw4BackendOps mops;
+        memset(&mops, 0, sizeof(mops));
+        mops.ctx                 = &mctx;
+        mops.step_token_ex       = gate40_mock_step_ex;
+        mops.clear_recent_tokens = gate40_mock_clear_recent;
+
+        ScarQw4RingBankRoles roles;
+        memset(&roles, 0xFF, sizeof(roles));
+        roles.ctx_bank      = 0u;
+        roles.think_bank    = 1u;
+        roles.has_supersede = 0u;
+        roles.goal_cap      = 0u;
+
+        ScarQw4LiveThinkRouter rt;
+        scar_qw4_live_think_router_init(&rt, &roles, 1);
+        rt.sdec.in_think = 1;
+        uint32_t ctoks[SCAR_QW4_THINK_CLOSE_MAX_TOKS];
+        uint32_t nc = 99u;
+        ScarQw4StepMetrics sm;
+        /* max_emit_toks == 0u -> 0 tokens stepped, locks think_closed & resets sdec.in_think */
+        CHECK_TRUE(scar_qw4_live_think_router_force_close_think(&rt, &mops, &bv, 0u, ctoks, &nc, &sm) == 0 &&
+                   nc == 0u && mctx.n_calls == 0u &&
+                   rt.think_closed == 1u && rt.think_brake_fired == 1u && rt.sdec.in_think == 0,
+                   "Gate 40c: force_close_think(max_emit_toks=0) steps 0 tokens cleanly");
+
+        /* max_emit_toks == 16u -> steps "</think>" (id 15) to think_bank=1 and "\n\n" (id 16) to ctx_bank=0 */
+        memset(&mctx, 0, sizeof(mctx));
+        scar_qw4_live_think_router_init(&rt, &roles, 1);
+        rt.sdec.in_think = 1;
+        CHECK_TRUE(scar_qw4_live_think_router_force_close_think(&rt, &mops, &bv, 16u, ctoks, &nc, &sm) == 1 &&
+                   nc == 2u && mctx.n_calls == 2u &&
+                   ctoks[0] == 15u && ctoks[1] == 16u &&
+                   scar_qw4_step_flags_route_bank(mctx.flags[0]) == 1u &&
+                   (mctx.flags[0] & SCAR_QW4_STEP_SKIP_READOUT) != 0u &&
+                   scar_qw4_step_flags_route_bank(mctx.flags[1]) == 0u &&
+                   (mctx.flags[1] & SCAR_QW4_STEP_SKIP_READOUT) == 0u &&
+                   rt.live_think_touched == 1u && rt.sdec.in_think == 0 && sm.batch_uscar_hits == 4ULL,
+                   "Gate 40c: force_close_think routes </think> to ThinkRing and \\n\\n to CtxRing");
+        free(bbuf);
+
+        /* scar_checked_mul3_u64 & scar_read_regular_file_bounded_ex (nofollow=0 vs 1) */
+        uint64_t prod = 0ULL;
+        CHECK_TRUE(scar_checked_mul3_u64(1024ULL, 1024ULL, 1024ULL, &prod) == 0 && prod == (1ULL << 30) &&
+                   scar_checked_mul3_u64(0ULL, UINT64_MAX, UINT64_MAX, &prod) == 0 && prod == 0ULL &&
+                   scar_checked_mul3_u64(UINT64_MAX / 2ULL, 3ULL, 1ULL, &prod) != 0 &&
+                   scar_checked_mul3_u64(1ULL << 32, 1ULL << 31, 4ULL, &prod) != 0,
+                   "Gate 40c: scar_checked_mul3_u64 overflow boundaries");
+
+        char p_reg[512], p_sym[512], p_dir[512], p_symdir[512];
+        (void)scar_fmt_tmp_path(p_reg,    sizeof(p_reg),    "scar_g40_reg_%d.txt", pid);
+        (void)scar_fmt_tmp_path(p_sym,    sizeof(p_sym),    "scar_g40_sym_%d.txt", pid);
+        (void)scar_fmt_tmp_path(p_dir,    sizeof(p_dir),    "scar_g40_dir_%d",     pid);
+        (void)scar_fmt_tmp_path(p_symdir, sizeof(p_symdir), "scar_g40_syd_%d",     pid);
+        (void)unlink(p_sym); (void)unlink(p_symdir); (void)unlink(p_reg); (void)rmdir(p_dir);
+        CHECK_TRUE(scar_write_buffer_atomic(p_reg, "hello-2k1", 9u) == 0 &&
+                   symlink(p_reg, p_sym) == 0 &&
+                   mkdir(p_dir, 0700) == 0 &&
+                   symlink(p_dir, p_symdir) == 0,
+                   "Gate 40c: setup symlink fixtures");
+        uint8_t* rbuf = NULL;
+        size_t   rlen = 0u;
+        CHECK_TRUE(scar_read_regular_file_bounded(p_sym, 1u, 64u, &rbuf, &rlen) != 0 && rbuf == NULL,
+                   "Gate 40c: nofollow=1 rejects symlink");
+        CHECK_TRUE(scar_read_regular_file_bounded_ex(p_sym, 1u, 64u, 0, &rbuf, &rlen) == 0 &&
+                   rbuf != NULL && rlen == 9u && rbuf[9] == 0u && memcmp(rbuf, "hello-2k1", 9u) == 0,
+                   "Gate 40c: nofollow=0 follows symlink to regular file & NUL-terminates");
+        free(rbuf); rbuf = NULL;
+        CHECK_TRUE(scar_read_regular_file_bounded_ex(p_symdir, 0u, 64u, 0, &rbuf, &rlen) != 0 && rbuf == NULL,
+                   "Gate 40c: nofollow=0 still rejects symlink to directory");
+        /* scar_pread_exact_fd bounds & EOF fail-closed checks */
+        uint64_t rsz64 = 0ULL;
+        int rfd = scar_open_regular_fd(p_reg, 0, &rsz64);
+        uint8_t pchk[16];
+        CHECK_TRUE(rfd >= 0 && rsz64 == 9ULL &&
+                   scar_pread_exact_fd(rfd, pchk, 5u, 4ULL, rsz64) == 0 &&
+                   memcmp(pchk, "o-2k1", 5u) == 0 &&
+                   scar_pread_exact_fd(rfd, pchk, 0u, 0ULL, rsz64) != 0 &&
+                   scar_pread_exact_fd(rfd, pchk, 6u, 4ULL, rsz64) != 0,
+                   "Gate 40c: scar_pread_exact_fd exact read & OOB/zero-len rejection");
+        if (rfd >= 0) close(rfd);
+        (void)unlink(p_sym); (void)unlink(p_symdir); (void)unlink(p_reg); (void)rmdir(p_dir);
+
+        /* Speculative overstep (stepped_gen > n_gen) post-turn PrefixCache Regime-B reconciliation & 0.0-ULP Turn k+1 parity */
+        char pm40[512], pe40[512], pb40[512], pu40[512];
+        (void)scar_fmt_tmp_path(pm40, sizeof(pm40), "scar_g40_m_%d.qw4.scar", pid);
+        (void)scar_fmt_tmp_path(pe40, sizeof(pe40), "scar_g40_e_%d.eng.scar", pid);
+        (void)scar_fmt_tmp_path(pb40, sizeof(pb40), "scar_g40_b_%d.bpe.scar", pid);
+        (void)scar_fmt_tmp_path(pu40, sizeof(pu40), "scar_g40_u_%d.uscar",    pid);
+        (void)unlink(pm40); (void)unlink(pe40); (void)unlink(pb40); (void)unlink(pu40);
+        uint64_t ch40 = 0ULL;
+        CHECK_TRUE(scar_test_qw4_build_full_fixture(pm40, pe40, pb40, pu40, &ch40) == 0, "Gate 40d: build fixture");
+        ScarQw4EngineConfig ec40;
+        scar_qw4_default_engine_config(&ec40);
+        ec40.verify_crc = 0; ec40.ring_len = 32u; ec40.biorth_slots = 16u; ec40.sink_len = 2u;
+        ScarQw4CpuEngine *e_live = NULL, *e_cold = NULL;
+        CHECK_TRUE(scar_qw4_cpu_open(pm40, pe40, pb40, NULL, &ec40, &e_live) == 0 &&
+                   scar_qw4_cpu_open(pm40, pe40, pb40, NULL, &ec40, &e_cold) == 0,
+                   "Gate 40d: open live & cold CPU engines");
+        ScarQw4BackendOps ops_live, ops_cold;
+        CHECK_TRUE(scar_qw4_backend_init_cpu(e_live, &ops_live) == 0 &&
+                   scar_qw4_backend_init_cpu(e_cold, &ops_cold) == 0,
+                   "Gate 40d: init backend ops");
+        const ScarBpeView* bpe40 = ops_live.get_bpe(ops_live.ctx);
+        ScarQw4PrefixCache* pc40 = scar_qw4_prefix_cache_create(4u, 8u * 1024u * 1024u);
+        CHECK_TRUE(bpe40 != NULL && pc40 != NULL, "Gate 40d: create PrefixCache");
+
+        const char* req0_j =
+            "{\"messages\":[{\"role\":\"system\",\"content\":\"Sys.\"},{\"role\":\"user\",\"content\":\"Hi!\"}],\"enable_thinking\":false}";
+        ScarQw4ChatRequest rq0;
+        char* pr0 = NULL; size_t pl0 = 0u, sb0_b = 0u, tb0_b = 0u;
+        CHECK_TRUE(scar_qw4_parse_chat_request_json((const uint8_t*)req0_j, strlen(req0_j), 16u, &rq0, NULL, 0u) == 0 &&
+                   scar_qw4_format_chat_prompt_ex(&rq0, &pr0, &pl0, &sb0_b, &tb0_b) == 0,
+                   "Gate 40d: format Turn 0 ChatML");
+        uint32_t* pt0 = NULL; size_t nt0 = 0u;
+        CHECK_TRUE(scar_bpe_encode_alloc_capped(bpe40, (const uint8_t*)pr0, pl0, 4096u, &pt0, &nt0) == 0,
+                   "Gate 40d: encode Turn 0");
+        uint32_t sys_t0  = scar_qw4_resolve_prefix_token_len(bpe40, pr0, pl0, pt0, (uint32_t)nt0, sb0_b);
+        uint32_t turn_t0 = scar_qw4_resolve_prefix_token_len(bpe40, pr0, pl0, pt0, (uint32_t)nt0, tb0_b);
+        ScarQw4PrefillResult pfr0;
+        CHECK_TRUE(scar_qw4_cached_prefill_ex(&ops_live, pc40, pt0, (uint32_t)nt0, sys_t0, turn_t0, &pfr0) == 0,
+                   "Gate 40d: prefill Turn 0");
+        /* Simulate speculative verify stepping 5 tokens on live engine while stop-string truncated output at n_gen=2
+         * with live_think_touched=0 so Regime A's stepped_gen <= n_gen guard forces Regime B rollback! */
+        const uint32_t gen_emit[2] = { (uint32_t)'O', (uint32_t)'K' };
+        const uint32_t overstep[5] = { (uint32_t)'O', (uint32_t)'K', (uint32_t)'X', (uint32_t)'Y', (uint32_t)'Z' };
+        for (uint32_t oi = 0u; oi < 5u; ++oi) {
+            ScarQw4StepMetrics om;
+            CHECK_TRUE(ops_live.step_token_ex(ops_live.ctx, overstep[oi], 0u, NULL, &om) == 0, "Gate 40d: overstep");
+        }
+        CHECK_TRUE(scar_qw4_cache_capture_post_turn_routed(
+                       &ops_live, pc40, bpe40, pt0, NULL, NULL, (uint32_t)nt0, turn_t0,
+                       gen_emit, /*n_gen=*/2u, /*stepped_gen=*/5u, /*live_think_touched=*/0,
+                       /*enable_thinking=*/0, "OK", 2u, NULL, 0u) == 1,
+                   "Gate 40d: stepped_gen > n_gen (5 > 2) reconciles via Regime B & caches Turn 0!");
+
+        /* Turn 1 hit must match cold Turn 1 prefill 0.0-ULP! */
+        const char* req1_j =
+            "{\"messages\":[{\"role\":\"system\",\"content\":\"Sys.\"},{\"role\":\"user\",\"content\":\"Hi!\"},"
+            "{\"role\":\"assistant\",\"content\":\"OK\"},{\"role\":\"user\",\"content\":\"Next?\"}],\"enable_thinking\":false}";
+        ScarQw4ChatRequest rq1;
+        char* pr1 = NULL; size_t pl1 = 0u, sb1_b = 0u, tb1_b = 0u;
+        CHECK_TRUE(scar_qw4_parse_chat_request_json((const uint8_t*)req1_j, strlen(req1_j), 16u, &rq1, NULL, 0u) == 0 &&
+                   scar_qw4_format_chat_prompt_ex(&rq1, &pr1, &pl1, &sb1_b, &tb1_b) == 0,
+                   "Gate 40d: format Turn 1 ChatML");
+        uint32_t* pt1 = NULL; size_t nt1 = 0u;
+        CHECK_TRUE(scar_bpe_encode_alloc_capped(bpe40, (const uint8_t*)pr1, pl1, 4096u, &pt1, &nt1) == 0,
+                   "Gate 40d: encode Turn 1");
+        ScarQw4ModelInfo inf40;
+        CHECK_TRUE(ops_live.get_info(ops_live.ctx, &inf40) == 0, "Gate 40d: get_info");
+        float *lg_hit = (float*)malloc((size_t)inf40.vocab_size * sizeof(float));
+        float *lg_cld = (float*)malloc((size_t)inf40.vocab_size * sizeof(float));
+        ScarQw4PrefillResult pfr1, pfr1_cold;
+        ScarQw4StepMetrics m_hit, m_cld;
+        CHECK_TRUE(lg_hit != NULL && lg_cld != NULL &&
+                   scar_qw4_cached_prefill(&ops_live, pc40, pt1, (uint32_t)nt1, 0u, &pfr1) == 0 &&
+                   pfr1.cached_prefix_tokens > turn_t0 &&
+                   scar_qw4_cached_prefill(&ops_cold, NULL, pt1, (uint32_t)nt1, 0u, &pfr1_cold) == 0 &&
+                   pfr1.last_metrics.chosen_token == pfr1_cold.last_metrics.chosen_token &&
+                   ops_live.step_token_ex(ops_live.ctx, (uint32_t)'!', 0u, lg_hit, &m_hit) == 0 &&
+                   ops_cold.step_token_ex(ops_cold.ctx, (uint32_t)'!', 0u, lg_cld, &m_cld) == 0 &&
+                   memcmp(lg_hit, lg_cld, (size_t)inf40.vocab_size * sizeof(float)) == 0,
+                   "Gate 40d: Turn 1 restored after stepped_gen > n_gen overstep matches cold 0.0-ULP!");
+        free(lg_hit); free(lg_cld);
+        free(pt0); free(pt1); free(pr0); free(pr1);
+        scar_qw4_chat_request_free(&rq0); scar_qw4_chat_request_free(&rq1);
+        scar_qw4_prefix_cache_destroy(pc40);
+        scar_qw4_cpu_close(e_live); scar_qw4_cpu_close(e_cold);
+        (void)unlink(pm40); (void)unlink(pe40); (void)unlink(pb40); (void)unlink(pu40);
+    }
+
+    printf("[PASS] Gate 40: Wave 2K-1 ScarEngramReader (F_NOCACHE 4-Way Cache), NoPE SO(2)-Invariant Biorth Routing & Cross-Backend DRY Guards\n");
     return 0;
 }
 
@@ -18099,6 +18774,7 @@ int main(void) {
     if (test_gate37_wave2e2_biorth_kb8_squared_energy_and_coherent_drain() != 0) return 1;
     if (test_gate38_wave2j3_speculative_decode_c99() != 0) return 1;
     if (test_gate39_wave2j4_calibrated_sc2d_and_qw4cal_c99() != 0) return 1;
-    printf("=== ALL 39 SOVEREIGN C99 PHASE 0 & PHASE 4 GATES PASSED 100%% ===\n");
+    if (test_gate40_wave2k1_engram_reader_biorth_nope_and_dry() != 0) return 1;
+    printf("=== ALL 40 SOVEREIGN C99 PHASE 0 & PHASE 4 GATES PASSED 100%% ===\n");
     return 0;
 }

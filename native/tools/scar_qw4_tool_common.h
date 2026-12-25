@@ -45,6 +45,7 @@ typedef struct {
     int                 do_self_test;
     int                 uscar_create;
     int                 auto_rrr_drain;
+    int                 biorth_buckets_set;
 } ScarQw4ToolOpts;
 
 static inline void scar_qw4_tool_opts_init(ScarQw4ToolOpts* o) {
@@ -169,6 +170,7 @@ static inline int scar_qw4_tool_parse_common_opt(
                     prog_tag, (unsigned)SCAR_QW4_MAX_BIORTH_BUCKETS, o->cfg.biorth_buckets);
             return -1;
         }
+        o->biorth_buckets_set = 1;
         return 1;
     } else if (strcmp(a, "--sink-len") == 0) {
         if (++(*io_idx) >= argc ||
@@ -312,6 +314,9 @@ static inline int scar_qw4_tool_open_engine(
 ) {
     memset(out_te, 0, sizeof(*out_te));
     ScarQw4EngineConfig cfg = o->cfg;
+    if (!o->biorth_buckets_set && cfg.biorth_slots > SCAR_QW4_MAX_BIORTH_BUCKET_SLOTS) {
+        cfg.biorth_buckets = scar_core_qw4_auto_biorth_buckets(cfg.biorth_slots);
+    }
     if (o->ring_profile != SCAR_QW4_RING_PROFILE_SINGLE) {
         if (scar_qw4_apply_ring_profile(&cfg, o->ring_profile) != 0) {
             fprintf(stderr, "%s --ring-profile incompatible with --ring-len=%u / --sink-len=%u\n",
@@ -757,8 +762,8 @@ static inline int scar_qw4_tool_build_mini_fixture(
     if (p_bpe_opt != NULL) {
         if (V < 264u) return -1;
         static const char* kSpecials[8] = {
-            "<|im_start|>", "<|im_end|>", "<|endoftext|>", "<think>",
-            "</think>", "<tool_call>", "</tool_call>", "<tool_response>"
+            "<|im_start|>", "<|im_end|>", "<|endoftext|>", SCAR_QW4_THINK_OPEN_TAG,
+            SCAR_QW4_THINK_CLOSE_TAG, "<tool_call>", "</tool_call>", "<tool_response>"
         };
         uint32_t* offs = (uint32_t*)calloc((size_t)V + 1u, sizeof(uint32_t));
         uint8_t*  strs = (uint8_t*)malloc((size_t)V * 16u + 256u);
@@ -802,6 +807,48 @@ static inline int scar_qw4_tool_build_mini_fixture(
         if (mrc != 0) return -1;
     }
     return 0;
+}
+
+/* Wave 2K-1 DRY: Single-source common CLI help printer shared by scar-qw4-infer & scar-qw4-serve. */
+static inline void scar_qw4_tool_print_common_opts(FILE* fp) {
+    if (fp == NULL) return;
+    fprintf(fp,
+        "  --engram <path>           Optional SCARENG1 PLE/Engram O(1) reader table\n"
+        "  --uscar <path>            Optional .uscar v2 associative cartridge store\n"
+        "  --uscar-create            Create empty .uscar v2 at --uscar if missing (Law-10 O_EXCL)\n"
+        "  --auto-rrr                Enable automatic BiorthogonalDualWheel -> .uscar v2 RRR drain (opt-in)\n"
+        "  --no-auto-rrr             Disable automatic BiorthogonalDualWheel -> .uscar v2 RRR drain (default)\n"
+        "  --load-state <path>       Optional initial SCARQW4S O(1) state snapshot to load\n"
+        "  --save-state <path>       Optional SCARQW4S O(1) state snapshot to save atomically on clean exit\n"
+        "  --state-dir <dir>         Optional persistent SCARQW4P v1/v2/v3 disk prefix cache directory\n"
+        "  --disk-cache-entries <N>  Max persisted disk prefix entries in [0..64] (default: 16)\n"
+        "  --disk-cache-mb <N>       Max persisted disk prefix bytes in MiB [0..16384] (default: 4096)\n"
+        "  --prefix-stride <N>       Disk-only intermediate prefix checkpoint stride (0=off, default: 4096)\n"
+        "  --ring-len <4..2048>      SCache SlidingRing capacity (default: 512)\n"
+        "  --ring-profile <mode>     ScarRingBank profile: single|think|agent|agent-pro (default: single)\n"
+        "  --ring-fp16               Store SCache Ring K/V in 2^E-equilibrated FP16 (-50%% ring RAM/BW)\n"
+        "  --biorth-fp16             Store SCache Biorth K/V in 2^E-equilibrated FP16 (-50%% Biorth RAM/BW)\n"
+        "  --ring-elastic            Enable 2-Zone Elastic Bank-0 retention (protected 25%% tail + attn head)\n"
+        "  --hier-prune              Enable 2-Level MasterCtrlRing exact 0.0-ULP Cauchy-Schwarz block pruning\n"
+        "  --biorth-slots <4..8192>  Per-KV-head BiorthogonalDualWheel total slots (default: 256)\n"
+        "  --biorth-buckets <1..128> Power-of-2 Walsh-Rademacher Biorth buckets (auto-derived when >256 slots)\n"
+        "  --sink-len <0..8>         Pinned attention sink slots (default: 4)\n"
+        "  --sal-decay <f32>         Biorth/Ring salience decay in [0.9,0.99999] (default: 0.9995)\n"
+        "  --surp-thresh <f32>       Biorth admission surprise threshold in [0,1] (default: 0.05)\n"
+        "  --temp <f32>              Non-negative Tsallis-1.5 temperature (0 => inv_temp=16, default: 1.0)\n"
+        "  --auto-cap-gain <0..4>    Zero-Sync m_8 adaptive cap gain (default: 0.0)\n"
+        "  --vacuum-kappa <0..1>     Epistemic abstention floor (default: 0.0)\n"
+        "  --anti-loop <f32>         Generation-only presence repulsion penalty >= 0 (default: 0.0)\n"
+        "  --reactive-anti-loop      Enable reactive cycle repulsion & circular <think> brake\n"
+        "  --think-budget <u32>      Hard token budget for <think> before deterministic </think> close (0=off)\n"
+        "  --spec-draft <0..8>       Sovereign bounded O(1) speculative draft horizon (0=off, lossless GPU verify)\n"
+        "  --so2-phase <0|mult64>    Component-5 planar SO(2) phase dim (default: 64)\n"
+        "  --ring-beta <f32>         SCache SlidingRing Tsallis-1.5 scale in (0,4] (default: 0.5)\n"
+        "  --backend <auto|metal|cuda|cpu> Execution backend (default: auto)\n"
+        "  --verify-crc              Verify full multi-GB payload CRC32 at open (opt-in; Law-1 always on)\n"
+        "  --no-verify-crc           Skip full payload CRC32 at open (default; Law-1 checks remain)\n"
+        "  --self-test               Run deterministic synthetic end-to-end verification\n"
+    );
 }
 
 #endif /* SCAR_QW4_TOOL_COMMON_H */

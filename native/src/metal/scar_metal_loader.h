@@ -397,7 +397,7 @@ struct ScarMetalZeroCopyFile {
     size_t                         page_sz        = 0u;
     int                            fd             = -1;
     int                            used_scar_mmap = 0;
-    ScarMmapView                   scar_view      = {nullptr, 0u, -1, 0};
+    ScarMmapView                   scar_view      = SCAR_MMAP_VIEW_INIT;
     std::vector<ScarMetalZcWindow> windows;
 
     ScarMetalZeroCopyFile() = default;
@@ -552,7 +552,7 @@ static inline int scar_metal_zc_mmap_open(
     if ((page_sz & (page_sz - 1u)) != 0u) return -1;
 
     if (!prefer_shared_map) {
-        ScarMmapView v = {nullptr, 0u, -1, 0};
+        ScarMmapView v = SCAR_MMAP_VIEW_INIT;
         if (scar_mmap_open(path, 0, &v) != 0 || v.base_ptr == nullptr || v.byte_len == 0u) {
             return -2;
         }

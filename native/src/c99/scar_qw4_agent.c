@@ -37,8 +37,8 @@
 #define QW4_CHATML_IM_START        "<|im_start|>"
 #define QW4_CHATML_IM_END          "<|im_end|>"
 #define QW4_CHATML_TURN_CLOSE      "<|im_end|>\n"
-#define QW4_CHATML_THINK_OPEN      "<think>"
-#define QW4_CHATML_NO_THINK_PRIMER "<think>\n\n</think>\n\n"
+#define QW4_CHATML_THINK_OPEN      SCAR_QW4_THINK_OPEN_TAG
+#define QW4_CHATML_NO_THINK_PRIMER SCAR_QW4_THINK_OPEN_TAG "\n\n" SCAR_QW4_THINK_CLOSE_TAG "\n\n"
 
 typedef struct {
     char*  data;
@@ -554,14 +554,6 @@ int scar_qw4_prefix_cache_purge(
         cache->disk_expected_uscar_fp  = new_uscar_fp;
     }
     return unlink_rc;
-}
-
-void scar_qw4_prefix_cache_clear(ScarQw4PrefixCache* cache) {
-    (void)scar_qw4_prefix_cache_purge(cache, 0, 0, 0ULL, 0ULL);
-}
-
-void scar_qw4_prefix_cache_bump_uscar_epoch(ScarQw4PrefixCache* cache) {
-    (void)scar_qw4_prefix_cache_purge(cache, 1, 0, 0ULL, 0ULL);
 }
 
 void scar_qw4_prefix_cache_destroy(ScarQw4PrefixCache* cache) {
@@ -1771,7 +1763,7 @@ static int qw4_prefill_routed_span(
                (route_tags_opt == NULL || route_tags_opt[end] == tag)) {
             end++;
         }
-        uint32_t flags = base_flags | (((uint32_t)bank << SCAR_QW4_STEP_ROUTE_SHIFT) & SCAR_QW4_STEP_ROUTE_MASK);
+        uint32_t flags = base_flags | scar_qw4_step_flags_pack_route_bank((uint32_t)bank);
         if (ops->prefill_tokens(ops->ctx, tokens + pos, end - pos, flags, NULL, out_last_m) != 0) return -1;
         if (io_uscar_hits != NULL) *io_uscar_hits += out_last_m->batch_uscar_hits;
         pos = end;
@@ -1883,7 +1875,7 @@ int scar_qw4_cached_prefill_routed(
             qw4_clear_dirty_bank_tags(ops, &dirty_tag_mask);
             return -1;
         }
-        last_flags = ((uint32_t)last_bank << SCAR_QW4_STEP_ROUTE_SHIFT) & SCAR_QW4_STEP_ROUTE_MASK;
+        last_flags = scar_qw4_step_flags_pack_route_bank((uint32_t)last_bank);
     }
     if (ops->clear_recent_tokens(ops->ctx) != 0) {
         qw4_clear_dirty_bank_tags(ops, &dirty_tag_mask);
@@ -1924,63 +1916,6 @@ int scar_qw4_cached_prefill(
     ScarQw4PrefillResult* out_res
 ) {
     return scar_qw4_cached_prefill_ex(ops, cache_opt, tokens, n_tokens, sys_prefix_len_opt, 0u, out_res);
-}
-
-int scar_qw4_cache_capture_post_turn(
-    const ScarQw4BackendOps* ops,
-    ScarQw4PrefixCache* cache,
-    const ScarBpeView* bpe,
-    const uint32_t* prompt_toks,
-    uint32_t n_prompt,
-    const uint32_t* gen_toks,
-    uint32_t n_gen,
-    uint32_t stepped_gen
-) {
-    if (ops == NULL || ops->ctx == NULL || cache == NULL || bpe == NULL ||
-        prompt_toks == NULL || n_prompt == 0u || gen_toks == NULL || n_gen == 0u || stepped_gen > n_gen) {
-        return 0;
-    }
-
-    uint32_t close_toks[16];
-    size_t close_n = scar_bpe_encode_bytes(
-        bpe, (const uint8_t*)QW4_CHATML_TURN_CLOSE, sizeof(QW4_CHATML_TURN_CLOSE) - 1u, close_toks, 16u);
-    if (close_n == 0u || close_n > 16u) return 0;
-
-    uint32_t unstepped = n_gen - stepped_gen;
-    if (unstepped > 16u) return 0;
-    uint64_t total_u64 = (uint64_t)n_prompt + (uint64_t)n_gen + (uint64_t)close_n;
-    if (total_u64 > (uint64_t)SCAR_QW4_PREFIX_CACHE_MAX_TOKENS || total_u64 > SCAR_QW4_STATE_MAX_STEP_IDX) {
-        return 0;
-    }
-    uint32_t total = (uint32_t)total_u64;
-    if (!qw4_cache_snapshot_fits(ops, cache, total, 0, 0, 0, NULL)) return 0;
-
-    uint32_t tail_toks[32];
-    uint32_t tail_n = 0u;
-    for (uint32_t i = 0u; i < unstepped; ++i) tail_toks[tail_n++] = gen_toks[stepped_gen + i];
-    for (size_t i = 0u; i < close_n; ++i)    tail_toks[tail_n++] = close_toks[i];
-
-    ScarQw4StepMetrics tm;
-    memset(&tm, 0, sizeof(tm));
-    if (ops->prefill_tokens(ops->ctx, tail_toks, tail_n, SCAR_QW4_STEP_SKIP_READOUT, NULL, &tm) != 0) {
-        (void)ops->reset_state(ops->ctx);
-        return -1;
-    }
-    if (ops->clear_recent_tokens(ops->ctx) != 0) {
-        (void)ops->reset_state(ops->ctx);
-        return -1;
-    }
-    if (tm.step_idx + 1ULL != total_u64) return 0;
-
-    uint32_t* full_toks = (uint32_t*)malloc((size_t)total * sizeof(uint32_t));
-    if (full_toks == NULL) return 0;
-    memcpy(full_toks, prompt_toks, (size_t)n_prompt * sizeof(uint32_t));
-    memcpy(full_toks + n_prompt, gen_toks, (size_t)n_gen * sizeof(uint32_t));
-    memcpy(full_toks + n_prompt + n_gen, close_toks, close_n * sizeof(uint32_t));
-
-    int cached = qw4_cache_capture_snapshot(ops, cache, full_toks, NULL, NULL, total, 0, 0);
-    free(full_toks);
-    return cached;
 }
 
 int scar_qw4_is_stop_token(const ScarBpeView* bpe, uint32_t token_id) {
@@ -3099,7 +3034,7 @@ static int qw4_try_append_tool_call_xml(Qw4StrBuf* dst, const char* fn_name, con
                     { "<tool_call>",     11u }, { "</tool_call>",     12u },
                     { "<tool_response>", 15u }, { "</tool_response>", 16u },
                     { "<tools>",          7u }, { "</tools>",          8u },
-                    { QW4_CHATML_THINK_OPEN, sizeof(QW4_CHATML_THINK_OPEN) - 1u }, { "</think>",          8u },
+                    { QW4_CHATML_THINK_OPEN, SCAR_QW4_THINK_OPEN_TAG_LEN }, { SCAR_QW4_THINK_CLOSE_TAG, SCAR_QW4_THINK_CLOSE_TAG_LEN },
                     { QW4_CHATML_IM_START,   sizeof(QW4_CHATML_IM_START)   - 1u }, { QW4_CHATML_IM_END, sizeof(QW4_CHATML_IM_END) - 1u },
                     { "<|endoftext|>",   13u }
                 };
@@ -3319,7 +3254,7 @@ int scar_qw4_cache_capture_post_turn_routed(
     if (ops == NULL || ops->ctx == NULL || cache == NULL || bpe == NULL ||
         prompt_toks == NULL || n_prompt == 0u ||
         turn_prefix_toks == 0u || turn_prefix_toks >= n_prompt ||
-        stepped_gen > n_gen || (n_gen > 0u && gen_toks == NULL)) {
+        (n_gen > 0u && gen_toks == NULL)) {
         return 0;
     }
     if (wire_content_len == 0u && num_tool_calls == 0u) return 0;
@@ -3399,7 +3334,10 @@ int scar_qw4_cache_capture_post_turn_routed(
 
     uint32_t prompt_tail = n_prompt - turn_prefix_toks;
     uint64_t actual_stepped64 = (uint64_t)prompt_tail + (uint64_t)stepped_gen;
-    uint32_t cmp_lim = (actual_stepped64 < (uint64_t)canon_n) ? (uint32_t)actual_stepped64 : canon_n;
+    uint64_t live_toks64      = (uint64_t)prompt_tail + (uint64_t)n_gen;
+    uint64_t lim64            = (actual_stepped64 < live_toks64) ? actual_stepped64 : live_toks64;
+    if ((uint64_t)canon_n < lim64) lim64 = (uint64_t)canon_n;
+    uint32_t cmp_lim = (uint32_t)lim64;
     uint32_t lcp = 0u;
     int prompt_tail_all_ctx = 1;
     if (prompt_route_ids_opt != NULL) {
@@ -3444,9 +3382,9 @@ int scar_qw4_cache_capture_post_turn_routed(
     }
     free(canon_toks);
 
-    /* Regime A: Live-State Fast Path (strictly forbidden if ephemeral ThinkRing was written or routes diverged!) */
+    /* Regime A: Live-State Fast Path (strictly forbidden if ephemeral ThinkRing was written, speculative overstepped, or routes diverged!) */
     int live_dirty = 0;
-    if (!live_think_touched && prompt_tail_all_ctx && !non_think_raw_tag &&
+    if (!live_think_touched && stepped_gen <= n_gen && prompt_tail_all_ctx && !non_think_raw_tag &&
         (uint64_t)lcp == actual_stepped64 && actual_stepped64 < (uint64_t)canon_n) {
         uint32_t rem = canon_n - lcp;
         if (rem <= SCAR_QW4_POST_TURN_RECONCILE_MAX_TOKENS) {
@@ -3931,21 +3869,6 @@ int scar_qw4_format_chat_prompt_spans_ex(
     return 0;
 }
 
-int scar_qw4_format_chat_prompt_spans(
-    const ScarQw4ChatRequest* req,
-    char** out_prompt,
-    size_t* out_prompt_len,
-    size_t* out_sys_prefix_bytes_opt,
-    size_t* out_turn_prefix_bytes_opt,
-    ScarQw4PromptSpan** out_spans_opt,
-    uint32_t* out_num_spans_opt
-) {
-    return scar_qw4_format_chat_prompt_spans_ex(
-        req, 0u, out_prompt, out_prompt_len,
-        out_sys_prefix_bytes_opt, out_turn_prefix_bytes_opt,
-        out_spans_opt, out_num_spans_opt);
-}
-
 int scar_qw4_map_spans_to_token_routes(
     const ScarBpeView* bpe,
     const char* prompt,
@@ -4053,8 +3976,8 @@ int scar_qw4_format_chat_prompt_ex(
     size_t* out_sys_prefix_bytes_opt,
     size_t* out_turn_prefix_bytes_opt
 ) {
-    return scar_qw4_format_chat_prompt_spans(
-        req, out_prompt, out_prompt_len, out_sys_prefix_bytes_opt, out_turn_prefix_bytes_opt, NULL, NULL);
+    return scar_qw4_format_chat_prompt_spans_ex(
+        req, 0u, out_prompt, out_prompt_len, out_sys_prefix_bytes_opt, out_turn_prefix_bytes_opt, NULL, NULL);
 }
 
 int scar_qw4_format_chat_prompt(
@@ -4768,9 +4691,9 @@ int scar_qw4_parse_assistant_output_opts(
             if (t_open > cur) {
                 sb_append_mem(&vis, cur, (size_t)(t_open - cur));
             }
-            const char* after_open = t_open + 7u;
+            const char* after_open = t_open + SCAR_QW4_THINK_OPEN_TAG_LEN;
             size_t after_len = (size_t)((base + base_len) - after_open);
-            const char* t_close = (const char*)scar_find_bytes(after_open, after_len, "</think>", 8u);
+            const char* t_close = (const char*)scar_find_bytes(after_open, after_len, SCAR_QW4_THINK_CLOSE_TAG, SCAR_QW4_THINK_CLOSE_TAG_LEN);
             const char* r_seg = after_open;
             size_t r_len = (t_close != NULL) ? (size_t)(t_close - after_open) : after_len;
             if (r_len > 0u) {
@@ -4780,7 +4703,7 @@ int scar_qw4_parse_assistant_output_opts(
             if (t_close == NULL) {
                 break;
             }
-            cur = t_close + 8u;
+            cur = t_close + SCAR_QW4_THINK_CLOSE_TAG_LEN;
             rem = (size_t)((base + base_len) - cur);
         } else {
             if (tc_open > cur) {
@@ -4866,15 +4789,6 @@ int scar_qw4_parse_assistant_output_opts(
 fail:
     scar_qw4_parsed_output_free(out_parsed);
     return -1;
-}
-
-int scar_qw4_parse_assistant_output_ex(
-    const char* raw_text,
-    size_t raw_len,
-    const char* tools_raw_json_opt,
-    ScarQw4ParsedOutput* out_parsed
-) {
-    return scar_qw4_parse_assistant_output_opts(raw_text, raw_len, tools_raw_json_opt, 1, out_parsed);
 }
 
 int scar_qw4_parse_assistant_output(
@@ -4973,8 +4887,8 @@ static int qw4_stream_emit_tag_filtered(
     ScarQw4StreamEmitFn emit_fn,
     void* user_ctx
 ) {
-    static const char* kTags[4] = { QW4_CHATML_THINK_OPEN, "</think>", "<tool_call>", "</tool_call>" };
-    static const size_t kLens[4] = { 7u, 8u, 11u, 12u };
+    static const char* kTags[4] = { QW4_CHATML_THINK_OPEN, SCAR_QW4_THINK_CLOSE_TAG, "<tool_call>", "</tool_call>" };
+    static const size_t kLens[4] = { SCAR_QW4_THINK_OPEN_TAG_LEN, SCAR_QW4_THINK_CLOSE_TAG_LEN, 11u, 12u };
 
     size_t pos = 0u;
     while (pos < n) {
@@ -5271,38 +5185,6 @@ int scar_qw4_build_chat_response_json_ex(
     *out_json = sb.data;
     *out_len  = sb.len;
     return 0;
-}
-
-int scar_qw4_build_chat_response_json(
-    const char* req_id,
-    const char* model_name,
-    uint64_t created_ts,
-    const ScarQw4ParsedOutput* parsed,
-    const char* finish_reason,
-    uint32_t prompt_tokens,
-    uint32_t cached_prefix_tokens,
-    uint32_t completion_tokens,
-    double restore_ms,
-    double prefill_ms,
-    double decode_tps,
-    uint64_t scache_state_bytes,
-    int64_t delta_bytes,
-    char** out_json,
-    size_t* out_len
-) {
-    ScarQw4UsageMetrics u;
-    memset(&u, 0, sizeof(u));
-    u.prompt_tokens        = prompt_tokens;
-    u.cached_prefix_tokens = cached_prefix_tokens;
-    u.completion_tokens    = completion_tokens;
-    u.restore_ms           = restore_ms;
-    u.prefill_ms           = prefill_ms;
-    u.decode_tps           = decode_tps;
-    u.scache_state_bytes   = scache_state_bytes;
-    u.delta_bytes          = delta_bytes;
-    u.uscar_hits           = 0ULL;
-    return scar_qw4_build_chat_response_json_ex(
-        req_id, model_name, created_ts, parsed, finish_reason, &u, out_json, out_len);
 }
 
 int scar_qw4_build_sse_chunk_json(
@@ -5642,7 +5524,7 @@ int scar_qw4_live_think_router_step_spec(
         return 0;
     }
 
-    uint32_t step_flags = ((uint32_t)base_wbank << SCAR_QW4_STEP_ROUTE_SHIFT) & SCAR_QW4_STEP_ROUTE_MASK;
+    uint32_t step_flags = scar_qw4_step_flags_pack_route_bank((uint32_t)base_wbank);
     uint32_t n_acc = 0u;
     if (ops->spec_verify_tokens(ops->ctx, batch_toks, 1u + k_safe, step_flags, out_step_metrics, &n_acc) != 0 ||
         n_acc == 0u || n_acc > 1u + k_safe) {

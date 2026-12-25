@@ -397,7 +397,7 @@ static void test_gate_c2_to_c7_e2e(void) {
             double min_cos = 1.0;
             for (uint32_t i = 0u; i < 34u; ++i) {
                 uint32_t bank = (i < 10u) ? 2u : ((i < 24u) ? 0u : 1u);
-                uint32_t flg  = (bank << SCAR_QW4_STEP_ROUTE_SHIFT);
+                uint32_t flg  = scar_qw4_step_flags_pack_route_bank(bank);
                 uint32_t tok  = 5u + ((i * 11u) % 95u);
                 ScarQw4StepMetrics mc, mg;
                 C_CHECK(scar_qw4_cpu_step_token_ex(c3_cpu, tok, flg, lc, &mc) == 0, "C9: CPU step");

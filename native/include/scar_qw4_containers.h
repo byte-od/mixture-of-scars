@@ -249,12 +249,33 @@ void scar_qw4_writer_abort(ScarQw4StreamWriter* w);
  * 2. SCARENG1 — 64-Bit O(1) mmap PLE/Engram Container (E8 1.25 / E8-MS 1.50 bpw)
  * ============================================================================ */
 
-#define SCAR_ENGRAM_MAGIC            "SCARENG1"
-#define SCAR_ENGRAM_VERSION          1u
-#define SCAR_ENGRAM_FLAG_MULTISHELL  0x0001u /* 12 B/blk64 (8B E8 + 2B shell_u16 + 2B scale_f16); else 10 B/blk64 */
-#define SCAR_ENGRAM_FLAG_KNOWN_MASK  0x0001u
-#define SCAR_ENGRAM_MAX_HEADS        32u
-#define SCAR_ENGRAM_MAX_ROW_DIM      65536u
+#define SCAR_ENGRAM_MAGIC                "SCARENG1"
+#define SCAR_ENGRAM_VERSION              1u
+#define SCAR_ENGRAM_FLAG_MULTISHELL      0x0001u /* 12 B/blk64 (8B E8 + 2B shell_u16 + 2B scale_f16); else 10 B/blk64 */
+#define SCAR_ENGRAM_FLAG_KNOWN_MASK      0x0001u
+#define SCAR_ENGRAM_MAX_HEADS            32u
+#define SCAR_ENGRAM_MAX_ROW_DIM          65536u
+#define SCAR_ENGRAM_MAX_META_BYTES       ((3u + 2u * SCAR_ENGRAM_MAX_HEADS) * 8u)
+#define SCAR_ENGRAM_MAX_ROW_STRIDE_BYTES ((SCAR_ENGRAM_MAX_ROW_DIM / 64u) * 12u)
+
+static inline int scar_engram_row_dim_valid(uint64_t row_dim) {
+    return (row_dim >= 64ULL && row_dim <= (uint64_t)SCAR_ENGRAM_MAX_ROW_DIM && (row_dim & 63ULL) == 0ULL) ? 1 : 0;
+}
+
+static inline uint32_t scar_engram_row_stride_bytes(uint32_t row_dim, int is_multishell) {
+    return (row_dim / 64u) * (is_multishell ? 12u : 10u);
+}
+
+static inline uint64_t scar_engram_meta_bytes(uint32_t num_heads) {
+    return (3ULL + 2ULL * (uint64_t)num_heads) * 8ULL;
+}
+
+static inline int scar_engram_head_span_valid(int64_t hoff, int64_t hvoc, uint64_t num_entries) {
+    if (hoff < 0 || hvoc <= 0) return 0;
+    uint64_t uoff = (uint64_t)hoff;
+    uint64_t uvoc = (uint64_t)hvoc;
+    return (uoff <= num_entries && uvoc <= num_entries - uoff) ? 1 : 0;
+}
 
 typedef struct {
     char     magic[8];          /* "SCARENG1" */
@@ -285,6 +306,48 @@ typedef struct {
 int scar_engram_view_bind(const uint8_t* base, size_t byte_len, int verify_crc, ScarEngramView* out_view);
 int scar_engram_decode_row_o1_f32(const ScarEngramView* view, uint64_t row_idx, float* out_row);
 int scar_engram_encode_row_f32(const float* row_in, uint32_t row_dim, int use_multishell, uint8_t* out_packed);
+
+/* Wave 2K-1: Unified O(1) SCARENG1 File Reader (delta_bytes == 0, multi-thread safe under Metal dispatch_apply_f):
+ *   - Files <= mmap_max_bytes (64 MiB default): zero-allocation ScarMmapView + ScarEngramView fast path.
+ *   - Files >  mmap_max_bytes (e.g. 3.58 GiB Qwen4 Engram): F_NOCACHE=1 + F_RDAHEAD=0 pread() backed by a fixed
+ *     pre-allocated 4-way set-associative packed-row cache (32 MiB default, 64 striped locks), eliminating 16 KiB
+ *     VM page UBC amplification on 16 GB Apple Silicon Macs while preserving 0.0-ULP decode & streaming CRC32. */
+#define SCAR_ENGRAM_READER_DEFAULT_MMAP_MAX_BYTES  (64ULL * 1024ULL * 1024ULL)
+#define SCAR_ENGRAM_READER_DEFAULT_CACHE_BYTES     (32ULL * 1024ULL * 1024ULL)
+
+typedef struct {
+    ScarEngramView view;        /* Validated hdr + multipliers + head_offsets + head_vocab_sizes (data_ptr != NULL iff mmap) */
+    ScarMmapView   mm;          /* Active when file_len <= mmap_max_bytes (or fallback); mm.fd = -1 otherwise */
+    int            fd;          /* Dedicated regular-file fd >= 0 when cached pread mode is active; -1 otherwise */
+    int            use_cache;   /* 1 = fixed O(1) 4-way F_NOCACHE packed-row cache active; 0 = view mmap mode */
+    void*          cache_impl;  /* Opaque ScarEngramRowCache* allocated once at open() (zero dynamic growth!) */
+} ScarEngramReader;
+
+#ifdef __cplusplus
+#define SCAR_ENGRAM_READER_INIT { {}, SCAR_MMAP_VIEW_INIT, -1, 0, nullptr }
+#else
+#define SCAR_ENGRAM_READER_INIT \
+    { { NULL, 0u, { {0}, 0u, 0u, 0u, 0u, 0u, 0u, 0ULL, 0ULL, 0ULL, 0u, 0u }, {0}, {0}, {0}, NULL }, \
+      SCAR_MMAP_VIEW_INIT, -1, 0, NULL }
+#endif
+
+static inline void scar_engram_reader_init(ScarEngramReader* r) {
+    if (r == NULL) return;
+    memset(r, 0, sizeof(*r));
+    scar_mmap_view_init(&r->mm);
+    r->fd = -1;
+}
+
+int scar_engram_reader_open_ex(
+    const char* path,
+    int verify_crc,
+    uint64_t mmap_max_bytes,
+    size_t cache_budget_bytes,
+    ScarEngramReader* out_reader
+);
+int scar_engram_reader_open(const char* path, int verify_crc, ScarEngramReader* out_reader);
+int scar_engram_reader_decode_row_o1_f32(const ScarEngramReader* reader, uint64_t row_idx, float* out_row);
+void scar_engram_reader_close(ScarEngramReader* reader);
 size_t scar_engram_pack_to_buf(
     uint32_t row_dim,
     int use_multishell,
@@ -517,14 +580,12 @@ int  scar_safetensors_read_i64(
 #define SCAR_QW4_STATE_VERSION             1u
 #define SCAR_QW4_STATE_VERSION_V2          2u
 #define SCAR_QW4_STATE_FLAG_HAS_ENGRAM     0x0001u
-#define SCAR_QW4_STATE_FLAG_KNOWN_MASK     0x0001u
 #define SCAR_QW4_STATE_FLAG_RING_FP16      0x0002u /* v2 only (Stage 2D-2): 2^E-equilibrated FP16 Ring K/V */
 #define SCAR_QW4_STATE_FLAG_RING_ELASTIC   0x0004u /* v2 only (Stage 2D-3): 2-Zone elastic Bank-0 eviction (order via ring_birth) */
 #define SCAR_QW4_STATE_FLAG_HAS_RING_TAG   0x0008u /* v2 only (Stage 2D-2): ArtifactRing ring_tag[persisted] */
 #define SCAR_QW4_STATE_FLAG_BIORTH_SLIM    0x0010u /* v2 only (Wave 2H-1): packed uint32 sc_biorth_knorm, zero sc_bkr/sc_bp */
 #define SCAR_QW4_STATE_FLAG_BIORTH_FP16    0x0020u /* v2 only (Wave 2H-2): 2^E-equilibrated FP16 Biorth K/V + sc_bkvexp */
 #define SCAR_QW4_STATE_FLAG_V2_ACTIVE_MASK 0x003Fu
-#define SCAR_QW4_STATE_FLAG_V2_KNOWN_MASK  0x003Fu
 #define SCAR_QW4_STATE_LAYER_DN            0x0001u
 #define SCAR_QW4_STATE_LAYER_SCACHE        0x0002u
 #define SCAR_QW4_STATE_LAYER_PLE           0x0004u
@@ -697,7 +758,6 @@ typedef struct {
 typedef char scar_assert_qw4_disk_pfx_hdr_64b[(sizeof(ScarQw4DiskPrefixHeaderV1) == 64) ? 1 : -1];
 
 size_t scar_qw4_disk_prefix_calc_total_bytes_ex(uint32_t n_tokens, int has_routes, int has_tags, size_t snap_len);
-size_t scar_qw4_disk_prefix_calc_total_bytes(uint32_t n_tokens, size_t snap_len);
 /* Wave 2H-1 DRY: Zero-copy SCARQW4P preamble builder (64B header + key + zero-pad, incremental CRC32 over snap_buf). */
 int    scar_qw4_disk_prefix_prepare_preamble_ex(
     const uint32_t* tokens,
@@ -716,16 +776,6 @@ int    scar_qw4_disk_prefix_pack_buf_ex(
     const uint32_t* tokens,
     const uint8_t* route_ids_opt,
     const uint32_t* route_tags_opt,
-    uint32_t n_tokens,
-    const uint8_t* snap_buf,
-    size_t snap_len,
-    uint64_t uscar_fingerprint,
-    uint8_t* dst,
-    size_t dst_cap,
-    size_t* out_written
-);
-int    scar_qw4_disk_prefix_pack_buf(
-    const uint32_t* tokens,
     uint32_t n_tokens,
     const uint8_t* snap_buf,
     size_t snap_len,
@@ -758,17 +808,27 @@ int    scar_qw4_disk_prefix_validate_buf(
 #define SCAR_QW4_CALIB_MAGIC       "SCARQW4C"
 #define SCAR_QW4_CALIB_VERSION     1u
 #define SCAR_QW4_CALIB_MAX_TOKENS  8192u
-#define SCAR_QW4_CALIB_MAX_LAYERS  SCAR_QW4_MAX_LAYERS
-#define SCAR_QW4_CALIB_MAX_DIM     SCAR_QW4_MAX_DIM
-#define SCAR_QW4_CALIB_MAX_EXPERTS SCAR_QW4_MAX_EXPERTS
+
+/* Single-source SCARQW4C geometry validator shared by collect_calib_stats, pack_to_buf, and view_bind. */
+static inline int scar_qw4_calib_geom_valid(
+    uint32_t num_layers,
+    uint32_t d_model,
+    uint32_t num_experts,
+    uint32_t num_tokens
+) {
+    return (num_layers > 0u && num_layers <= SCAR_QW4_MAX_LAYERS &&
+            d_model >= 64u && (d_model & 63u) == 0u && d_model <= SCAR_QW4_MAX_DIM &&
+            num_experts <= SCAR_QW4_MAX_EXPERTS &&
+            num_tokens > 0u && num_tokens <= SCAR_QW4_CALIB_MAX_TOKENS) ? 1 : 0;
+}
 
 typedef struct {
     char     magic[8];        /* "SCARQW4C" (off 0) */
     uint32_t version;         /* 1 (off 8) */
     uint32_t flags;           /* Must be 0 (off 12 — explicit zero-checked, zero implicit padding) */
-    uint32_t num_layers;      /* 1..SCAR_QW4_CALIB_MAX_LAYERS (off 16) */
-    uint32_t d_model;         /* Multiple of 64 in 64..SCAR_QW4_CALIB_MAX_DIM (off 20) */
-    uint32_t num_experts;     /* 0..SCAR_QW4_CALIB_MAX_EXPERTS (off 24) */
+    uint32_t num_layers;      /* 1..SCAR_QW4_MAX_LAYERS (off 16) */
+    uint32_t d_model;         /* Multiple of 64 in 64..SCAR_QW4_MAX_DIM (off 20) */
+    uint32_t num_experts;     /* 0..SCAR_QW4_MAX_EXPERTS (off 24) */
     uint32_t num_tokens;      /* 1..SCAR_QW4_CALIB_MAX_TOKENS (off 28) */
     uint64_t gu_rms_offset;   /* 64B-aligned offset to float[num_layers * d_model] (off 32) */
     uint64_t exp_mass_offset; /* 64B-aligned offset to float[num_layers * num_experts] (0 if num_experts==0) (off 40) */

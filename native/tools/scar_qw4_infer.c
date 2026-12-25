@@ -308,53 +308,19 @@ static void qw4_print_usage(void) {
         "  scar-qw4-infer --self-test\n"
         "  scar-qw4-infer --model <file.scar> [options]\n"
         "Options:\n"
-        "  --model <path>           SCARQW41 model manifest (required unless --self-test)\n"
-        "  --engram <path>          Optional SCARENG1 PLE/Engram O(1) mmap table\n"
-        "  --bpe <path>             Optional SCARBPE1 binary tokenizer (zero JSON)\n"
-        "  --uscar <path>           Optional .uscar v2 associative cartridge store\n"
-        "  --uscar-create           Create empty .uscar v2 at --uscar if missing (Law-10 O_EXCL)\n"
-        "  --auto-rrr               Drain Biorth -> .uscar v2 every 2048 prefill toks & on exit (opt-in)\n"
-        "  --no-auto-rrr            Disable automatic BiorthogonalDualWheel -> .uscar v2 drain (default)\n"
-        "  --load-state <path>      Optional SCARQW4S O(1) state snapshot to load before stepping\n"
-        "  --save-state <path>      Optional SCARQW4S O(1) state snapshot to save atomically on clean exit\n"
-        "  --state-dir <dir>        Optional persistent SCARQW4P disk prefix cache directory (disk-only)\n"
-        "  --disk-cache-entries <N> Max persisted disk prefix entries in [0..64] (default: 16)\n"
-        "  --disk-cache-mb <N>      Max persisted disk prefix bytes in MiB [0..16384] (default: 4096)\n"
-        "  --prefix-stride <N>      Disk-only intermediate prefix checkpoint stride (0=off, default: 4096)\n"
-        "  --prompt <utf8>          Prompt text (encoded via SCARBPE1 or byte fallback)\n"
-        "  --prompt-file <path>     Read UTF-8 prompt from regular file [1B..16MiB] (Law-10 O_NOFOLLOW)\n"
-        "  --prompt-tokens <csv>    Explicit comma-separated uint32 token IDs\n"
-        "  --max-tokens <u32>       Maximum tokens to generate (default: 16)\n"
-        "  --ring-len <u32>         SCache SlidingRing capacity in [4,2048] (default: 512)\n"
-        "  --ring-profile <mode>    ScarRingBank profile: single|think|agent|agent-pro (default: single)\n"
-        "  --ring-fp16              Store SCache Ring K/V in 2^E-equilibrated FP16 (-50%% ring RAM/BW)\n"
-        "  --biorth-fp16            Store SCache Biorth K/V in 2^E-equilibrated FP16 (-50%% Biorth RAM/BW)\n"
-        "  --ring-elastic           Enable 2-Zone Elastic Bank-0 retention (protected 25%% tail + attn head)\n"
-        "  --hier-prune             Enable 2-Level MasterCtrlRing exact 0.0-ULP Cauchy-Schwarz block pruning\n"
-        "  --biorth-slots <u32>     Per-KV-head BiorthogonalDualWheel total slots in [4,8192] (default: 256)\n"
-        "  --biorth-buckets <1..128> Power-of-2 Walsh-Rademacher orthogonal Biorth buckets in {1..128} (default: 1)\n"
-        "  --sink-len <u32>         Pinned attention sink slots in [0,8] (default: 4)\n"
-        "  --sal-decay <f32>        Biorth/Ring salience decay in [0.9,0.99999] (default: 0.9995)\n"
-        "  --surp-thresh <f32>      Biorth admission surprise threshold in [0,1] (default: 0.05)\n"
-        "  --temp <f32>             Non-negative Tsallis-1.5 temperature (0 => inv_temp=16, default: 1.0)\n"
-        "  --auto-cap-gain <f32>    Zero-Sync m_8 adaptive cap gain in [0,4] (default: 0.0)\n"
-        "  --vacuum-kappa <f32>     Epistemic abstention floor in [0,1] (default: 0.0)\n"
-        "  --anti-loop <f32>        Generation-only presence repulsion penalty >= 0 (default: 0.0)\n"
-        "  --reactive-anti-loop     Enable reactive cycle repulsion & circular <think> brake\n"
-        "  --think-budget <u32>     Hard token budget for <think> before deterministic </think> close (0=off)\n"
-        "  --spec-draft <0..8>      Sovereign bounded O(1) speculative draft horizon (0=off, lossless Metal GPU verify)\n"
-        "  --so2-phase <u32>        Component-5 planar SO(2) phase dim: 0 or multiple of 64 (default: 64)\n"
-        "  --ring-beta <f32>        SCache SlidingRing Tsallis-1.5 scale in (0,4] (default: 0.5)\n"
-        "  --backend <auto|metal|cuda|cpu> Execution backend (default: auto)\n"
-        "  --verify-crc             Verify full multi-GB payload CRC32 at open (opt-in; Law-1 always on)\n"
-        "  --no-verify-crc          Skip full payload CRC32 at open (default; Law-1 checks remain)\n"
-        "  --bench-o1 <steps>       Run N-step O(1) streaming benchmark (verifies delta_bytes==0)\n"
-        "  --bench-prefill <tokens> Run N-token batched prompt prefill benchmark (verifies delta_bytes==0)\n"
-        "  --collect-calib <path>   Collect empirical MoE channel RMS & router mass over prompt (<=8192 toks) -> SCARQW4C\n"
-        "  --gdpr-wipe <hex64>      Execute live <1 ms GDPR 0x00 wipe on attached .uscar v2\n"
-        "  --self-test              Run full synthetic end-to-end verification\n"
-        "  -h, --help               Show this help\n"
+        "  --model <path>            SCARQW41 model manifest (required unless --self-test)\n"
+        "  --bpe <path>              Optional SCARBPE1 binary tokenizer (zero JSON)\n"
+        "  --prompt <utf8>           Prompt text (encoded via SCARBPE1 or byte fallback)\n"
+        "  --prompt-file <path>      Read UTF-8 prompt from regular file [1B..16MiB] (Law-10 O_NOFOLLOW)\n"
+        "  --prompt-tokens <csv>     Explicit comma-separated uint32 token IDs\n"
+        "  --max-tokens <u32>        Maximum tokens to generate (default: 16)\n"
+        "  --bench-o1 <steps>        Run N-step O(1) streaming benchmark (verifies delta_bytes==0)\n"
+        "  --bench-prefill <tokens>  Run N-token batched prompt prefill benchmark (verifies delta_bytes==0)\n"
+        "  --collect-calib <path>    Collect empirical MoE channel RMS & router mass over prompt (<=8192 toks) -> SCARQW4C\n"
+        "  --gdpr-wipe <hex64>       Execute live <1 ms GDPR 0x00 wipe on attached .uscar v2\n"
     );
+    scar_qw4_tool_print_common_opts(stdout);
+    printf("  -h, --help                Show this help\n");
 }
 
 static void infer_emit_bpe_token(
@@ -973,9 +939,9 @@ int main(int argc, char** argv) {
             const uint8_t* ptr = NULL;
             uint32_t tlen = 0u;
             if (bpe != NULL) {
+                if (scar_qw4_is_stop_token(bpe, cur_tok)) break;
                 infer_emit_bpe_token(bpe, cur_tok, 1, gen_audit, sizeof(gen_audit), &gen_audit_len, &ptr, &tlen);
                 (void)fflush(stdout);
-                if (scar_qw4_is_stop_token(bpe, cur_tok)) break;
             } else {
                 printf(" %u", cur_tok);
                 (void)fflush(stdout);
@@ -1021,7 +987,8 @@ int main(int argc, char** argv) {
                 if (n_stepped > 1u) (void)fflush(stdout);
                 last_m = stepped_m[n_stepped - 1u];
                 uint32_t last_stepped_tok = stepped_toks[n_stepped - 1u];
-                if (bpe != NULL && scar_qw4_live_think_router_check_brake(&infer_think_rt, last_stepped_tok)) {
+                if (bpe != NULL && gen_tokens < max_tokens &&
+                    scar_qw4_live_think_router_check_brake(&infer_think_rt, last_stepped_tok)) {
                     uint32_t close_toks[SCAR_QW4_THINK_CLOSE_MAX_TOKS];
                     uint32_t n_close = 0u;
                     uint32_t rem_budget = max_tokens - gen_tokens;

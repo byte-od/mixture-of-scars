@@ -9,6 +9,9 @@
  *   5. scar_default_config & scar_build_crystal_model_v9 (64B-aligned "SCARFDv9" crystal_only builder from T=0)
  */
 
+#ifndef _FILE_OFFSET_BITS
+#define _FILE_OFFSET_BITS 64
+#endif
 #if !defined(_POSIX_C_SOURCE) || _POSIX_C_SOURCE < 200809L
 #define _POSIX_C_SOURCE 200809L
 #endif
@@ -166,7 +169,9 @@ int scar_read_exact_fd(int fd, void* dst, size_t len) {
     uint8_t* p = (uint8_t*)dst;
     size_t got = 0u;
     while (got < len) {
-        ssize_t n = read(fd, p + got, len - got);
+        size_t rem = len - got;
+        size_t req = (rem > SCAR_POSIX_IO_MAX_CHUNK) ? SCAR_POSIX_IO_MAX_CHUNK : rem;
+        ssize_t n = read(fd, p + got, req);
         if (n < 0) {
             if (errno == EINTR) continue;
             return -1;
@@ -175,6 +180,41 @@ int scar_read_exact_fd(int fd, void* dst, size_t len) {
         got += (size_t)n;
     }
     return 0;
+}
+
+typedef char scar_assert_container_off_t_64b[(sizeof(off_t) >= 8) ? 1 : -1];
+
+int scar_pread_exact_fd(int fd, void* dst, size_t len, uint64_t off64, uint64_t file_len) {
+    if (fd < 0 || dst == NULL || len == 0u) return -1;
+    if (!scar_range_in_bounds_u64(off64, (uint64_t)len, file_len)) return -1;
+    const uint64_t max_off = (sizeof(off_t) >= 8u) ? (uint64_t)INT64_MAX : (uint64_t)INT32_MAX;
+    if (off64 > max_off || (uint64_t)len > max_off - off64) return -1;
+    uint8_t* p = (uint8_t*)dst;
+    size_t done = 0u;
+    while (done < len) {
+        size_t rem = len - done;
+        size_t req = (rem > SCAR_POSIX_IO_MAX_CHUNK) ? SCAR_POSIX_IO_MAX_CHUNK : rem;
+        ssize_t got = pread(fd, p + done, req, (off_t)(off64 + (uint64_t)done));
+        if (got < 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+        if (got == 0) return -1; /* unexpected EOF / concurrent truncation */
+        done += (size_t)got;
+    }
+    return 0;
+}
+
+int scar_fd_enable_direct_nocache(int fd) {
+    if (fd < 0) return -1;
+#ifdef F_RDAHEAD
+    (void)fcntl(fd, F_RDAHEAD, 0);
+#endif
+#ifdef F_NOCACHE
+    return (fcntl(fd, F_NOCACHE, 1) == 0) ? 0 : -1;
+#else
+    return -1;
+#endif
 }
 
 int scar_verify_eof_fd(int fd) {
@@ -227,10 +267,11 @@ int scar_open_regular_nofollow_fd(const char* path, uint64_t* out_size) {
     return scar_open_regular_nofollow_at_fd(AT_FDCWD, path, 0, out_size);
 }
 
-int scar_read_regular_file_bounded(
+int scar_read_regular_file_bounded_ex(
     const char* path,
     size_t min_bytes,
     size_t max_bytes,
+    int nofollow,
     uint8_t** out_buf,
     size_t* out_len
 ) {
@@ -238,14 +279,17 @@ int scar_read_regular_file_bounded(
     if (out_len != NULL) *out_len = 0u;
     if (path == NULL || out_buf == NULL || out_len == NULL || min_bytes > max_bytes) return -1;
     uint64_t sz64 = 0ULL;
-    int fd = scar_open_regular_nofollow_fd(path, &sz64);
+    int fd = (nofollow != 0)
+        ? scar_open_regular_nofollow_fd(path, &sz64)
+        : scar_open_regular_fd(path, 0, &sz64);
     if (fd < 0) return -1;
-    if (!scar_u64_fits_size_t(sz64) || sz64 < (uint64_t)min_bytes || sz64 > (uint64_t)max_bytes) {
+    if (!scar_u64_fits_size_t(sz64) || sz64 < (uint64_t)min_bytes || sz64 > (uint64_t)max_bytes ||
+        (size_t)sz64 >= SIZE_MAX) {
         close(fd);
         return -1;
     }
     size_t sz = (size_t)sz64;
-    uint8_t* buf = (uint8_t*)malloc(sz > 0u ? sz : 1u);
+    uint8_t* buf = (uint8_t*)malloc(sz + 1u);
     if (buf == NULL) {
         close(fd);
         return -1;
@@ -255,6 +299,7 @@ int scar_read_regular_file_bounded(
         close(fd);
         return -1;
     }
+    buf[sz] = 0u;
     /* Reject concurrent file growth: verify EOF immediately after expected bytes */
     int eof_ok = scar_verify_eof_fd(fd);
     close(fd);
@@ -265,6 +310,16 @@ int scar_read_regular_file_bounded(
     *out_buf = buf;
     *out_len = sz;
     return 0;
+}
+
+int scar_read_regular_file_bounded(
+    const char* path,
+    size_t min_bytes,
+    size_t max_bytes,
+    uint8_t** out_buf,
+    size_t* out_len
+) {
+    return scar_read_regular_file_bounded_ex(path, min_bytes, max_bytes, 1, out_buf, out_len);
 }
 
 int scar_open_regular_fd(const char* path, int writable, uint64_t* out_size) {
@@ -317,28 +372,23 @@ int scar_file_is_absent_enoent(const char* path) {
     return (lstat(path, &st) != 0 && errno == ENOENT) ? 1 : 0;
 }
 
-int scar_mmap_open(const char* path, int writable, ScarMmapView* out_view) {
-    if (out_view != NULL) {
-        memset(out_view, 0, sizeof(*out_view));
-        out_view->fd = -1;
-    }
-    if (path == NULL || out_view == NULL) {
+int scar_mmap_adopt_fd(int fd, uint64_t sz64, int writable, ScarMmapView* out_view) {
+    scar_mmap_view_init(out_view);
+    struct stat st;
+    const int is_reg = (fd >= 0 && fstat(fd, &st) == 0 && S_ISREG(st.st_mode)) ? 1 : 0;
+    if (!is_reg || out_view == NULL || sz64 == 0ULL || !scar_u64_fits_size_t(sz64) ||
+        st.st_size <= 0 || (uint64_t)st.st_size != sz64) {
+        /* Never clobber live non-regular stdio FDs (0..2) if caller accidentally passed fd=0! */
+        if (fd >= 0 && (fd > STDERR_FILENO || is_reg)) close(fd);
         return -1;
     }
-
-    uint64_t sz64 = 0ULL;
-    int fd = scar_open_regular_fd(path, writable, &sz64);
-    if (fd < 0) {
-        return -1;
-    }
-    if (sz64 == 0ULL
-#if SIZE_MAX < UINT64_MAX
-        || sz64 > (uint64_t)SIZE_MAX
-#endif
-    ) {
+#ifdef O_NONBLOCK
+    int cur_fl = fcntl(fd, F_GETFL);
+    if (cur_fl < 0 || ((cur_fl & O_NONBLOCK) != 0 && fcntl(fd, F_SETFL, cur_fl & ~O_NONBLOCK) != 0)) {
         close(fd);
         return -1;
     }
+#endif
 
     size_t sz = (size_t)sz64;
     int prot = writable ? (PROT_READ | PROT_WRITE) : PROT_READ;
@@ -356,6 +406,20 @@ int scar_mmap_open(const char* path, int writable, ScarMmapView* out_view) {
     return 0;
 }
 
+int scar_mmap_open(const char* path, int writable, ScarMmapView* out_view) {
+    scar_mmap_view_init(out_view);
+    if (path == NULL || out_view == NULL) {
+        return -1;
+    }
+
+    uint64_t sz64 = 0ULL;
+    int fd = scar_open_regular_fd(path, writable, &sz64);
+    if (fd < 0) {
+        return -1;
+    }
+    return scar_mmap_adopt_fd(fd, sz64, writable, out_view);
+}
+
 void scar_mmap_close(ScarMmapView* view) {
     if (view == NULL) {
         return;
@@ -369,8 +433,7 @@ void scar_mmap_close(ScarMmapView* view) {
     if (view->fd >= 0) {
         close(view->fd);
     }
-    memset(view, 0, sizeof(*view));
-    view->fd = -1;
+    scar_mmap_view_init(view);
 }
 
 typedef struct ScarCanonPathInfo {
@@ -926,9 +989,8 @@ int scar_fmt_tmp_path(char* out_path, size_t out_cap, const char* fmt, ...) {
 int scar_write_all_fd(int fd, const void* buf, size_t len) {
     const uint8_t* p = (const uint8_t*)buf;
     size_t rem = len;
-    const size_t kMaxChunk = (size_t)1u << 28; /* 256 MiB: avoids macOS Darwin EINVAL on write >= 2 GiB */
     while (rem > 0) {
-        size_t chunk = (rem > kMaxChunk) ? kMaxChunk : rem;
+        size_t chunk = (rem > SCAR_POSIX_IO_MAX_CHUNK) ? SCAR_POSIX_IO_MAX_CHUNK : rem;
         ssize_t nw = write(fd, p, chunk);
         if (nw < 0) {
             if (errno == EINTR) continue;

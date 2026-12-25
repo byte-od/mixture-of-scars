@@ -1638,10 +1638,7 @@ static int test_gate7_m71_multicycle_and_goldenslice_adjoint(void) {
         CHECK_TRUE(rc_cli != -1 && WIFEXITED(rc_cli) && WEXITSTATUS(rc_cli) == 0,
                    "Gate 7c: SOV-01 scar_lean_cpu train --uscar failed");
 
-        ScarMmapView mv_f, mv_b, mv_u;
-        memset(&mv_f, 0, sizeof(mv_f)); mv_f.fd = -1;
-        memset(&mv_b, 0, sizeof(mv_b)); mv_b.fd = -1;
-        memset(&mv_u, 0, sizeof(mv_u)); mv_u.fd = -1;
+        ScarMmapView mv_f = SCAR_MMAP_VIEW_INIT, mv_b = SCAR_MMAP_VIEW_INIT, mv_u = SCAR_MMAP_VIEW_INIT;
         CHECK_TRUE(scar_mmap_open(p_final, 0, &mv_f) == 0 &&
                    scar_sfield_v9_verify_layout_bytes((const uint8_t*)mv_f.base_ptr, mv_f.byte_len, 1) == 0,
                    "Gate 7c: SOV-01 final .sfield.scar missing or invalid");
@@ -1704,11 +1701,8 @@ static int test_gate7_m71_multicycle_and_goldenslice_adjoint(void) {
             CHECK_TRUE(rc_cli != -1 && WIFEXITED(rc_cli) && WEXITSTATUS(rc_cli) == 0,
                        "Gate 7c: R2-SOV-02 scar_lean_cpu train --auto-grow with missing --uscar failed");
 
-            ScarMmapView mv_af, mv_ab, mv_au, mv_abu;
-            memset(&mv_af, 0, sizeof(mv_af)); mv_af.fd = -1;
-            memset(&mv_ab, 0, sizeof(mv_ab)); mv_ab.fd = -1;
-            memset(&mv_au, 0, sizeof(mv_au)); mv_au.fd = -1;
-            memset(&mv_abu, 0, sizeof(mv_abu)); mv_abu.fd = -1;
+            ScarMmapView mv_af = SCAR_MMAP_VIEW_INIT, mv_ab = SCAR_MMAP_VIEW_INIT,
+                         mv_au = SCAR_MMAP_VIEW_INIT, mv_abu = SCAR_MMAP_VIEW_INIT;
             CHECK_TRUE(scar_mmap_open(p_ag_f, 0, &mv_af) == 0 &&
                        scar_sfield_v9_verify_layout_bytes((const uint8_t*)mv_af.base_ptr, mv_af.byte_len, 1) == 0 &&
                        scar_mmap_open(p_ag_b, 0, &mv_ab) == 0 &&

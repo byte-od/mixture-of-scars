@@ -613,8 +613,7 @@ struct ScarQw4CpuEngine {
     ScarQw4View         qw4_view;
 
     int                 has_engram;
-    ScarMmapView        eng_mm;
-    ScarEngramView      eng_view;
+    ScarEngramReader    eng_reader;
 
     int                 has_bpe;
     ScarMmapView        bpe_mm;
@@ -820,32 +819,32 @@ static int qw4_bind_moe_slab_cpu(
         ScarMoeExpertEntry ent;
         memcpy(&ent, ep + (size_t)i * sizeof(ent), sizeof(ent));
         const uint8_t* bptr = slab_ptr + ent.rel_offset;
-        if (ent.proj_kind == 0u) {
+        if (ent.proj_kind == 0u || ent.proj_kind == 1u) {
             if (ent.expert_id >= expected_E) goto fail;
-            if (qw4_bind_mat_blob(bptr, ent.byte_len, 0u, d_model, verify_crc, &out_slab->routed_gate_up[ent.expert_id]) != 0) goto fail;
-            uint32_t r = out_slab->routed_gate_up[ent.expert_id].rows;
-            if (r == 0u || (r & 1u) != 0u) goto fail;
-            if (moe_inter == 0u) moe_inter = r >> 1;
-            else if ((r >> 1) != moe_inter) goto fail;
-        } else if (ent.proj_kind == 1u) {
-            if (ent.expert_id >= expected_E) goto fail;
-            if (qw4_bind_mat_blob(bptr, ent.byte_len, d_model, 0u, verify_crc, &out_slab->routed_down[ent.expert_id]) != 0) goto fail;
-            uint32_t c = out_slab->routed_down[ent.expert_id].cols;
-            if (c == 0u) goto fail;
-            if (moe_inter == 0u) moe_inter = c;
-            else if (c != moe_inter) goto fail;
+            Qw4MatSlot* dst_m = (ent.proj_kind == 0u)
+                ? &out_slab->routed_gate_up[ent.expert_id]
+                : &out_slab->routed_down[ent.expert_id];
+            if (dst_m->present) goto fail;
+            uint32_t exp_r = (ent.proj_kind == 0u) ? 0u : d_model;
+            uint32_t exp_c = (ent.proj_kind == 0u) ? d_model : 0u;
+            if (qw4_bind_mat_blob(bptr, ent.byte_len, exp_r, exp_c, verify_crc, dst_m) != 0 ||
+                scar_qw4_validate_routed_expert_proj_dims(ent.proj_kind, dst_m->rows, dst_m->cols, d_model, &moe_inter) != 0) {
+                goto fail;
+            }
         } else if (ent.proj_kind >= 2u && ent.proj_kind <= 4u) {
             if (!sh.has_shared || ent.expert_id != expected_E) goto fail;
             uint32_t si = ent.proj_kind - 2u;
-            if (si < 2u) {
-                if (qw4_bind_mat_blob(bptr, ent.byte_len, 0u, d_model, verify_crc, &out_slab->shared[si]) != 0) goto fail;
-                if (sh_inter == 0u) sh_inter = out_slab->shared[si].rows;
-                else if (out_slab->shared[si].rows != sh_inter) goto fail;
-            } else {
-                if (qw4_bind_mat_blob(bptr, ent.byte_len, d_model, 0u, verify_crc, &out_slab->shared[2]) != 0) goto fail;
-                if (sh_inter == 0u) sh_inter = out_slab->shared[2].cols;
-                else if (out_slab->shared[2].cols != sh_inter) goto fail;
+            if (out_slab->shared[si].present) goto fail;
+            if (scar_qw4_validate_shared_expert_blob(
+                    bptr, ent.byte_len, ent.proj_kind, d_model, verify_crc,
+                    &sh_inter, &out_slab->shared[si].view, NULL) != 0) {
+                goto fail;
             }
+            out_slab->shared[si].present    = 1;
+            out_slab->shared[si].is_raw_f16 = 0;
+            out_slab->shared[si].raw_ptr    = NULL;
+            out_slab->shared[si].rows       = out_slab->shared[si].view.rows;
+            out_slab->shared[si].cols       = out_slab->shared[si].view.cols;
         } else {
             goto fail;
         }
@@ -931,7 +930,7 @@ void scar_qw4_cpu_close(ScarQw4CpuEngine* eng) {
     qw4_cpu_gemv_scratch_free(&eng->gemv_scratch);
     scar_mmap_close(&eng->uscar_mm);
     scar_mmap_close(&eng->bpe_mm);
-    scar_mmap_close(&eng->eng_mm);
+    scar_engram_reader_close(&eng->eng_reader);
     scar_mmap_close(&eng->qw4_mm);
     free(eng);
 }
@@ -952,11 +951,11 @@ int scar_qw4_cpu_open(
 
     ScarQw4CpuEngine* eng = (ScarQw4CpuEngine*)calloc(1u, sizeof(ScarQw4CpuEngine));
     if (eng == NULL) return -1;
-    eng->cfg        = cfg;
-    eng->qw4_mm.fd  = -1;
-    eng->eng_mm.fd  = -1;
-    eng->bpe_mm.fd  = -1;
-    eng->uscar_mm.fd = -1;
+    eng->cfg = cfg;
+    scar_mmap_view_init(&eng->qw4_mm);
+    scar_engram_reader_init(&eng->eng_reader);
+    scar_mmap_view_init(&eng->bpe_mm);
+    scar_mmap_view_init(&eng->uscar_mm);
 
     if (scar_mmap_open(qw4_path, 0, &eng->qw4_mm) != 0) goto fail;
     if (scar_qw4_view_bind((const uint8_t*)eng->qw4_mm.base_ptr, eng->qw4_mm.byte_len,
@@ -966,26 +965,11 @@ int scar_qw4_cpu_open(
     const ScarQw4HeaderV1* h = &eng->qw4_view.hdr;
     if (h->d_model < 64u || (h->d_model & 63u) != 0u || h->num_layers == 0u || h->vocab_size == 0u) goto fail;
 
-    eng->info.d_model     = h->d_model;
-    eng->info.num_layers  = h->num_layers;
-    eng->info.vocab_size  = h->vocab_size;
-    eng->info.num_experts    = h->num_experts;
-    eng->info.moe_top_k      = h->moe_top_k;
-    eng->info.hc_count       = 1u;
-    eng->info.num_ring_banks = cfg.num_ring_banks;
-    memcpy(eng->info.ring_banks, cfg.ring_banks, sizeof(eng->info.ring_banks));
-    eng->info.ring_fp16      = cfg.ring_fp16 ? 1u : 0u;
-    eng->info.biorth_fp16    = cfg.biorth_fp16 ? 1u : 0u;
-    eng->info.biorth_buckets = cfg.biorth_buckets;
-    eng->info.ring_elastic   = cfg.ring_elastic ? 1u : 0u;
-    eng->info.hier_prune     = (cfg.hier_prune != 0 && scar_core_qw4_hier_num_blocks(cfg.ring_len) > 0u) ? 1u : 0u;
+    scar_qw4_init_model_info_base(&eng->info, h, &cfg);
 
-    /* Optional SCARENG1 (CPU-only O(1) mmap with MADV_RANDOM) */
+    /* Optional SCARENG1 (unified O(1) ScarEngramReader: mmap <= 64 MiB, 32 MiB F_NOCACHE 4-way cache > 64 MiB) */
     if (engram_path_opt != NULL && engram_path_opt[0] != '\0') {
-        if (scar_mmap_open(engram_path_opt, 0, &eng->eng_mm) != 0) goto fail;
-        (void)posix_madvise(eng->eng_mm.base_ptr, eng->eng_mm.byte_len, POSIX_MADV_RANDOM);
-        if (scar_engram_view_bind((const uint8_t*)eng->eng_mm.base_ptr, eng->eng_mm.byte_len,
-                                  cfg.verify_crc ? 1 : 0, &eng->eng_view) != 0) {
+        if (scar_engram_reader_open(engram_path_opt, cfg.verify_crc ? 1 : 0, &eng->eng_reader) != 0) {
             goto fail;
         }
         eng->has_engram = 1;
@@ -1411,29 +1395,25 @@ int scar_qw4_cpu_open(
         }
 
         /* PLE / Engram validation (reject orphaned PLE norms/conv1d & mismatched norm dims) */
-        if (ly->ple_key_proj.present || ly->ple_value_proj.present || ly->ple_conv1d.present ||
-            ly->ple_norm_key.present || ly->ple_norm_query.present || ly->ple_norm_conv.present) {
-            if (!ly->ple_key_proj.present || !ly->ple_value_proj.present) goto fail;
-            if (eng->has_engram) {
-                uint64_t e_dim = (uint64_t)eng->eng_view.hdr.num_heads * (uint64_t)eng->eng_view.hdr.row_dim;
-                if (e_dim != (uint64_t)ly->ple_key_proj.cols || e_dim != (uint64_t)ly->ple_value_proj.cols) goto fail;
-                if (e_dim > max_work) max_work = (uint32_t)e_dim;
+        {
+            uint32_t p_rows = 0u;
+            if (scar_qw4_validate_ple_layer_geom(
+                    D, eng->info.hc_count,
+                    ly->ple_key_proj.present,   ly->ple_key_proj.rows,   ly->ple_key_proj.cols,
+                    ly->ple_value_proj.present, ly->ple_value_proj.rows, ly->ple_value_proj.cols,
+                    ly->ple_conv1d.present,     ly->ple_conv1d.rows,     ly->ple_conv1d.cols,
+                    ly->ple_norm_key.present,   ly->ple_norm_key.rows,
+                    ly->ple_norm_query.present, ly->ple_norm_query.rows,
+                    ly->ple_norm_conv.present,  ly->ple_norm_conv.rows,
+                    eng->has_engram,
+                    eng->has_engram ? &eng->eng_reader.view.hdr : NULL,
+                    &ly->has_ple, &p_rows, &ly->ple_conv_k, &ly->ple_conv_dil, &ly->ple_conv_ring_len) != 0) {
+                goto fail;
             }
-            uint32_t p_rows = ly->ple_key_proj.rows;
-            if (p_rows != D && p_rows != eng->info.hc_count * D) goto fail;
-            if (ly->ple_value_proj.rows != D) goto fail;
-            if (ly->ple_norm_key.present && ly->ple_norm_key.rows != p_rows) goto fail;
-            if (ly->ple_norm_query.present && ly->ple_norm_query.rows != p_rows) goto fail;
-            if (ly->ple_norm_conv.present && ly->ple_norm_conv.rows != p_rows) goto fail;
-            if (ly->ple_conv1d.present) {
-                if (ly->ple_conv1d.rows != p_rows || ly->ple_conv1d.cols == 0u || ly->ple_conv1d.cols > 16u) goto fail;
-                uint32_t dil = (eng->has_engram && eng->eng_view.hdr.ngram_size > 0u) ? eng->eng_view.hdr.ngram_size : 1u;
-                if (dil > 4u) goto fail;
-                ly->ple_conv_k        = ly->ple_conv1d.cols;
-                ly->ple_conv_dil      = dil;
-                ly->ple_conv_ring_len = scar_qw4_ple_conv_ring_len(ly->ple_conv_k, dil);
-                if (ly->ple_conv_ring_len == 0u) goto fail;
-                if (eng->has_engram) {
+            if (p_rows > max_work) max_work = p_rows;
+            if (ly->has_ple) {
+                if (ly->ple_key_proj.cols > max_work) max_work = ly->ple_key_proj.cols;
+                if (ly->ple_conv_ring_len > 0u) {
                     size_t pc_n = 0u;
                     if (scar_checked_mul_sz((size_t)ly->ple_conv_ring_len, (size_t)p_rows, &pc_n) != 0) goto fail;
                     ly->ple_conv_ring = (float*)calloc(pc_n, sizeof(float));
@@ -1441,8 +1421,6 @@ int scar_qw4_cpu_open(
                     state_bytes += (uint64_t)pc_n * sizeof(float);
                 }
             }
-            ly->has_ple = 1;
-            if (p_rows > max_work) max_work = p_rows;
         }
     }
 
@@ -1903,7 +1881,7 @@ static int qw4_cpu_build_state_bind(
         eng->has_final_hc, eng->has_engram, eng->has_bpe,
         eng->has_bpe ? eng->bpe_view.hdr.eos_id : 0u,
         &eng->qw4_view.hdr,
-        eng->has_engram ? &eng->eng_view.hdr : NULL,
+        eng->has_engram ? &eng->eng_reader.view.hdr : NULL,
         scar_qw4_cpu_uscar_fingerprint(eng),
         1, /* C99 stores [nv, vd, kd] */
         &eng->step_idx, &eng->recent_len, &eng->recent_pos,
@@ -2400,7 +2378,8 @@ static int qw4_run_scache_mh_layer(
                     ly->sc_span_ema[sema0] = scar_core_qw4_biorth_sal_ema_f32(0.0f, ly->sc_span_ema[sema0]);
                     continue;
                 }
-                uint32_t bk = scar_core_qw4_biorth_route_bucket_f32(ku_h, hd, kb);
+                const uint32_t route_c0 = scar_core_qw4_biorth_route_c_start(hd, rot_dim);
+                uint32_t bk = scar_core_qw4_biorth_route_bucket_ex_f32(ku_h, route_c0, hd, kb);
 
                 const size_t hk_idx      = (size_t)hkv * (size_t)kb + (size_t)bk;
                 const size_t h_slot_base = (size_t)hkv * (size_t)bmax + (size_t)bk * (size_t)b_sub;
@@ -2516,7 +2495,12 @@ static int qw4_run_scache_mh_layer(
                         }
                     }
                     if (!ginv_ok) {
-                        for (uint32_t i = 0u; i < bc; ++i) proj_sq += g_vec[i] * g_vec[i];
+                        float g2_max = 0.0f;
+                        for (uint32_t i = 0u; i < bc; ++i) {
+                            float g2_i = scar_qw4_biorth_fallback_g2_f64(g_vec[i]);
+                            if (g2_i > g2_max) g2_max = g2_i;
+                        }
+                        proj_sq = (double)g2_max;
                     }
                 }
                 float r_perp_sq = scar_isfinite_f64(proj_sq)
@@ -2752,8 +2736,7 @@ static int qw4_run_scache_mh_layer(
             }
             const uint32_t s_lo = w_blk << SCAR_QW4_HIER_BLOCK_SHIFT;
             const uint32_t s_hi = s_lo + SCAR_QW4_HIER_BLOCK_SIZE;
-            if (((gslot & SCAR_QW4_HIER_BLOCK_MASK) == SCAR_QW4_HIER_BLOCK_MASK || elastic_evict) &&
-                s_lo >= b_off && s_hi <= b_off + rval_now_b) {
+            if (scar_core_qw4_hier_should_seal_block(gslot, elastic_evict, s_lo, s_hi, b_off, rval_now_b) != 0) {
                 const void* rk_p = is_fp16 ? (const void*)ly->sc_ring_k_f16 : (const void*)ly->sc_ring_k;
                 for (uint32_t hkv = 0u; hkv < n_kv; ++hkv) {
                     scar_qw4_hier_seal_block_host(
@@ -3050,15 +3033,12 @@ static int qw4_run_scache_mh_layer(
     }
 
     /* 5. Optional anchor-only .uscar v2 O(1) associative memory query & Online-RRR capture in D-dim */
-    const uint32_t q_fold = o_in / D;
+    const uint32_t q_fold = scar_core_qw4_uscar_q_fold(o_in, D);
     const int mute_uscar  = ((step_flags & SCAR_QW4_STEP_MUTE_USCAR) != 0u) ? 1 : 0;
     const int do_capture  = (is_anchor_layer && eng->cap_q_obs != NULL && eng->cap_y_obs != NULL) ? 1 : 0;
     if (eng->has_uscar && is_anchor_layer && (!mute_uscar || do_capture)) {
-        double inv_qf = 1.0 / (double)q_fold;
         for (uint32_t c = 0u; c < D; ++c) {
-            double acc = 0.0;
-            for (uint32_t f = 0u; f < q_fold; ++f) acc += (double)scar_core_sanitize_f32(q_raw[(size_t)f * (size_t)D + c]);
-            qu_D[c] = scar_clamp_f64_to_f32(acc * inv_qf);
+            qu_D[c] = scar_core_qw4_fold_mean_2e_f32(q_raw, c, D, o_in, q_fold);
         }
         (void)scar_unit_row_2e_f32(qu_D, qu_D, (int)D, 0.0f);
         if (do_capture) {
@@ -3067,11 +3047,7 @@ static int qw4_run_scache_mh_layer(
                 memcpy(eng->cap_q_obs + (size_t)oi * (size_t)D, qu_D, (size_t)D * sizeof(float));
                 float* yd = eng->cap_y_obs + (size_t)oi * (size_t)D;
                 for (uint32_t c = 0u; c < D; ++c) {
-                    double acc_y = 0.0;
-                    for (uint32_t f = 0u; f < q_fold; ++f) {
-                        acc_y += (double)scar_core_sanitize_f32(y_o_in[(size_t)f * (size_t)D + c]);
-                    }
-                    yd[c] = scar_clamp_f64_to_f32(acc_y * inv_qf);
+                    yd[c] = scar_core_qw4_fold_mean_2e_f32(y_o_in, c, D, o_in, q_fold);
                 }
                 if (eng->cap_innov != NULL) eng->cap_innov[oi] = surp;
                 eng->cap_cur_obs = oi + 1u;
@@ -3086,12 +3062,9 @@ static int qw4_run_scache_mh_layer(
             for (uint32_t c = 0u; c < D; ++c) u2 += (double)eng->uscar_tmp[c] * (double)eng->uscar_tmp[c];
             if (u2 > 1.0e-12) {
                 if (io_uscar_hits != NULL) (*io_uscar_hits)++;
-                for (uint32_t f = 0u; f < q_fold; ++f) {
-                    for (uint32_t c = 0u; c < D; ++c) {
-                        size_t idx = (size_t)f * (size_t)D + (size_t)c;
-                        y_o_in[idx] = scar_clamp_f64_to_f32(
-                            (double)y_o_in[idx] + (double)SCAR_QW4_USCAR_INJ_SCALE_F32 * (double)eng->uscar_tmp[c]);
-                    }
+                for (uint32_t idx = 0u; idx < o_in; ++idx) {
+                    y_o_in[idx] = scar_clamp_f64_to_f32(
+                        (double)y_o_in[idx] + (double)SCAR_QW4_USCAR_INJ_SCALE_F32 * (double)eng->uscar_tmp[idx % D]);
                 }
             }
         }
@@ -3297,14 +3270,13 @@ static int qw4_run_moe_layer(
 
 static int qw4_run_ple_engram(ScarQw4CpuEngine* eng, Qw4CpuLayer* ly, const uint32_t ple_hist[3]) {
     if (!ly->has_ple || !eng->has_engram) return 0;
-    const ScarEngramView* ev = &eng->eng_view;
     const uint32_t D  = eng->info.d_model;
     float* e_cat  = eng->work_a; /* [nh * rd] */
     float* k_ple  = eng->work_b; /* [ple_key_proj.rows] */
     float* v_ple  = eng->work_c; /* [D] */
     float* gv_buf = eng->work_d; /* [ple_key_proj.rows] */
 
-    if (scar_qw4_decode_engram_step_f32(ev, ple_hist, e_cat) != 0) return -1;
+    if (scar_qw4_decode_engram_reader_step_f32(&eng->eng_reader, ple_hist, e_cat) != 0) return -1;
 
     if (qw4_mat_gemv_f32(&ly->ple_key_proj, e_cat, k_ple, &eng->gemv_scratch) != 0 ||
         qw4_mat_gemv_f32(&ly->ple_value_proj, e_cat, v_ple, &eng->gemv_scratch) != 0) {

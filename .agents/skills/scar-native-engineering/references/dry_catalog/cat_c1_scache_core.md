@@ -1,135 +1,132 @@
-# Categoria C1 — `SCache` $\mathcal{O}(1)$ Core, `Chunkwise WY`, `Biorthogonal`, Projetores & `Ghost-Jump`
+# Categoria C1 — `SCache` O(1) Core, `Chunkwise WY`, `Behrens–Scharf`, `GoldenSlice` & `Ghost-Jump`
 
-> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `C1`** · **`96` Estado 1 + `72` Estado 2 = `168` símbolos (`0` Estado 3)**
+> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `C1`** · **`96` Estado 1 + `69` Estado 2 = `165` símbolos (`0` Estado 3)**
 
-## Categoria C1 — `SCache` $\mathcal{O}(1)$ Core, `Chunkwise WY`, `Biorthogonal`, Projetores & `Ghost-Jump`
+## Categoria C1 — `SCache` O(1) Core, `Chunkwise WY`, `Behrens–Scharf`, `GoldenSlice` & `Ghost-Jump`
 
 ### Estado 1 — Canônico Compartilhado (Reuso Obrigatório, Zero Bypass)
 | Símbolo Canônico | Fonte Única | Alvos | Contrato / Papel |
 | :--- | :--- | :--- | :--- |
-| `SCAR_WY_DECAY_SLOPE_F32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Inclinação `0.02f` da retenção `Chunkwise WY` |
-| `SCAR_WY_GAMMA_MIN_F32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Piso `0.5f` de retenção `Chunkwise WY` |
-| `SCAR_WY_GAMMA_MAX_F32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Teto contrativo `1.0f` de retenção `Chunkwise WY` (Wave 5: garante estabilidade espectral $\|\gamma_g\|\le 1$) |
-| `SCAR_WY_BETA_SPAN_F32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Amplitude `0.85f` de escrita `beta` do `Chunkwise WY` |
-| `SCAR_KEY_1HOP_CUR_W_F32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Peso `0.72f` da chave atual no binding 1-hop causal |
-| `SCAR_KEY_1HOP_PREV_W_F32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Peso `0.28f` da chave anterior rotacionada no binding 1-hop |
-| `SCAR_KEY_1HOP_ROLL_SHIFT` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Deslocamento `7u` da chave anterior no binding 1-hop |
-| `SCAR_RING_KAPPA_F32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Horizonte `0.035f` do anel deslizante de calota esférica |
-| `SCAR_RING_WSUM_EPS_F32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Piso `1e-6f` de soma de pesos do `SlidingRing` |
-| `SCAR_BIORTH_HASH_BITS` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Bits `8u` de hash por bucket da roda dupla biortogonal |
-| `SCAR_BIORTH_HASH_STRIDE` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Passo `8u` de projeção hash da roda dupla biortogonal |
-| `SCAR_BIORTH_LAMBDA_DEFAULT_F32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Regularização padrão `1e-3f` da roda biortogonal em FP32/MSL |
-| `SCAR_BIORTH_LAMBDA_MIN_F32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Piso `1e-6f` de regularização `biorth_lambda` |
-| `SCAR_BIORTH_SELF_GAIN_MIN_F32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Piso `1e-6f` de ganho próprio da roda biortogonal |
-| `SCAR_BIORTH_ACTIVE_EXP_FLOOR` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Piso `-100000000` de expoente de slot biortogonal ativo |
-| `SCAR_BIORTH_UNIT_EXP_BAND` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Banda `2` de expoente unitário para fast-path biortogonal |
-| `SCAR_BIORTH_HGATE_GAIN_F32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Ganho `2.0f` do portão da roda dupla biortogonal |
-| `SCAR_BIORTH_DUAL_CLAMP_MAX_F32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Teto `1.5f` de coeficiente dual biortogonal |
-| `SCAR_BIORTH_SAL_DECAY_F32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Fator de decaimento `0.995f` de saliência por visita de bucket na roda dupla biortogonal (anti-congelamento) |
-| `SCAR_CTRL_PROMPT_START_U8` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Byte de controle `0x02u` de início de prompt (`Tri-Compass`) |
-| `SCAR_CTRL_PROMPT_END_U8` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Byte de controle `0x03u` de fim de prompt (`Tri-Compass`) |
-| `SCAR_CTRL_DOC_END_U8` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Byte de controle `0x04u` (`EOT`) de fronteira de documento em `.scarshard` (reset de lane `SCache` em `scar_corpus_ppmi.c`) |
-| `SCAR_USCAR_TOP_M_MAX` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Teto `2u` de buckets roteados por consulta `.uscar v2` |
-| `SCAR_GOLDEN_SLICE_ROWS` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Posto `8u` do subespaço `GoldenSlice` `U_lang` |
-| `SCAR_BEHRENS_RANK` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Posto `8u` do projetor oblíquo `Behrens–Scharf` |
-| `SCAR_BEHRENS_TOTAL_ROWS` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Total `16u` linhas (`[U_tilde_J ; U_J]`) de `BEHRENS_SCHARF` |
-| `SCAR_TRICOMPASS_BUS_MIX_F32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Peso `0.20f` de injeção do `Tri-Compass` no `SCache` |
-| `SCAR_PROPER_TIME_BLOCK_DIM` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Dimensão `64u` de bloco planar `SO(2)` do tempo próprio |
-| `SCAR_PROPER_TIME_CLAMP_F32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Clamp `1.0e6f` do acumulador de tempo próprio |
-| `SCAR_GHOST_MAX_BRANCHES` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Teto `64u` de ramos especulativos no `Ghost-Jump` |
-| `SCAR_GHOST_MAX_HORIZON` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Teto `32u` passos de horizonte no `Ghost-Jump` |
-| `SCAR_GHOST_MAX_VIRT_DELTAS` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Teto `34u` deltas virtuais em `VirtualGhostJumpDelta` |
-| `SCAR_GHOST_PREFIX_HIST_MAX` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Janela `16u` de histórico de prefixo no `Ghost-Jump` |
-| `SCAR_GHOST_FLOW_RANK_CAP` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Teto `8u` de posto de fluxo no `Ghost-Jump` |
-| `SCAR_GHOST_PENALTY_MAX_F32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Teto `1.0e6f` da penalidade anti-loop do `Ghost-Jump` |
-| `SCAR_GHOST_HPREV_N2_MIN_F32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Piso `1e-8f` de norma quadrática de `h_prev` no anti-loop |
-| `SCAR_GHOST_VIRT_SURPRISE_F32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Surpresa virtual `0.50f` do lookahead `Ghost-Jump` |
-| `SCAR_GHOST_LOOP_KAPPA_F32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Horizonte `0.78f` anti-loop cosseno de estado no `Ghost-Jump` |
-| `SCAR_GHOST_NGRAM_LONG_LEN` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Comprimento `6u` de ciclo de frase anti-loop no `Ghost-Jump` |
-| `SCAR_GHOST_NGRAM_SHORT_LEN` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Comprimento `4u` de ciclo curto anti-loop no `Ghost-Jump` |
-| `SCAR_GHOST_NGRAM_SHORT_WIN` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Janela `16u` para ciclo curto de 4 bytes no `Ghost-Jump` |
-| `SCAR_GHOST_VAL_POLE_W_F32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Peso `0.25f` de alinhamento com `VALUE_POLE` no `Ghost-Jump` |
-| `scar_core_wy_decay_slope_g_f32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Inclinação geométrica multi-escala `0.02 * 4^(-min(g,4))` por subespaço `WY` |
-| `scar_core_wy_gamma_g_f32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Retenção multi-escala contrativa $\text{clamp}(1.0 - s_g\,\beta,\, 0.5,\, 1.0)$ do `Chunkwise WY` |
-| `scar_core_rrr_energy_denom_ex_f32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Denominador de energia `RRR` invariante em dimensão (legado) e invariante em `H` (`MH`) |
-| `scar_core_rrr_energy_denom_f32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Wrapper legado (`is_mh=0`) de `scar_core_rrr_energy_denom_ex_f32` |
-| `scar_core_ghost_penalized_score_f32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Avaliador único de logit penalizado anti-loop `Ghost-Jump` sanitizado (C99 + CUDA + Metal MSL) |
-| `scar_core_wy_beta_f32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Taxa de escrita $\beta$ modulada por surpresa |
-| `scar_core_wy_bus_channel` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Mapeamento canônico `(g, s) -> canal` no barramento `d_bus` |
-| `scar_core_biorth_hgate_f32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Portão de horizonte da roda dupla biortogonal |
-| `scar_core_biorth_clamp_dual_f32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Clamp seguro de coeficiente dual biortogonal |
-| `scar_core_decay_salience_f32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Decaimento sanitizado FTZ-imune de saliência (`decay <= 1.0`, flush `< 1e-30f -> 0.0f`; `C99` + `Metal MSL` + `CUDA` + testes) |
-| `scar_core_biorth_decay_salience_f32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Decaimento sanitizado FTZ-imune (`0.995f`, delega a `scar_core_decay_salience_f32`) de saliência na roda dupla biortogonal (`C99` + `Metal MSL` + `CUDA`) |
-| `scar_core_clamp_proper_time_f32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Clamp de tempo próprio planar `SO(2)` |
-| `scar_core_proper_time_inv_freq_f32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Frequência inversa planar `SO(2)` por bloco (delega a `scar_core_so2_inv_freq_base_f32`) |
-| `scar_core_so2_angle_u32_f32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Redução exata Cody-Waite $2\pi$ em FP32 para ângulo `SO(2)` de `uint32_t step` (`0..UINT32_MAX`, C99 + Metal MSL + testes) |
-| `scar_core_so2_rotate_pair_f32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Rotação planar `SO(2)` overflow-safe (`amax > 1e37f`) de par `(x0, x1)` (C99 + Metal MSL + testes) |
-| `SCAR_BIORTH_CHOL_DIAG_SQ_MIN_F32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Piso `1e-12f` de diagonal quadrática Cholesky/Woodbury em FP32 (`scar_math_2e_core.inc` + `scar_infer_shaders.metal`) |
-| `SCAR_PROPER_TIME_BASE_F32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Base de frequência `1000.0f` do tempo próprio planar `SO(2)` (`scar_core_so2_inv_freq_base_f32` + `scar_core_proper_time_inv_freq_f32`) |
-| `scar_core_ghost_clamp_penalty_f32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Clamp de penalidade anti-loop do `Ghost-Jump` |
-| `scar_core_ghost_temp_denom_f32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Denominador seguro de temperatura no `Ghost-Jump` |
-| `scar_core_ghost_trans_conf_f32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Confiança de transição do lookahead `VirtualGhostJumpDelta` |
-| `SCAR_OBLIQUE_PROJ_MAX_RANK` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Posto máximo `256u` do projetor oblíquo `Behrens–Scharf` |
-| `SCAR_V1_NULLSPACE_TRACE_EPS_F64` | `native/include/scar_math_2e.h` | C11 / C++20 / CUDA | Piso de traço de covariância `Block-64` no subespaço nulo `V1` |
-| `SCAR_BIORTH_LAMBDA_DEFAULT_F64` | `native/include/scar_math_2e.h` | C11 / C++20 / CUDA | Regularização padrão `1e-3` FP64 da roda dupla biortogonal |
-| `SCAR_BIORTH_CHOL_DIAG_SQ_MIN_F64` | `native/include/scar_math_2e.h` | C11 / C++20 / CUDA | Piso de diagonal quadrática Cholesky biortogonal em FP64 |
-| `scar_wy_bus_channel` | `native/include/scar_model_layout.h` | C11 / C++20 / CUDA | Mapeamento canônico `(g, s) -> canal` no barramento `d_bus` |
-| `scar_proper_time_inv_freq` | `native/include/scar_model_layout.h` | C11 / C++20 / CUDA | Frequência inversa planar `SO(2)` por bloco em C/C++/CUDA |
-| `SCAR_GHOST_ARENA_MAGIC` | `native/include/scar_operator_core.h` | C11 / C++20 / CUDA | Magic canônico `0x53434152474A4D50ULL` (`"SCARGJMP"`) de `ScarGhostArenaHeader` |
-| `scar_bus_state_compute_layout` | `native/include/scar_operator_core.h` | C11 / C++20 / CUDA | Layout único $\mathcal{O}(1)$ da arena `ScarBusStateO1` (CPU/Metal/CUDA) |
-| `scar_bus_state_bind_arena` | `native/include/scar_operator_core.h` | C11 / C++20 / CUDA | Ligação determinística dos ponteiros de `ScarBusStateO1` |
-| `scar_bus_state_validate` | `native/include/scar_operator_core.h` | C11 / C++20 / CUDA | Validador fail-closed de alinhamento/bounds/disjunção/device de `ScarBusStateO1` |
-| `scar_ghost_arena_verify_header` | `native/include/scar_operator_core.h` | C11 / C++20 / CUDA | Validador Lei 1 de 10 spans disjuntos de `ScarGhostArenaHeader` |
-| `scar_goldenslice_project_f32` | `native/include/scar_operator_core.h` | C11 / C++20 / ObjC++ | Projeção `GoldenSlice` `I - U_lang^T U_lang` FP64-sanitizada (+ normalização `2^E` opcional; `13×` em C99/Metal/tests) |
-| `scar_proper_time_so2_rotate_block64_f32` | `native/include/scar_operator_core.h` | C11 / C++20 | Rotação planar `SO(2)` Block-64 de tempo próprio FP64-sanitizada (`+t` fwd / `-t` bwd; `8×` em CPU/Lean/tests) |
-| `scar_tricompass_build_f32` | `native/include/scar_operator_core.h` | C11 / C++20 | Construtor único C99 de entrada `Tri-Compass` + update `h_prev` (`5×` em CPU/tests) |
-| `scar_biorth_refresh_duals_2e_f32` | `native/include/scar_codec_internal.h` | C11 / C++20 | Atualizador único `2^E` de polos duais biortogonais (FP64 Cholesky) |
+| `SCAR_WY_DECAY_SLOPE_F32` | `native/include/scar_math_2e_core.inc` | All | Inclinação `0.02f` da retenção `Chunkwise WY` |
+| `SCAR_WY_GAMMA_MIN_F32` | `native/include/scar_math_2e_core.inc` | All | Piso `0.5f` de retenção `Chunkwise WY` |
+| `SCAR_WY_GAMMA_MAX_F32` | `native/include/scar_math_2e_core.inc` | All | Teto contrativo `1.0f` de retenção `Chunkwise WY` (estabilidade espectral $\|\gamma_g\|\le 1$) |
+| `SCAR_WY_BETA_SPAN_F32` | `native/include/scar_math_2e_core.inc` | All | Amplitude `0.85f` de escrita `beta` do `Chunkwise WY` |
+| `SCAR_KEY_1HOP_CUR_W_F32` | `native/include/scar_math_2e_core.inc` | All | Peso `0.72f` da chave atual no binding 1-hop causal |
+| `SCAR_KEY_1HOP_PREV_W_F32` | `native/include/scar_math_2e_core.inc` | All | Peso `0.28f` da chave anterior rotacionada no binding 1-hop |
+| `SCAR_KEY_1HOP_ROLL_SHIFT` | `native/include/scar_math_2e_core.inc` | All | Deslocamento `7u` da chave anterior no binding 1-hop |
+| `SCAR_RING_KAPPA_F32` | `native/include/scar_math_2e_core.inc` | All | Horizonte `0.035f` do anel deslizante de calota esférica |
+| `SCAR_RING_WSUM_EPS_F32` | `native/include/scar_math_2e_core.inc` | All | Piso `1e-6f` de soma de pesos do `SlidingRing` |
+| `SCAR_BIORTH_HASH_BITS` | `native/include/scar_math_2e_core.inc` | All | Bits `8u` de hash por bucket da roda dupla biortogonal |
+| `SCAR_BIORTH_HASH_STRIDE` | `native/include/scar_math_2e_core.inc` | All | Passo `8u` de projeção hash da roda dupla biortogonal |
+| `SCAR_BIORTH_LAMBDA_DEFAULT_F32` | `native/include/scar_math_2e_core.inc` | All | Regularização padrão `1e-3f` da roda biortogonal em FP32/MSL |
+| `SCAR_BIORTH_LAMBDA_MIN_F32` | `native/include/scar_math_2e_core.inc` | All | Piso `1e-6f` de regularização `biorth_lambda` |
+| `SCAR_BIORTH_SELF_GAIN_MIN_F32` | `native/include/scar_math_2e_core.inc` | All | Piso `1e-6f` de ganho próprio da roda biortogonal |
+| `SCAR_BIORTH_ACTIVE_EXP_FLOOR` | `native/include/scar_math_2e_core.inc` | All | Piso `-100000000` de expoente de slot biortogonal ativo |
+| `SCAR_BIORTH_UNIT_EXP_BAND` | `native/include/scar_math_2e_core.inc` | All | Banda `2` de expoente unitário para fast-path biortogonal |
+| `SCAR_BIORTH_HGATE_GAIN_F32` | `native/include/scar_math_2e_core.inc` | All | Ganho `2.0f` do portão da roda dupla biortogonal |
+| `SCAR_BIORTH_DUAL_CLAMP_MAX_F32` | `native/include/scar_math_2e_core.inc` | All | Teto `1.5f` de coeficiente dual biortogonal |
+| `SCAR_BIORTH_SAL_DECAY_F32` | `native/include/scar_math_2e_core.inc` | All | Fator de decaimento `0.995f` de saliência por visita de bucket na roda dupla biortogonal (anti-congelamento) |
+| `SCAR_CTRL_PROMPT_START_U8` | `native/include/scar_math_2e_core.inc` | All | Byte de controle `0x02u` de início de prompt (`Tri-Compass`) |
+| `SCAR_CTRL_PROMPT_END_U8` | `native/include/scar_math_2e_core.inc` | All | Byte de controle `0x03u` de fim de prompt (`Tri-Compass`) |
+| `SCAR_CTRL_DOC_END_U8` | `native/include/scar_math_2e_core.inc` | All | Byte de controle `0x04u` (`EOT`) de fronteira de documento em `.scarshard` (reset de lane `SCache` em `scar_corpus_ppmi.c`) |
+| `SCAR_USCAR_TOP_M_MAX` | `native/include/scar_math_2e_core.inc` | All | Teto `2u` de buckets roteados por consulta `.uscar v2` |
+| `SCAR_GOLDEN_SLICE_ROWS` | `native/include/scar_math_2e_core.inc` | All | Posto `8u` do subespaço `GoldenSlice` `U_lang` |
+| `SCAR_BEHRENS_RANK` | `native/include/scar_math_2e_core.inc` | All | Posto `8u` do projetor oblíquo `Behrens–Scharf` |
+| `SCAR_BEHRENS_TOTAL_ROWS` | `native/include/scar_math_2e_core.inc` | All | Total `16u` linhas (`[U_tilde_J ; U_J]`) de `BEHRENS_SCHARF` |
+| `SCAR_TRICOMPASS_BUS_MIX_F32` | `native/include/scar_math_2e_core.inc` | All | Peso `0.20f` de injeção do `Tri-Compass` no `SCache` |
+| `SCAR_PROPER_TIME_BLOCK_DIM` | `native/include/scar_math_2e_core.inc` | All | Dimensão `64u` de bloco planar `SO(2)` do tempo próprio |
+| `SCAR_PROPER_TIME_CLAMP_F32` | `native/include/scar_math_2e_core.inc` | All | Clamp `1.0e6f` do acumulador de tempo próprio |
+| `SCAR_GHOST_MAX_BRANCHES` | `native/include/scar_math_2e_core.inc` | All | Teto `64u` de ramos especulativos no `Ghost-Jump` |
+| `SCAR_GHOST_MAX_HORIZON` | `native/include/scar_math_2e_core.inc` | All | Teto `32u` passos de horizonte no `Ghost-Jump` |
+| `SCAR_GHOST_MAX_VIRT_DELTAS` | `native/include/scar_math_2e_core.inc` | All | Teto `34u` deltas virtuais em `VirtualGhostJumpDelta` |
+| `SCAR_GHOST_PREFIX_HIST_MAX` | `native/include/scar_math_2e_core.inc` | All | Janela `16u` de histórico de prefixo no `Ghost-Jump` |
+| `SCAR_GHOST_FLOW_RANK_CAP` | `native/include/scar_math_2e_core.inc` | All | Teto `8u` de posto de fluxo no `Ghost-Jump` |
+| `SCAR_GHOST_PENALTY_MAX_F32` | `native/include/scar_math_2e_core.inc` | All | Teto `1.0e6f` da penalidade anti-loop do `Ghost-Jump` |
+| `SCAR_GHOST_HPREV_N2_MIN_F32` | `native/include/scar_math_2e_core.inc` | All | Piso `1e-8f` de norma quadrática de `h_prev` no anti-loop |
+| `SCAR_GHOST_VIRT_SURPRISE_F32` | `native/include/scar_math_2e_core.inc` | All | Surpresa virtual `0.50f` do lookahead `Ghost-Jump` |
+| `SCAR_GHOST_LOOP_KAPPA_F32` | `native/include/scar_math_2e_core.inc` | All | Horizonte `0.78f` anti-loop cosseno de estado no `Ghost-Jump` |
+| `SCAR_GHOST_NGRAM_LONG_LEN` | `native/include/scar_math_2e_core.inc` | All | Comprimento `6u` de ciclo de frase anti-loop no `Ghost-Jump` |
+| `SCAR_GHOST_NGRAM_SHORT_LEN` | `native/include/scar_math_2e_core.inc` | All | Comprimento `4u` de ciclo curto anti-loop no `Ghost-Jump` |
+| `SCAR_GHOST_NGRAM_SHORT_WIN` | `native/include/scar_math_2e_core.inc` | All | Janela `16u` para ciclo curto de 4 bytes no `Ghost-Jump` |
+| `SCAR_GHOST_VAL_POLE_W_F32` | `native/include/scar_math_2e_core.inc` | All | Peso `0.25f` de alinhamento com `VALUE_POLE` no `Ghost-Jump` |
+| `scar_core_wy_decay_slope_g_f32` | `native/include/scar_math_2e_core.inc` | All | Inclinação geométrica multi-escala `0.02 * 4^(-min(g,4))` por subespaço `WY` |
+| `scar_core_wy_gamma_g_f32` | `native/include/scar_math_2e_core.inc` | All | Retenção multi-escala contrativa $\text{clamp}(1.0 - s_g\,\beta,\, 0.5,\, 1.0)$ do `Chunkwise WY` |
+| `scar_core_rrr_energy_denom_ex_f32` | `native/include/scar_math_2e_core.inc` | All | Denominador de energia `RRR` invariante em dimensão (legado) e invariante em `H` (`MH`) |
+| `scar_core_rrr_energy_denom_f32` | `native/include/scar_math_2e_core.inc` | All | Wrapper legado (`is_mh=0`) de `scar_core_rrr_energy_denom_ex_f32` |
+| `scar_core_ghost_penalized_score_f32` | `native/include/scar_math_2e_core.inc` | All | Avaliador único de logit penalizado anti-loop `Ghost-Jump` sanitizado |
+| `scar_core_wy_beta_f32` | `native/include/scar_math_2e_core.inc` | All | Taxa de escrita $\beta$ modulada por surpresa |
+| `scar_core_wy_bus_channel` | `native/include/scar_math_2e_core.inc` | All | Mapeamento canônico `(g, s) -> canal` no barramento `d_bus` |
+| `scar_core_biorth_hgate_f32` | `native/include/scar_math_2e_core.inc` | All | Portão de horizonte da roda dupla biortogonal |
+| `scar_core_biorth_clamp_dual_f32` | `native/include/scar_math_2e_core.inc` | All | Clamp seguro de coeficiente dual biortogonal |
+| `scar_core_decay_salience_f32` | `native/include/scar_math_2e_core.inc` | All | Decaimento sanitizado FTZ-imune de saliência (`decay <= 1.0`, flush `< 1e-30f -> 0.0f`) |
+| `scar_core_biorth_decay_salience_f32` | `native/include/scar_math_2e_core.inc` | All | Decaimento sanitizado FTZ-imune (`0.995f`, delega a `scar_core_decay_salience_f32`) de saliência na roda dupla biortogonal |
+| `scar_core_clamp_proper_time_f32` | `native/include/scar_math_2e_core.inc` | All | Clamp de tempo próprio planar `SO(2)` |
+| `scar_core_proper_time_inv_freq_f32` | `native/include/scar_math_2e_core.inc` | All | Frequência inversa planar `SO(2)` por bloco (delega a `scar_core_so2_inv_freq_base_f32`) |
+| `scar_core_so2_angle_u32_f32` | `native/include/scar_math_2e_core.inc` | All | Redução exata Cody-Waite $2\pi$ em FP32 para ângulo `SO(2)` de `uint32_t step` (`0..UINT32_MAX`) |
+| `scar_core_so2_rotate_pair_f32` | `native/include/scar_math_2e_core.inc` | All | Rotação planar `SO(2)` overflow-safe (`amax > 1e37f`) de par `(x0, x1)` |
+| `SCAR_BIORTH_CHOL_DIAG_SQ_MIN_F32` | `native/include/scar_math_2e_core.inc` | All | Piso `1e-12f` de diagonal quadrática Cholesky/Woodbury em FP32 |
+| `SCAR_PROPER_TIME_BASE_F32` | `native/include/scar_math_2e_core.inc` | All | Base de frequência `1000.0f` do tempo próprio planar `SO(2)` |
+| `scar_core_ghost_clamp_penalty_f32` | `native/include/scar_math_2e_core.inc` | All | Clamp de penalidade anti-loop do `Ghost-Jump` |
+| `scar_core_ghost_temp_denom_f32` | `native/include/scar_math_2e_core.inc` | All | Denominador seguro de temperatura no `Ghost-Jump` |
+| `scar_core_ghost_trans_conf_f32` | `native/include/scar_math_2e_core.inc` | All | Confiança de transição do lookahead `VirtualGhostJumpDelta` |
+| `SCAR_OBLIQUE_PROJ_MAX_RANK` | `native/include/scar_math_2e_core.inc` | All | Posto máximo `256u` do projetor oblíquo `Behrens–Scharf` |
+| `SCAR_V1_NULLSPACE_TRACE_EPS_F64` | `native/include/scar_math_2e.h` | C/C++/CUDA | Piso de traço de covariância `Block-64` no subespaço nulo `V1` |
+| `SCAR_BIORTH_LAMBDA_DEFAULT_F64` | `native/include/scar_math_2e.h` | C/C++/CUDA | Regularização padrão `1e-3` FP64 da roda dupla biortogonal |
+| `SCAR_BIORTH_CHOL_DIAG_SQ_MIN_F64` | `native/include/scar_math_2e.h` | C/C++/CUDA | Piso de diagonal quadrática Cholesky biortogonal em FP64 |
+| `scar_wy_bus_channel` | `native/include/scar_model_layout.h` | C/C++/CUDA | Mapeamento canônico `(g, s) -> canal` no barramento `d_bus` |
+| `scar_proper_time_inv_freq` | `native/include/scar_model_layout.h` | C/C++/CUDA | Frequência inversa planar `SO(2)` por bloco em C/C++/CUDA |
+| `SCAR_GHOST_ARENA_MAGIC` | `native/include/scar_operator_core.h` | C/C++/CUDA | Magic canônico `0x53434152474A4D50ULL` (`"SCARGJMP"`) de `ScarGhostArenaHeader` |
+| `scar_bus_state_compute_layout` | `native/include/scar_operator_core.h` | C/C++/CUDA | Layout único $\mathcal{O}(1)$ da arena `ScarBusStateO1` (CPU/Metal/CUDA) |
+| `scar_bus_state_bind_arena` | `native/include/scar_operator_core.h` | C/C++/CUDA | Ligação determinística dos ponteiros de `ScarBusStateO1` |
+| `scar_bus_state_validate` | `native/include/scar_operator_core.h` | C/C++/CUDA | Validador fail-closed de alinhamento/bounds/disjunção/device de `ScarBusStateO1` |
+| `scar_ghost_arena_verify_header` | `native/include/scar_operator_core.h` | C/C++/CUDA | Validador Lei 1 de 10 spans disjuntos de `ScarGhostArenaHeader` |
+| `scar_goldenslice_project_f32` | `native/include/scar_operator_core.h` | C/C++ | Projeção `GoldenSlice` `I - U_lang^T U_lang` FP64-sanitizada (+ normalização `2^E` opcional; `13×` em C99/Metal/tests) |
+| `scar_proper_time_so2_rotate_block64_f32` | `native/include/scar_operator_core.h` | C/C++ | Rotação planar `SO(2)` Block-64 de tempo próprio FP64-sanitizada (`+t` fwd / `-t` bwd; `8×` em CPU/Lean/tests) |
+| `scar_tricompass_build_f32` | `native/include/scar_operator_core.h` | C/C++ | Construtor único C99 de entrada `Tri-Compass` + update `h_prev` |
+| `scar_biorth_refresh_duals_2e_f32` | `native/include/scar_codec_internal.h` | C/C++ | Atualizador único `2^E` de polos duais biortogonais (FP64 Cholesky) |
 | `scar_oblique_proj_validate_apply_args` | `native/include/scar_scientific_codec.h` | C11 / ObjC++ / CUDA | Validador único fail-closed de argumentos de projeção oblíqua |
-| `SCAR_SCACHE_COS_INIT_F32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Sentinela `-2.0f` estritamente abaixo do cosseno `[-1, 1]` para inicialização determinística `max_cos`/`max_sup` (C99 + CUDA + Metal MSL) |
-| `scar_dev_unit_proj_grad_f32` | `native/src/cuda/scar_cuda_common.cuh` | CUDA `sm_75..120` | Pullback tangente unitário `((g - dot_gu * u) * inv_n)` FP64->FP32 (`10×` em `Behrens–Scharf`/1-hop/`Tri-Compass`/`h_origin` bwd) |
-| `scar_dev_mat8_dot128_f64` | `native/src/cuda/scar_cuda_common.cuh` | CUDA `sm_75..120` | Produto interno cooperativo 128T de 8 linhas em `.shared` puro (`2` barreiras vs `16`; `Behrens–Scharf` fwd + `GoldenSlice` fwd/bwd, `4×` em `.cuh`/`.cu`) |
-| `scar_dev_mat8_sub_elem_f64` | `native/src/cuda/scar_cuda_common.cuh` | CUDA `sm_75..120` | Subtração elemento-a-elemento de projeção rank-8 `base - sum_k coeff8[k] * mat8[k, d]` (`8×` em `.cuh`/`.cu`) |
+| `SCAR_SCACHE_COS_INIT_F32` | `native/include/scar_math_2e_core.inc` | All | Sentinela `-2.0f` estritamente abaixo do cosseno `[-1, 1]` para inicialização determinística `max_cos`/`max_sup` |
+| `scar_dev_unit_proj_grad_f32` | `native/src/cuda/scar_cuda_common.cuh` | CUDA | Pullback tangente unitário `((g - dot_gu * u) * inv_n)` FP64->FP32 |
+| `scar_dev_mat8_dot128_f64` | `native/src/cuda/scar_cuda_common.cuh` | CUDA | Produto interno cooperativo 128T de 8 linhas em `.shared` puro (`2` barreiras vs `16`; `Behrens–Scharf` fwd + `GoldenSlice` fwd/bwd, `4×` em `.cuh`/`.cu`) |
+| `scar_dev_mat8_sub_elem_f64` | `native/src/cuda/scar_cuda_common.cuh` | CUDA | Subtração elemento-a-elemento de projeção rank-8 `base - sum_k coeff8[k] * mat8[k, d]` |
 | `scar_block64_nullspace_projector_from_cov_f32` | `native/include/scar_operator_core.h` | C11 (`libscar_codec`, `scar_lean_cpu.c`) | Projetor nulo Kalman Block-64 escala-invariante `2^E`-prescaled Cholesky (`5.6e-41f .. FLT_MAX`) |
-| `SCAR_MH_HEAD_DIM` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Dimensão fixa por cabeça `64u` do `SCache` Multi-Head Block-Diagonal (`M5.14b`) |
-| `SCAR_MH_STAGE_RES_SCALE_F32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Escala residual `0.5f` dos estágios internos intercalados `Pure-MH-WY` (`M5.14b`) |
-| `scar_core_mh_geometry_valid` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Validador único fail-closed `d_bus == d_key == G * 64` do modo `SCACHE_MH` (`M5.14b`) |
-| `scar_core_wy_head_key_dim` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Largura de chave por cabeça (`64u` em MH, `d_key` em legado) compartilhada por C99/Metal/CUDA (`M5.14b`) |
-| `scar_core_wy_head_key_off` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Offset de chave por cabeça (`g * 64u` em MH, `0u` em legado) compartilhado por C99/Metal/CUDA (`M5.14b`) |
-| `scar_core_wy_gamma_ex_f32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Retenção contrativa `WY` unificada MH (`tau in [4..8192]`) vs legado (`M5.14b`) |
-| `scar_core_wy_bus_channel_ex` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Mapeamento único `(g, s) -> canal` contíguo (`g*64+s`) em MH vs intercalado em legado (`M5.14b`) |
-| `scar_core_ring_should_write_f32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Predicado unificado de escrita no `SlidingRing` (`M5.14b`, C99/Metal/CUDA) |
-| `scar_wy_bus_channel_ex` | `native/include/scar_model_layout.h` | C11 / C++20 / CUDA | Wrapper C/C++/CUDA de `scar_core_wy_bus_channel_ex` (`M5.14b`) |
-| `ScarPhysCsBall` | `native/include/scar_scientific_codec.h` | C11 (`libscar_codec`) | Descritor selado Cauchy-Schwarz de bloco imutável com metadados de staleness para `ScarPhysicalSCacheO1` (Wave 2D-4) |
-| `scar_phys_scache_build_cs_balls` | `native/include/scar_scientific_codec.h` | C11 (`libscar_codec`) | Construtor FP64-exato de bolas Cauchy-Schwarz sobre slots de `ScarPhysicalSCacheO1` (Wave 2D-4) |
-| `scar_phys_scache_recall_full_tsallis15_pruned_f32` | `native/include/scar_scientific_codec.h` | C11 (`libscar_codec`) | Recall `Tsallis-1.5` `0.0-ULP` com poda Cauchy-Schwarz 0-malloc em `sc->recall_scratch` (Wave 2D-4) |
-| `scar_scache_biorth_recall_unbounded_f32` | `native/include/scar_api.h` | C11 / C++20 | Recall biortogonal sem teto com normalização `2^E` (`scar_codec_simd.c` + `test_c99_phase0.c`) |
+| `SCAR_MH_HEAD_DIM` | `native/include/scar_math_2e_core.inc` | All | Dimensão fixa por cabeça `64u` do `SCache` Multi-Head Block-Diagonal (`M5.14b`) |
+| `SCAR_MH_STAGE_RES_SCALE_F32` | `native/include/scar_math_2e_core.inc` | All | Escala residual `0.5f` dos estágios internos intercalados `Pure-MH-WY` (`M5.14b`) |
+| `scar_core_mh_geometry_valid` | `native/include/scar_math_2e_core.inc` | All | Validador único fail-closed `d_bus == d_key == G * 64` do modo `SCACHE_MH` (`M5.14b`) |
+| `scar_core_wy_head_key_dim` | `native/include/scar_math_2e_core.inc` | All | Largura de chave por cabeça (`64u` em MH, `d_key` em legado) compartilhada por C99/Metal/CUDA (`M5.14b`) |
+| `scar_core_wy_head_key_off` | `native/include/scar_math_2e_core.inc` | All | Offset de chave por cabeça (`g * 64u` em MH, `0u` em legado) compartilhado por C99/Metal/CUDA (`M5.14b`) |
+| `scar_core_wy_gamma_ex_f32` | `native/include/scar_math_2e_core.inc` | All | Retenção contrativa `WY` unificada MH (`tau in [4..8192]`) vs legado (`M5.14b`) |
+| `scar_core_wy_bus_channel_ex` | `native/include/scar_math_2e_core.inc` | All | Mapeamento único `(g, s) -> canal` contíguo (`g*64+s`) em MH vs intercalado em legado (`M5.14b`) |
+| `scar_core_ring_should_write_f32` | `native/include/scar_math_2e_core.inc` | All | Predicado unificado de escrita no `SlidingRing` (`M5.14b`) |
+| `scar_wy_bus_channel_ex` | `native/include/scar_model_layout.h` | C/C++/CUDA | Wrapper C/C++/CUDA de `scar_core_wy_bus_channel_ex` (`M5.14b`) |
+| `ScarPhysCsBall` | `native/include/scar_scientific_codec.h` | C11 (`libscar_codec`) | Descritor selado Cauchy-Schwarz de bloco imutável com metadados de staleness para `ScarPhysicalSCacheO1` |
+| `scar_phys_scache_build_cs_balls` | `native/include/scar_scientific_codec.h` | C11 (`libscar_codec`) | Construtor FP64-exato de bolas Cauchy-Schwarz sobre slots de `ScarPhysicalSCacheO1` |
+| `scar_phys_scache_recall_full_tsallis15_pruned_f32` | `native/include/scar_scientific_codec.h` | C11 (`libscar_codec`) | Recall `Tsallis-1.5` `0.0-ULP` com poda Cauchy-Schwarz 0-malloc em `sc->recall_scratch` |
+| `scar_scache_biorth_recall_unbounded_f32` | `native/include/scar_api.h` | C/C++ | Recall biortogonal sem teto com normalização `2^E` |
 
 ### Estado 2 — Uso Único (`<= 1` uso direto ou `1` TU local, Alvo de Promoção Definido)
 | Símbolo (`<= 1` / Local) | Local Atual | Alvo de Promoção no 2º Consumidor |
 | :--- | :--- | :--- |
-| `SCAR_BEHRENS_CALIB_GRAM_RIDGE_F64` | `native/include/scar_math_2e.h` | Já em `scar_math_2e.h` (núcleo aberto + overlay `scar_b2b`; promover no 2º calibrador) |
-| `scar_wy_subspace_row_from_channel` | `native/include/scar_model_layout.h` | Já em `scar_model_layout.h` (oráculo exclusivo de teste `test_c99_phase0.c`, `0` chamadores de produção) |
-| `scar_dev_scache_ring_weights128_f32` | `native/src/cuda/scar_cuda_common.cuh` | Já em `.cuh` (wrapper fino `128T` sobre `scar_dev_scache_ring_weights_warp_f32<128>`, overlay `scar_b2b` Ghost-Jump) |
-| `scar_dev_scache_biorth_weights128_f32` | `native/src/cuda/scar_cuda_common.cuh` | Já em `.cuh` (wrapper fino `128T` sobre `scar_dev_scache_biorth_weights_warp_f32<128>`, overlay `scar_b2b` Ghost-Jump) |
-| `scar_sc2_uscar_slot_obs_cos` | `native/src/c99/scar_scientific_scache_proj.c` | `native/include/scar_codec_internal.h` (se recall parcial mascarado `.uscar v2` for usado fora do módulo científico) |
-| `scar_phys_slot_unit_f32` | `native/src/c99/scar_scientific_scache_proj.c` | `native/include/scar_codec_internal.h` (normalizador unitário 2^E de slot FP16 em `ScarPhysicalSCacheO1`, 1-TU local em `build_cs_balls`/`recall_full_tsallis15_pruned`, Wave 2D-4) |
-| `scar_lean_wy_advance_chunk_f32` | `native/src/c99/scar_lean_cpu.c` | `native/include/scar_operator_core.h` (avanço de chunk `Chunkwise WY` para checkpointing $\mathcal{O}(1)$ 12-slots, local em `scar_lean_cpu.c`) |
-| `SCAR_WY_BETA_BASE_F32` | `native/include/scar_math_2e_core.inc` | Já em `scar_math_2e_core.inc` (`0.15f`, `1×` em `scar_core_wy_beta_f32`) |
-| `SCAR_BIORTH_CHOL_DIAG_MIN_F32` | `native/include/scar_math_2e_core.inc` | Já em `scar_math_2e_core.inc` (`1e-6f`, `1×` em `scar_codec_simd.c`) |
-| `SCAR_BEHRENS_INIT_DAMP_F32` | `native/include/scar_math_2e_core.inc` | Já em `scar_math_2e_core.inc` (`1×` em `scar_container.c`) |
-| `SCAR_USCAR_DEFAULT_KAPPA_F32` | `native/include/scar_math_2e_core.inc` | Já em `scar_math_2e_core.inc` (`1×` em `scar_uscar_v2.c`) |
-| `SCAR_GHOST_TRANS_LOGIT_W_F32` | `native/include/scar_math_2e_core.inc` | Já em `scar_math_2e_core.inc` (`1×` em `scar_core_ghost_trans_conf_f32`) |
-| `scar_core_ghost_ngram_repeat_score_f32` | `native/include/scar_math_2e_core.inc` | Já em `scar_math_2e_core.inc` (penalidade n-grama/run anti-loop `Ghost-Jump`, `1×` em `scar_core_ghost_penalized_score_f32`) |
-| `SCAR_PROJ_CALIB_BETA_SCALE_F32` | `native/include/scar_math_2e.h` | Já em `scar_math_2e.h` (núcleo aberto + overlay `scar_b2b`) |
-| `scar_core_wy_mh_decay_slope_f32` | `native/include/scar_math_2e_core.inc` | Já em `scar_math_2e_core.inc` (LUT periódica 16-entradas log-espaçada $\tau_h \in [4..8192]$, `1×` em `scar_core_wy_decay_slope_ex_f32`) |
-| `scar_core_cycle_has_interleaved_mem` | `native/include/scar_math_2e_core.inc` | Já em `scar_math_2e_core.inc` (regra canônica de posicionamento intercalado dos estágios internos `L_mem`, `1×` em `scar_container.c`) |
-| `SCAR_RRR_PER_BATCH_META_FLOATS` | `native/src/cuda/scar_cuda_common.cuh` | Já em `scar_cuda_common.cuh` (`8ULL` metadados por batch do `Online RRR` paralelo, `1×` em `scar_rrr_per_batch_work_floats`) |
-| `SCAR_BEHRENS_BWD_MAX_CTAS` | `native/src/cuda/scar_cuda_common.cuh` | Já em `scar_cuda_common.cuh` (`256u` teto de CTAs da redução parcial sem atômicos `Behrens–Scharf`, overlay `scar_b2b`) |
-| `scar_scache_can_ring_banded` | `native/src/cuda/scar_cuda_common.cuh` | Já em `scar_cuda_common.cuh` (predicado de elegibilidade `Banded Ring` `is_mh && rl<=512`, `1×` em `scar_scache_use_split_rb_fast`) |
-| `SCAR_RING_BANDED_MAX_RL` | `native/src/cuda/scar_cuda_common.cuh` | Já em `scar_cuda_common.cuh` (teto `512u` de `ring_len` elegível ao `Banded Ring` `Dekker-WMMA`, `1×` em `scar_scache_can_ring_banded`) |
-| `scar_scache_can_biorth_bucket` | `native/src/cuda/scar_cuda_common.cuh` | Já em `scar_cuda_common.cuh` (predicado de elegibilidade `2-Stage Biorth` `bbuckets>=2 && spb<=64`, `1×` em `scar_scache_use_split_rb_fast`) |
-| `scar_dev_biorth_pack_max_u64` | `native/src/cuda/scar_cuda_common.cuh` | Já em `scar_cuda_common.cuh` (empacotador `uint64_t` ordenável para `atomicMax` com tie-break determinístico menor `s`, `1×` em `scar_biorth_bucket_fwd_kernel`) |
-| `scar_dev_atomic_max_u64` | `native/src/cuda/scar_cuda_common.cuh` | Já em `scar_cuda_common.cuh` (`atomicMax` portátil `uint64_t` via `atomicCAS` para `sm_75..120`, `1×` em `scar_biorth_bucket_fwd_kernel`) |
+| `SCAR_BEHRENS_CALIB_GRAM_RIDGE_F64` | `native/include/scar_math_2e.h` | Núcleo aberto + overlay `scar_b2b`; promover no 2º calibrador |
+| `scar_wy_subspace_row_from_channel` | `native/include/scar_model_layout.h` | Oráculo exclusivo de teste `test_c99_phase0.c`, `0` chamadores de produção |
+| `scar_dev_scache_ring_weights128_f32` | `native/src/cuda/scar_cuda_common.cuh` | Wrapper fino `128T` sobre `scar_dev_scache_ring_weights_warp_f32<128>`, overlay `scar_b2b` Ghost-Jump |
+| `scar_dev_scache_biorth_weights128_f32` | `native/src/cuda/scar_cuda_common.cuh` | Wrapper fino `128T` sobre `scar_dev_scache_biorth_weights_warp_f32<128>`, overlay `scar_b2b` Ghost-Jump |
+| `SCAR_WY_BETA_BASE_F32` | `native/include/scar_math_2e_core.inc` | `0.15f`, `1×` em `scar_core_wy_beta_f32` |
+| `SCAR_BIORTH_CHOL_DIAG_MIN_F32` | `native/include/scar_math_2e_core.inc` | `1e-6f`, `1×` em `scar_codec_simd.c` |
+| `SCAR_BEHRENS_INIT_DAMP_F32` | `native/include/scar_math_2e_core.inc` | `1×` em `scar_container.c` |
+| `SCAR_USCAR_DEFAULT_KAPPA_F32` | `native/include/scar_math_2e_core.inc` | `1×` em `scar_uscar_v2.c` |
+| `SCAR_GHOST_TRANS_LOGIT_W_F32` | `native/include/scar_math_2e_core.inc` | `1×` em `scar_core_ghost_trans_conf_f32` |
+| `scar_core_ghost_ngram_repeat_score_f32` | `native/include/scar_math_2e_core.inc` | Penalidade n-grama/run anti-loop `Ghost-Jump`, `1×` em `scar_core_ghost_penalized_score_f32` |
+| `SCAR_PROJ_CALIB_BETA_SCALE_F32` | `native/include/scar_math_2e.h` | Núcleo aberto + overlay `scar_b2b` |
+| `scar_core_wy_mh_decay_slope_f32` | `native/include/scar_math_2e_core.inc` | LUT periódica 16-entradas log-espaçada $\tau_h \in [4..8192]$, `1×` em `scar_core_wy_decay_slope_ex_f32` |
+| `scar_core_cycle_has_interleaved_mem` | `native/include/scar_math_2e_core.inc` | Regra canônica de posicionamento intercalado dos estágios internos `L_mem`, `1×` em `scar_container.c` |
+| `SCAR_RRR_PER_BATCH_META_FLOATS` | `native/src/cuda/scar_cuda_common.cuh` | `8ULL` metadados por batch do `Online RRR` paralelo, `1×` em `scar_rrr_per_batch_work_floats` |
+| `SCAR_BEHRENS_BWD_MAX_CTAS` | `native/src/cuda/scar_cuda_common.cuh` | `256u` teto de CTAs da redução parcial sem atômicos `Behrens–Scharf`, overlay `scar_b2b` |
+| `scar_scache_can_ring_banded` | `native/src/cuda/scar_cuda_common.cuh` | Predicado de elegibilidade `Banded Ring` `is_mh && rl<=512`, `1×` em `scar_scache_use_split_rb_fast` |
+| `SCAR_RING_BANDED_MAX_RL` | `native/src/cuda/scar_cuda_common.cuh` | Teto `512u` de `ring_len` elegível ao `Banded Ring` `Dekker-WMMA`, `1×` em `scar_scache_can_ring_banded` |
+| `scar_scache_can_biorth_bucket` | `native/src/cuda/scar_cuda_common.cuh` | Predicado de elegibilidade `2-Stage Biorth` `bbuckets>=2 && spb<=64`, `1×` em `scar_scache_use_split_rb_fast` |
+| `scar_dev_biorth_pack_max_u64` | `native/src/cuda/scar_cuda_common.cuh` | Empacotador `uint64_t` ordenável para `atomicMax` com tie-break determinístico menor `s`, `1×` em `scar_biorth_bucket_fwd_kernel` |
+| `scar_dev_atomic_max_u64` | `native/src/cuda/scar_cuda_common.cuh` | `atomicMax` portátil `uint64_t` via `atomicCAS` para `sm_75..120`, `1×` em `scar_biorth_bucket_fwd_kernel` |
 | `SCAR_GOLDEN_GRAD_CLAMP_F32` | `native/include/scar_math_2e_core.inc` | Núcleo aberto (`<=1` uso externo pós-separação Titan B2B) |
 | `scar_core_wy_gamma_f32` | `native/include/scar_math_2e_core.inc` | Núcleo aberto (`<=1` uso externo pós-separação Titan B2B) |
 | `SCAR_BEHRENS_CALIB_PIVOT_MIN_F64` | `native/include/scar_math_2e.h` | Núcleo aberto (`<=1` uso externo pós-separação Titan B2B) |

@@ -5006,9 +5006,7 @@ static int test_t17_m72_hardening(void) {
                     CHECK(scar_fmt_tmp_path(mpath, sizeof(mpath), "scar_t17_nanmask_%lu.scar", (unsigned long)getpid()) == 0 &&
                           scar_write_buffer_atomic(mpath, raw_nm, len_nm) == 0,
                           "T17(xiv) write atomic mmap test container");
-                    ScarMmapView mmv;
-                    memset(&mmv, 0, sizeof(mmv));
-                    mmv.fd = -1;
+                    ScarMmapView mmv = SCAR_MMAP_VIEW_INIT;
                     ScarBlockViewV6 bv_mm;
                     CHECK(scar_mmap_open(mpath, 0, &mmv) == 0 &&
                           scar_block_view_v6_bind_mmap(&mmv, 1, &bv_mm) == 0 &&

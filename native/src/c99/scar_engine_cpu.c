@@ -218,8 +218,8 @@ int scar_cpu_engine_bind_v9_image(
     if (eng == NULL) {
         return -1;
     }
-    eng->sfield_mmap.fd = -1;
-    eng->uscar_mmap.fd = -1;
+    scar_mmap_view_init(&eng->sfield_mmap);
+    scar_mmap_view_init(&eng->uscar_mmap);
     eng->v9_base_ptr = base;
     eng->v9_byte_len = flen;
 
@@ -2796,9 +2796,7 @@ static int scar_canonical_count_uscar_active(
     *out_active = 0u;
     if (uscar_path == NULL || uscar_path[0] == '\0') return 0;
 
-    ScarMmapView umv;
-    memset(&umv, 0, sizeof(umv));
-    umv.fd = -1;
+    ScarMmapView umv = SCAR_MMAP_VIEW_INIT;
     if (scar_mmap_open(uscar_path, 0, &umv) != 0) {
         return -1;
     }

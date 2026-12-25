@@ -59,40 +59,7 @@ typedef enum {
     QW4_PROF_INT4     = 3
 } Qw4Profile;
 
-static uint8_t* qw4_read_regular_file(const char* path, size_t max_bytes, size_t* out_len) {
-    if (out_len != NULL) *out_len = 0u;
-    if (path == NULL || path[0] == '\0') return NULL;
-    FILE* fp = scar_fopen_regular_ro(path);
-    if (fp == NULL) return NULL;
-    if (fseek(fp, 0, SEEK_END) != 0) {
-        fclose(fp);
-        return NULL;
-    }
-    long sz = ftell(fp);
-    if (sz <= 0 || (uint64_t)sz > (uint64_t)max_bytes) {
-        fclose(fp);
-        return NULL;
-    }
-    if (fseek(fp, 0, SEEK_SET) != 0) {
-        fclose(fp);
-        return NULL;
-    }
-    size_t len = (size_t)sz;
-    uint8_t* buf = (uint8_t*)malloc(len + 1u);
-    if (buf == NULL) {
-        fclose(fp);
-        return NULL;
-    }
-    size_t rd = fread(buf, 1u, len, fp);
-    fclose(fp);
-    if (rd != len) {
-        free(buf);
-        return NULL;
-    }
-    buf[len] = '\0';
-    if (out_len != NULL) *out_len = len;
-    return buf;
-}
+/* Delegates to scar_read_regular_file_bounded_ex(..., nofollow=0) so symlinked HuggingFace Hub snapshots work cleanly! */
 
 static int qw4_join_path(const char* dir, const char* name, char* out, size_t cap) {
     if (dir == NULL || name == NULL || out == NULL || cap < 4u) return -1;
@@ -246,8 +213,8 @@ static int qw4_load_config(const char* model_dir, Qw4ModelConfig* out_cfg) {
     char cfg_path[QW4_MAX_PATH_LEN];
     if (qw4_join_path(model_dir, "config.json", cfg_path, sizeof(cfg_path)) != 0) return -1;
     size_t len = 0u;
-    uint8_t* raw = qw4_read_regular_file(cfg_path, QW4_MAX_CONFIG_BYTES, &len);
-    if (raw == NULL) {
+    uint8_t* raw = NULL;
+    if (scar_read_regular_file_bounded_ex(cfg_path, 1u, QW4_MAX_CONFIG_BYTES, 0, &raw, &len) != 0 || raw == NULL) {
         fprintf(stderr, "scar-qw4-convert: failed to read regular config.json at '%s'\n", cfg_path);
         return -1;
     }
@@ -369,8 +336,8 @@ static int qw4_load_weight_index(const char* model_dir, Qw4WeightIndex* out_idx)
     struct stat st;
     if (lstat(idx_path, &st) == 0) {
         size_t len = 0u;
-        uint8_t* raw = qw4_read_regular_file(idx_path, QW4_MAX_INDEX_BYTES, &len);
-        if (raw == NULL) {
+        uint8_t* raw = NULL;
+        if (scar_read_regular_file_bounded_ex(idx_path, 1u, QW4_MAX_INDEX_BYTES, 0, &raw, &len) != 0 || raw == NULL) {
             fprintf(stderr, "scar-qw4-convert: failed to read index.json at '%s'\n", idx_path);
             return -1;
         }
@@ -1465,23 +1432,6 @@ static uint8_t* qw4_load_safetensor_as_raw_bytes(
     return out;
 }
 
-static int qw4_validate_shared_expert_proj_dims(
-    uint32_t s,
-    uint32_t sr,
-    uint32_t sc,
-    uint32_t d_model,
-    uint32_t* io_sh_inter
-) {
-    if (s == 0u) {
-        if (sc != d_model || sr == 0u) return -1;
-        *io_sh_inter = sr;
-        return 0;
-    }
-    if (s == 1u) return (sr == *io_sh_inter && sc == d_model) ? 0 : -1;
-    if (s == 2u) return (sr == d_model && sc == *io_sh_inter) ? 0 : -1;
-    return -1;
-}
-
 static int qw4_pack_and_append_moe_slab(
     ScarQw4StreamWriter* writer,
     uint32_t layer_idx,
@@ -1588,14 +1538,15 @@ static int qw4_build_and_append_layer_moe_slab(
         }
         const ScarSafetensorsTensorInfo* i_gu = scar_safetensors_find(&v_gu_own, widx->entries[refs->idx_3d_gate_up].name);
         const ScarSafetensorsTensorInfo* i_dn = scar_safetensors_find(v_dn_ptr, widx->entries[refs->idx_3d_down].name);
+        uint32_t moe_inter_3d = 0u;
         if (i_gu == NULL || i_dn == NULL ||
             i_gu->dtype == SCAR_ST_DT_F8_E4M3 || i_gu->dtype == SCAR_ST_DT_F8_E5M2 ||
             i_dn->dtype == SCAR_ST_DT_F8_E4M3 || i_dn->dtype == SCAR_ST_DT_F8_E5M2 ||
             i_gu->ndim != 3u || i_dn->ndim != 3u || i_gu->shape[0] != (uint64_t)E || i_dn->shape[0] != (uint64_t)E ||
-            i_gu->shape[1] == 0ULL || i_gu->shape[1] > UINT32_MAX ||
-            i_gu->shape[2] != (uint64_t)D ||
-            i_dn->shape[1] != (uint64_t)D ||
-            i_dn->shape[2] == 0ULL || (i_gu->shape[1] != 2ULL * i_dn->shape[2])) {
+            i_gu->shape[1] > UINT32_MAX || i_gu->shape[2] > UINT32_MAX ||
+            i_dn->shape[1] > UINT32_MAX || i_dn->shape[2] > UINT32_MAX ||
+            scar_qw4_validate_routed_expert_proj_dims(0u, (uint32_t)i_gu->shape[1], (uint32_t)i_gu->shape[2], D, &moe_inter_3d) != 0 ||
+            scar_qw4_validate_routed_expert_proj_dims(1u, (uint32_t)i_dn->shape[1], (uint32_t)i_dn->shape[2], D, &moe_inter_3d) != 0) {
             fprintf(stderr, "scar-qw4-convert: layer %u 3D MoE shape mismatch\n", layer_idx);
             goto cleanup;
         }
@@ -1641,12 +1592,10 @@ static int qw4_build_and_append_layer_moe_slab(
             const ScarSafetensorsView* v0 = NULL;
             const ScarSafetensorsTensorInfo* i0 = NULL;
             if (qw4_cache_resolve(cache, &widx->entries[refs->idx_2d_gate_up[e]], &v0, &i0) != 0 ||
-                i0->ndim != 2u || i0->shape[0] == 0ULL || i0->shape[0] > UINT32_MAX ||
-                i0->shape[1] != (uint64_t)D || (i0->shape[0] & 1ULL) != 0ULL ||
+                i0->ndim != 2u || i0->shape[0] > UINT32_MAX || i0->shape[1] > UINT32_MAX ||
+                scar_qw4_validate_routed_expert_proj_dims(0u, (uint32_t)i0->shape[0], (uint32_t)i0->shape[1], D, &inter_ref) != 0 ||
                 !scar_u64_fits_size_t(i0->numel)) goto cleanup;
-            uint32_t gu_r = (uint32_t)i0->shape[0], gu_c = D, inter = gu_r >> 1;
-            if (e == 0u) inter_ref = inter;
-            else if (inter != inter_ref) goto cleanup;
+            uint32_t gu_r = (uint32_t)i0->shape[0], gu_c = D, inter = inter_ref;
             size_t gu_n = (size_t)i0->numel;
             float* w_gu = (float*)malloc(gu_n * sizeof(float));
             if (w_gu == NULL || scar_safetensors_read_f32(v0, i0, w_gu, gu_n) != 0) {
@@ -1655,7 +1604,8 @@ static int qw4_build_and_append_layer_moe_slab(
             const ScarSafetensorsView* v1 = NULL;
             const ScarSafetensorsTensorInfo* i1 = NULL;
             if (qw4_cache_resolve(cache, &widx->entries[refs->idx_2d_down[e]], &v1, &i1) != 0 ||
-                i1->ndim != 2u || i1->shape[0] != (uint64_t)D || i1->shape[1] != (uint64_t)inter ||
+                i1->ndim != 2u || i1->shape[0] > UINT32_MAX || i1->shape[1] > UINT32_MAX ||
+                scar_qw4_validate_routed_expert_proj_dims(1u, (uint32_t)i1->shape[0], (uint32_t)i1->shape[1], D, &inter_ref) != 0 ||
                 !scar_u64_fits_size_t(i1->numel)) {
                 free(w_gu); goto cleanup;
             }
@@ -1688,7 +1638,7 @@ static int qw4_build_and_append_layer_moe_slab(
                 info->shape[1] == 0ULL || info->shape[1] > UINT32_MAX ||
                 !scar_u64_fits_size_t(info->numel)) goto cleanup;
             uint32_t sr = (uint32_t)info->shape[0], sc = (uint32_t)info->shape[1];
-            if (qw4_validate_shared_expert_proj_dims(s, sr, sc, D, &sh_inter) != 0) goto cleanup;
+            if (scar_qw4_validate_shared_expert_proj_dims(2u + s, sr, sc, D, &sh_inter) != 0) goto cleanup;
             size_t n = (size_t)info->numel;
             if (n > exp_buf_cap) {
                 size_t nbytes = 0u;
@@ -1744,8 +1694,7 @@ static int qw4_open_calib_stats_checked(
     ScarMmapView* out_mm,
     ScarQw4CalibView* out_view
 ) {
-    memset(out_mm, 0, sizeof(*out_mm));
-    out_mm->fd = -1;
+    scar_mmap_view_init(out_mm);
     memset(out_view, 0, sizeof(*out_view));
     if (scar_mmap_open(calib_path, 0, out_mm) != 0) {
         fprintf(stderr, "scar-qw4-convert: failed to open regular --calib-stats '%s'\n", calib_path);
@@ -1908,8 +1857,8 @@ static int qw4_transcode_from_qw4(const Qw4ConvertOpts* opts) {
         return -1;
     }
 
-    ScarMmapView src_mm = { NULL, 0u, -1, 0 };
-    ScarMmapView cal_mm = { NULL, 0u, -1, 0 };
+    ScarMmapView src_mm = SCAR_MMAP_VIEW_INIT;
+    ScarMmapView cal_mm = SCAR_MMAP_VIEW_INIT;
     ScarQw4View src_qv;
     ScarQw4CalibView cal_view;
     int has_cal = 0;
@@ -2036,9 +1985,11 @@ static int qw4_transcode_from_qw4(const Qw4ConvertOpts* opts) {
             if (!ent_ok) { free(gu_ents); free(dn_ents); goto fail; }
 
             ScarBlockViewV6 bv0_gu, bv0_dn;
+            uint32_t moe_inter_tr = 0u;
             if (scar_block_view_v6_bind(t_ptr + gu_ents[0].rel_offset, gu_ents[0].byte_len, 1, &bv0_gu) != 0 ||
                 scar_block_view_v6_bind(t_ptr + dn_ents[0].rel_offset, dn_ents[0].byte_len, 1, &bv0_dn) != 0 ||
-                bv0_gu.cols != D || bv0_dn.rows != D || bv0_dn.cols == 0u || bv0_gu.rows != 2u * bv0_dn.cols) {
+                scar_qw4_validate_routed_expert_proj_dims(0u, bv0_gu.rows, bv0_gu.cols, D, &moe_inter_tr) != 0 ||
+                scar_qw4_validate_routed_expert_proj_dims(1u, bv0_dn.rows, bv0_dn.cols, D, &moe_inter_tr) != 0) {
                 free(gu_ents); free(dn_ents); goto fail;
             }
             const uint32_t gu_r = bv0_gu.rows, gu_c = D, dn_r = D, dn_c = bv0_dn.cols;
@@ -2104,8 +2055,7 @@ static int qw4_transcode_from_qw4(const Qw4ConvertOpts* opts) {
                     const uint8_t* s_ptr = t_ptr + sh_ents[s].rel_offset;
                     const size_t   s_len = (size_t)sh_ents[s].byte_len;
                     ScarBlockViewV6 sbv;
-                    if (scar_block_view_v6_bind(s_ptr, s_len, 1, &sbv) != 0 ||
-                        qw4_validate_shared_expert_proj_dims(s, sbv.rows, sbv.cols, D, &sh_inter) != 0) {
+                    if (scar_qw4_validate_shared_expert_blob(s_ptr, s_len, 2u + s, D, 1, &sh_inter, &sbv, NULL) != 0) {
                         slab_ok = 0; break;
                     }
                     uint32_t exp_sr = (s < 2u) ? sh_inter : D;
@@ -2284,7 +2234,7 @@ static int qw4_convert_model(const Qw4ConvertOpts* opts) {
     uint32_t eff_layers = (opts->max_layers > 0u && opts->max_layers < mcfg.num_layers)
         ? opts->max_layers : mcfg.num_layers;
 
-    ScarMmapView cal_mm = { NULL, 0u, -1, 0 };
+    ScarMmapView cal_mm = SCAR_MMAP_VIEW_INIT;
     ScarQw4CalibView cal_view;
     int has_cal = 0;
     if (opts->calib_stats != NULL) {
@@ -2468,8 +2418,8 @@ static int qw4_convert_model(const Qw4ConvertOpts* opts) {
             }
         }
         size_t jlen = 0u;
-        uint8_t* jraw = qw4_read_regular_file(tok_path, QW4_MAX_TOKENIZER_BYTES, &jlen);
-        if (jraw == NULL) {
+        uint8_t* jraw = NULL;
+        if (scar_read_regular_file_bounded_ex(tok_path, 1u, QW4_MAX_TOKENIZER_BYTES, 0, &jraw, &jlen) != 0 || jraw == NULL) {
             fprintf(stderr, "scar-qw4-convert: failed to read regular tokenizer.json at '%s'\n", tok_path);
             goto cleanup;
         }
@@ -2569,8 +2519,7 @@ static int qw4_convert_model(const Qw4ConvertOpts* opts) {
             const ScarSafetensorsView* v = NULL;
             const ScarSafetensorsTensorInfo* info = NULL;
             if (qw4_cache_resolve(&cache, &widx.entries[ple_shard_idx[s]], &v, &info) != 0 ||
-                info->ndim != 2u || info->shape[0] == 0ULL || info->shape[1] == 0ULL ||
-                info->shape[1] > SCAR_ENGRAM_MAX_ROW_DIM || (info->shape[1] & 63ULL) != 0ULL) {
+                info->ndim != 2u || info->shape[0] == 0ULL || !scar_engram_row_dim_valid(info->shape[1])) {
                 fprintf(stderr, "scar-qw4-convert: invalid PLE shard %u shape\n", s);
                 scar_qw4_writer_abort(&qw4_w); qw4_cache_close(&cache); free(bpe_buf);
                 goto cleanup;
@@ -2620,9 +2569,8 @@ static int qw4_convert_model(const Qw4ConvertOpts* opts) {
             goto cleanup;
         }
 
-        size_t chunk_elems = 0u, chunk_bytes = 0u;
-        if (scar_checked_mul_sz((size_t)QW4_PLE_CHUNK_ROWS, (size_t)ple_row_dim, &chunk_elems) != 0 ||
-            scar_checked_mul_sz(chunk_elems, sizeof(float), &chunk_bytes) != 0) {
+        size_t chunk_bytes = 0u;
+        if (scar_checked_mul3_sz((size_t)QW4_PLE_CHUNK_ROWS, (size_t)ple_row_dim, sizeof(float), &chunk_bytes) != 0) {
             scar_engram_writer_abort(&eng_w); scar_qw4_writer_abort(&qw4_w); qw4_cache_close(&cache); free(bpe_buf);
             goto cleanup;
         }
@@ -2939,9 +2887,9 @@ static int qw4_run_self_test(void) {
     }
 
     /* Re-open & strictly verify all 3 sealed containers with verify_crc = 1 */
-    ScarMmapView mm_m = { NULL, 0u, -1, 0 };
-    ScarMmapView mm_e = { NULL, 0u, -1, 0 };
-    ScarMmapView mm_b = { NULL, 0u, -1, 0 };
+    ScarMmapView mm_m = SCAR_MMAP_VIEW_INIT;
+    ScarMmapView mm_e = SCAR_MMAP_VIEW_INIT;
+    ScarMmapView mm_b = SCAR_MMAP_VIEW_INIT;
     if (scar_mmap_open(p_out_m, 0, &mm_m) != 0 ||
         scar_mmap_open(p_out_e, 0, &mm_e) != 0 ||
         scar_mmap_open(p_out_b, 0, &mm_b) != 0) {
@@ -3285,9 +3233,7 @@ static int qw4_run_self_test(void) {
                                             }
                                         }
                                         if (!mutated) { ok = 0; break; }
-                                        fhdr.payload_crc32 = scar_crc32_compute(fbuf + 64u, src_sz - 64u, 0u);
-                                        fhdr.hdr_crc32     = scar_crc32_compute(&fhdr, offsetof(ScarQw4HeaderV1, hdr_crc32), 0u);
-                                        memcpy(fbuf, &fhdr, sizeof(fhdr));
+                                        scar_seal_header64_crc32(fbuf, src_sz, &fhdr, &fhdr.payload_crc32, &fhdr.hdr_crc32);
                                         unlink(p_forged); unlink(p_bad_out);
                                         if (scar_write_buffer_atomic(p_forged, fbuf, src_sz) != 0) { ok = 0; break; }
                                         Qw4ConvertOpts f_opts = { NULL, p_forged, NULL, p_bad_out, NULL, NULL, QW4_PROF_INT4, 0u, 0u, 0, 1 };

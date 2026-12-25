@@ -461,6 +461,31 @@ static inline void scar_qw4_state_bind_init_common(
     eb->layers              = layers;
 }
 
+/* Wave 2K-1 R2 DRY: Single-source order-independent routed-expert projection shape validator (proj_kind 0=gate_up, 1=down)
+ * shared across scar_qw4_validate_and_build_routed_slot (Metal/CUDA), qw4_bind_moe_slab_cpu, and scar-qw4-convert. */
+static inline int scar_qw4_validate_routed_expert_proj_dims(
+    uint32_t proj_kind,
+    uint32_t rows,
+    uint32_t cols,
+    uint32_t d_model,
+    uint32_t* io_moe_inter
+) {
+    if (io_moe_inter == NULL || d_model == 0u) return -1;
+    uint32_t inter_cand = 0u;
+    if (proj_kind == 0u) {
+        if (cols != d_model || (rows & 1u) != 0u || (rows >> 1) == 0u) return -1;
+        inter_cand = rows >> 1;
+    } else if (proj_kind == 1u) {
+        if (rows != d_model || cols == 0u) return -1;
+        inter_cand = cols;
+    } else {
+        return -1;
+    }
+    if (*io_moe_inter == 0u) *io_moe_inter = inter_cand;
+    else if (*io_moe_inter != inter_cand) return -1;
+    return 0;
+}
+
 /* Single-source routed MoE expert Law-1 validator & ScarGpuMoeExpertSlot builder
  * (shared across Apple Metal Full-ZC/LRU and NVIDIA CUDA HBM-resident backends). */
 static inline int scar_qw4_validate_and_build_routed_slot(
@@ -488,18 +513,7 @@ static inline int scar_qw4_validate_and_build_routed_slot(
     if (nt == 0u) return -1;
     if (max_scratch_stride > 0u && pc > max_scratch_stride) return -1;
     if (max_tile_stride > 0u && nt > max_tile_stride) return -1;
-
-    if (proj_kind == 0u) {
-        if (bv.cols != d_model || (bv.rows & 1u) != 0u || (bv.rows >> 1) == 0u) return -1;
-        if (*io_moe_inter == 0u) *io_moe_inter = bv.rows >> 1;
-        else if (*io_moe_inter != (bv.rows >> 1)) return -1;
-    } else if (proj_kind == 1u) {
-        if (bv.rows != d_model || bv.cols == 0u) return -1;
-        if (*io_moe_inter == 0u) *io_moe_inter = bv.cols;
-        else if (*io_moe_inter != bv.cols) return -1;
-    } else {
-        return -1;
-    }
+    if (scar_qw4_validate_routed_expert_proj_dims(proj_kind, bv.rows, bv.cols, d_model, io_moe_inter) != 0) return -1;
 
     memset(out_slot, 0, sizeof(*out_slot));
     out_slot->blob_rel_offset = blob_rel_offset;
@@ -507,6 +521,117 @@ static inline int scar_qw4_validate_and_build_routed_slot(
     out_slot->proj_kind       = proj_kind;
     out_slot->pool_idx        = pool_idx;
     out_slot->gemv            = gp;
+    return 0;
+}
+
+/* Wave 2K-1 DRY: Single-source order-independent shared-expert projection shape validator (proj_kind 2=gate, 3=up, 4=down)
+ * shared across scar-qw4-convert (--model-dir & --from-qw4) and scar_qw4_validate_shared_expert_blob (C99/Metal/CUDA). */
+static inline int scar_qw4_validate_shared_expert_proj_dims(
+    uint32_t proj_kind,
+    uint32_t rows,
+    uint32_t cols,
+    uint32_t d_model,
+    uint32_t* io_sh_inter
+) {
+    if (io_sh_inter == NULL || d_model == 0u) return -1;
+    uint32_t inter_cand = 0u;
+    if (proj_kind == 2u || proj_kind == 3u) {
+        if (cols != d_model || rows == 0u) return -1;
+        inter_cand = rows;
+    } else if (proj_kind == 4u) {
+        if (rows != d_model || cols == 0u) return -1;
+        inter_cand = cols;
+    } else {
+        return -1;
+    }
+    if (*io_sh_inter == 0u) *io_sh_inter = inter_cand;
+    else if (*io_sh_inter != inter_cand) return -1;
+    return 0;
+}
+
+/* Wave 2K-1 DRY: Single-source order-independent shared-expert SC2D blob validator (proj_kind 2=gate, 3=up, 4=down)
+ * across C99, Apple Metal, NVIDIA CUDA, and scar-qw4-convert --from-qw4. */
+static inline int scar_qw4_validate_shared_expert_blob(
+    const uint8_t* blob_ptr,
+    size_t byte_len,
+    uint32_t proj_kind,
+    uint32_t d_model,
+    int verify_crc,
+    uint32_t* io_sh_inter,
+    ScarBlockViewV6* out_bv_opt,
+    ScarGpuBlockGemvParams* out_gp_opt
+) {
+    if (blob_ptr == NULL || byte_len == 0u || io_sh_inter == NULL || d_model == 0u) return -1;
+    if (proj_kind < 2u || proj_kind > 4u) return -1;
+    ScarBlockViewV6 bv;
+    if (scar_block_view_v6_bind(blob_ptr, byte_len, verify_crc, &bv) != 0) return -1;
+    ScarGpuBlockGemvParams gp;
+    if (scar_sci2d_build_block_gemv_params(&bv, &gp) != 0) return -1;
+    if (gp.scar_rank > 64u) return -1;
+    if (scar_core_qw4_gemv_num_tiles(gp.blocks_per_row, gp.subflags2d, gp.fwht_width) == 0u) return -1;
+    if (scar_qw4_validate_shared_expert_proj_dims(proj_kind, bv.rows, bv.cols, d_model, io_sh_inter) != 0) return -1;
+
+    if (out_bv_opt != NULL) *out_bv_opt = bv;
+    if (out_gp_opt != NULL) *out_gp_opt = gp;
+    return 0;
+}
+
+/* Wave 2K-1 DRY: Single-source fail-closed PLE layer geometry & optional SCARENG1 compatibility validator
+ * shared across C99, Apple Metal, and NVIDIA CUDA (unconditionally validates PLE tensor dimensions even when
+ * has_engram == 0, and enables has_ple + conv ring geometry strictly when has_engram != 0). */
+static inline int scar_qw4_validate_ple_layer_geom(
+    uint32_t d_model,
+    uint32_t hc_count,
+    int has_key_proj,   uint32_t key_rows,   uint32_t key_cols,
+    int has_val_proj,   uint32_t val_rows,   uint32_t val_cols,
+    int has_conv1d,     uint32_t conv_rows,  uint32_t conv_cols,
+    int has_norm_key,   uint32_t nkey_rows,
+    int has_norm_query, uint32_t nqry_rows,
+    int has_norm_conv,  uint32_t ncnv_rows,
+    int has_engram,
+    const ScarEngramHeaderV1* eng_hdr_opt,
+    int* out_has_ple,
+    uint32_t* out_p_rows,
+    uint32_t* out_conv_k,
+    uint32_t* out_conv_dil,
+    uint32_t* out_conv_ring_len
+) {
+    if (out_has_ple != NULL)       *out_has_ple = 0;
+    if (out_p_rows != NULL)        *out_p_rows = 0u;
+    if (out_conv_k != NULL)        *out_conv_k = 0u;
+    if (out_conv_dil != NULL)      *out_conv_dil = 0u;
+    if (out_conv_ring_len != NULL) *out_conv_ring_len = 0u;
+    if (out_has_ple == NULL || d_model == 0u || hc_count == 0u) return -1;
+
+    const int any_ple_sub = (has_key_proj || has_val_proj || has_conv1d ||
+                             has_norm_key || has_norm_query || has_norm_conv) ? 1 : 0;
+    if (!any_ple_sub) return 0;
+
+    if (!has_key_proj || !has_val_proj) return -1;
+    uint64_t hc_d64 = (uint64_t)hc_count * (uint64_t)d_model;
+    if ((uint64_t)key_rows != (uint64_t)d_model && (uint64_t)key_rows != hc_d64) return -1;
+    if (val_rows != d_model || key_cols == 0u || key_cols != val_cols) return -1;
+    if (has_conv1d && (conv_rows != key_rows || conv_cols == 0u || conv_cols > 16u)) return -1;
+    if (has_norm_key   && nkey_rows != key_rows) return -1;
+    if (has_norm_query && nqry_rows != key_rows) return -1;
+    if (has_norm_conv  && ncnv_rows != key_rows) return -1;
+
+    if (out_p_rows != NULL) *out_p_rows = key_rows;
+    if (!has_engram) return 0;
+
+    if (eng_hdr_opt == NULL) return -1;
+    uint64_t e_dim = (uint64_t)eng_hdr_opt->num_heads * (uint64_t)eng_hdr_opt->row_dim;
+    if (e_dim != (uint64_t)key_cols || e_dim != (uint64_t)val_cols) return -1;
+    if (has_conv1d) {
+        uint32_t dil = (eng_hdr_opt->ngram_size > 0u) ? eng_hdr_opt->ngram_size : 1u;
+        if (dil > 4u) return -1;
+        uint32_t rlen = scar_qw4_ple_conv_ring_len(conv_cols, dil);
+        if (rlen == 0u) return -1;
+        if (out_conv_k != NULL)        *out_conv_k = conv_cols;
+        if (out_conv_dil != NULL)      *out_conv_dil = dil;
+        if (out_conv_ring_len != NULL) *out_conv_ring_len = rlen;
+    }
+    *out_has_ple = 1;
     return 0;
 }
 
@@ -768,10 +893,9 @@ static inline int scar_qw4_calc_work_sc_bytes(
         return -1;
     }
     if (include_f32_chol_L != 0) {
-        size_t bsub_sq = 0u, nkv_kb = 0u;
+        size_t bsub_sq = 0u;
         if (scar_checked_mul_sz((size_t)b_sub, (size_t)b_sub, &bsub_sq) != 0 ||
-            scar_checked_mul_sz((size_t)max_sc_n_kv, (size_t)kb_eff, &nkv_kb) != 0 ||
-            scar_checked_mul_sz(nkv_kb, bsub_sq, &sc_dl_elems) != 0) {
+            scar_checked_mul3_sz((size_t)max_sc_n_kv, (size_t)kb_eff, bsub_sq, &sc_dl_elems) != 0) {
             return -1;
         }
     }
@@ -1017,6 +1141,28 @@ static inline uint32_t scar_qw4_moe_route_topk_tsallis15_f32(
     return K;
 }
 
+/* Single-source ScarQw4ModelInfo base initializer shared across scar_qw4_{cpu,metal,cuda}_open. */
+static inline void scar_qw4_init_model_info_base(
+    ScarQw4ModelInfo* out_info,
+    const ScarQw4HeaderV1* h,
+    const ScarQw4EngineConfig* cfg
+) {
+    if (out_info == NULL || h == NULL || cfg == NULL) return;
+    out_info->num_layers     = h->num_layers;
+    out_info->d_model        = h->d_model;
+    out_info->vocab_size     = h->vocab_size;
+    out_info->num_experts    = h->num_experts;
+    out_info->moe_top_k      = h->moe_top_k;
+    out_info->hc_count       = 1u;
+    out_info->num_ring_banks = cfg->num_ring_banks;
+    memcpy(out_info->ring_banks, cfg->ring_banks, sizeof(out_info->ring_banks));
+    out_info->ring_fp16      = cfg->ring_fp16 ? 1u : 0u;
+    out_info->biorth_fp16    = cfg->biorth_fp16 ? 1u : 0u;
+    out_info->biorth_buckets = (cfg->biorth_buckets > 0u) ? cfg->biorth_buckets : 1u;
+    out_info->ring_elastic   = cfg->ring_elastic ? 1u : 0u;
+    out_info->hier_prune     = (cfg->hier_prune != 0 && scar_core_qw4_hier_num_blocks(cfg->ring_len) > 0u) ? 1u : 0u;
+}
+
 /* Wave 2J-4 DRY: Single-source fail-closed validator (bounds + overflow + aliasing) for collect_calib_stats across C99, Metal & CUDA. */
 static inline int scar_qw4_validate_collect_calib_args(
     const uint32_t* token_ids,
@@ -1028,11 +1174,8 @@ static inline int scar_qw4_validate_collect_calib_args(
     const float* out_gu_col_rms,
     const float* out_exp_mass
 ) {
-    if (token_ids == NULL || out_gu_col_rms == NULL ||
-        count == 0u || count > SCAR_QW4_CALIB_MAX_TOKENS ||
-        vocab_size == 0u || num_layers == 0u || num_layers > SCAR_QW4_CALIB_MAX_LAYERS ||
-        d_model < 64u || (d_model & 63u) != 0u || d_model > SCAR_QW4_CALIB_MAX_DIM ||
-        num_experts > SCAR_QW4_CALIB_MAX_EXPERTS) {
+    if (token_ids == NULL || out_gu_col_rms == NULL || vocab_size == 0u ||
+        !scar_qw4_calib_geom_valid(num_layers, d_model, num_experts, count)) {
         return -1;
     }
     if (num_experts > 0u && out_exp_mass == NULL) return -1;

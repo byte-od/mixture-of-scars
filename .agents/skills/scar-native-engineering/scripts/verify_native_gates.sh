@@ -1256,6 +1256,17 @@ while IFS='|' read -r tag shard_name col1 rest; do
     DRY_MISSING=$((DRY_MISSING + 1))
     continue
   fi
+  if [[ "${rel}" != *.h && "${rel}" != *.hpp && "${rel}" != *.inc && "${rel}" != *.cuh &&
+        "${rel}" != "native/src/metal/scar_infer_shaders.metal" ]]; then
+    echo "[FAIL] DRY catalog anti-bloat violation in ${shard_name}: non-shared file '${rel}' ('${sym}') must not be cataloged (shared headers .h/.hpp/.inc/.cuh & scar_infer_shaders.metal helpers only)!" >&2
+    DRY_MISSING=$((DRY_MISSING + 1))
+    continue
+  fi
+  if [[ "${sym}" == k_* || "${sym}" == *_kernel ]]; then
+    echo "[FAIL] DRY catalog anti-bloat violation in ${shard_name}: GPU kernel entrypoint '${sym}' ('${rel}') must not be cataloged!" >&2
+    DRY_MISSING=$((DRY_MISSING + 1))
+    continue
+  fi
   if [[ -n "${DRY_SEEN[$sym]:-}" ]]; then
     echo "[FAIL] DRY catalog duplicate symbol: '${sym}' (first seen in ${DRY_SEEN_SHARD[$sym]} Estado ${DRY_SEEN[$sym]}, duplicated in ${shard_name} Estado ${tag})!" >&2
     DRY_MISSING=$((DRY_MISSING + 1))

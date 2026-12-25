@@ -528,11 +528,6 @@ SCAR_HD float scar_rademacher_sign(uint64_t seed, int idx) {
     return scar_core_rademacher_sign(seed, (uint32_t)idx);
 }
 
-/* Portable exact upper 64 bits of 64x64 -> 128 unsigned product (delegates to scar_math_2e_core.inc) */
-SCAR_HD uint64_t scar_mulhi_u64(uint64_t a, uint64_t b) {
-    return scar_core_mulhi_u64(a, b);
-}
-
 /* Deterministic 8D Kronecker Quasi-Monte-Carlo irrational dither in (-0.5, +0.5) (53-bit FP64 precision). */
 SCAR_HD float scar_noble8_kronecker_dither(uint64_t step, int row, int col) {
     uint64_t frac64 = scar_core_noble8_kronecker_frac64(step, row, col);
@@ -1733,6 +1728,13 @@ SCAR_HD float scar_p3d_terminal_ot_loss_and_grad_f32(
         g_pt_out[2] = scar_clamp_f64_to_f32(gpz);
     }
     return scar_clamp_f64_to_f32(fmin(loss_k, SCAR_TSALLIS15_LOSS_CAP_F64) * inv_n);
+}
+
+/* Wave 2K-1 R2 DRY: UBSan float-cast-overflow-safe FP64 -> FP32 !ginv_ok Biorth fallback wrapper (C99 == CUDA).
+ * Guards qNaN/sNaN/+-Inf via bit-level scar_isfinite_f64 and |g_val| >= 1.0 (incl. |g_val| > FLT_MAX) BEFORE float cast. */
+SCAR_HD float scar_qw4_biorth_fallback_g2_f64(double g_val) {
+    if (!scar_isfinite_f64(g_val) || g_val <= -1.0 || g_val >= 1.0) return 1.0f;
+    return scar_core_qw4_biorth_fallback_g2_f32((float)g_val);
 }
 
 #ifdef __cplusplus

@@ -552,7 +552,7 @@ static int st_cmp_name_ptr(const void* a, const void* b) {
 int scar_safetensors_bind(const uint8_t* base, size_t byte_len, ScarSafetensorsView* out_view) {
     if (base == NULL || out_view == NULL || byte_len < 10u) return -1;
     memset(out_view, 0, sizeof(*out_view));
-    out_view->mmap_view.fd = -1;
+    scar_mmap_view_init(&out_view->mmap_view);
 
     uint64_t hlen = scar_ld_le64(base);
     if (hlen < 2ULL || hlen > SCAR_SAFETENSORS_MAX_HEADER_BYTES) return -1;
@@ -703,11 +703,9 @@ int scar_safetensors_bind(const uint8_t* base, size_t byte_len, ScarSafetensorsV
 int scar_safetensors_open_mmap(const char* path, ScarSafetensorsView* out_view) {
     if (path == NULL || out_view == NULL) return -1;
     memset(out_view, 0, sizeof(*out_view));
-    out_view->mmap_view.fd = -1;
+    scar_mmap_view_init(&out_view->mmap_view);
 
-    ScarMmapView mm;
-    memset(&mm, 0, sizeof(mm));
-    mm.fd = -1;
+    ScarMmapView mm = SCAR_MMAP_VIEW_INIT;
     if (scar_mmap_open(path, 0, &mm) != 0) return -1;
 
     if (scar_safetensors_bind((const uint8_t*)mm.base_ptr, mm.byte_len, out_view) != 0) {
@@ -726,7 +724,7 @@ void scar_safetensors_close(ScarSafetensorsView* view) {
         scar_mmap_close(&view->mmap_view);
     }
     memset(view, 0, sizeof(*view));
-    view->mmap_view.fd = -1;
+    scar_mmap_view_init(&view->mmap_view);
 }
 
 const ScarSafetensorsTensorInfo* scar_safetensors_find(const ScarSafetensorsView* view, const char* name) {

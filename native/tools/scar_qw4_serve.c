@@ -55,52 +55,19 @@ static void serve_print_usage(void) {
         "       scar-qw4-serve --self-test\n"
         "\n"
         "Options:\n"
-        "  --model <path>          SCARQW41 model container (required)\n"
-        "  --bpe <path>            SCARBPE1 binary tokenizer (required for HTTP text serving)\n"
-        "  --engram <path>         Optional SCARENG1 PLE/Engram container\n"
-        "  --uscar <path>          Optional .uscar v2 long-term memory cartridge\n"
-        "  --uscar-create          Create empty .uscar v2 at --uscar if missing (Law-10 O_EXCL)\n"
-        "  --auto-rrr              Enable automatic post-turn BiorthogonalDualWheel -> .uscar v2 RRR drain (opt-in)\n"
-        "  --no-auto-rrr           Disable automatic post-turn BiorthogonalDualWheel -> .uscar v2 RRR drain (default)\n"
-        "  --backend auto|metal|cuda|cpu Execution backend (default: auto)\n"
-        "  --host <ipv4>           Bind IPv4 address (default: 127.0.0.1)\n"
-        "  --port <1..65535>       TCP listen port (default: 8080)\n"
-        "  --model-name <id>       Advertised /v1/models ID (default: qwen4-35b-scache)\n"
-        "  --cache-entries <0..16> In-RAM SCARQW4S prefix snapshot LRU slots (default: 3)\n"
-        "  --cache-mb <0..4096>    In-RAM prefix snapshot cache byte budget in MiB (default: 512)\n"
-        "  --state-dir <dir>       Optional persistent SCARQW4P v1/v2/v3 disk prefix cache directory\n"
-        "  --disk-cache-entries <N> Max persisted disk prefix entries in [0..64] (default: 16)\n"
-        "  --disk-cache-mb <N>     Max persisted disk prefix bytes in MiB [0..16384] (default: 4096)\n"
-        "  --prefix-stride <N>     Disk-only intermediate prefix checkpoint stride (0=off, default: 4096)\n"
-        "  --allow-remote-admin    Allow non-loopback clients on /v1/scar/* admin endpoints\n"
-        "  --max-tokens <1..16384> Default max_tokens if omitted by client (default: 512)\n"
-        "  --max-body-bytes <N>    Max HTTP request body bytes (default: 4194304)\n"
-        "  --ring-len <4..2048>    SCache sliding ring length (default: 512)\n"
-        "  --ring-profile <mode>   ScarRingBank profile: single|think|agent|agent-pro (default: single)\n"
-        "  --ring-fp16             Store SCache Ring K/V in 2^E-equilibrated FP16 (-50%% ring RAM/BW)\n"
-        "  --biorth-fp16           Store SCache Biorth K/V in 2^E-equilibrated FP16 (-50%% Biorth RAM/BW)\n"
-        "  --ring-elastic          Enable 2-Zone Elastic Bank-0 retention (protected 25%% tail + attn head)\n"
-        "  --hier-prune            Enable 2-Level MasterCtrlRing exact 0.0-ULP Cauchy-Schwarz block pruning\n"
-        "  --biorth-slots <4..8192> Biorthogonal dual-wheel total slots (default: 256)\n"
-        "  --biorth-buckets <1..128> Power-of-2 Walsh-Rademacher orthogonal Biorth buckets in {1..128} (default: 1)\n"
-        "  --sink-len <0..8>       Pinned attention sink slots (default: 4)\n"
-        "  --sal-decay <float>     Biorth/Ring salience decay in [0.9,0.99999] (default: 0.9995)\n"
-        "  --surp-thresh <float>   Biorth admission surprise threshold in [0,1] (default: 0.05)\n"
-        "  --temp <float>          Default Tsallis-1.5 temperature >= 0 (default: 1.0)\n"
-        "  --auto-cap-gain <0..4>  Zero-Sync m_8 adaptive cap gain (default: 0.0)\n"
-        "  --vacuum-kappa <0..1>   Epistemic vacuum threshold (default: 0.0)\n"
-        "  --anti-loop <float>     Generation-only recent-token repulsion (default: 0.0)\n"
-        "  --reactive-anti-loop    Enable reactive cycle repulsion & circular <think> brake\n"
-        "  --think-budget <0..16384> Hard token budget for <think> before deterministic </think> close (0=off)\n"
-        "  --spec-draft <0..8>     Sovereign bounded O(1) speculative draft horizon (0=off, lossless Metal GPU verify)\n"
-        "  --so2-phase <0|mult64>  Proper-time SO(2) phase dim (default: 64)\n"
-        "  --ring-beta <float>     SCache sliding ring inverse-temp beta\n"
-        "  --load-state <path>     Optional initial SCARQW4S snapshot to load at startup\n"
-        "  --save-state <path>     Optional path to save SCARQW4S snapshot on clean shutdown\n"
-        "  --verify-crc            Verify full multi-GB container payload CRC32 at open (opt-in; Law-1 always on)\n"
-        "  --no-verify-crc         Skip full container payload CRC32 on open (default; Law-1 checks remain)\n"
-        "  --self-test             Run loopback HTTP/1.1 + SSE + prefix-cache + error self-test\n"
+        "  --model <path>            SCARQW41 model container (required)\n"
+        "  --bpe <path>              SCARBPE1 binary tokenizer (required for HTTP text serving)\n"
+        "  --host <ipv4>             Bind IPv4 address (default: 127.0.0.1)\n"
+        "  --port <1..65535>         TCP listen port (default: 8080)\n"
+        "  --model-name <id>         Advertised /v1/models ID (default: qwen4-35b-scache)\n"
+        "  --cache-entries <0..16>   In-RAM SCARQW4S prefix snapshot LRU slots (default: 3)\n"
+        "  --cache-mb <0..4096>      In-RAM prefix snapshot cache byte budget in MiB (default: 512)\n"
+        "  --allow-remote-admin      Allow non-loopback clients on /v1/scar/* admin endpoints\n"
+        "  --max-tokens <1..16384>   Default max_tokens if omitted by client (default: 512)\n"
+        "  --max-body-bytes <N>      Max HTTP request body bytes (default: 4194304)\n"
     );
+    scar_qw4_tool_print_common_opts(stdout);
+    printf("  -h, --help                Show this help\n");
 }
 
 /* ============================================================================
@@ -1180,19 +1147,19 @@ static int serve_handle_chat_completions(int cfd, ServeState* st, const ServeHtt
                         st->bpe, &req, stepped_toks[si], gen_toks, gen_toks_cap, &gen_tokens,
                         &raw_out, &raw_len, &raw_cap, stop_hold, &stream_emitted,
                         &sdec, &sse, &finish_reason, &hit_stop_str, &oom_err, NULL, NULL) != 0) {
-                    if (si + 1u < n_stepped) spec_overstepped = 1;
+                    spec_overstepped = 1;
                     draft_stop = 1;
                     break;
                 }
                 if (st->drafter != NULL) scar_qw4_token_drafter_push(st->drafter, stepped_toks[si]);
             }
             if (draft_stop) {
-                if (stepped_gen > gen_tokens) stepped_gen = gen_tokens;
                 break;
             }
             m = stepped_m[n_stepped - 1u];
             uint32_t last_stepped_tok = stepped_toks[n_stepped - 1u];
-            if (scar_qw4_live_think_router_check_brake(&think_rt, last_stepped_tok)) {
+            if (gen_tokens < req.max_tokens &&
+                scar_qw4_live_think_router_check_brake(&think_rt, last_stepped_tok)) {
                 uint32_t close_toks[SCAR_QW4_THINK_CLOSE_MAX_TOKS];
                 uint32_t n_close = 0u;
                 uint32_t rem_budget = req.max_tokens - gen_tokens;
@@ -1212,13 +1179,13 @@ static int serve_handle_chat_completions(int cfd, ServeState* st, const ServeHtt
                                 st->bpe, &req, close_toks[ci], gen_toks, gen_toks_cap, &gen_tokens,
                                 &raw_out, &raw_len, &raw_cap, stop_hold, &stream_emitted,
                                 &sdec, &sse, &finish_reason, &hit_stop_str, &oom_err, NULL, NULL) != 0) {
+                            spec_overstepped = 1;
                             brake_stop = 1;
                             break;
                         }
                         if (st->drafter != NULL) scar_qw4_token_drafter_push(st->drafter, close_toks[ci]);
                     }
                     if (brake_stop) {
-                        if (stepped_gen > gen_tokens) stepped_gen = gen_tokens;
                         break;
                     }
                 }
@@ -1242,8 +1209,9 @@ static int serve_handle_chat_completions(int cfd, ServeState* st, const ServeHtt
         scar_qw4_chat_request_free(&req);
         return -1;
     }
-    if (oom_err) {
+    if (oom_err || step_err) {
         scar_qw4_live_think_router_wipe_ephemeral(&think_rt, &st->ops);
+        if (step_err && st->ops.reset_state != NULL) (void)st->ops.reset_state(st->ops.ctx);
         free(sse.wire_content);
         free(gen_toks);
         free(route_tags);
@@ -1251,7 +1219,9 @@ static int serve_handle_chat_completions(int cfd, ServeState* st, const ServeHtt
         free(ptoks);
         free(raw_out);
         scar_qw4_chat_request_free(&req);
-        return req.stream ? -1 : serve_send_error(cfd, 500, "Internal Server Error", "OOM during generation");
+        return req.stream ? -1 : serve_send_error(
+            cfd, 500, "Internal Server Error",
+            oom_err ? "OOM during generation" : "engine step failed");
     }
 
     if (req.stream && !sse.io_err && !hit_stop_str && raw_len > stream_emitted) {
@@ -1419,8 +1389,9 @@ static int serve_handle_chat_completions(int cfd, ServeState* st, const ServeHtt
         }
     }
 
-    /* Wave 1A / 2D-1 / 2J-3: Capture exact turn-closed post-generation snapshot (skipped if auto-RRR drain or mid-batch stop-string overstep!) */
-    if (rc == 0 && !drain_minted && !spec_overstepped && st->cache != NULL && !g_serve_stop && !oom_err && !step_err &&
+    /* Wave 1A / 2D-1 / 2J-3 / 2K-1: Capture exact turn-closed post-generation snapshot
+     * (when spec_overstepped != 0, force Regime B rollback-to-prefix + canonical prefill rather than using live state!) */
+    if (rc == 0 && !drain_minted && st->cache != NULL && !g_serve_stop && !oom_err && !step_err &&
         !sse.io_err && !(req.stream && sse.wire_oom) && gen_tokens > 0u && turn_prefix_toks > 0u &&
         strcmp(finish_reason, "vacuum") != 0 && gen_toks != NULL) {
         const char* cap_content = req.stream ? sse.wire_content : parsed.content;
@@ -1428,7 +1399,7 @@ static int serve_handle_chat_completions(int cfd, ServeState* st, const ServeHtt
         (void)scar_qw4_cache_capture_post_turn_routed(
             &st->ops, st->cache, st->bpe, ptoks, route_ids, route_tags, (uint32_t)n_tok_sz, turn_prefix_toks,
             gen_toks, gen_tokens, stepped_gen,
-            (int)(think_rt.live_think_touched != 0u || think_rt.think_brake_fired != 0u),
+            (int)(think_rt.live_think_touched != 0u || think_rt.think_brake_fired != 0u || spec_overstepped != 0),
             req.enable_thinking,
             cap_content, cap_len, parsed.tool_calls, parsed.num_tool_calls);
     }
@@ -2756,13 +2727,15 @@ int main(int argc, char** argv) {
     }
 
     close(lfd);
+    int exit_rc = 0;
     if (opts.save_state_path != NULL) {
         if (st.ops.save_state_file(st.ops.ctx, opts.save_state_path) != 0) {
-            fprintf(stderr, "scar-qw4-serve: warning: failed to save state snapshot to '%s'\n", opts.save_state_path);
+            fprintf(stderr, "scar-qw4-serve: error: failed to save state snapshot to '%s'\n", opts.save_state_path);
+            exit_rc = 1;
         }
     }
     scar_qw4_token_drafter_destroy(st.drafter);
     scar_qw4_prefix_cache_destroy(cache);
     scar_qw4_tool_close_engine(&te);
-    return 0;
+    return exit_rc;
 }

@@ -10,6 +10,9 @@
  * alignment-safe), Law-10 (atomic O_CREAT|O_EXCL|O_NOFOLLOW + fsync + rename).
  */
 
+#ifndef _FILE_OFFSET_BITS
+#define _FILE_OFFSET_BITS 64
+#endif
 #if !defined(_POSIX_C_SOURCE) || _POSIX_C_SOURCE < 200809L
 #define _POSIX_C_SOURCE 200809L
 #endif
@@ -22,9 +25,11 @@
 #include <fcntl.h>
 #include <limits.h>
 #include <math.h>
+#include <pthread.h>
 #include <stddef.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -558,45 +563,52 @@ void scar_qw4_writer_abort(ScarQw4StreamWriter* w) {
 }
 
 /* ============================================================================
- * 2. SCARENG1 — 64-Bit O(1) mmap PLE/Engram Container
+ * 2. SCARENG1 — 64-Bit O(1) mmap & F_NOCACHE Cached PLE/Engram Container
  * ============================================================================ */
 
-int scar_engram_view_bind(const uint8_t* base, size_t byte_len, int verify_crc, ScarEngramView* out_view) {
-    if (base == NULL || out_view == NULL || byte_len < sizeof(ScarEngramHeaderV1)) {
-        return -1;
-    }
-    memset(out_view, 0, sizeof(*out_view));
+static int scar_engram_geom_valid(
+    uint32_t row_dim,
+    uint32_t num_heads,
+    uint32_t ngram_size,
+    uint64_t num_entries
+) {
+    if (!scar_engram_row_dim_valid(row_dim)) return 0;
+    if (num_heads == 0u || num_heads > SCAR_ENGRAM_MAX_HEADS) return 0;
+    if (ngram_size != 2u && ngram_size != 3u) return 0;
+    if (num_entries == 0ULL) return 0;
+    return 1;
+}
 
-    ScarEngramHeaderV1 hdr;
-    memcpy(&hdr, base, sizeof(hdr));
+/* Strictly Law-1 header-only validator: magic/version/flags -> hdr_crc32 -> geometry -> 64B alignment ->
+ * overflow-safe bounds -> scar_spans64_verify_disjoint(3u). Runs BEFORE any pread() or slice at meta_offset! */
+static int scar_engram_validate_hdr(
+    const ScarEngramHeaderV1* hdr_in,
+    uint64_t file_len,
+    uint64_t* out_meta_bytes
+) {
+    if (out_meta_bytes != NULL) *out_meta_bytes = 0ULL;
+    if (hdr_in == NULL || file_len < sizeof(ScarEngramHeaderV1)) return -1;
+    ScarEngramHeaderV1 hdr = *hdr_in;
     if (memcmp(hdr.magic, SCAR_ENGRAM_MAGIC, 8u) != 0) return -1;
     if (hdr.version != SCAR_ENGRAM_VERSION) return -1;
     if ((hdr.flags & ~SCAR_ENGRAM_FLAG_KNOWN_MASK) != 0u) return -1;
 
     uint32_t calc_hdr_crc = scar_crc32_compute(&hdr, offsetof(ScarEngramHeaderV1, hdr_crc32), 0u);
     if (calc_hdr_crc != hdr.hdr_crc32) return -1;
-    if (verify_crc != 0) {
-        uint32_t calc_pay_crc = scar_crc32_compute(base + 64u, byte_len - 64u, 0u);
-        if (calc_pay_crc != hdr.payload_crc32) return -1;
-    }
 
-    if (hdr.row_dim < 64u || hdr.row_dim > SCAR_ENGRAM_MAX_ROW_DIM || (hdr.row_dim & 63u) != 0u) return -1;
+    if (!scar_engram_geom_valid(hdr.row_dim, hdr.num_heads, hdr.ngram_size, hdr.num_entries)) return -1;
     int is_ms = ((hdr.flags & SCAR_ENGRAM_FLAG_MULTISHELL) != 0u) ? 1 : 0;
-    uint32_t expected_stride = (hdr.row_dim / 64u) * (is_ms ? 12u : 10u);
+    uint32_t expected_stride = scar_engram_row_stride_bytes(hdr.row_dim, is_ms);
     if (hdr.row_stride_bytes != expected_stride) return -1;
-    if (hdr.num_heads == 0u || hdr.num_heads > SCAR_ENGRAM_MAX_HEADS) return -1;
-    if (hdr.ngram_size != 2u && hdr.ngram_size != 3u) return -1;
-    if (hdr.num_entries == 0ULL) return -1;
 
     if ((hdr.meta_offset & 63ULL) != 0ULL || hdr.meta_offset < 64ULL) return -1;
     if ((hdr.data_offset & 63ULL) != 0ULL || hdr.data_offset < 64ULL) return -1;
 
-    uint64_t meta_bytes = (3ULL + 2ULL * (uint64_t)hdr.num_heads) * 8ULL;
+    uint64_t meta_bytes = scar_engram_meta_bytes(hdr.num_heads);
     uint64_t data_bytes = 0ULL;
     if (scar_checked_mul_u64(hdr.num_entries, (uint64_t)hdr.row_stride_bytes, &data_bytes) != 0) {
         return -1;
     }
-    uint64_t file_len = (uint64_t)byte_len;
     if (!scar_range_in_bounds_u64(hdr.meta_offset, meta_bytes, file_len)) return -1;
     if (!scar_range_in_bounds_u64(hdr.data_offset, data_bytes, file_len)) return -1;
 
@@ -606,45 +618,77 @@ int scar_engram_view_bind(const uint8_t* base, size_t byte_len, int verify_crc, 
         {hdr.data_offset, hdr.data_offset + data_bytes}
     };
     if (!scar_spans64_verify_disjoint(spans, 3u)) return -1;
+    if (out_meta_bytes != NULL) *out_meta_bytes = meta_bytes;
+    return 0;
+}
 
-    const uint8_t* mp = base + (size_t)hdr.meta_offset;
+static int scar_engram_parse_meta(
+    const ScarEngramHeaderV1* hdr,
+    const uint8_t* meta_src,
+    size_t meta_avail,
+    ScarEngramView* out_view
+) {
+    if (hdr == NULL || meta_src == NULL || out_view == NULL) return -1;
+    uint64_t meta_bytes = scar_engram_meta_bytes(hdr->num_heads);
+    if ((uint64_t)meta_avail < meta_bytes) return -1;
+
     for (uint32_t k = 0u; k < 3u; ++k) {
-        out_view->multipliers[k] = scar_ld_le_i64(mp + (size_t)k * 8u);
+        out_view->multipliers[k] = scar_ld_le_i64(meta_src + (size_t)k * 8u);
     }
-    const uint8_t* off_p = mp + 24u;
-    const uint8_t* voc_p = off_p + (size_t)hdr.num_heads * 8u;
-    for (uint32_t h = 0u; h < hdr.num_heads; ++h) {
+    const uint8_t* off_p = meta_src + 24u;
+    const uint8_t* voc_p = off_p + (size_t)hdr->num_heads * 8u;
+    for (uint32_t h = 0u; h < hdr->num_heads; ++h) {
         int64_t hoff = scar_ld_le_i64(off_p + (size_t)h * 8u);
         int64_t hvoc = scar_ld_le_i64(voc_p + (size_t)h * 8u);
-        if (hoff < 0 || hvoc <= 0) {
-            memset(out_view, 0, sizeof(*out_view));
-            return -1;
-        }
-        uint64_t uoff = (uint64_t)hoff;
-        uint64_t uvoc = (uint64_t)hvoc;
-        if (uoff > hdr.num_entries || uvoc > hdr.num_entries - uoff) {
+        if (!scar_engram_head_span_valid(hoff, hvoc, hdr->num_entries)) {
             memset(out_view, 0, sizeof(*out_view));
             return -1;
         }
         out_view->head_offsets[h]     = hoff;
         out_view->head_vocab_sizes[h] = hvoc;
     }
+    out_view->hdr = *hdr;
+    return 0;
+}
+
+int scar_engram_view_bind(const uint8_t* base, size_t byte_len, int verify_crc, ScarEngramView* out_view) {
+    if (base == NULL || out_view == NULL || byte_len < sizeof(ScarEngramHeaderV1)) {
+        return -1;
+    }
+    memset(out_view, 0, sizeof(*out_view));
+
+    ScarEngramHeaderV1 hdr;
+    memcpy(&hdr, base, sizeof(hdr));
+    uint64_t meta_bytes = 0ULL;
+    /* Strictly Law-1: validate header CRC, geometry, bounds & 3-span disjointness BEFORE touching meta_offset! */
+    if (scar_engram_validate_hdr(&hdr, (uint64_t)byte_len, &meta_bytes) != 0 ||
+        scar_engram_parse_meta(&hdr, base + (size_t)hdr.meta_offset,
+                               byte_len - (size_t)hdr.meta_offset, out_view) != 0) {
+        memset(out_view, 0, sizeof(*out_view));
+        return -1;
+    }
+    if (verify_crc != 0) {
+        uint32_t calc_pay_crc = scar_crc32_compute(base + 64u, byte_len - 64u, 0u);
+        if (calc_pay_crc != hdr.payload_crc32) {
+            memset(out_view, 0, sizeof(*out_view));
+            return -1;
+        }
+    }
 
     out_view->base_ptr = base;
     out_view->byte_len = byte_len;
-    out_view->hdr      = hdr;
     out_view->data_ptr = base + (size_t)hdr.data_offset;
     return 0;
 }
 
 int scar_engram_encode_row_f32(const float* row_in, uint32_t row_dim, int use_multishell, uint8_t* out_packed) {
     if (row_in == NULL || out_packed == NULL) return -1;
-    if (row_dim < 64u || row_dim > SCAR_ENGRAM_MAX_ROW_DIM || (row_dim & 63u) != 0u) return -1;
+    if (!scar_engram_row_dim_valid(row_dim)) return -1;
 
     scar_ensure_global_luts();
     const float* signs64 = scar_get_canonical_signs64();
     uint32_t nblk = row_dim / 64u;
-    size_t blk_stride = use_multishell ? 12u : 10u;
+    size_t blk_stride = (size_t)scar_engram_row_stride_bytes(64u, use_multishell);
 
     for (uint32_t b = 0u; b < nblk; ++b) {
         float blk_clean[64];
@@ -684,23 +728,20 @@ int scar_engram_encode_row_f32(const float* row_in, uint32_t row_dim, int use_mu
     return 0;
 }
 
-int scar_engram_decode_row_o1_f32(const ScarEngramView* view, uint64_t row_idx, float* out_row) {
-    if (view == NULL || view->data_ptr == NULL || out_row == NULL) return -1;
-    if (row_idx >= view->hdr.num_entries) return -1;
-
-    uint64_t byte_off = 0ULL;
-    if (scar_checked_mul_u64(row_idx, (uint64_t)view->hdr.row_stride_bytes, &byte_off) != 0) {
-        return -1;
-    }
-    if (!scar_u64_fits_size_t(byte_off)) return -1;
-
+static int scar_engram_decode_packed_row_f32(
+    const ScarEngramHeaderV1* hdr,
+    const uint8_t* row_ptr,
+    float* out_row
+) {
+    if (hdr == NULL || row_ptr == NULL || out_row == NULL) return -1;
+    if ((hdr->flags & ~SCAR_ENGRAM_FLAG_KNOWN_MASK) != 0u || !scar_engram_row_dim_valid(hdr->row_dim)) return -1;
+    int is_ms = ((hdr->flags & SCAR_ENGRAM_FLAG_MULTISHELL) != 0u) ? 1 : 0;
+    if (hdr->row_stride_bytes != scar_engram_row_stride_bytes(hdr->row_dim, is_ms)) return -1;
     scar_ensure_global_luts();
     const float (*e8_lut)[8] = scar_get_canonical_e8_lut();
     const float* signs64 = scar_get_canonical_signs64();
-    int is_ms = ((view->hdr.flags & SCAR_ENGRAM_FLAG_MULTISHELL) != 0u) ? 1 : 0;
-    size_t blk_stride = is_ms ? 12u : 10u;
-    uint32_t nblk = view->hdr.row_dim / 64u;
-    const uint8_t* row_ptr = view->data_ptr + (size_t)byte_off;
+    size_t blk_stride = (size_t)scar_engram_row_stride_bytes(64u, is_ms);
+    uint32_t nblk = hdr->row_dim / 64u;
 
     for (uint32_t b = 0u; b < nblk; ++b) {
         const uint8_t* bp = row_ptr + (size_t)b * blk_stride;
@@ -734,6 +775,408 @@ int scar_engram_decode_row_o1_f32(const ScarEngramView* view, uint64_t row_idx, 
     return 0;
 }
 
+int scar_engram_decode_row_o1_f32(const ScarEngramView* view, uint64_t row_idx, float* out_row) {
+    if (view == NULL || view->data_ptr == NULL || out_row == NULL) return -1;
+    if (row_idx >= view->hdr.num_entries) return -1;
+
+    uint64_t byte_off = 0ULL;
+    if (scar_checked_mul_u64(row_idx, (uint64_t)view->hdr.row_stride_bytes, &byte_off) != 0) {
+        return -1;
+    }
+    if (!scar_u64_fits_size_t(byte_off)) return -1;
+    if (view->base_ptr != NULL || view->byte_len > 0u) {
+        if (view->base_ptr == NULL || view->data_ptr < view->base_ptr) return -1;
+        size_t data_base_off = (size_t)(view->data_ptr - view->base_ptr);
+        if (data_base_off > view->byte_len) return -1;
+        uint64_t avail = (uint64_t)(view->byte_len - data_base_off);
+        if (!scar_range_in_bounds_u64(byte_off, (uint64_t)view->hdr.row_stride_bytes, avail)) return -1;
+    }
+    return scar_engram_decode_packed_row_f32(&view->hdr, view->data_ptr + (size_t)byte_off, out_row);
+}
+
+#define SCAR_ENGRAM_CACHE_WAYS                4u
+#define SCAR_ENGRAM_CACHE_LOCK_STRIPES        64u
+#define SCAR_ENGRAM_CACHE_SETS_PER_LOCK_SHIFT 4u   /* 16 sets/stripe => 512B tags + 128kB data (zero 128B false sharing) */
+#define SCAR_ENGRAM_CACHE_LOCK_ALIGN          128u
+#define SCAR_ENGRAM_CACHE_HAND_SHIFT          62u  /* Top 2 bits of tags[base_way] hold FIFO hand; 62-bit tag > INT64_MAX/10 */
+#define SCAR_ENGRAM_CACHE_TAG_MASK            ((1ULL << SCAR_ENGRAM_CACHE_HAND_SHIFT) - 1ULL)
+#define SCAR_ENGRAM_CACHE_FAST_ROW_BYTES      256u /* Stack fast-path (<= 256B => zero ___chkstk_darwin stack probe) */
+#define SCAR_ENGRAM_LOCK_PAD_BYTES \
+    (((sizeof(pthread_mutex_t) & (SCAR_ENGRAM_CACHE_LOCK_ALIGN - 1u)) != 0u) \
+         ? (SCAR_ENGRAM_CACHE_LOCK_ALIGN - (sizeof(pthread_mutex_t) & (SCAR_ENGRAM_CACHE_LOCK_ALIGN - 1u))) \
+         : SCAR_ENGRAM_CACHE_LOCK_ALIGN)
+
+typedef struct {
+    pthread_mutex_t mtx;
+    uint8_t         pad[SCAR_ENGRAM_LOCK_PAD_BYTES];
+} ScarEngramLockStripe;
+typedef char scar_assert_engram_lock_stripe_128b[((sizeof(ScarEngramLockStripe) & 127u) == 0u) ? 1 : -1];
+
+typedef struct {
+    uint64_t              set_mask;
+    size_t                lock_mask;
+    size_t                row_stride;
+    uint64_t              file_len;
+    uint64_t*             tags;       /* Law-8: 128B-aligned uint64_t* (bits 0..61 = tag, bits 62..63 of way 0 = FIFO hand) */
+    uint8_t*              data;       /* 128B-aligned packed row payload arena */
+    ScarEngramLockStripe* locks;      /* 128B-aligned & 128B-strided stripes (zero Apple Silicon cross-core false sharing) */
+    uint32_t              locks_inited;
+} ScarEngramRowCache;
+
+static void scar_engram_row_cache_destroy(ScarEngramRowCache* c) {
+    if (c == NULL) return;
+    if (c->locks != NULL) {
+        for (uint32_t i = 0u; i < c->locks_inited; ++i) {
+            (void)pthread_mutex_destroy(&c->locks[i].mtx);
+        }
+        free(c->locks);
+    }
+    free(c->tags);
+    free(c->data);
+    free(c);
+}
+
+static ScarEngramRowCache* scar_engram_row_cache_create(size_t row_stride, size_t budget_bytes, uint64_t file_len) {
+    if (row_stride == 0u || row_stride > (size_t)SCAR_ENGRAM_MAX_ROW_STRIDE_BYTES) return NULL;
+    size_t per_set_tags = (size_t)SCAR_ENGRAM_CACHE_WAYS * sizeof(uint64_t);
+    size_t per_set_data = 0u, per_set_tot = 0u;
+    if (scar_checked_mul_sz((size_t)SCAR_ENGRAM_CACHE_WAYS, row_stride, &per_set_data) != 0 ||
+        scar_checked_add_sz(per_set_tags, per_set_data, &per_set_tot) != 0) {
+        return NULL;
+    }
+    if (budget_bytes < per_set_tot) return NULL;
+
+    size_t max_sets = budget_bytes / per_set_tot;
+    size_t num_sets = 1u;
+    while (num_sets <= (max_sets >> 1) && num_sets < ((size_t)1u << 22)) {
+        num_sets <<= 1;
+    }
+
+    size_t tags_bytes = 0u, data_bytes = 0u;
+    if (scar_checked_mul_sz(num_sets, per_set_tags, &tags_bytes) != 0 ||
+        scar_checked_mul_sz(num_sets, per_set_data, &data_bytes) != 0) {
+        return NULL;
+    }
+
+    size_t stripe_blocks = num_sets >> SCAR_ENGRAM_CACHE_SETS_PER_LOCK_SHIFT;
+    if (stripe_blocks == 0u) stripe_blocks = 1u;
+    const uint32_t n_stripes = (stripe_blocks < (size_t)SCAR_ENGRAM_CACHE_LOCK_STRIPES)
+        ? (uint32_t)stripe_blocks
+        : SCAR_ENGRAM_CACHE_LOCK_STRIPES;
+
+    ScarEngramRowCache* c = (ScarEngramRowCache*)calloc(1u, sizeof(ScarEngramRowCache));
+    if (c == NULL) return NULL;
+    void* locks_mem = NULL;
+    void* tags_mem  = NULL;
+    void* data_mem  = NULL;
+    const size_t locks_bytes = (size_t)n_stripes * sizeof(ScarEngramLockStripe);
+    if (posix_memalign(&locks_mem, SCAR_ENGRAM_CACHE_LOCK_ALIGN, locks_bytes) == 0) {
+        memset(locks_mem, 0, locks_bytes);
+        c->locks = (ScarEngramLockStripe*)locks_mem;
+    }
+    if (posix_memalign(&tags_mem, SCAR_ENGRAM_CACHE_LOCK_ALIGN, tags_bytes) == 0) {
+        memset(tags_mem, 0, tags_bytes);
+        c->tags = (uint64_t*)tags_mem;
+    }
+    if (posix_memalign(&data_mem, SCAR_ENGRAM_CACHE_LOCK_ALIGN, data_bytes) == 0) {
+        memset(data_mem, 0, data_bytes);
+        c->data = (uint8_t*)data_mem;
+    }
+    if (c->locks == NULL || c->tags == NULL || c->data == NULL) {
+        scar_engram_row_cache_destroy(c);
+        return NULL;
+    }
+    c->set_mask   = (uint64_t)(num_sets - 1u);
+    c->lock_mask  = (size_t)(n_stripes - 1u);
+    c->row_stride = row_stride;
+    c->file_len   = file_len;
+    for (uint32_t i = 0u; i < n_stripes; ++i) {
+        if (pthread_mutex_init(&c->locks[i].mtx, NULL) != 0) {
+            scar_engram_row_cache_destroy(c);
+            return NULL;
+        }
+        c->locks_inited++;
+    }
+    return c;
+}
+
+void scar_engram_reader_close(ScarEngramReader* reader) {
+    if (reader == NULL) return;
+    if (reader->cache_impl != NULL) {
+        scar_engram_row_cache_destroy((ScarEngramRowCache*)reader->cache_impl);
+        reader->cache_impl = NULL;
+    }
+    if (reader->fd >= 0) {
+        close(reader->fd);
+        reader->fd = -1;
+    }
+    scar_mmap_close(&reader->mm);
+    scar_engram_reader_init(reader);
+}
+
+int scar_engram_reader_open_ex(
+    const char* path,
+    int verify_crc,
+    uint64_t mmap_max_bytes,
+    size_t cache_budget_bytes,
+    ScarEngramReader* out_reader
+) {
+    if (out_reader != NULL) scar_engram_reader_init(out_reader);
+    if (path == NULL || path[0] == '\0' || out_reader == NULL) return -1;
+
+    uint64_t file_len = 0ULL;
+    int fd = scar_open_regular_fd(path, 0, &file_len);
+    if (fd < 0) return -1;
+    if (file_len < sizeof(ScarEngramHeaderV1)) {
+        close(fd);
+        return -1;
+    }
+
+    if (file_len <= mmap_max_bytes && scar_u64_fits_size_t(file_len)) {
+        /* Map the already-open validated fd directly (zero second open() pathname TOCTOU!). */
+        if (scar_mmap_adopt_fd(fd, file_len, 0, &out_reader->mm) != 0) return -1;
+#ifdef POSIX_MADV_RANDOM
+        (void)posix_madvise(out_reader->mm.base_ptr, out_reader->mm.byte_len, POSIX_MADV_RANDOM);
+#endif
+        if (scar_engram_view_bind((const uint8_t*)out_reader->mm.base_ptr, out_reader->mm.byte_len,
+                                  verify_crc ? 1 : 0, &out_reader->view) != 0) {
+            goto fail;
+        }
+        scar_ensure_global_luts();
+        return 0;
+    }
+
+    out_reader->fd = fd;
+    const size_t eff_budget = (cache_budget_bytes > 0u)
+        ? cache_budget_bytes
+        : (size_t)SCAR_ENGRAM_READER_DEFAULT_CACHE_BYTES;
+
+    /* 1. Strictly Law-1: read & validate 64B header BEFORE enabling F_NOCACHE or reading meta_offset! */
+    ScarEngramHeaderV1 hdr;
+    uint64_t meta_bytes = 0ULL;
+    if (scar_pread_exact_fd(fd, &hdr, sizeof(hdr), 0ULL, file_len) != 0 ||
+        scar_engram_validate_hdr(&hdr, file_len, &meta_bytes) != 0 ||
+        meta_bytes > (uint64_t)SCAR_ENGRAM_MAX_META_BYTES) {
+        goto fail;
+    }
+
+    /* 2. Pre-allocate fixed O(1) 4-way row cache BEFORE multi-GB CRC scan; fail closed if budget/RAM insufficient. */
+    ScarEngramRowCache* cache = scar_engram_row_cache_create((size_t)hdr.row_stride_bytes, eff_budget, file_len);
+    if (cache == NULL) goto fail;
+    out_reader->cache_impl = cache;
+    out_reader->use_cache  = 1;
+
+    (void)scar_fd_enable_direct_nocache(fd);
+
+    /* 3. Read & validate 64B-aligned head table at validated hdr.meta_offset */
+    uint8_t meta_buf[SCAR_ENGRAM_MAX_META_BYTES];
+    if (scar_pread_exact_fd(fd, meta_buf, (size_t)meta_bytes, hdr.meta_offset, file_len) != 0 ||
+        scar_engram_parse_meta(&hdr, meta_buf, (size_t)meta_bytes, &out_reader->view) != 0) {
+        goto fail;
+    }
+
+    /* 4. Stream-verify payload_crc32 over [64 .. file_len) AFTER Law-1 geometry validation (0 UBC pollution!). */
+    if (verify_crc != 0) {
+        const size_t k_crc_chunk = (size_t)(1u << 20);
+        uint8_t* crc_buf = (uint8_t*)malloc(k_crc_chunk);
+        if (crc_buf == NULL) goto fail;
+        uint32_t running_crc = 0u;
+        uint64_t pos = 64ULL;
+        while (pos < file_len) {
+            uint64_t rem = file_len - pos;
+            size_t chunk = (rem > (uint64_t)k_crc_chunk) ? k_crc_chunk : (size_t)rem;
+            if (scar_pread_exact_fd(fd, crc_buf, chunk, pos, file_len) != 0) {
+                free(crc_buf);
+                goto fail;
+            }
+            running_crc = scar_crc32_compute(crc_buf, chunk, running_crc);
+            pos += (uint64_t)chunk;
+        }
+        free(crc_buf);
+        if (running_crc != hdr.payload_crc32) goto fail;
+    }
+
+    scar_ensure_global_luts();
+    return 0;
+
+fail:
+    scar_engram_reader_close(out_reader);
+    return -1;
+}
+
+int scar_engram_reader_open(const char* path, int verify_crc, ScarEngramReader* out_reader) {
+    return scar_engram_reader_open_ex(
+        path, verify_crc,
+        SCAR_ENGRAM_READER_DEFAULT_MMAP_MAX_BYTES,
+        (size_t)SCAR_ENGRAM_READER_DEFAULT_CACHE_BYTES,
+        out_reader);
+}
+
+static int scar_engram_reader_decode_cached_buf_f32(
+    const ScarEngramReader* reader,
+    ScarEngramRowCache* c,
+    size_t stride,
+    uint64_t row_idx,
+    uint64_t file_off,
+    uint8_t* local_row,
+    float* out_row
+) {
+    /* row_idx < SCAR_ENGRAM_CACHE_TAG_MASK guarantees 1 <= tag <= SCAR_ENGRAM_CACHE_TAG_MASK (bits 62..63 == 0)! */
+    const uint64_t tag      = row_idx + 1ULL;
+    const size_t   set_idx  = (size_t)(scar_core_splitmix64(tag) & c->set_mask);
+    const size_t   lock_idx = (set_idx >> SCAR_ENGRAM_CACHE_SETS_PER_LOCK_SHIFT) & c->lock_mask;
+    const size_t   base_way = set_idx * (size_t)SCAR_ENGRAM_CACHE_WAYS;
+    int hit = 0;
+
+    pthread_mutex_lock(&c->locks[lock_idx].mtx);
+    for (size_t w = 0u; w < (size_t)SCAR_ENGRAM_CACHE_WAYS; ++w) {
+        if ((c->tags[base_way + w] & SCAR_ENGRAM_CACHE_TAG_MASK) == tag) {
+            memcpy(local_row, c->data + (base_way + w) * stride, stride);
+            hit = 1;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&c->locks[lock_idx].mtx);
+
+    if (!hit) {
+        if (scar_pread_exact_fd(reader->fd, local_row, stride, file_off, c->file_len) != 0) {
+            return -1;
+        }
+        pthread_mutex_lock(&c->locks[lock_idx].mtx);
+        int dup = 0;
+        for (size_t w = 0u; w < (size_t)SCAR_ENGRAM_CACHE_WAYS; ++w) {
+            if ((c->tags[base_way + w] & SCAR_ENGRAM_CACHE_TAG_MASK) == tag) {
+                dup = 1;
+                break;
+            }
+        }
+        if (!dup) {
+            const uint64_t slot0  = c->tags[base_way];
+            const size_t   vic    = (size_t)((slot0 >> SCAR_ENGRAM_CACHE_HAND_SHIFT) & (uint64_t)(SCAR_ENGRAM_CACHE_WAYS - 1u));
+            const uint64_t next_h = ((uint64_t)((vic + 1u) & (size_t)(SCAR_ENGRAM_CACHE_WAYS - 1u))) << SCAR_ENGRAM_CACHE_HAND_SHIFT;
+            if (vic == 0u) {
+                c->tags[base_way] = next_h | tag;
+            } else {
+                c->tags[base_way] = (slot0 & SCAR_ENGRAM_CACHE_TAG_MASK) | next_h;
+                c->tags[base_way + vic] = tag;
+            }
+            memcpy(c->data + (base_way + vic) * stride, local_row, stride);
+        }
+        pthread_mutex_unlock(&c->locks[lock_idx].mtx);
+    }
+    return scar_engram_decode_packed_row_f32(&reader->view.hdr, local_row, out_row);
+}
+
+SCAR_NOINLINE static int scar_engram_reader_decode_cached_wide_f32(
+    const ScarEngramReader* reader,
+    ScarEngramRowCache* c,
+    size_t stride,
+    uint64_t row_idx,
+    uint64_t file_off,
+    float* out_row
+) {
+    uint8_t wide_row[SCAR_ENGRAM_MAX_ROW_STRIDE_BYTES];
+    return scar_engram_reader_decode_cached_buf_f32(reader, c, stride, row_idx, file_off, wide_row, out_row);
+}
+
+int scar_engram_reader_decode_row_o1_f32(const ScarEngramReader* reader, uint64_t row_idx, float* out_row) {
+    if (reader == NULL || out_row == NULL) return -1;
+    if (!reader->use_cache) {
+        return scar_engram_decode_row_o1_f32(&reader->view, row_idx, out_row);
+    }
+    if (reader->fd < 0 || reader->cache_impl == NULL ||
+        row_idx >= reader->view.hdr.num_entries || row_idx >= SCAR_ENGRAM_CACHE_TAG_MASK) {
+        return -1;
+    }
+    ScarEngramRowCache* c = (ScarEngramRowCache*)reader->cache_impl;
+    const size_t stride = c->row_stride;
+    if (stride == 0u || stride > (size_t)SCAR_ENGRAM_MAX_ROW_STRIDE_BYTES ||
+        stride != (size_t)reader->view.hdr.row_stride_bytes) {
+        return -1;
+    }
+
+    uint64_t rel_off = 0ULL, file_off = reader->view.hdr.data_offset;
+    if (scar_checked_mul_u64(row_idx, (uint64_t)stride, &rel_off) != 0 ||
+        scar_checked_add_u64(&file_off, rel_off) != 0) {
+        return -1;
+    }
+    if (stride <= (size_t)SCAR_ENGRAM_CACHE_FAST_ROW_BYTES) {
+        uint8_t fast_row[SCAR_ENGRAM_CACHE_FAST_ROW_BYTES];
+        return scar_engram_reader_decode_cached_buf_f32(reader, c, stride, row_idx, file_off, fast_row, out_row);
+    }
+    return scar_engram_reader_decode_cached_wide_f32(reader, c, stride, row_idx, file_off, out_row);
+}
+
+static int scar_engram_build_hdr_and_meta(
+    uint32_t row_dim,
+    int use_multishell,
+    uint32_t num_heads,
+    uint32_t ngram_size,
+    uint64_t num_entries,
+    const int64_t multipliers[3],
+    const int64_t* head_offsets,
+    const int64_t* head_vocab_sizes,
+    ScarEngramHeaderV1* out_hdr,
+    uint8_t* out_meta_buf,
+    size_t meta_buf_cap,
+    uint64_t* out_meta_aligned,
+    uint64_t* out_data_bytes_opt,
+    uint64_t* out_total_bytes_opt
+) {
+    if (out_hdr == NULL || out_meta_buf == NULL || out_meta_aligned == NULL) return -1;
+    if (!scar_engram_geom_valid(row_dim, num_heads, ngram_size, num_entries)) return -1;
+    if (multipliers == NULL || head_offsets == NULL || head_vocab_sizes == NULL) return -1;
+    for (uint32_t h = 0u; h < num_heads; ++h) {
+        if (!scar_engram_head_span_valid(head_offsets[h], head_vocab_sizes[h], num_entries)) return -1;
+    }
+
+    uint32_t stride = scar_engram_row_stride_bytes(row_dim, use_multishell);
+    uint64_t meta_bytes = scar_engram_meta_bytes(num_heads);
+    uint64_t meta_al = 0ULL, data_bytes = 0ULL, data_al = 0ULL;
+    if (scar_checked_align_pow2_u64(meta_bytes, 64ULL, &meta_al) != 0) return -1;
+    if (!scar_u64_fits_size_t(meta_al) || meta_buf_cap < (size_t)meta_al) return -1;
+    if (scar_checked_mul_u64(num_entries, (uint64_t)stride, &data_bytes) != 0) return -1;
+    if (scar_checked_align_pow2_u64(data_bytes, 64ULL, &data_al) != 0) return -1;
+
+    uint64_t data_off = 64ULL;
+    if (scar_checked_add_u64(&data_off, meta_al) != 0) return -1;
+    uint64_t total_u64 = data_off;
+    if (scar_checked_add_u64(&total_u64, data_al) != 0) return -1;
+
+    memset(out_hdr, 0, sizeof(*out_hdr));
+    memcpy(out_hdr->magic, SCAR_ENGRAM_MAGIC, 8u);
+    out_hdr->version          = SCAR_ENGRAM_VERSION;
+    out_hdr->flags            = use_multishell ? SCAR_ENGRAM_FLAG_MULTISHELL : 0u;
+    out_hdr->row_dim          = row_dim;
+    out_hdr->row_stride_bytes = stride;
+    out_hdr->num_heads        = num_heads;
+    out_hdr->ngram_size       = ngram_size;
+    out_hdr->num_entries      = num_entries;
+    out_hdr->meta_offset      = 64ULL;
+    out_hdr->data_offset      = data_off;
+
+    memset(out_meta_buf, 0, (size_t)meta_al);
+    for (uint32_t k = 0u; k < 3u; ++k) {
+        uint64_t u = 0ULL;
+        memcpy(&u, &multipliers[k], sizeof(u));
+        scar_st_le64(out_meta_buf + (size_t)k * 8u, u);
+    }
+    uint8_t* off_p = out_meta_buf + 24u;
+    uint8_t* voc_p = off_p + (size_t)num_heads * 8u;
+    for (uint32_t h = 0u; h < num_heads; ++h) {
+        uint64_t uo = 0ULL, uv = 0ULL;
+        memcpy(&uo, &head_offsets[h], sizeof(uo));
+        memcpy(&uv, &head_vocab_sizes[h], sizeof(uv));
+        scar_st_le64(off_p + (size_t)h * 8u, uo);
+        scar_st_le64(voc_p + (size_t)h * 8u, uv);
+    }
+
+    *out_meta_aligned = meta_al;
+    if (out_data_bytes_opt  != NULL) *out_data_bytes_opt  = data_bytes;
+    if (out_total_bytes_opt != NULL) *out_total_bytes_opt = total_u64;
+    return 0;
+}
+
 size_t scar_engram_pack_to_buf(
     uint32_t row_dim,
     int use_multishell,
@@ -747,70 +1190,24 @@ size_t scar_engram_pack_to_buf(
     uint8_t* dst,
     size_t dst_cap
 ) {
-    if (row_dim < 64u || row_dim > SCAR_ENGRAM_MAX_ROW_DIM || (row_dim & 63u) != 0u) return 0u;
-    if (num_heads == 0u || num_heads > SCAR_ENGRAM_MAX_HEADS) return 0u;
-    if (ngram_size != 2u && ngram_size != 3u) return 0u;
-    if (num_entries == 0ULL) return 0u;
-    if (multipliers == NULL || head_offsets == NULL || head_vocab_sizes == NULL) return 0u;
-
-    for (uint32_t h = 0u; h < num_heads; ++h) {
-        if (head_offsets[h] < 0 || head_vocab_sizes[h] <= 0) return 0u;
-        uint64_t uoff = (uint64_t)head_offsets[h];
-        uint64_t uvoc = (uint64_t)head_vocab_sizes[h];
-        if (uoff > num_entries || uvoc > num_entries - uoff) return 0u;
+    ScarEngramHeaderV1 hdr;
+    uint8_t meta_buf[(size_t)SCAR_ALIGN64_U64(SCAR_ENGRAM_MAX_META_BYTES)];
+    uint64_t meta_aligned = 0ULL, data_bytes = 0ULL, total_u64 = 0ULL;
+    if (scar_engram_build_hdr_and_meta(
+            row_dim, use_multishell, num_heads, ngram_size, num_entries,
+            multipliers, head_offsets, head_vocab_sizes,
+            &hdr, meta_buf, sizeof(meta_buf), &meta_aligned, &data_bytes, &total_u64) != 0 ||
+        !scar_u64_fits_size_t(total_u64)) {
+        return 0u;
     }
-
-    uint32_t stride = (row_dim / 64u) * (use_multishell ? 12u : 10u);
-    uint64_t meta_bytes = (3ULL + 2ULL * (uint64_t)num_heads) * 8ULL;
-    uint64_t meta_aligned = 0ULL;
-    uint64_t data_bytes = 0ULL;
-    uint64_t data_aligned = 0ULL;
-    if (scar_checked_align_pow2_u64(meta_bytes, 64ULL, &meta_aligned) != 0) return 0u;
-    if (scar_checked_mul_u64(num_entries, (uint64_t)stride, &data_bytes) != 0) return 0u;
-    if (scar_checked_align_pow2_u64(data_bytes, 64ULL, &data_aligned) != 0) return 0u;
-
-    uint64_t meta_off = 64ULL;
-    uint64_t data_off = meta_off;
-    uint64_t total_u64 = 0ULL;
-    if (scar_checked_add_u64(&data_off, meta_aligned) != 0) return 0u;
-    total_u64 = data_off;
-    if (scar_checked_add_u64(&total_u64, data_aligned) != 0) return 0u;
-    if (!scar_u64_fits_size_t(total_u64)) return 0u;
 
     size_t total = (size_t)total_u64;
     if (dst == NULL) return total;
     if (packed_rows == NULL || dst_cap < total) return 0u;
 
     memset(dst, 0, total);
-    ScarEngramHeaderV1 hdr;
-    memset(&hdr, 0, sizeof(hdr));
-    memcpy(hdr.magic, SCAR_ENGRAM_MAGIC, 8u);
-    hdr.version          = SCAR_ENGRAM_VERSION;
-    hdr.flags            = use_multishell ? SCAR_ENGRAM_FLAG_MULTISHELL : 0u;
-    hdr.row_dim          = row_dim;
-    hdr.row_stride_bytes = stride;
-    hdr.num_heads        = num_heads;
-    hdr.ngram_size       = ngram_size;
-    hdr.num_entries      = num_entries;
-    hdr.meta_offset      = meta_off;
-    hdr.data_offset      = data_off;
-
-    uint8_t* mp = dst + (size_t)meta_off;
-    for (uint32_t k = 0u; k < 3u; ++k) {
-        uint64_t u = 0ULL;
-        memcpy(&u, &multipliers[k], sizeof(u));
-        scar_st_le64(mp + (size_t)k * 8u, u);
-    }
-    uint8_t* off_p = mp + 24u;
-    uint8_t* voc_p = off_p + (size_t)num_heads * 8u;
-    for (uint32_t h = 0u; h < num_heads; ++h) {
-        uint64_t uo = 0ULL, uv = 0ULL;
-        memcpy(&uo, &head_offsets[h], sizeof(uo));
-        memcpy(&uv, &head_vocab_sizes[h], sizeof(uv));
-        scar_st_le64(off_p + (size_t)h * 8u, uo);
-        scar_st_le64(voc_p + (size_t)h * 8u, uv);
-    }
-    memcpy(dst + (size_t)data_off, packed_rows, (size_t)data_bytes);
+    memcpy(dst + (size_t)hdr.meta_offset, meta_buf, (size_t)meta_aligned);
+    memcpy(dst + (size_t)hdr.data_offset, packed_rows, (size_t)data_bytes);
 
     scar_seal_header64_crc32(dst, total, &hdr, &hdr.payload_crc32, &hdr.hdr_crc32);
     ScarEngramView chk;
@@ -834,75 +1231,46 @@ int scar_engram_writer_begin(
     memset(w, 0, sizeof(*w));
     w->fd = -1;
 
-    if (row_dim < 64u || row_dim > SCAR_ENGRAM_MAX_ROW_DIM || (row_dim & 63u) != 0u) return -1;
-    if (num_heads == 0u || num_heads > SCAR_ENGRAM_MAX_HEADS) return -1;
-    if (ngram_size != 2u && ngram_size != 3u) return -1;
-    if (num_entries == 0ULL) return -1;
-    if (multipliers == NULL || head_offsets == NULL || head_vocab_sizes == NULL) return -1;
-    for (uint32_t h = 0u; h < num_heads; ++h) {
-        if (head_offsets[h] < 0 || head_vocab_sizes[h] <= 0) return -1;
-        uint64_t uo = (uint64_t)head_offsets[h], uv = (uint64_t)head_vocab_sizes[h];
-        if (uo > num_entries || uv > num_entries - uo) return -1;
+    uint8_t meta_buf[(size_t)SCAR_ALIGN64_U64(SCAR_ENGRAM_MAX_META_BYTES)];
+    uint64_t meta_al = 0ULL;
+    if (scar_engram_build_hdr_and_meta(
+            row_dim, use_multishell, num_heads, ngram_size, num_entries,
+            multipliers, head_offsets, head_vocab_sizes,
+            &w->hdr, meta_buf, sizeof(meta_buf), &meta_al, NULL, NULL) != 0) {
+        memset(w, 0, sizeof(*w));
+        w->fd = -1;
+        return -1;
     }
-    if (scar_dst_path_reject_nonreg(dst_path) != 0) return -1;
-
-    size_t dlen = strlen(dst_path);
-    if (dlen >= sizeof(w->dst_path)) return -1;
-    memcpy(w->dst_path, dst_path, dlen + 1u);
-
-    uint32_t stride = (row_dim / 64u) * (use_multishell ? 12u : 10u);
-    uint64_t meta_bytes = (3ULL + 2ULL * (uint64_t)num_heads) * 8ULL;
-    uint64_t meta_al = 0ULL, data_bytes = 0ULL, data_al = 0ULL;
-    if (scar_checked_align_pow2_u64(meta_bytes, 64ULL, &meta_al) != 0) return -1;
-    if (scar_checked_mul_u64(num_entries, (uint64_t)stride, &data_bytes) != 0) return -1;
-    if (scar_checked_align_pow2_u64(data_bytes, 64ULL, &data_al) != 0) return -1;
-    uint64_t data_off = 64ULL;
-    uint64_t total_est = 0ULL;
-    if (scar_checked_add_u64(&data_off, meta_al) != 0) return -1;
-    total_est = data_off;
-    if (scar_checked_add_u64(&total_est, data_al) != 0) return -1;
-
-    int fd = scar_open_unique_tmp_fd(dst_path, w->tmp_path, sizeof(w->tmp_path));
-    if (fd < 0) return -1;
-    w->fd = fd;
-
-    if (scar_fd_write_zeros_crc32(w->fd, 64ULL, NULL) != 0) {
-        scar_engram_writer_abort(w);
+    if (scar_dst_path_reject_nonreg(dst_path) != 0) {
+        memset(w, 0, sizeof(*w));
+        w->fd = -1;
         return -1;
     }
 
-    uint8_t meta_buf[640]; /* max (3 + 2*32)*8 = 536 B <= 640 B */
-    memset(meta_buf, 0, sizeof(meta_buf));
-    for (uint32_t k = 0u; k < 3u; ++k) {
-        uint64_t u = 0ULL;
-        memcpy(&u, &multipliers[k], sizeof(u));
-        scar_st_le64(meta_buf + (size_t)k * 8u, u);
+    size_t dlen = strlen(dst_path);
+    if (dlen >= sizeof(w->dst_path)) {
+        memset(w, 0, sizeof(*w));
+        w->fd = -1;
+        return -1;
     }
-    for (uint32_t h = 0u; h < num_heads; ++h) {
-        uint64_t uo = 0ULL, uv = 0ULL;
-        memcpy(&uo, &head_offsets[h], sizeof(uo));
-        memcpy(&uv, &head_vocab_sizes[h], sizeof(uv));
-        scar_st_le64(meta_buf + 24u + (size_t)h * 8u, uo);
-        scar_st_le64(meta_buf + 24u + ((size_t)num_heads + (size_t)h) * 8u, uv);
+    memcpy(w->dst_path, dst_path, dlen + 1u);
+
+    int fd = scar_open_unique_tmp_fd(dst_path, w->tmp_path, sizeof(w->tmp_path));
+    if (fd < 0) {
+        memset(w, 0, sizeof(*w));
+        w->fd = -1;
+        return -1;
     }
-    if (scar_write_all_fd(w->fd, meta_buf, (size_t)meta_al) != 0) {
+    w->fd = fd;
+
+    if (scar_fd_write_zeros_crc32(w->fd, 64ULL, NULL) != 0 ||
+        scar_write_all_fd(w->fd, meta_buf, (size_t)meta_al) != 0) {
         scar_engram_writer_abort(w);
         return -1;
     }
     w->running_payload_crc = scar_crc32_compute(meta_buf, (size_t)meta_al, 0u);
-
-    memcpy(w->hdr.magic, SCAR_ENGRAM_MAGIC, 8u);
-    w->hdr.version          = SCAR_ENGRAM_VERSION;
-    w->hdr.flags            = use_multishell ? SCAR_ENGRAM_FLAG_MULTISHELL : 0u;
-    w->hdr.row_dim          = row_dim;
-    w->hdr.row_stride_bytes = stride;
-    w->hdr.num_heads        = num_heads;
-    w->hdr.ngram_size       = ngram_size;
-    w->hdr.num_entries      = num_entries;
-    w->hdr.meta_offset      = 64ULL;
-    w->hdr.data_offset      = data_off;
-    w->rows_written         = 0ULL;
-    w->cur_offset           = data_off;
+    w->rows_written        = 0ULL;
+    w->cur_offset          = w->hdr.data_offset;
     return 0;
 }
 
@@ -2419,12 +2787,6 @@ static int qw4_state_add_aligned_seg(uint64_t* io_cur, uint64_t raw_bytes, uint6
     return scar_checked_add_u64(io_cur, aligned);
 }
 
-static int qw4_state_mul3_u64(uint64_t a, uint64_t b, uint64_t c, uint64_t* out_v) {
-    uint64_t ab = 0ULL;
-    if (scar_checked_mul_u64(a, b, &ab) != 0) return -1;
-    return scar_checked_mul_u64(ab, c, out_v);
-}
-
 static int qw4_state_compute_layer_layout(
     uint32_t layer_flags,
     uint32_t dn_num_v_heads,
@@ -2457,10 +2819,10 @@ static int qw4_state_compute_layer_layout(
         if (dn_num_v_heads == 0u || dn_k_dim == 0u || dn_v_dim == 0u || dn_k_dim != dn_v_dim) return -1;
         uint64_t conv_b = 0ULL, s_b = 0ULL;
         if (dn_conv_k > 0u) {
-            if (dn_qkv_total == 0u || qw4_state_mul3_u64((uint64_t)dn_conv_k, (uint64_t)dn_qkv_total, 4ULL, &conv_b) != 0) return -1;
+            if (dn_qkv_total == 0u || scar_checked_mul3_u64((uint64_t)dn_conv_k, (uint64_t)dn_qkv_total, 4ULL, &conv_b) != 0) return -1;
         }
         uint64_t s_el = 0ULL;
-        if (qw4_state_mul3_u64((uint64_t)dn_num_v_heads, (uint64_t)dn_k_dim, (uint64_t)dn_v_dim, &s_el) != 0 ||
+        if (scar_checked_mul3_u64((uint64_t)dn_num_v_heads, (uint64_t)dn_k_dim, (uint64_t)dn_v_dim, &s_el) != 0 ||
             scar_checked_mul_u64(s_el, 4ULL, &s_b) != 0) {
             return -1;
         }
@@ -2488,20 +2850,20 @@ static int qw4_state_compute_layer_layout(
         const uint64_t bk_elem_b = is_bfp16 ? 2ULL : 4ULL;
         uint64_t wf_b = 0ULL, rg_b = 0ULL, ra_b = 0ULL, sk_b = 0ULL, bo_b = 0ULL, bs_b = 0ULL, nk_b = 0ULL;
         uint64_t rb_b = 0ULL, bst_b = 0ULL, rt_b = 0ULL, rke_b = 0ULL, bke_b = 0ULL;
-        if (qw4_state_mul3_u64((uint64_t)qsa_kv_out,           (uint64_t)qsa_sub_d,    4ULL,      &wf_b) != 0 ||
-            qw4_state_mul3_u64((uint64_t)persisted_ring_slots, (uint64_t)qsa_kv_out,   rk_elem_b, &rg_b) != 0 ||
-            qw4_state_mul3_u64((uint64_t)qsa_n_kv,             (uint64_t)persisted_ring_slots, 4ULL, &ra_b) != 0 ||
-            qw4_state_mul3_u64((uint64_t)sink_len,             (uint64_t)qsa_kv_out,   4ULL,      &sk_b) != 0 ||
-            qw4_state_mul3_u64((uint64_t)biorth_slots,         (uint64_t)qsa_kv_out,   bk_elem_b, &bo_b) != 0 ||
-            qw4_state_mul3_u64((uint64_t)qsa_n_kv,             (uint64_t)biorth_slots, 4ULL,      &bs_b) != 0 ||
-            qw4_state_mul3_u64((uint64_t)qsa_n_kv,             (uint64_t)biorth_buckets, 4ULL,    &nk_b) != 0) {
+        if (scar_checked_mul3_u64((uint64_t)qsa_kv_out,           (uint64_t)qsa_sub_d,    4ULL,      &wf_b) != 0 ||
+            scar_checked_mul3_u64((uint64_t)persisted_ring_slots, (uint64_t)qsa_kv_out,   rk_elem_b, &rg_b) != 0 ||
+            scar_checked_mul3_u64((uint64_t)qsa_n_kv,             (uint64_t)persisted_ring_slots, 4ULL, &ra_b) != 0 ||
+            scar_checked_mul3_u64((uint64_t)sink_len,             (uint64_t)qsa_kv_out,   4ULL,      &sk_b) != 0 ||
+            scar_checked_mul3_u64((uint64_t)biorth_slots,         (uint64_t)qsa_kv_out,   bk_elem_b, &bo_b) != 0 ||
+            scar_checked_mul3_u64((uint64_t)qsa_n_kv,             (uint64_t)biorth_slots, 4ULL,      &bs_b) != 0 ||
+            scar_checked_mul3_u64((uint64_t)qsa_n_kv,             (uint64_t)biorth_buckets, 4ULL,    &nk_b) != 0) {
             return -1;
         }
         if (has_birth) {
             if (scar_checked_mul_u64((uint64_t)persisted_ring_slots, 4ULL, &rb_b) != 0) return -1;
         }
         if (num_ring_banks >= 2u) {
-            if (qw4_state_mul3_u64((uint64_t)num_ring_banks, (uint64_t)SCAR_QW4_SC_META_BANK_WORDS, 4ULL, &bst_b) != 0) {
+            if (scar_checked_mul3_u64((uint64_t)num_ring_banks, (uint64_t)SCAR_QW4_SC_META_BANK_WORDS, 4ULL, &bst_b) != 0) {
                 return -1;
             }
         }
@@ -2509,7 +2871,7 @@ static int qw4_state_compute_layer_layout(
             if (scar_checked_mul_u64((uint64_t)persisted_ring_slots, 4ULL, &rt_b) != 0) return -1;
         }
         if (is_fp16) {
-            if (qw4_state_mul3_u64((uint64_t)qsa_n_kv, (uint64_t)persisted_ring_slots, 4ULL, &rke_b) != 0) return -1;
+            if (scar_checked_mul3_u64((uint64_t)qsa_n_kv, (uint64_t)persisted_ring_slots, 4ULL, &rke_b) != 0) return -1;
         }
         if (is_bfp16) {
             bke_b = bs_b;
@@ -2541,7 +2903,7 @@ static int qw4_state_compute_layer_layout(
     if ((layer_flags & SCAR_QW4_STATE_LAYER_PLE) != 0u) {
         if (ple_conv_ring_len == 0u || ple_proj_rows == 0u) return -1;
         uint64_t ple_b = 0ULL;
-        if (qw4_state_mul3_u64((uint64_t)ple_conv_ring_len, (uint64_t)ple_proj_rows, 4ULL, &ple_b) != 0 ||
+        if (scar_checked_mul3_u64((uint64_t)ple_conv_ring_len, (uint64_t)ple_proj_rows, 4ULL, &ple_b) != 0 ||
             qw4_state_add_aligned_seg(&cur, ple_b, &lay.ple_conv_off, &lay.ple_conv_bytes) != 0) {
             return -1;
         }
@@ -3942,10 +4304,6 @@ size_t scar_qw4_disk_prefix_calc_total_bytes_ex(uint32_t n_tokens, int has_route
     return (size_t)total;
 }
 
-size_t scar_qw4_disk_prefix_calc_total_bytes(uint32_t n_tokens, size_t snap_len) {
-    return scar_qw4_disk_prefix_calc_total_bytes_ex(n_tokens, 0, 0, snap_len);
-}
-
 int scar_qw4_disk_prefix_validate_header(
     const uint8_t* hdr_buf,
     size_t hdr_len,
@@ -4305,20 +4663,6 @@ int scar_qw4_disk_prefix_pack_buf_ex(
     return 0;
 }
 
-int scar_qw4_disk_prefix_pack_buf(
-    const uint32_t* tokens,
-    uint32_t n_tokens,
-    const uint8_t* snap_buf,
-    size_t snap_len,
-    uint64_t uscar_fingerprint,
-    uint8_t* dst,
-    size_t dst_cap,
-    size_t* out_written
-) {
-    return scar_qw4_disk_prefix_pack_buf_ex(
-        tokens, NULL, NULL, n_tokens, snap_buf, snap_len, uscar_fingerprint, dst, dst_cap, out_written);
-}
-
 int scar_qw4_disk_prefix_validate_buf(
     const uint8_t* buf,
     size_t byte_len,
@@ -4485,9 +4829,8 @@ int scar_qw4_gqa_lift_kv_to_d_f32(
         return -1;
     }
     uint64_t o_in64 = (uint64_t)n_q * (uint64_t)hd;
-    if (o_in64 < (uint64_t)d_model || (o_in64 % (uint64_t)d_model) != 0ULL) return -1;
-    uint64_t q_fold64 = o_in64 / (uint64_t)d_model;
-    if (q_fold64 == 0ULL) return -1;
+    if (o_in64 < (uint64_t)d_model || o_in64 > (uint64_t)UINT32_MAX || (o_in64 % (uint64_t)d_model) != 0ULL) return -1;
+    uint64_t q_fold64 = (uint64_t)scar_core_qw4_uscar_q_fold((uint32_t)o_in64, d_model);
 
     double q_stack[4096];
     double v_stack[4096];
@@ -4972,9 +5315,9 @@ int scar_qw4_validate_raw_tensor_bytes(
     else if (kind == SCAR_QW4_TKIND_RAW_I64)  elem_bytes = 8ULL;
     else return -1;
 
-    uint64_t rc = 0ULL, need = 0ULL;
-    if (scar_checked_mul_u64((uint64_t)rows, (uint64_t)cols, &rc) != 0 ||
-        scar_checked_mul_u64(rc, elem_bytes, &need) != 0 ||
+    uint64_t rc = (uint64_t)rows * (uint64_t)cols;
+    uint64_t need = 0ULL;
+    if (scar_checked_mul3_u64((uint64_t)rows, (uint64_t)cols, elem_bytes, &need) != 0 ||
         !scar_u64_fits_size_t(need) ||
         byte_len != (size_t)need) {
         return -1;
@@ -5034,10 +5377,7 @@ size_t scar_qw4_calib_pack_to_buf(
     uint8_t* dst,
     size_t dst_cap
 ) {
-    if (num_layers == 0u || num_layers > SCAR_QW4_CALIB_MAX_LAYERS ||
-        d_model < 64u || (d_model & 63u) != 0u || d_model > SCAR_QW4_CALIB_MAX_DIM ||
-        num_experts > SCAR_QW4_CALIB_MAX_EXPERTS ||
-        num_tokens == 0u || num_tokens > SCAR_QW4_CALIB_MAX_TOKENS ||
+    if (!scar_qw4_calib_geom_valid(num_layers, d_model, num_experts, num_tokens) ||
         gu_col_rms == NULL || (num_experts > 0u && exp_mass_opt == NULL)) {
         return 0u;
     }
@@ -5091,9 +5431,7 @@ size_t scar_qw4_calib_pack_to_buf(
     hdr.gu_rms_offset   = 64ULL;
     hdr.exp_mass_offset = exp_off;
     hdr.total_bytes     = total64;
-    hdr.payload_crc32   = scar_crc32_compute(dst + 64u, total - 64u, 0u);
-    hdr.hdr_crc32       = scar_crc32_compute(&hdr, offsetof(ScarQw4CalibHeaderV1, hdr_crc32), 0u);
-    memcpy(dst, &hdr, sizeof(hdr));
+    scar_seal_header64_crc32(dst, total, &hdr, &hdr.payload_crc32, &hdr.hdr_crc32);
 
     ScarQw4CalibView vchk;
     if (scar_qw4_calib_view_bind(dst, total, 1, &vchk) != 0) return 0u;
@@ -5146,10 +5484,7 @@ int scar_qw4_calib_view_bind(
     if (exp_hcrc != hdr.hdr_crc32) return -1;
 
     /* Law 1 Step 3: alignment, dimension bounds & exact file length */
-    if (hdr.num_layers == 0u || hdr.num_layers > SCAR_QW4_CALIB_MAX_LAYERS ||
-        hdr.d_model < 64u || (hdr.d_model & 63u) != 0u || hdr.d_model > SCAR_QW4_CALIB_MAX_DIM ||
-        hdr.num_experts > SCAR_QW4_CALIB_MAX_EXPERTS ||
-        hdr.num_tokens == 0u || hdr.num_tokens > SCAR_QW4_CALIB_MAX_TOKENS ||
+    if (!scar_qw4_calib_geom_valid(hdr.num_layers, hdr.d_model, hdr.num_experts, hdr.num_tokens) ||
         hdr.total_bytes != (uint64_t)byte_len ||
         (hdr.total_bytes & 63ULL) != 0ULL ||
         hdr.gu_rms_offset < 64ULL || (hdr.gu_rms_offset & 63ULL) != 0ULL) {
