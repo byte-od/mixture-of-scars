@@ -1,6 +1,6 @@
 # Categoria F2 — `SCARQW41`, `SCARENG1` (`ScarEngramReader`), `SCARBPE1`, `SCARQW4S/P/C` & `SGM`
 
-> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `F2`** · **`181` Estado 1 + `13` Estado 2 = `194` símbolos (`0` Estado 3)**
+> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `F2`** · **`193` Estado 1 + `13` Estado 2 = `206` símbolos (`0` Estado 3)**
 
 ## Categoria F2 — `SCARQW41`, `SCARENG1` (`ScarEngramReader`), `SCARBPE1`, `SCARQW4S/P/C` & `SGM`
 
@@ -188,6 +188,18 @@
 | `scar_qw4_calib_view_bind` | `native/include/scar_qw4_containers.h` | C/C++ | Validador Law-1 `sNaN`-safe de `SCARQW4C` |
 | `SCAR_QW4_SGM_POST_SCAR_CANCEL_RATIO_F32` | `native/include/scar_math_2e_core.inc` | All | Razão `0.00390625f` (`2^-8`) de cancelamento pós-`(scar + spike)` em `scar_core_qw4_sgm_post_scar_fail_f32` |
 | `scar_core_qw4_sgm_post_scar_fail_f32` | `native/include/scar_math_2e_core.inc` | All | Guarda Law-7 bilinear pós-`(scar + spike)` FTZ-imune combinando Hölder + cancelamento `>= 8` bits contra truncamento FP16 |
+| `SCAR_QW4_GEMV_MAX_ROWS_PER_TG` | `native/include/scar_math_2e_core.inc` | All | Teto `16u` linhas/TG (`4` linhas/SIMDgroup em `work_rows >= 512`) de `k_qw4_block_gemv` |
+| `SCAR_QW4_HC_UP_CHANNELS_PER_TG` | `native/include/scar_math_2e_core.inc` | All | Largura `4u` canais `d`/TG (`1` canal `d`/SIMDgroup × `4` SGs) no modo fundido `SCAR_QW4_RAW_ACT_HC4_CONTRACT` |
+| `SCAR_QW4_SPEC_EWMA_INIT_Q10` | `native/include/scar_math_2e_core.inc` | All | Semente inicial `768u` (`75%` em escala Q10) da EWMA de aceite especulativo em `ScarQw4TokenDrafter` |
+| `SCAR_QW4_ENGRAM_IO_PAGE_BYTES` | `native/include/scar_math_2e_core.inc` | All | Página física `16384u` (`16 KiB`) de coalescência LBA `F_NOCACHE` no decodificador em lote `ScarEngramReader` |
+| `SCAR_QW4_ENGRAM_BATCH_MAX_LOOKUPS` | `native/include/scar_math_2e_core.inc` | All | Janela fixa `O(1)` `32768u` (`2048` passos × `16` cabeças) de buscas LBA ordenadas em `ScarEngramRowCache` |
+| `scar_core_qw4_block_gemv_rows_per_sg` | `native/include/scar_math_2e_core.inc` | All | Seletor adaptativo `{1, 2, 4}` linhas/SG (`work_rows < 64`, `64..511`, `>= 512`) de `k_qw4_block_gemv` (Metal & CUDA) |
+| `scar_core_qw4_block_gemv_rows_per_tg` | `native/include/scar_math_2e_core.inc` | All | Largura adaptativa `{4, 8, 16}` linhas/TG (divisores exatos de `64`) de `k_qw4_block_gemv` |
+| `scar_core_qw4_spec_draft_horizon_ex` | `native/include/scar_math_2e_core.inc` | All | Seletor de horizonte especulativo com consenso positivo 2-grama, consciência `MoE-LRU` SSD e throttle EWMA |
+| `scar_engram_resolve_step_rows_u64` | `native/include/scar_qw4_containers.h` | C/C++/CUDA | Resolvedor único `O(1)` de índices de linha N-grama por cabeça compartilhado por `step_f32` e `batch_f32` |
+| `scar_engram_reader_stage_hdr` | `native/include/scar_qw4_containers.h` | C/C++ | Etapa 1 single-FD anti-TOCTOU de `ScarEngramReader` (abre `fd` regular e valida Law-1 `hdr + meta`) |
+| `scar_engram_reader_finalize_open` | `native/include/scar_qw4_containers.h` | C/C++ | Etapa 2 single-FD de `ScarEngramReader` adotando `mmap` ou cache `32 MiB` `F_NOCACHE` conforme orçamento RWSS real |
+| `scar_qw4_decode_engram_reader_batch_f32` | `native/include/scar_qw4_containers.h` | C/C++/CUDA | Decodificador em lote `0.0-ULP` `SCARENG1` (paralelo `mmap` ou misses ordenados por LBA e coalescidos em páginas de `16 KiB` `F_NOCACHE`) |
 
 ### Estado 2 — Uso Único (`<= 1` uso direto ou `1` TU local, Alvo de Promoção Definido)
 | Símbolo (`<= 1` / Local) | Local Atual | Alvo de Promoção no 2º Consumidor |

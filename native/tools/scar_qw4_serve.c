@@ -2658,6 +2658,9 @@ int main(int argc, char** argv) {
         scar_qw4_tool_close_engine(&te);
         return 1;
     }
+    if (st.drafter != NULL) {
+        scar_qw4_token_drafter_set_ssd_mode(st.drafter, (st.info.moe_lru_active != 0u) ? 1 : 0);
+    }
     st.reactive_anti_loop = opts.cfg.reactive_anti_loop;
     st.init_state_bytes   = st.ops.state_bytes(st.ops.ctx);
     st.allow_remote_admin = allow_remote_adm;

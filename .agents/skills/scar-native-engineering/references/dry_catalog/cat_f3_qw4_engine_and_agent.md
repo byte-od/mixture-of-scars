@@ -1,6 +1,6 @@
 # Categoria F3 — `scar_qw4_engine.h`, `scar_qw4_internal.h`, `scar_qw4_agent.h` & `PrefixCache`/ChatML
 
-> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `F3`** · **`207` Estado 1 + `8` Estado 2 = `215` símbolos (`0` Estado 3)**
+> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `F3`** · **`208` Estado 1 + `8` Estado 2 = `216` símbolos (`0` Estado 3)**
 
 ## Categoria F3 — `scar_qw4_engine.h`, `scar_qw4_internal.h`, `scar_qw4_agent.h` & `PrefixCache`/ChatML
 
@@ -209,7 +209,8 @@
 | `ScarQw4SpecStats` | `native/include/scar_qw4_agent.h` | C/C++ | Telemetria especulativa |
 | `scar_qw4_token_drafter_create` | `native/include/scar_qw4_agent.h` | C/C++ | Alocador `768 KiB` `ScarQw4TokenDrafter` |
 | `scar_qw4_token_drafter_destroy` | `native/include/scar_qw4_agent.h` | C/C++ | Liberador `ScarQw4TokenDrafter` |
-| `scar_qw4_token_drafter_reset` | `native/include/scar_qw4_agent.h` | C/C++ | Reset `O(1)` de `ScarQw4TokenDrafter` |
+| `scar_qw4_token_drafter_reset` | `native/include/scar_qw4_agent.h` | C/C++ | Reset `O(1)` de `ScarQw4TokenDrafter` (preservando `ssd_stream_mode`) |
+| `scar_qw4_token_drafter_set_ssd_mode` | `native/include/scar_qw4_agent.h` | C/C++ | Configurador explícito de modo `MoE-LRU` SSD (`ssd_stream_mode`) em `ScarQw4TokenDrafter` |
 | `scar_qw4_token_drafter_push` | `native/include/scar_qw4_agent.h` | C/C++ | Inserção `O(1)` 2-gram+4-gram |
 | `scar_qw4_token_drafter_push_batch` | `native/include/scar_qw4_agent.h` | C/C++ | Seed em lote de `ScarQw4TokenDrafter` |
 | `scar_qw4_token_drafter_propose` | `native/include/scar_qw4_agent.h` | C/C++ | Proposta determinística de continuações |

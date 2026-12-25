@@ -379,13 +379,34 @@ static inline int scar_sci2d_build_block_gemv_params(
     uint32_t deq_off    = scar_bv6_u8_offset_or(view, view->row_m_f16, 0u);
     uint32_t codes_off  = scar_bv6_u8_offset_or(view, view->codes_u8, 0u);
     uint32_t scales_off = scar_bv6_u8_offset_or(view, view->block_scales, 0u);
-    if (deq_off < 128u || codes_off < 128u || scales_off < 128u) {
+    if (deq_off < 128u || codes_off < 128u || scales_off < 128u ||
+        ((deq_off | codes_off | scales_off) & 63u) != 0u) {
+        return -1;
+    }
+    const uint64_t vlen64     = (uint64_t)view->byte_len;
+    const uint64_t deq_bytes  = ((uint64_t)view->rows + (uint64_t)view->cols) * 4ULL;
+    const uint64_t c_stride   = (uint64_t)scar_core_sci2d_code_stride(view->hdr.codec_mode);
+    const uint64_t code_bytes = (uint64_t)view->hdr.num_blocks * c_stride;
+    const uint64_t sc_elem    = ((view->subflags2d & SCAR_SCI2D_SUBFLAG_FP16_SCALES) != 0u) ? 2ULL : 4ULL;
+    const uint64_t sc_bytes   = (uint64_t)view->hdr.num_blocks * sc_elem;
+    if ((uint64_t)deq_off > vlen64 || deq_bytes > vlen64 - (uint64_t)deq_off ||
+        (uint64_t)codes_off > vlen64 || code_bytes > vlen64 - (uint64_t)codes_off ||
+        (uint64_t)scales_off > vlen64 || sc_bytes > vlen64 - (uint64_t)scales_off) {
+        return -1;
+    }
+    if (view->row_exp2  != view->row_m_f16 + (size_t)view->rows * 2u ||
+        view->col_m_f16 != view->row_exp2  + (size_t)view->rows * 2u ||
+        view->col_exp2  != view->col_m_f16 + (size_t)view->cols * 2u) {
         return -1;
     }
     uint32_t shells_off = 0u;
     if ((view->subflags2d & SCAR_SCI2D_SUBFLAG_E8_MULTISHELL) != 0u) {
         shells_off = scar_bv6_u8_offset_or(view, view->e8_shells_u16, 0u);
-        if (shells_off < 128u) return -1;
+        const uint64_t sh_bytes = (uint64_t)view->hdr.num_blocks * 2ULL;
+        if (shells_off < 128u || (shells_off & 63u) != 0u ||
+            (uint64_t)shells_off > vlen64 || sh_bytes > vlen64 - (uint64_t)shells_off) {
+            return -1;
+        }
     }
     uint32_t sr = view->hdr2d.scar_rank;
     if (sr > 64u) return -1;
@@ -395,13 +416,41 @@ static inline int scar_sci2d_build_block_gemv_params(
         gamma_off = scar_bv6_u8_offset_or(view, view->gamma_ranks, 0u);
         ta_off    = scar_bv6_u8_offset_or(view, view->ta_2bit, 0u);
         tb_off    = scar_bv6_u8_offset_or(view, view->tb_2bit, 0u);
-        if (gamma_off < 128u || ta_off < 128u || tb_off < 128u) return -1;
+        const int is_i4s = ((view->subflags2d & SCAR_SCI2D_SUBFLAG_INT4_SCAR) != 0u) ? 1 : 0;
+        const uint64_t gm_bytes = (uint64_t)sr * 4ULL;
+        const uint64_t ta_bytes = is_i4s
+            ? scar_core_int4_blk64_slab_bytes(sr, view->cols)
+            : scar_op_ta_bytes(sr, view->cols);
+        const uint64_t tb_bytes = is_i4s
+            ? scar_core_int4_blk64_slab_bytes(sr, view->rows)
+            : scar_op_tb_bytes(view->rows, sr);
+        if (gamma_off < 128u || ta_off < 128u || tb_off < 128u ||
+            ((gamma_off | ta_off | tb_off) & 63u) != 0u ||
+            (uint64_t)gamma_off > vlen64 || gm_bytes > vlen64 - (uint64_t)gamma_off ||
+            (uint64_t)ta_off > vlen64 || ta_bytes > vlen64 - (uint64_t)ta_off ||
+            (uint64_t)tb_off > vlen64 || tb_bytes > vlen64 - (uint64_t)tb_off) {
+            return -1;
+        }
     }
     uint32_t num_sp = 0u, sp_off = 0u;
     if ((view->subflags2d & SCAR_SCI2D_SUBFLAG_COL_SPIKE_FP16) != 0u) {
         num_sp = view->hdr.num_spikes;
         sp_off = scar_bv6_u8_offset_or(view, view->col_spike_ids, 0u);
-        if (num_sp == 0u || num_sp > view->cols || sp_off < 128u || view->col_spike_vals_f16 == NULL) return -1;
+        if (num_sp == 0u || num_sp > view->cols || sp_off < 128u || (sp_off & 63u) != 0u ||
+            view->col_spike_vals_f16 == NULL) {
+            return -1;
+        }
+        const uint64_t sp_vals_rel = scar_core_col_spike_vals_rel_off(num_sp);
+        const uint64_t sp_bytes    = sp_vals_rel + (uint64_t)num_sp * (uint64_t)view->rows * 2ULL;
+        if ((uint64_t)sp_off > vlen64 || sp_bytes > vlen64 - (uint64_t)sp_off ||
+            view->col_spike_vals_f16 != view->col_spike_ids + (size_t)sp_vals_rel) {
+            return -1;
+        }
+        for (uint32_t k = 0u; k < num_sp; ++k) {
+            uint32_t cid = 0u;
+            memcpy(&cid, view->col_spike_ids + (size_t)k * sizeof(uint32_t), sizeof(uint32_t));
+            if (cid >= view->cols) return -1;
+        }
     }
     /* Reject negative Gate G0 blocks combined with scar/col-spike (preserves exact block-zeroing contract) */
     if (sr > 0u || num_sp > 0u) {

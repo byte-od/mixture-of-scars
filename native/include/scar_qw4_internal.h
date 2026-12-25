@@ -1161,6 +1161,7 @@ static inline void scar_qw4_init_model_info_base(
     out_info->biorth_buckets = (cfg->biorth_buckets > 0u) ? cfg->biorth_buckets : 1u;
     out_info->ring_elastic   = cfg->ring_elastic ? 1u : 0u;
     out_info->hier_prune     = (cfg->hier_prune != 0 && scar_core_qw4_hier_num_blocks(cfg->ring_len) > 0u) ? 1u : 0u;
+    out_info->moe_lru_active = 0u;
 }
 
 /* Wave 2J-4 DRY: Single-source fail-closed validator (bounds + overflow + aliasing) for collect_calib_stats across C99, Metal & CUDA. */

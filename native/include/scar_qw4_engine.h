@@ -71,6 +71,7 @@ typedef struct {
     uint32_t ring_elastic;     /* 1 iff 2-Zone Elastic Bank-0 eviction is active */
     uint32_t hier_prune;       /* 1 iff 2-Level MasterCtrlRing Cauchy-Schwarz exact pruning is active */
     uint32_t biorth_fp16;      /* 1 iff 2^E-equilibrated FP16 Biorth K/V is active */
+    uint32_t moe_lru_active;   /* Wave 2K-2: 1 iff SSD-streamed MoE S3-FIFO LRU is active (0 on Full-ZC / CPU / CUDA) */
 } ScarQw4ModelInfo;
 
 typedef struct {
@@ -727,26 +728,12 @@ static inline int scar_qw4_decode_engram_reader_step_f32(
     float* out_cat
 ) {
     if (er == NULL || tok_hist == NULL || out_cat == NULL) return -1;
-    const ScarEngramView* ev = &er->view;
-    const uint32_t nh = ev->hdr.num_heads;
-    const uint32_t rd = ev->hdr.row_dim;
-    if (nh == 0u || nh > SCAR_ENGRAM_MAX_HEADS || !scar_engram_row_dim_valid(rd)) return -1;
-    const uint32_t n_orders = (ev->hdr.ngram_size > 1u) ? (ev->hdr.ngram_size - 1u) : 1u;
-    const uint32_t heads_per_ngram = (nh >= n_orders) ? (nh / n_orders) : 1u;
+    uint64_t rows[SCAR_ENGRAM_MAX_HEADS];
+    if (scar_engram_resolve_step_rows_u64(&er->view, tok_hist, rows) != 0) return -1;
+    const uint32_t nh = er->view.hdr.num_heads;
+    const uint32_t rd = er->view.hdr.row_dim;
     for (uint32_t h = 0u; h < nh; ++h) {
-        if (!scar_engram_head_span_valid(ev->head_offsets[h], ev->head_vocab_sizes[h], ev->hdr.num_entries)) {
-            return -1;
-        }
-        uint64_t base_off = (uint64_t)ev->head_offsets[h];
-        uint64_t hvoc_u64 = (uint64_t)ev->head_vocab_sizes[h];
-        uint32_t ngram_n = 2u + (h / heads_per_ngram);
-        if (ngram_n > ev->hdr.ngram_size) ngram_n = ev->hdr.ngram_size;
-        uint64_t rel_idx = scar_core_engram_ngram_hash_u64(
-            tok_hist[0], tok_hist[1], tok_hist[2],
-            ngram_n,
-            (uint64_t)ev->multipliers[0], (uint64_t)ev->multipliers[1], (uint64_t)ev->multipliers[2],
-            0ULL, hvoc_u64);
-        if (scar_engram_reader_decode_row_o1_f32(er, base_off + rel_idx, out_cat + (size_t)h * (size_t)rd) != 0) {
+        if (scar_engram_reader_decode_row_o1_f32(er, rows[h], out_cat + (size_t)h * (size_t)rd) != 0) {
             return -1;
         }
     }

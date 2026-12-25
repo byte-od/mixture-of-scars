@@ -5284,8 +5284,10 @@ struct ScarQw4TokenDrafter {
     uint32_t head2[SCAR_QW4_SPEC_H2_SIZE];
     uint32_t head4[SCAR_QW4_SPEC_H4_SIZE];
     uint64_t total_pushed;
-    uint32_t last_prev4; /* 1-based strictly-earlier 4-gram match saved right before latest head4 update */
-    uint32_t pad0;
+    uint32_t last_prev4;   /* 1-based strictly-earlier 4-gram match saved right before latest head4 update */
+    uint16_t ewma_acc_q10; /* Wave 2K-2: Rolling acceptance EWMA in [0..1024] (init = SCAR_QW4_SPEC_EWMA_INIT_Q10) */
+    uint8_t  ssd_stream_mode; /* 1 iff MoE S3-FIFO SSD streaming is active (preserved across reset!) */
+    uint8_t  ssd_mode_probed; /* 1 iff auto-probed or explicitly set via scar_qw4_token_drafter_set_ssd_mode */
 };
 
 static inline uint32_t qw4_spec_hash2(uint32_t t0, uint32_t t1) {
@@ -5300,7 +5302,11 @@ static inline uint32_t qw4_spec_hash4(uint32_t t0, uint32_t t1, uint32_t t2, uin
 }
 
 ScarQw4TokenDrafter* scar_qw4_token_drafter_create(void) {
-    return (ScarQw4TokenDrafter*)calloc(1u, sizeof(ScarQw4TokenDrafter));
+    ScarQw4TokenDrafter* d = (ScarQw4TokenDrafter*)calloc(1u, sizeof(ScarQw4TokenDrafter));
+    if (d != NULL) {
+        d->ewma_acc_q10 = (uint16_t)SCAR_QW4_SPEC_EWMA_INIT_Q10;
+    }
+    return d;
 }
 
 void scar_qw4_token_drafter_destroy(ScarQw4TokenDrafter* d) {
@@ -5309,7 +5315,18 @@ void scar_qw4_token_drafter_destroy(ScarQw4TokenDrafter* d) {
 
 void scar_qw4_token_drafter_reset(ScarQw4TokenDrafter* d) {
     if (d == NULL) return;
+    const uint8_t saved_ssd    = d->ssd_stream_mode;
+    const uint8_t saved_probed = d->ssd_mode_probed;
     memset(d, 0, sizeof(*d));
+    d->ewma_acc_q10    = (uint16_t)SCAR_QW4_SPEC_EWMA_INIT_Q10;
+    d->ssd_stream_mode = saved_ssd;
+    d->ssd_mode_probed = saved_probed;
+}
+
+void scar_qw4_token_drafter_set_ssd_mode(ScarQw4TokenDrafter* d, int ssd_stream_mode) {
+    if (d == NULL) return;
+    d->ssd_stream_mode = (ssd_stream_mode != 0) ? 1u : 0u;
+    d->ssd_mode_probed = 1u;
 }
 
 void scar_qw4_token_drafter_push(ScarQw4TokenDrafter* d, uint32_t tok) {
@@ -5407,10 +5424,15 @@ uint32_t scar_qw4_token_drafter_propose(
     }
 
     /* 2. Bounded <= 16-hop reverse-chronological 2-gram chain (strictly decreasing abs_pos) */
+    uint32_t match_2g_pos[4] = { 0u, 0u, 0u, 0u };
+    uint32_t n_match_2g = 0u;
     uint32_t cand = d->prev2[cur_idx];
     for (uint32_t hop = 0u; hop < SCAR_QW4_SPEC_MAX_HOPS && cand > 0u; ++hop) {
         if (cand >= cur_abs || cand < min_valid_abs + 1u) break;
         if (d->ring[(cand - 1u) & mask] == t_cur && d->ring[(cand - 2u) & mask] == t_prev) {
+            if (n_match_2g < 4u) {
+                match_2g_pos[n_match_2g++] = cand;
+            }
             uint32_t mlen = qw4_spec_match_backward(d, cand, cur_abs, min_valid_abs, 2u);
             if (mlen > best_len || (mlen == best_len && cand > best_pos)) {
                 best_len = mlen;
@@ -5425,11 +5447,27 @@ uint32_t scar_qw4_token_drafter_propose(
     if (out_match_len_opt != NULL) *out_match_len_opt = best_len;
     if (best_len < 2u || best_pos == 0u || best_pos >= cur_abs) return 0u;
 
+    /* Positive recent 2-gram continuation consensus across the <= 4 most recent verified bigram occurrences */
+    uint32_t recent_same_2g = 0u;
+    uint32_t recent_diff_2g = 0u;
+    if (best_len == 2u) {
+        const uint32_t ref_cont = d->ring[best_pos & mask];
+        for (uint32_t mi = 0u; mi < n_match_2g; ++mi) {
+            const uint32_t cp = match_2g_pos[mi];
+            if (cp == 0u || cp == best_pos || cp >= cur_abs) continue;
+            if (d->ring[cp & mask] == ref_cont) recent_same_2g++;
+            else                                recent_diff_2g++;
+        }
+    }
+
     const float    l_mp   = (last_metrics_opt != NULL) ? last_metrics_opt->max_prob      : 0.0f;
     const uint32_t l_supp = (last_metrics_opt != NULL) ? last_metrics_opt->support_size  : 0u;
     const float    l_m8   = (last_metrics_opt != NULL) ? last_metrics_opt->cap_margin_m8 : 0.0f;
     const uint32_t l_vac  = (last_metrics_opt != NULL) ? last_metrics_opt->is_vacuum     : 0u;
-    uint32_t h = scar_core_qw4_spec_draft_horizon(best_len, max_draft, l_mp, l_supp, l_m8, l_vac);
+    const uint32_t acc_pct = ((uint32_t)d->ewma_acc_q10 * 100u + 512u) >> 10;
+    uint32_t h = scar_core_qw4_spec_draft_horizon_ex(
+        best_len, max_draft, l_mp, l_supp, l_m8, l_vac,
+        recent_same_2g, recent_diff_2g, (uint32_t)d->ssd_stream_mode, acc_pct);
     uint32_t avail = cur_abs - best_pos;
     if (h > avail) h = avail;
     for (uint32_t k = 0u; k < h; ++k) {
@@ -5466,6 +5504,14 @@ int scar_qw4_live_think_router_step_spec(
     uint8_t  base_wbank = rt->ctx_bank;
 
     if (drafter_opt != NULL && max_draft > 0u && rem_gen_budget > 1u && ops->spec_verify_tokens != NULL) {
+        if (drafter_opt->ssd_mode_probed == 0u) {
+            ScarQw4ModelInfo minfo;
+            memset(&minfo, 0, sizeof(minfo));
+            if (ops->get_info != NULL && ops->get_info(ops->ctx, &minfo) == 0) {
+                drafter_opt->ssd_stream_mode = (minfo.moe_lru_active != 0u) ? 1u : 0u;
+            }
+            drafter_opt->ssd_mode_probed = 1u;
+        }
         uint32_t eff_max = max_draft;
         if (eff_max > SCAR_QW4_SPEC_MAX_DRAFT) eff_max = SCAR_QW4_SPEC_MAX_DRAFT;
         if (eff_max > rem_gen_budget - 1u)     eff_max = rem_gen_budget - 1u;
@@ -5550,6 +5596,12 @@ int scar_qw4_live_think_router_step_spec(
     }
 
     *out_n_stepped = n_acc;
+    if (drafter_opt != NULL && k_safe > 0u) {
+        const uint32_t round_acc = n_acc - 1u;
+        const uint32_t round_q10 = (round_acc * 1024u) / k_safe;
+        const uint32_t next_q10  = (3u * (uint32_t)drafter_opt->ewma_acc_q10 + round_q10 + 2u) >> 2;
+        drafter_opt->ewma_acc_q10 = (uint16_t)((next_q10 > 1024u) ? 1024u : next_q10);
+    }
     if (io_stats_opt != NULL) {
         io_stats_opt->spec_rounds++;
         io_stats_opt->drafted_tokens  += (uint64_t)k_safe;

@@ -318,17 +318,18 @@ int scar_engram_encode_row_f32(const float* row_in, uint32_t row_dim, int use_mu
 typedef struct {
     ScarEngramView view;        /* Validated hdr + multipliers + head_offsets + head_vocab_sizes (data_ptr != NULL iff mmap) */
     ScarMmapView   mm;          /* Active when file_len <= mmap_max_bytes (or fallback); mm.fd = -1 otherwise */
-    int            fd;          /* Dedicated regular-file fd >= 0 when cached pread mode is active; -1 otherwise */
+    int            fd;          /* Dedicated regular-file fd >= 0 when staged or cached pread mode is active; -1 otherwise */
     int            use_cache;   /* 1 = fixed O(1) 4-way F_NOCACHE packed-row cache active; 0 = view mmap mode */
     void*          cache_impl;  /* Opaque ScarEngramRowCache* allocated once at open() (zero dynamic growth!) */
+    uint64_t       file_len;    /* Validated regular-file byte length captured once at fd open (anti-TOCTOU) */
 } ScarEngramReader;
 
 #ifdef __cplusplus
-#define SCAR_ENGRAM_READER_INIT { {}, SCAR_MMAP_VIEW_INIT, -1, 0, nullptr }
+#define SCAR_ENGRAM_READER_INIT { {}, SCAR_MMAP_VIEW_INIT, -1, 0, nullptr, 0ULL }
 #else
 #define SCAR_ENGRAM_READER_INIT \
     { { NULL, 0u, { {0}, 0u, 0u, 0u, 0u, 0u, 0u, 0ULL, 0ULL, 0ULL, 0u, 0u }, {0}, {0}, {0}, NULL }, \
-      SCAR_MMAP_VIEW_INIT, -1, 0, NULL }
+      SCAR_MMAP_VIEW_INIT, -1, 0, NULL, 0ULL }
 #endif
 
 static inline void scar_engram_reader_init(ScarEngramReader* r) {
@@ -338,6 +339,49 @@ static inline void scar_engram_reader_init(ScarEngramReader* r) {
     r->fd = -1;
 }
 
+/* Single-source O(1) N-gram head row index resolver shared by step & LBA-coalesced batch decoders. */
+static inline int scar_engram_resolve_step_rows_u64(
+    const ScarEngramView* ev,
+    const uint32_t tok_hist[3],
+    uint64_t out_rows[SCAR_ENGRAM_MAX_HEADS]
+) {
+    if (ev == NULL || tok_hist == NULL || out_rows == NULL) return -1;
+    const uint32_t nh = ev->hdr.num_heads;
+    const uint32_t rd = ev->hdr.row_dim;
+    if (nh == 0u || nh > SCAR_ENGRAM_MAX_HEADS || !scar_engram_row_dim_valid(rd) ||
+        (ev->hdr.ngram_size != 2u && ev->hdr.ngram_size != 3u) ||
+        ev->hdr.num_entries == 0ULL) {
+        return -1;
+    }
+    const uint32_t n_orders = (ev->hdr.ngram_size > 1u) ? (ev->hdr.ngram_size - 1u) : 1u;
+    const uint32_t heads_per_ngram = (nh >= n_orders) ? (nh / n_orders) : 1u;
+    for (uint32_t h = 0u; h < nh; ++h) {
+        if (!scar_engram_head_span_valid(ev->head_offsets[h], ev->head_vocab_sizes[h], ev->hdr.num_entries)) {
+            return -1;
+        }
+        const uint64_t base_off = (uint64_t)ev->head_offsets[h];
+        const uint64_t hvoc_u64 = (uint64_t)ev->head_vocab_sizes[h];
+        uint32_t ngram_n = 2u + (h / heads_per_ngram);
+        if (ngram_n > ev->hdr.ngram_size) ngram_n = ev->hdr.ngram_size;
+        const uint64_t rel_idx = scar_core_engram_ngram_hash_u64(
+            tok_hist[0], tok_hist[1], tok_hist[2],
+            ngram_n,
+            (uint64_t)ev->multipliers[0], (uint64_t)ev->multipliers[1], (uint64_t)ev->multipliers[2],
+            0ULL, hvoc_u64);
+        out_rows[h] = base_off + rel_idx;
+    }
+    return 0;
+}
+
+/* Wave 2K-2 two-stage single-FD anti-TOCTOU open (stage_hdr validates Law-1 hdr+meta on 1 opened fd;
+ * finalize_open selects mmap vs 32 MiB F_NOCACHE row cache once exact GPU RWSS headroom is known). */
+int scar_engram_reader_stage_hdr(const char* path, ScarEngramReader* out_reader);
+int scar_engram_reader_finalize_open(
+    ScarEngramReader* reader,
+    int verify_crc,
+    uint64_t mmap_max_bytes,
+    size_t cache_budget_bytes
+);
 int scar_engram_reader_open_ex(
     const char* path,
     int verify_crc,
@@ -347,6 +391,12 @@ int scar_engram_reader_open_ex(
 );
 int scar_engram_reader_open(const char* path, int verify_crc, ScarEngramReader* out_reader);
 int scar_engram_reader_decode_row_o1_f32(const ScarEngramReader* reader, uint64_t row_idx, float* out_row);
+int scar_qw4_decode_engram_reader_batch_f32(
+    const ScarEngramReader* er,
+    const uint32_t* tok_hists_3xS,
+    uint32_t num_steps,
+    float* out_cat_SxED
+);
 void scar_engram_reader_close(ScarEngramReader* reader);
 size_t scar_engram_pack_to_buf(
     uint32_t row_dim,

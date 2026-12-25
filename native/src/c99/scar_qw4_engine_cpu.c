@@ -3370,14 +3370,9 @@ static void qw4_hc_mix_input(
     }
     scar_qw4_raw_f16_matvec(hc_up->ptr, H4, hc_lowrank, low, mix_raw);
     for (uint32_t c = 0u; c < D; ++c) {
-        double acc = 0.0;
-        for (uint32_t s = 0u; s < 4u; ++s) {
-            size_t idx = (size_t)s * (size_t)D + (size_t)c;
-            double hn = (double)scar_core_sanitize_f32(h_norm[idx]);
-            double g  = (double)scar_core_c1_logistic_f32(scar_core_sanitize_f32(mix_raw[idx]));
-            acc += hn * g;
-        }
-        out_mixed[c] = scar_clamp_f64_to_f32(acc * (double)SCAR_QW4_HC4_MEAN_SCALE_F32);
+        out_mixed[c] = scar_core_qw4_hc4_contract_2e_f32(
+            h_norm[0u * D + c], h_norm[1u * D + c], h_norm[2u * D + c], h_norm[3u * D + c],
+            mix_raw[0u * D + c], mix_raw[1u * D + c], mix_raw[2u * D + c], mix_raw[3u * D + c]);
     }
     if (hc_inject_opt != NULL && hc_inject_opt->present && out_inj_opt != NULL) {
         float inj_raw[4];

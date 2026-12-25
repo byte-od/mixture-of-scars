@@ -18733,6 +18733,486 @@ static int test_gate40_wave2k1_engram_reader_biorth_nope_and_dry(void) {
     return 0;
 }
 
+typedef struct {
+    const ScarEngramReader* er;
+    const uint32_t*         hists;
+    const float*            ref_cat;
+    uint32_t                n_steps;
+    size_t                  cat_bytes;
+    int                     failed;
+} Gate41BatchMtCtx;
+
+static void gate41_engram_batch_mt_worker(size_t chunk_idx, size_t total_chunks, void* raw_ctx) {
+    (void)chunk_idx;
+    (void)total_chunks;
+    Gate41BatchMtCtx* ctx = (Gate41BatchMtCtx*)raw_ctx;
+    if (__atomic_load_n(&ctx->failed, __ATOMIC_RELAXED) != 0) return;
+    float* tmp = (float*)malloc(ctx->cat_bytes);
+    if (tmp == NULL) {
+        __atomic_store_n(&ctx->failed, 1, __ATOMIC_RELAXED);
+        return;
+    }
+    for (uint32_t rep = 0u; rep < 2u; ++rep) {
+        if (scar_qw4_decode_engram_reader_batch_f32(ctx->er, ctx->hists, ctx->n_steps, tmp) != 0 ||
+            memcmp(tmp, ctx->ref_cat, ctx->cat_bytes) != 0) {
+            __atomic_store_n(&ctx->failed, 1, __ATOMIC_RELAXED);
+            break;
+        }
+    }
+    free(tmp);
+}
+
+typedef struct {
+    uint32_t moe_lru_active;
+    uint32_t step_calls;
+    uint32_t spec_calls;
+    uint32_t force_accept_n; /* 1..count */
+} Gate41SpecMockCtx;
+
+static int gate41_mock_get_info(const void* raw, ScarQw4ModelInfo* out_info) {
+    const Gate41SpecMockCtx* c = (const Gate41SpecMockCtx*)raw;
+    memset(out_info, 0, sizeof(*out_info));
+    out_info->d_model        = 64u;
+    out_info->num_layers     = 2u;
+    out_info->vocab_size     = 64u;
+    out_info->moe_lru_active = c->moe_lru_active;
+    return 0;
+}
+
+static int gate41_mock_step_ex(
+    void* raw,
+    uint32_t token_id,
+    uint32_t step_flags,
+    float* out_logits_opt,
+    ScarQw4StepMetrics* out_m
+) {
+    Gate41SpecMockCtx* c = (Gate41SpecMockCtx*)raw;
+    (void)step_flags;
+    if (out_logits_opt != NULL) memset(out_logits_opt, 0, 64u * sizeof(float));
+    c->step_calls++;
+    memset(out_m, 0, sizeof(*out_m));
+    out_m->chosen_token  = (token_id + 1u) & 63u;
+    out_m->support_size  = 1u;
+    out_m->max_prob      = 0.95f;
+    out_m->cap_margin_m8 = 0.50f;
+    out_m->delta_bytes   = 0;
+    return 0;
+}
+
+static int gate41_mock_spec_verify(
+    void* raw,
+    const uint32_t* token_ids,
+    uint32_t count,
+    uint32_t step_flags,
+    ScarQw4StepMetrics* out_metrics,
+    uint32_t* out_n_accepted
+) {
+    Gate41SpecMockCtx* c = (Gate41SpecMockCtx*)raw;
+    (void)step_flags;
+    c->spec_calls++;
+    uint32_t n_acc = c->force_accept_n;
+    if (n_acc < 1u) n_acc = 1u;
+    if (n_acc > count) n_acc = count;
+    for (uint32_t i = 0u; i < n_acc; ++i) {
+        memset(&out_metrics[i], 0, sizeof(out_metrics[i]));
+        out_metrics[i].chosen_token = (i + 1u < n_acc)
+            ? token_ids[i + 1u]
+            : ((token_ids[i] + 7u) & 63u);
+        out_metrics[i].support_size  = 1u;
+        out_metrics[i].max_prob      = 0.95f;
+        out_metrics[i].cap_margin_m8 = 0.50f;
+        out_metrics[i].delta_bytes   = 0;
+    }
+    *out_n_accepted = n_acc;
+    return 0;
+}
+
+static int test_gate41_wave2k2_gemv_hc4_engram_batch_and_spec_consensus(void) {
+    const int pid = (int)getpid();
+
+    /* 41a: Adaptive Block-GEMV rows/SG ladder & hardened scar_sci2d_build_block_gemv_params Law-1/Law-8 alignment + bounds */
+    {
+        CHECK_TRUE(SCAR_QW4_GEMV_MAX_ROWS_PER_TG == 16u &&
+                   SCAR_QW4_HC_UP_CHANNELS_PER_TG == 4u &&
+                   scar_core_qw4_block_gemv_rows_per_sg(1u,   1u) == 1u &&
+                   scar_core_qw4_block_gemv_rows_per_sg(63u,  1u) == 1u &&
+                   scar_core_qw4_block_gemv_rows_per_sg(64u,  1u) == 2u &&
+                   scar_core_qw4_block_gemv_rows_per_sg(511u, 1u) == 2u &&
+                   scar_core_qw4_block_gemv_rows_per_sg(512u, 1u) == 4u &&
+                   scar_core_qw4_block_gemv_rows_per_sg(128u, 4u) == 4u &&
+                   scar_core_qw4_block_gemv_rows_per_sg(32u,  0u) == 1u &&
+                   scar_core_qw4_block_gemv_rows_per_tg(32u,  1u) == 4u &&
+                   scar_core_qw4_block_gemv_rows_per_tg(256u, 1u) == 8u &&
+                   scar_core_qw4_block_gemv_rows_per_tg(256u, 8u) == 16u,
+                   "Gate 41a: scar_core_qw4_block_gemv_rows_per_sg/tg adaptive {1,2,4} ladder");
+
+        size_t blen = 0u;
+        uint8_t* blob = scar_test_qw4_encode_mat(64u, 128u, SCAR_SCI2D_CODEC_GOSSET_E8, 1, 1, 4u, 1, 0, 2u, 4101u, 0.25f, &blen);
+        ScarBlockViewV6 bv;
+        ScarGpuBlockGemvParams gp;
+        CHECK_TRUE(blob != NULL &&
+                   scar_block_view_v6_bind(blob, blen, 1, &bv) == 0 &&
+                   scar_sci2d_build_block_gemv_params(&bv, &gp) == 0,
+                   "Gate 41a: valid SC2DSCAR v2 builds ScarGpuBlockGemvParams");
+
+        ScarBlockViewV6 bad_bv = bv;
+        bad_bv.codes_u8 = bv.codes_u8 + 2u; /* misaligned (not 64B-aligned) */
+        CHECK_TRUE(scar_sci2d_build_block_gemv_params(&bad_bv, &gp) != 0,
+                   "Gate 41a: scar_sci2d_build_block_gemv_params rejects non-64B-aligned codes_u8");
+        bad_bv = bv;
+        bad_bv.e8_shells_u16 = bv.e8_shells_u16 + 32u;
+        CHECK_TRUE(scar_sci2d_build_block_gemv_params(&bad_bv, &gp) != 0,
+                   "Gate 41a: scar_sci2d_build_block_gemv_params rejects non-64B-aligned e8_shells_u16");
+        bad_bv = bv;
+        bad_bv.tb_2bit = bv.tb_2bit + 16u;
+        CHECK_TRUE(scar_sci2d_build_block_gemv_params(&bad_bv, &gp) != 0,
+                   "Gate 41a: scar_sci2d_build_block_gemv_params rejects non-64B-aligned tb_2bit");
+        bad_bv = bv;
+        bad_bv.col_m_f16 = bv.col_m_f16 + 4u; /* desync sub-pointer inside deq slab */
+        CHECK_TRUE(scar_sci2d_build_block_gemv_params(&bad_bv, &gp) != 0,
+                   "Gate 41a: scar_sci2d_build_block_gemv_params rejects desynced col_m_f16 sub-pointer");
+        bad_bv = bv;
+        bad_bv.col_spike_vals_f16 = bv.col_spike_vals_f16 + 2u; /* desync spike vals sub-pointer */
+        CHECK_TRUE(scar_sci2d_build_block_gemv_params(&bad_bv, &gp) != 0,
+                   "Gate 41a: scar_sci2d_build_block_gemv_params rejects desynced col_spike_vals_f16");
+        uint32_t orig_sp_id = scar_ld_u32(bv.col_spike_ids);
+        uint32_t oob_sp_id  = bv.cols;
+        memcpy((void*)bv.col_spike_ids, &oob_sp_id, sizeof(uint32_t));
+        CHECK_TRUE(scar_sci2d_build_block_gemv_params(&bv, &gp) != 0,
+                   "Gate 41a: scar_sci2d_build_block_gemv_params rejects OOB col_spike_id >= cols");
+        memcpy((void*)bv.col_spike_ids, &orig_sp_id, sizeof(uint32_t));
+        bad_bv = bv;
+        bad_bv.byte_len = bv.byte_len - 4u; /* truncates trailing section */
+        CHECK_TRUE(scar_sci2d_build_block_gemv_params(&bad_bv, &gp) != 0,
+                   "Gate 41a: scar_sci2d_build_block_gemv_params rejects truncated byte_len");
+        free(blob);
+    }
+
+    /* 41b: scar_core_qw4_f32_is_fast_normal & scar_core_qw4_hc4_contract_2e_f32 IEEE-754 & post-logistic FTZ safety */
+    {
+        const float snan = scar_bits_to_f32(0x7F800001u);
+        const float qnan = scar_bits_to_f32(0x7FC00000u);
+        const float pinf = scar_bits_to_f32(0x7F800000u);
+        const float ninf = scar_bits_to_f32(0xFF800000u);
+        CHECK_TRUE(scar_core_qw4_f32_is_fast_normal(0.0f)    == 1 &&
+                   scar_core_qw4_f32_is_fast_normal(-0.0f)   == 1 &&
+                   scar_core_qw4_f32_is_fast_normal(1.0f)    == 1 &&
+                   scar_core_qw4_f32_is_fast_normal(1.0e-42f) == 0 &&
+                   scar_core_qw4_f32_is_fast_normal(FLT_MAX) == 0 &&
+                   scar_core_qw4_f32_is_fast_normal(snan)    == 0 &&
+                   scar_core_qw4_f32_is_fast_normal(pinf)    == 0,
+                   "Gate 41b: scar_core_qw4_f32_is_fast_normal exact [2^-40, 2^40] U {+-0} bounds");
+
+        /* Normal-range pairwise reference */
+        float n_val = scar_core_qw4_hc4_contract_2e_f32(1.5f, -2.0f, 0.75f, 4.0f, 0.5f, -1.0f, 2.0f, 0.0f);
+        double n_ref = 0.25 * (1.5 * (double)scar_core_c1_logistic_f32(0.5f) -
+                               2.0 * (double)scar_core_c1_logistic_f32(-1.0f) +
+                               0.75 * (double)scar_core_c1_logistic_f32(2.0f) +
+                               4.0 * (double)scar_core_c1_logistic_f32(0.0f));
+        CHECK_TRUE(scar_isfinite_f32(n_val) && fabs((double)n_val - n_ref) <= 1.0e-6,
+                   "Gate 41b: scar_core_qw4_hc4_contract_2e_f32 normal-range accuracy");
+
+        /* Post-logistic tiny gate raw=-80.0f (0 < g < 2^-40) * fast-normal h=2^-20 -> exact non-zero subnormal 2^E result (FTZ-immune)! */
+        float tiny_h = scar_core_pow2_exact_f32(-20); /* fast-normal! Only post-logistic g is < 2^-40! */
+        float g_m80  = scar_core_c1_logistic_f32(-80.0f);
+        CHECK_TRUE(scar_core_qw4_f32_is_fast_normal(tiny_h) == 1 &&
+                   g_m80 > 0.0f && scar_core_qw4_f32_is_fast_normal(g_m80) == 0,
+                   "Gate 41b: raw=-80 produces non-zero gate below 2^-40 fast-normal floor");
+        float hc_m80  = scar_core_qw4_hc4_contract_2e_f32(1.0e20f, 0.0f, 0.0f, 0.0f, -80.0f, -500.0f, -500.0f, -500.0f);
+        float hc_subn = scar_core_qw4_hc4_contract_2e_f32(tiny_h, 0.0f, 0.0f, 0.0f, -80.0f, -500.0f, -500.0f, -500.0f);
+        double ref_m80 = 0.25 * 1.0e20 * (double)g_m80;
+        CHECK_TRUE(hc_m80 > 0.0f && fabs((double)hc_m80 - ref_m80) <= 1.0e-5 * ref_m80 &&
+                   hc_subn > 0.0f && hc_subn < scar_core_pow2_exact_f32(-126),
+                   "Gate 41b: post-logistic raw=-80 routes to 2^E fallback without FTZ loss");
+
+        /* Extreme cancellation: +1e30 * 0.5 + (-1e30 * 0.5) + 1e-30 * 0.5 + 0 -> exact 0.125e-30! */
+        float hc_can = scar_core_qw4_hc4_contract_2e_f32(1.0e30f, -1.0e30f, 1.0e-30f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f);
+        CHECK_TRUE(fabsf(hc_can - 0.125e-30f) <= 1.0e-36f,
+                   "Gate 41b: 1e30/-1e30 + 1e-30 Sterbenz-Dekker 2^E cancellation survival");
+
+        /* NaN / sNaN / +-Inf / FLT_MAX / subnormal safety */
+        float hc_nan = scar_core_qw4_hc4_contract_2e_f32(snan, qnan, pinf, ninf, snan, 0.0f, 100.0f, 100.0f);
+        float hc_sub = scar_core_qw4_hc4_contract_2e_f32(1.0e-42f, 1.0e-42f, 1.0e-42f, 1.0e-42f, 100.0f, 100.0f, 100.0f, 100.0f);
+        CHECK_TRUE(scar_isfinite_f32(hc_nan) && hc_nan == 0.0f &&
+                   scar_isfinite_f32(hc_sub) && hc_sub > 0.0f,
+                   "Gate 41b: sNaN/qNaN/+-Inf/+FLT_MAX & 1e-42 subnormal finiteness");
+    }
+
+    /* 41c: Two-stage ScarEngramReader + LBA-sorted 16 KiB page-coalesced batch decoder (short EOF, 16 KiB straddle, >2048 window, MT trylock) */
+    {
+        CHECK_TRUE(SCAR_QW4_ENGRAM_IO_PAGE_BYTES == 16384u &&
+                   SCAR_QW4_ENGRAM_BATCH_MAX_LOOKUPS == 32768u,
+                   "Gate 41c: SCAR_QW4_ENGRAM_IO_PAGE_BYTES & SCAR_QW4_ENGRAM_BATCH_MAX_LOOKUPS constants");
+        const int64_t mults[3] = { 1315423911LL, 2654435761LL, 97531LL };
+
+        /* Case 1: < 16 KiB EOF short-page file (row_dim=128, n_rows=64 -> ~1.7 KiB < 16 KiB) with mmap_max_bytes=0 (use_cache=1) */
+        {
+            const uint32_t dim_s = 128u, nh_s = 4u;
+            const uint64_t nr_s  = 64ULL;
+            const size_t   st_s  = scar_engram_row_stride_bytes(dim_s, 1);
+            uint8_t* pk_s = (uint8_t*)malloc((size_t)nr_s * st_s);
+            float row_s[128];
+            CHECK_TRUE(pk_s != NULL, "Gate 41c: alloc short-page packed rows");
+            for (uint64_t r = 0ULL; r < nr_s; ++r) {
+                for (uint32_t c = 0u; c < dim_s; ++c) row_s[c] = 0.4f * cosf(0.17f * (float)(c + 1u) + 0.31f * (float)r);
+                CHECK_TRUE(scar_engram_encode_row_f32(row_s, dim_s, 1, pk_s + (size_t)r * st_s) == 0, "Gate 41c: encode short row");
+            }
+            const int64_t ho_s[4] = { 0LL, 16LL, 32LL, 48LL };
+            const int64_t hv_s[4] = { 16LL, 16LL, 16LL, 16LL };
+            size_t sz_s = scar_engram_pack_to_buf(dim_s, 1, nh_s, 3u, nr_s, mults, ho_s, hv_s, NULL, NULL, 0u);
+            uint8_t* bf_s = (uint8_t*)malloc(sz_s);
+            CHECK_TRUE(sz_s > 128u && sz_s < SCAR_QW4_ENGRAM_IO_PAGE_BYTES && bf_s != NULL &&
+                       scar_engram_pack_to_buf(dim_s, 1, nh_s, 3u, nr_s, mults, ho_s, hv_s, pk_s, bf_s, sz_s) == sz_s,
+                       "Gate 41c: pack <16KiB SCARENG1");
+            char p_short[512];
+            (void)scar_fmt_tmp_path(p_short, sizeof(p_short), "scar_g41_short_%d.eng.scar", pid);
+            (void)unlink(p_short);
+            CHECK_TRUE(scar_write_buffer_atomic(p_short, bf_s, sz_s) == 0, "Gate 41c: write <16KiB SCARENG1");
+
+            /* Verify stage_hdr + finalize_open fail-closed state machine (including {0}-zeroed struct preserving STDIN_FILENO!)
+             * AND 0.0-ULP batch decode on <16KiB cached file */
+            ScarEngramReader er_zeroed;
+            memset(&er_zeroed, 0, sizeof(er_zeroed)); /* fd == 0 == STDIN_FILENO! */
+            CHECK_TRUE(scar_engram_reader_finalize_open(&er_zeroed, 1, 0ULL, 4096u) != 0 &&
+                       fcntl(STDIN_FILENO, F_GETFD) != -1,
+                       "Gate 41c: finalize_open rejects {0}-zeroed reader without clobbering STDIN_FILENO");
+            ScarEngramReader er_unstaged = SCAR_ENGRAM_READER_INIT;
+            CHECK_TRUE(scar_engram_reader_finalize_open(&er_unstaged, 1, 0ULL, 4096u) != 0,
+                       "Gate 41c: finalize_open rejects un-staged reader");
+            ScarEngramReader er_st_mm = SCAR_ENGRAM_READER_INIT;
+            ScarEngramReader er_st_ca = SCAR_ENGRAM_READER_INIT;
+            CHECK_TRUE(scar_engram_reader_stage_hdr(p_short, &er_st_mm) == 0 &&
+                       er_st_mm.fd >= 0 && er_st_mm.view.hdr.num_heads == nh_s &&
+                       scar_engram_reader_finalize_open(&er_st_mm, 1, 1024ULL * 1024ULL, 4096u) == 0 &&
+                       er_st_mm.use_cache == 0 && er_st_mm.fd < 0 && er_st_mm.mm.base_ptr != NULL &&
+                       scar_engram_reader_stage_hdr(p_short, &er_st_ca) == 0 &&
+                       scar_engram_reader_finalize_open(&er_st_ca, 1, 0ULL, 4096u) == 0 &&
+                       er_st_ca.use_cache == 1 && er_st_ca.fd >= 0,
+                       "Gate 41c: two-stage single-FD open selects mmap vs F_NOCACHE cache cleanly");
+
+            const uint32_t S_short = 37u;
+            uint32_t hists_s[37 * 3];
+            for (uint32_t s = 0u; s < S_short; ++s) {
+                hists_s[s * 3u + 0u] = (s & 3u) + 1u; /* deliberate duplicates too! */
+                hists_s[s * 3u + 1u] = ((s * 3u) & 7u) + 2u;
+                hists_s[s * 3u + 2u] = ((s * 5u) & 7u) + 3u;
+            }
+            const size_t ed_s = (size_t)nh_s * (size_t)dim_s;
+            float *ref_s = (float*)malloc(S_short * ed_s * sizeof(float));
+            float *got_mm = (float*)malloc(S_short * ed_s * sizeof(float));
+            float *got_ca = (float*)malloc(S_short * ed_s * sizeof(float));
+            CHECK_TRUE(ref_s != NULL && got_mm != NULL && got_ca != NULL, "Gate 41c: alloc short batch outputs");
+            uint64_t r_chk[SCAR_ENGRAM_MAX_HEADS];
+            ScarEngramView bad_ev = er_st_mm.view;
+            bad_ev.hdr.ngram_size = 1u;
+            CHECK_TRUE(scar_engram_resolve_step_rows_u64(&er_st_mm.view, hists_s, r_chk) == 0 &&
+                       scar_engram_resolve_step_rows_u64(&bad_ev, hists_s, r_chk) != 0,
+                       "Gate 41c: scar_engram_resolve_step_rows_u64 succeeds & rejects forged ngram_size=1");
+            for (uint32_t s = 0u; s < S_short; ++s) {
+                CHECK_TRUE(scar_qw4_decode_engram_reader_step_f32(&er_st_mm, hists_s + s * 3u, ref_s + (size_t)s * ed_s) == 0,
+                           "Gate 41c: step reference");
+            }
+            CHECK_TRUE(scar_qw4_decode_engram_reader_batch_f32(&er_st_mm, NULL, 0u, NULL) == 0 &&
+                       scar_qw4_decode_engram_reader_batch_f32(&er_st_mm, NULL, 2u, got_mm) != 0 &&
+                       scar_qw4_decode_engram_reader_batch_f32(&er_st_mm, (const uint32_t*)got_mm, 4u, got_mm) != 0 &&
+                       scar_qw4_decode_engram_reader_batch_f32(&er_st_mm, hists_s, S_short, got_mm) == 0 &&
+                       scar_qw4_decode_engram_reader_batch_f32(&er_st_ca, hists_s, S_short, got_ca) == 0 &&
+                       memcmp(ref_s, got_mm, S_short * ed_s * sizeof(float)) == 0 &&
+                       memcmp(ref_s, got_ca, S_short * ed_s * sizeof(float)) == 0,
+                       "Gate 41c: <16KiB EOF short-page batch decode 0.0-ULP parity (mmap & F_NOCACHE + anti-alias)");
+
+            scar_engram_reader_close(&er_st_ca);
+            scar_engram_reader_close(&er_st_mm);
+            (void)unlink(p_short);
+            free(got_ca); free(got_mm); free(ref_s); free(bf_s); free(pk_s);
+        }
+
+        /* Case 2: > 230 KiB file spanning 15 x 16 KiB pages (exercises all 8 parallel page workers + 2..7 page batches!)
+         * with row_dim=192 (stride=36B -> guaranteed 16 KiB page-boundary straddling rows!),
+         * > 2,048-step multi-window batch (S=2,200, nh=16 -> 35,200 > 32,768 lookups), parallel mmap batch, AND concurrent MT trylock stress! */
+        {
+            const uint32_t dim_l = 192u, nh_l = 16u;
+            const uint64_t nr_l  = 6400ULL; /* 6400 * 36B = 230,400 B -> spans 15 x 16 KiB pages (n_workers == 8)! */
+            const size_t   st_l  = scar_engram_row_stride_bytes(dim_l, 1);
+            CHECK_TRUE(st_l == 36u, "Gate 41c: stride=36 for 16KiB straddle test");
+            uint8_t* pk_l = (uint8_t*)malloc((size_t)nr_l * st_l);
+            float row_l[192];
+            CHECK_TRUE(pk_l != NULL, "Gate 41c: alloc straddle packed rows");
+            for (uint64_t r = 0ULL; r < nr_l; ++r) {
+                for (uint32_t c = 0u; c < dim_l; ++c) {
+                    row_l[c] = 0.35f * sinf(0.11f * (float)(c + 1u) + 0.07f * (float)(r + 1ULL));
+                }
+                CHECK_TRUE(scar_engram_encode_row_f32(row_l, dim_l, 1, pk_l + (size_t)r * st_l) == 0,
+                           "Gate 41c: encode straddle row");
+            }
+            int64_t ho_l[16], hv_l[16];
+            for (uint32_t h = 0u; h < 16u; ++h) {
+                ho_l[h] = (int64_t)(h * 400u);
+                hv_l[h] = 400LL;
+            }
+            size_t sz_l = scar_engram_pack_to_buf(dim_l, 1, nh_l, 3u, nr_l, mults, ho_l, hv_l, NULL, NULL, 0u);
+            uint8_t* bf_l = (uint8_t*)malloc(sz_l);
+            CHECK_TRUE(sz_l > 14u * SCAR_QW4_ENGRAM_IO_PAGE_BYTES && bf_l != NULL &&
+                       scar_engram_pack_to_buf(dim_l, 1, nh_l, 3u, nr_l, mults, ho_l, hv_l, pk_l, bf_l, sz_l) == sz_l,
+                       "Gate 41c: pack >230KiB 15-page straddle SCARENG1");
+            ScarEngramView ev_l;
+            CHECK_TRUE(scar_engram_view_bind(bf_l, sz_l, 1, &ev_l) == 0, "Gate 41c: bind straddle view");
+            /* Confirm mathematically that at least one row straddles an exact 16 KiB file offset boundary! */
+            int has_straddle = 0;
+            for (uint64_t r = 0ULL; r < nr_l; ++r) {
+                uint64_t fo = ev_l.hdr.data_offset + r * (uint64_t)st_l;
+                if ((fo / SCAR_QW4_ENGRAM_IO_PAGE_BYTES) != ((fo + st_l - 1ULL) / SCAR_QW4_ENGRAM_IO_PAGE_BYTES)) {
+                    has_straddle = 1;
+                    break;
+                }
+            }
+            CHECK_TRUE(has_straddle == 1, "Gate 41c: verified exact 16 KiB page-boundary straddling row exists");
+
+            char p_long[512];
+            (void)scar_fmt_tmp_path(p_long, sizeof(p_long), "scar_g41_straddle_%d.eng.scar", pid);
+            (void)unlink(p_long);
+            CHECK_TRUE(scar_write_buffer_atomic(p_long, bf_l, sz_l) == 0, "Gate 41c: write >32KiB SCARENG1");
+
+            /* Tiny 4-set cache budget (4 * 4 * (8 + 36) = 704 B) forces continuous cache evictions + LBA page coalescing! */
+            ScarEngramReader er_ref = SCAR_ENGRAM_READER_INIT;
+            ScarEngramReader er_ca  = SCAR_ENGRAM_READER_INIT;
+            ScarEngramReader er_mm  = SCAR_ENGRAM_READER_INIT;
+            er_ref.view = ev_l;
+            CHECK_TRUE(scar_engram_reader_open_ex(p_long, 1, 0ULL, 704u, &er_ca) == 0 && er_ca.use_cache == 1 &&
+                       scar_engram_reader_open_ex(p_long, 1, 16ULL * 1024ULL * 1024ULL, 704u, &er_mm) == 0 && er_mm.use_cache == 0,
+                       "Gate 41c: open 15-page SCARENG1 in both tiny-cache F_NOCACHE & parallel mmap modes");
+
+            const uint32_t S_win = 2200u; /* 2200 * 16 = 35,200 > 32,768 -> multi-window + 8 parallel workers! */
+            const size_t   ed_l  = (size_t)nh_l * (size_t)dim_l;
+            uint32_t* hists_l = (uint32_t*)malloc((size_t)S_win * 3u * sizeof(uint32_t));
+            float*    ref_l   = (float*)malloc((size_t)S_win * ed_l * sizeof(float));
+            float*    got_l   = (float*)malloc((size_t)S_win * ed_l * sizeof(float));
+            float*    got_mm  = (float*)malloc((size_t)S_win * ed_l * sizeof(float));
+            CHECK_TRUE(hists_l != NULL && ref_l != NULL && got_l != NULL && got_mm != NULL, "Gate 41c: alloc 2200-step buffers");
+            for (uint32_t s = 0u; s < S_win; ++s) {
+                hists_l[s * 3u + 0u] = s * 7u + 1u;
+                hists_l[s * 3u + 1u] = s * 13u + 3u;
+                hists_l[s * 3u + 2u] = s * 29u + 5u;
+                CHECK_TRUE(scar_qw4_decode_engram_reader_step_f32(&er_ref, hists_l + (size_t)s * 3u, ref_l + (size_t)s * ed_l) == 0,
+                           "Gate 41c: 2200-step ref");
+            }
+            CHECK_TRUE(scar_qw4_decode_engram_reader_batch_f32(&er_ca, hists_l, S_win, got_l) == 0 &&
+                       scar_qw4_decode_engram_reader_batch_f32(&er_mm, hists_l, S_win, got_mm) == 0 &&
+                       memcmp(ref_l, got_l, (size_t)S_win * ed_l * sizeof(float)) == 0 &&
+                       memcmp(ref_l, got_mm, (size_t)S_win * ed_l * sizeof(float)) == 0,
+                       "Gate 41c: 2200-step 15-page 8-worker F_NOCACHE + parallel mmap decode 0.0-ULP!");
+
+            /* Concurrent multi-thread batch_f32 stress (exercises pthread_mutex_trylock contention fallback!) */
+            const uint32_t S_mt = 64u;
+            Gate41BatchMtCtx bmt = { &er_ca, hists_l, ref_l, S_mt, (size_t)S_mt * ed_l * sizeof(float), 0 };
+            scar_parallel_chunks_run(32u, 2u, gate41_engram_batch_mt_worker, &bmt);
+            CHECK_TRUE(__atomic_load_n(&bmt.failed, __ATOMIC_RELAXED) == 0,
+                       "Gate 41c: concurrent MT scar_qw4_decode_engram_reader_batch_f32 trylock fallback 0.0-ULP");
+
+            scar_engram_reader_close(&er_mm);
+            scar_engram_reader_close(&er_ca);
+            (void)unlink(p_long);
+            free(got_mm); free(got_l); free(ref_l); free(hists_l); free(bf_l); free(pk_l);
+        }
+    }
+
+    /* 41d: scar_core_qw4_spec_draft_horizon_ex + ScarQw4TokenDrafter positive 2-gram consensus, SSD throttling & <think>->code exemption */
+    {
+        CHECK_TRUE(SCAR_QW4_SPEC_EWMA_INIT_Q10 == 768u &&
+                   /* SSD mode: unrepeated 2-gram (same=0) or conflicting 2-gram (diff=1) or max_prob<0.85 -> 0! */
+                   scar_core_qw4_spec_draft_horizon_ex(2u, 8u, 0.95f, 1u, 0.50f, 0u, 0u, 0u, 1u, 75u) == 0u &&
+                   scar_core_qw4_spec_draft_horizon_ex(2u, 8u, 0.95f, 1u, 0.50f, 0u, 2u, 1u, 1u, 75u) == 0u &&
+                   scar_core_qw4_spec_draft_horizon_ex(2u, 8u, 0.80f, 1u, 0.50f, 0u, 2u, 0u, 1u, 75u) == 0u &&
+                   /* SSD mode: repeated consistent 2-gram (same>=1, diff==0, max_prob>=0.85, acc>=50%) -> capped at 2! */
+                   scar_core_qw4_spec_draft_horizon_ex(2u, 8u, 0.95f, 1u, 0.50f, 0u, 1u, 0u, 1u, 75u) == 2u &&
+                   /* SSD mode: low rolling acceptance (<35%) throttles 3-gram to 0 and 4-gram to 4, EXCEPT match_len>=6 (<think>->code) stays 8! */
+                   scar_core_qw4_spec_draft_horizon_ex(3u, 8u, 0.95f, 1u, 0.50f, 0u, 0u, 0u, 1u, 20u) == 0u &&
+                   scar_core_qw4_spec_draft_horizon_ex(4u, 8u, 0.95f, 1u, 0.50f, 0u, 0u, 0u, 1u, 20u) == 4u &&
+                   scar_core_qw4_spec_draft_horizon_ex(6u, 8u, 0.95f, 1u, 0.50f, 0u, 0u, 0u, 1u, 20u) == 8u &&
+                   /* Full-ZC mode: unrepeated 2-gram still allowed at healthy acc, rejected only on diff>same && acc<30% */
+                   scar_core_qw4_spec_draft_horizon_ex(2u, 8u, 0.95f, 1u, 0.50f, 0u, 0u, 0u, 0u, 75u) == 4u &&
+                   scar_core_qw4_spec_draft_horizon_ex(2u, 8u, 0.95f, 1u, 0.50f, 0u, 0u, 1u, 0u, 25u) == 0u,
+                   "Gate 41d: scar_core_qw4_spec_draft_horizon_ex positive 2-gram consensus, SSD cap & match_len>=6 exemption");
+
+        ScarQw4TokenDrafter* d = scar_qw4_token_drafter_create();
+        CHECK_TRUE(d != NULL, "Gate 41d: create drafter");
+        scar_qw4_token_drafter_set_ssd_mode(d, 1);
+        scar_qw4_token_drafter_reset(d); /* MUST preserve ssd_stream_mode = 1 across HTTP requests! */
+
+        ScarQw4StepMetrics hi_m;
+        memset(&hi_m, 0, sizeof(hi_m));
+        hi_m.max_prob      = 0.96f;
+        hi_m.support_size  = 1u;
+        hi_m.cap_margin_m8 = 0.60f;
+        uint32_t drafts[SCAR_QW4_SPEC_MAX_DRAFT];
+        uint32_t mlen = 0u;
+
+        /* Push a single occurrence of bigram (10, 20) -> 30, then query (9, 10, 20): unrepeated 2-gram in SSD mode -> 0! */
+        const uint32_t seq_1x[6] = { 1u, 10u, 20u, 30u, 9u, 10u };
+        scar_qw4_token_drafter_push_batch(d, seq_1x, 6u);
+        scar_qw4_token_drafter_push(d, 20u);
+        CHECK_TRUE(scar_qw4_token_drafter_propose(d, 8u, &hi_m, drafts, &mlen) == 0u && mlen == 2u,
+                   "Gate 41d: SSD drafter rejects single unrepeated 2-gram (preserves ssd_mode across reset)");
+
+        /* Push a SECOND consistent continuation (10, 20) -> 30, then query (7, 10, 20): consensus -> proposes 2 tokens [30, ...]! */
+        const uint32_t seq_2x[5] = { 30u, 40u, 7u, 10u, 20u };
+        scar_qw4_token_drafter_push_batch(d, seq_2x, 5u);
+        uint32_t n_prop = scar_qw4_token_drafter_propose(d, 8u, &hi_m, drafts, &mlen);
+        CHECK_TRUE(n_prop == 2u && mlen == 2u && drafts[0] == 30u && drafts[1] == 40u,
+                   "Gate 41d: SSD drafter proposes h=2 when recent 2-gram has positive continuation consensus");
+
+        /* Push a conflicting continuation (10, 20) -> 55, then query (8, 10, 20): conflict -> 0! */
+        const uint32_t seq_conf[4] = { 55u, 8u, 10u, 20u };
+        scar_qw4_token_drafter_push_batch(d, seq_conf, 4u);
+        CHECK_TRUE(scar_qw4_token_drafter_propose(d, 8u, &hi_m, drafts, &mlen) == 0u && mlen == 2u,
+                   "Gate 41d: SSD drafter rejects conflicting 2-gram continuation");
+
+        /* Auto-probe ops->get_info(moe_lru_active=1) & EWMA decay in scar_qw4_live_think_router_step_spec */
+        ScarQw4TokenDrafter* d_auto = scar_qw4_token_drafter_create();
+        CHECK_TRUE(d_auto != NULL, "Gate 41d: create auto-probe drafter");
+        const uint32_t seq_code[16] = { 2u, 3u, 4u, 5u, 6u, 7u, 8u, 9u, 11u, 12u, 13u, 2u, 3u, 4u, 5u, 6u };
+        scar_qw4_token_drafter_push_batch(d_auto, seq_code, 16u);
+        Gate41SpecMockCtx smc = { 1u, 0u, 0u, 1u }; /* 0 draft tokens accepted (n_acc = 1) -> decays EWMA */
+        ScarQw4BackendOps sops;
+        memset(&sops, 0, sizeof(sops));
+        sops.ctx                = &smc;
+        sops.get_info           = gate41_mock_get_info;
+        sops.step_token_ex      = gate41_mock_step_ex;
+        sops.spec_verify_tokens = gate41_mock_spec_verify;
+        ScarQw4RingBankRoles sroles;
+        memset(&sroles, 0xFF, sizeof(sroles));
+        sroles.ctx_bank = 0u;
+        ScarQw4LiveThinkRouter srt;
+        scar_qw4_live_think_router_init(&srt, &sroles, 0);
+        srt.think_closed = 1u;
+        for (uint32_t r = 0u; r < 6u; ++r) {
+            scar_qw4_token_drafter_push(d_auto, 7u);
+            uint32_t stoks[SCAR_QW4_SPEC_MAX_BATCH];
+            ScarQw4StepMetrics smets[SCAR_QW4_SPEC_MAX_BATCH];
+            uint32_t n_st = 0u;
+            ScarQw4SpecStats st = { 0ULL, 0ULL, 0ULL, 0ULL };
+            CHECK_TRUE(scar_qw4_live_think_router_step_spec(
+                           &srt, &sops, NULL, d_auto, 8u, 32u, 7u, (const uint8_t*)"x", 1u, &hi_m,
+                           stoks, smets, &n_st, &st) == 0 && n_st == 1u,
+                       "Gate 41d: step_spec round");
+            /* Restore 6-gram suffix for next round */
+            const uint32_t suf[5] = { 2u, 3u, 4u, 5u, 6u };
+            scar_qw4_token_drafter_push_batch(d_auto, suf, 5u);
+        }
+        /* Even after 6 consecutive 0%-accept rounds (EWMA < 20%), a 6-gram code match STILL proposes >= 4 tokens! */
+        scar_qw4_token_drafter_push(d_auto, 7u);
+        uint32_t n_code = scar_qw4_token_drafter_propose(d_auto, 8u, &hi_m, drafts, &mlen);
+        CHECK_TRUE(smc.spec_calls == 6u && mlen >= 6u && n_code >= 4u,
+                   "Gate 41d: 6-gram structured code match exempt from <think> prose EWMA throttle");
+
+        scar_qw4_token_drafter_destroy(d_auto);
+        scar_qw4_token_drafter_destroy(d);
+    }
+
+    printf("[PASS] Gate 41: Wave 2K-2 Adaptive GEMV Ladder, HC4 2^E Contraction, Page-Coalesced Engram Batch & Spec Consensus\n");
+    return 0;
+}
+
 int main(void) {
     printf("=== Sovereign Native C99/C11 Phase 0 & Phase 4 Verification Suite ===\n");
     if (test_gate1_math_2e_and_tsallis() != 0) return 1;
@@ -18775,6 +19255,7 @@ int main(void) {
     if (test_gate38_wave2j3_speculative_decode_c99() != 0) return 1;
     if (test_gate39_wave2j4_calibrated_sc2d_and_qw4cal_c99() != 0) return 1;
     if (test_gate40_wave2k1_engram_reader_biorth_nope_and_dry() != 0) return 1;
-    printf("=== ALL 40 SOVEREIGN C99 PHASE 0 & PHASE 4 GATES PASSED 100%% ===\n");
+    if (test_gate41_wave2k2_gemv_hc4_engram_batch_and_spec_consensus() != 0) return 1;
+    printf("=== ALL 41 SOVEREIGN C99 PHASE 0 & PHASE 4 GATES PASSED 100%% ===\n");
     return 0;
 }

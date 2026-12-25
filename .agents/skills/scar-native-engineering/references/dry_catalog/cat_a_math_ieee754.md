@@ -1,6 +1,6 @@
 # Categoria A — Aritmética IEEE-754, `2^E` Sterbenz–Dekker, Conversores `0-ULP` & Solvers
 
-> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `A`** · **`184` Estado 1 + `24` Estado 2 = `208` símbolos (`0` Estado 3)**
+> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `A`** · **`187` Estado 1 + `24` Estado 2 = `211` símbolos (`0` Estado 3)**
 
 ## Categoria A — Aritmética IEEE-754, `2^E` Sterbenz–Dekker, Conversores `0-ULP` & Solvers
 
@@ -169,6 +169,9 @@
 | `SCAR_QW4_RAW_ACT_C1_LOGISTIC` | `native/include/scar_math_2e_core.inc` | All | Modo `1u` ativação logística $C^1$ em GEMV/GEMM FP16 bruto |
 | `SCAR_QW4_RAW_ACT_C1_X_LOGISTIC` | `native/include/scar_math_2e_core.inc` | All | Modo `2u` ativação $x \cdot \sigma_{C^1}(x)$ em GEMV/GEMM FP16 bruto |
 | `SCAR_QW4_RAW_ACT_TWO_C1_LOGISTIC` | `native/include/scar_math_2e_core.inc` | All | Modo `3u` ativação $2 \cdot \sigma_{C^1}(x)$ em GEMV/GEMM FP16 bruto |
+| `SCAR_QW4_RAW_ACT_HC4_CONTRACT` | `native/include/scar_math_2e_core.inc` | All | Modo `4u` de fusão `B=1` `hc_up + HC_CONTRACT` em `k_qw4_raw_f16_gemv` (`0` escrita/leitura `d_work_c`, `0.0-ULP`) |
+| `scar_core_qw4_f32_is_fast_normal` | `native/include/scar_math_2e_core.inc` | All | Predicado escalar normal-range `\|x\| \in \{0\} \cup [2^{-40}, 2^{40}]` rejeitando `NaN`/`Inf`/subnormais |
+| `scar_core_qw4_hc4_contract_2e_f32` | `native/include/scar_math_2e_core.inc` | All | Contração 4-streams Hyper-Connection `0.0-ULP` (fast-path associativo par-a-par + fallback `2^E` Sterbenz–Dekker FTZ-imune) |
 | `scar_core_f32_bits_is_pos_finite` | `native/include/scar_math_2e_core.inc` | All | Predicado IEEE-754 de float positivo finito (`>0 && finite`) |
 | `scar_core_f32_bits_is_nonzero_finite` | `native/include/scar_math_2e_core.inc` | All | Predicado IEEE-754 de float não-nulo finito (`!=0 && finite`) |
 | `scar_core_qw4_fwht_inv_sqrt_f32` | `native/include/scar_math_2e_core.inc` | All | Fator exato $1/\sqrt{N}$ para FWHT-64/512/1024 |

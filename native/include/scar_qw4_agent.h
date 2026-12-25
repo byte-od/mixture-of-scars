@@ -954,6 +954,7 @@ typedef struct {
 ScarQw4TokenDrafter* scar_qw4_token_drafter_create(void);
 void scar_qw4_token_drafter_destroy(ScarQw4TokenDrafter* d);
 void scar_qw4_token_drafter_reset(ScarQw4TokenDrafter* d);
+void scar_qw4_token_drafter_set_ssd_mode(ScarQw4TokenDrafter* d, int ssd_stream_mode);
 void scar_qw4_token_drafter_push(ScarQw4TokenDrafter* d, uint32_t tok);
 void scar_qw4_token_drafter_push_batch(ScarQw4TokenDrafter* d, const uint32_t* toks, size_t count);
 /* Proposes up to min(max_draft, SCAR_QW4_SPEC_MAX_DRAFT) continuation tokens matching the most recent

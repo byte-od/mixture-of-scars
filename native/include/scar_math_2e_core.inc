@@ -2949,8 +2949,28 @@ SCAR_M2E_FN SCAR_M2E_U32 scar_core_ple_conv_ring_len(SCAR_M2E_U32 conv_k, SCAR_M
 #define SCAR_QW4_GEMM_TM                 8u
 #define SCAR_QW4_RAW_GEMM_TM             8u
 #define SCAR_QW4_GEMV_ROWS_PER_TG        8u
+#define SCAR_QW4_GEMV_MAX_ROWS_PER_TG   16u
 #define SCAR_QW4_RAW_GEMV_ROWS_PER_TG   16u
+#define SCAR_QW4_HC_UP_CHANNELS_PER_TG   4u
 #define SCAR_QW4_GEMM_ROWS_PER_TG        4u
+#define SCAR_QW4_SPEC_EWMA_INIT_Q10    768u
+#define SCAR_QW4_ENGRAM_IO_PAGE_BYTES 16384u
+#define SCAR_QW4_ENGRAM_BATCH_MAX_LOOKUPS 32768u
+
+/* Adaptive SC2DSCAR v2 B=1 Block-GEMV rows/SIMDgroup (4 SGs/TG = 128 threads; {4, 8, 16} rows/TG all divide 64):
+ *   - work_rows >= 512 (MoE 8x1024/2048, Dense >= 512, lm_head 248320): 4 rows/SG (16 rows/TG), -50% TGs & 2x x_rot reuse
+ *   - work_rows >= 64  (ple_key_proj 256 -> 32 TGs): 2 rows/SG (8 rows/TG), full multi-core occupancy
+ *   - work_rows <  64  (dn_in_a/b 32 -> 8 TGs): 1 row/SG (4 rows/TG), zero idle SIMDgroups. */
+SCAR_M2E_FN SCAR_M2E_U32 scar_core_qw4_block_gemv_rows_per_sg(SCAR_M2E_U32 rows, SCAR_M2E_U32 n_slots) {
+    SCAR_M2E_U64 work_rows = (SCAR_M2E_U64)rows * (SCAR_M2E_U64)((n_slots > (SCAR_M2E_U32)0u) ? n_slots : (SCAR_M2E_U32)1u);
+    if (work_rows >= (SCAR_M2E_U64)512u) return (SCAR_M2E_U32)(SCAR_QW4_GEMV_MAX_ROWS_PER_TG >> 2);
+    if (work_rows >= (SCAR_M2E_U64)64u)  return (SCAR_M2E_U32)(SCAR_QW4_GEMV_ROWS_PER_TG >> 2);
+    return (SCAR_M2E_U32)1u;
+}
+
+SCAR_M2E_FN SCAR_M2E_U32 scar_core_qw4_block_gemv_rows_per_tg(SCAR_M2E_U32 rows, SCAR_M2E_U32 n_slots) {
+    return scar_core_qw4_block_gemv_rows_per_sg(rows, n_slots) << 2;
+}
 
 /* Adaptive RAW_FP16 B=1 GEMV rows/SIMDgroup (4 SGs/TG = 128 threads):
  *   - rows >= 512 (hc_up 8192 -> 512 TGs): 4 rows/SG (16 rows/TG), 4x x_in4 reuse
@@ -3449,14 +3469,19 @@ SCAR_M2E_FN int scar_core_qw4_bank_ctrl_q15_only_sb0(SCAR_M2E_U32 bank_ctrl_flag
     return ((bank_ctrl_flags & (SCAR_M2E_U32)SCAR_QW4_SC_CTRL_Q15_ONLY_SB0) != (SCAR_M2E_U32)0u) ? 1 : 0;
 }
 
-/* Wave 2J-3 DRY: Single-source speculative draft horizon selector (Component 7 m_8 / max_prob + vacuum guard). */
-SCAR_M2E_FN SCAR_M2E_U32 scar_core_qw4_spec_draft_horizon(
+/* Wave 2J-3 / 2K-2 DRY: Single-source speculative draft horizon selector with positive 2-gram continuation consensus,
+ * SSD MoE-LRU awareness, and EWMA rolling acceptance throttling (Component 7 m_8 / max_prob + vacuum guard). */
+SCAR_M2E_FN SCAR_M2E_U32 scar_core_qw4_spec_draft_horizon_ex(
     SCAR_M2E_U32 match_len,
     SCAR_M2E_U32 max_draft,
     float last_max_prob,
     SCAR_M2E_U32 last_support_size,
     float last_cap_margin_m8,
-    SCAR_M2E_U32 last_is_vac
+    SCAR_M2E_U32 last_is_vac,
+    SCAR_M2E_U32 recent_same_2g,
+    SCAR_M2E_U32 recent_diff_2g,
+    SCAR_M2E_U32 ssd_stream_mode,
+    SCAR_M2E_U32 rolling_acc_pct
 ) {
     if (last_is_vac != (SCAR_M2E_U32)0u || match_len < (SCAR_M2E_U32)2u || max_draft == (SCAR_M2E_U32)0u) {
         return (SCAR_M2E_U32)0u;
@@ -3465,6 +3490,27 @@ SCAR_M2E_FN SCAR_M2E_U32 scar_core_qw4_spec_draft_horizon(
         ? (SCAR_M2E_U32)SCAR_QW4_SPEC_MAX_DRAFT : max_draft;
     SCAR_M2E_U32 h = (match_len >= (SCAR_M2E_U32)4u) ? (SCAR_M2E_U32)8u
                    : ((match_len == (SCAR_M2E_U32)3u) ? (SCAR_M2E_U32)6u : (SCAR_M2E_U32)4u);
+    if (ssd_stream_mode != (SCAR_M2E_U32)0u) {
+        if (match_len == (SCAR_M2E_U32)2u) {
+            if (recent_same_2g < (SCAR_M2E_U32)1u || recent_diff_2g != (SCAR_M2E_U32)0u ||
+                !scar_core_isfinite_f32(last_max_prob) || last_max_prob < 0.85f || last_max_prob > 1.0001f ||
+                rolling_acc_pct < (SCAR_M2E_U32)50u) {
+                return (SCAR_M2E_U32)0u;
+            }
+            if (h > (SCAR_M2E_U32)2u) h = (SCAR_M2E_U32)2u;
+        } else if (rolling_acc_pct < (SCAR_M2E_U32)35u) {
+            if (match_len < (SCAR_M2E_U32)4u) return (SCAR_M2E_U32)0u;
+            if (match_len < (SCAR_M2E_U32)6u && h > (SCAR_M2E_U32)4u) h = (SCAR_M2E_U32)4u;
+        }
+    } else {
+        if (match_len == (SCAR_M2E_U32)2u && recent_diff_2g > recent_same_2g &&
+            rolling_acc_pct < (SCAR_M2E_U32)30u) {
+            return (SCAR_M2E_U32)0u;
+        }
+        if (rolling_acc_pct < (SCAR_M2E_U32)25u && match_len < (SCAR_M2E_U32)6u && h > (SCAR_M2E_U32)4u) {
+            h = (SCAR_M2E_U32)4u;
+        }
+    }
     float m8 = scar_core_sanitize_f32(last_cap_margin_m8);
     float mp = scar_core_sanitize_f32(last_max_prob);
     if ((m8 > 0.0f && m8 < 0.05f) ||
@@ -3472,6 +3518,19 @@ SCAR_M2E_FN SCAR_M2E_U32 scar_core_qw4_spec_draft_horizon(
         if (h > (SCAR_M2E_U32)4u) h = (SCAR_M2E_U32)4u;
     }
     return (h < cap) ? h : cap;
+}
+
+SCAR_M2E_FN SCAR_M2E_U32 scar_core_qw4_spec_draft_horizon(
+    SCAR_M2E_U32 match_len,
+    SCAR_M2E_U32 max_draft,
+    float last_max_prob,
+    SCAR_M2E_U32 last_support_size,
+    float last_cap_margin_m8,
+    SCAR_M2E_U32 last_is_vac
+) {
+    return scar_core_qw4_spec_draft_horizon_ex(
+        match_len, max_draft, last_max_prob, last_support_size, last_cap_margin_m8, last_is_vac,
+        (SCAR_M2E_U32)1u, (SCAR_M2E_U32)0u, (SCAR_M2E_U32)0u, (SCAR_M2E_U32)100u);
 }
 
 /* Wave 2J-3 DRY: Single-source lossless speculative token acceptance predicate (C99 / Metal / CUDA). */
@@ -4313,6 +4372,7 @@ SCAR_M2E_FN SCAR_M2E_U32 scar_core_qw4_uscar_cap_row_floats(SCAR_M2E_U32 d_model
 #define SCAR_QW4_RAW_ACT_C1_LOGISTIC        1u
 #define SCAR_QW4_RAW_ACT_C1_X_LOGISTIC      2u
 #define SCAR_QW4_RAW_ACT_TWO_C1_LOGISTIC    3u
+#define SCAR_QW4_RAW_ACT_HC4_CONTRACT       4u
 
 /* ScarGpuQw4ElemParams.mode canonical dispatch modes */
 #define SCAR_QW4_ELEM_MODE_RMS_2E           0u
@@ -4516,6 +4576,49 @@ SCAR_M2E_FN float scar_core_qw4_fold_mean_2e_f32(
         }
     }
     return (ym != 0.0f) ? scar_core_qw4_ldexp_bits_f32(ym, ye) : 0.0f;
+}
+
+/* Wave 2K-2 DRY: Single-source normal-range scalar check (|x| in {0} U [2^-40, 2^40], rejects NaN/Inf/subnormals). */
+SCAR_M2E_FN int scar_core_qw4_f32_is_fast_normal(float x) {
+    SCAR_M2E_U32 ax = SCAR_M2E_F32_BITS(x) & (SCAR_M2E_U32)0x7FFFFFFFu;
+    return (ax == (SCAR_M2E_U32)0u ||
+            (ax >= (SCAR_M2E_U32)SCAR_QW4_RAW_FAST_ABS_LO_BITS &&
+             ax <= (SCAR_M2E_U32)SCAR_QW4_RAW_FAST_ABS_HI_BITS)) ? 1 : 0;
+}
+
+/* Wave 2K-2 DRY: Single-source 0.0-ULP Hyper-Connection 4-stream gated contraction (C11/C++20/CUDA/Metal MSL).
+ * Checks fast-normal [2^-40, 2^40] on sanitized h0..h3 AND post-logistic g0..g3 (AGX-FTZ immune at raw <= -80),
+ * uses explicit pairwise scalar association under -ffp-contract=off/-fno-fast-math so B=1 fused GEMV == B>1 HC_CONTRACT,
+ * and falls back to exact 2^E Sterbenz-Dekker accumulation + FTZ-safe ldexp when any input/gate is extreme/subnormal. */
+SCAR_M2E_FN float scar_core_qw4_hc4_contract_2e_f32(
+    float h0_in, float h1_in, float h2_in, float h3_in,
+    float raw0_in, float raw1_in, float raw2_in, float raw3_in
+) {
+    float h0 = scar_core_sanitize_f32(h0_in);
+    float h1 = scar_core_sanitize_f32(h1_in);
+    float h2 = scar_core_sanitize_f32(h2_in);
+    float h3 = scar_core_sanitize_f32(h3_in);
+    float g0 = scar_core_c1_logistic_f32(scar_core_sanitize_f32(raw0_in));
+    float g1 = scar_core_c1_logistic_f32(scar_core_sanitize_f32(raw1_in));
+    float g2 = scar_core_c1_logistic_f32(scar_core_sanitize_f32(raw2_in));
+    float g3 = scar_core_c1_logistic_f32(scar_core_sanitize_f32(raw3_in));
+    if (scar_core_qw4_f32_is_fast_normal(h0) && scar_core_qw4_f32_is_fast_normal(h1) &&
+        scar_core_qw4_f32_is_fast_normal(h2) && scar_core_qw4_f32_is_fast_normal(h3) &&
+        scar_core_qw4_f32_is_fast_normal(g0) && scar_core_qw4_f32_is_fast_normal(g1) &&
+        scar_core_qw4_f32_is_fast_normal(g2) && scar_core_qw4_f32_is_fast_normal(g3)) {
+        float s01 = h0 * g0 + h1 * g1;
+        float s23 = h2 * g2 + h3 * g3;
+        return scar_core_sanitize_f32((s01 + s23) * SCAR_QW4_HC4_MEAN_SCALE_F32);
+    }
+    float acc_m = 0.0f;
+    int   acc_e = 0;
+    scar_core_fma_2e_bits(SCAR_M2E_F32_BITS(h0), SCAR_M2E_F32_BITS(g0), &acc_m, &acc_e);
+    scar_core_fma_2e_bits(SCAR_M2E_F32_BITS(h1), SCAR_M2E_F32_BITS(g1), &acc_m, &acc_e);
+    scar_core_fma_2e_bits(SCAR_M2E_F32_BITS(h2), SCAR_M2E_F32_BITS(g2), &acc_m, &acc_e);
+    scar_core_fma_2e_bits(SCAR_M2E_F32_BITS(h3), SCAR_M2E_F32_BITS(g3), &acc_m, &acc_e);
+    return (acc_m != 0.0f)
+        ? scar_core_sanitize_f32(scar_core_qw4_ldexp_bits_f32(acc_m, scar_core_sat_add_i32(acc_e, -2)))
+        : 0.0f;
 }
 
 /* Wave 2H-1 (Stage A-1): Bit-exact 32-bit 2^E Biorth key norm pack/unpack/validate (0.0-ULP mantissa, Law-7 exact across [-255,+255]). */

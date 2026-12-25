@@ -1,6 +1,6 @@
 # Categoria E3 — `scar_metal_loader.h` & Helpers `Apple Metal MSL` (`scar_infer_shaders.metal`)
 
-> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `E3`** · **`158` Estado 1 + `15` Estado 2 = `173` símbolos (`0` Estado 3)**
+> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `E3`** · **`156` Estado 1 + `17` Estado 2 = `173` símbolos (`0` Estado 3)**
 
 ## Categoria E3 — `scar_metal_loader.h` & Helpers `Apple Metal MSL` (`scar_infer_shaders.metal`)
 
@@ -104,7 +104,6 @@
 | `msl_qw4_unit_row_2e_generic` | `native/src/metal/scar_infer_shaders.metal` | MSL | Template único `<IsDevice, SatL2 = false, VecPtr>` normalização unitária `2^E` delegando a `msl_qw4_unit_row_2e_knorm_generic` |
 | `msl_qw4_resolve_gemv_slot` | `native/src/metal/scar_infer_shaders.metal` | MSL | Resolvedor indireto de slot + multi-pool (`blob_base0..3` por `sl.pool_idx & 3u`) compartilhado pelos kernels GEMV/GEMM Qw4 (`prep_tiles`/`prep_tiles_blk64`/`prep_scar`/`block_gemv`/`block_gemm`) |
 | `msl_qw4_f16x4_to_f32x4_finite` | `native/src/metal/scar_infer_shaders.metal` | MSL | Conversão vetorial `ushort4` FP16 -> `float4` finito com máscara NaN/Inf (`k_qw4_raw_f16_gemv` + `k_qw4_raw_f16_gemm`) |
-| `msl_qw4_int4_unpack16_u2` | `native/src/metal/scar_infer_shaders.metal` | MSL | Desempacotador `INT4_BLK64` 16-nibbles via `uint2` + `extract_bits` compartilhado por `msl_qw4_int4_dot16_u2` (`k_qw4_block_gemv`) e `k_qw4_block_gemm` |
 | `msl_qw4_raw_f16_epilogue` | `native/src/metal/scar_infer_shaders.metal` | MSL | Epílogo de soma `2^E` (`alpha`) + portas racionais $C^1$ (`raw`/`c1_logistic`/`c1_x_logistic`/`2*c1_logistic`) |
 | `msl_qw4_deltanet_gate_params` | `native/src/metal/scar_infer_shaders.metal` | MSL | Cálculo exato `2^E` dos gates `(g_decay, beta)` de `Gated DeltaNet` |
 | `msl_qw4_so2_rotate_head_generic` | `native/src/metal/scar_infer_shaders.metal` | MSL | Template único de rotação planar `SO(2)` de cabeça (`device`/`threadgroup`) |
@@ -113,9 +112,8 @@
 | `msl_qw4_block_accum_2e` | `native/src/metal/scar_infer_shaders.metal` | MSL | Acumulador exato lento `2^E` por bloco |
 | `msl_qw4_f16_to_f32_finite` | `native/src/metal/scar_infer_shaders.metal` | MSL | Conversão escalar hardware `ushort` FP16 -> `float` finito (zera NaN/Inf, fallback subnormal AGX-FTZ-seguro, `12×` nos kernels `k_qw4_*`) |
 | `msl_qw4_fwht_inv_sqrt` | `native/src/metal/scar_infer_shaders.metal` | MSL | Fator de normalização FWHT-64/512/1024 |
-| `msl_qw4_int4_dot16_u2` | `native/src/metal/scar_infer_shaders.metal` | MSL | Produto escalar `INT4_BLK64` 16-elementos via `msl_qw4_int4_unpack16_u2` (`r0` + `r1` em `k_qw4_block_gemv`) |
 | `msl_qw4_block_accum_hybrid` | `native/src/metal/scar_infer_shaders.metal` | MSL | Acumulador híbrido normal-range fast-path / fallback Law-7 `2^E` com `t_scale` pré-calculado |
-| `msl_qw4_merge_fast_acc_2e` | `native/src/metal/scar_infer_shaders.metal` | MSL | Redução única `simd_sum(fast_acc)` + fusão em `(lane_m, lane_e)` apenas na `lane == 0u` compartilhada por `k_qw4_block_gemv` (`r0`/`r1`) e `k_qw4_block_gemm` |
+| `msl_qw4_merge_fast_acc_2e` | `native/src/metal/scar_infer_shaders.metal` | MSL | Redução única `simd_sum(fast_acc)` + fusão em `(lane_m, lane_e)` apenas na `lane == 0u` compartilhada por `k_qw4_block_gemv` (`sub = 0..rps-1`) e `k_qw4_block_gemm` |
 | `msl_qw4_block_finalize_row_2e` | `native/src/metal/scar_infer_shaders.metal` | MSL | Finalizador único de linha/token `fast_only` / `2^E` + `msl_unscale_bilateral_2e_f32` |
 | `msl_qw4_f32x4_is_fast_normal` | `native/src/metal/scar_infer_shaders.metal` | MSL | Predicado vetorial único de faixa normal `|x| ∈ {0} ∪ [2^-40, 2^40]` |
 | `msl_qw4_raw_f16_vec4_chunk_step` | `native/src/metal/scar_infer_shaders.metal` | MSL | Passo híbrido 128-col normal-range / Law-7 `2^E` (usando `simd_min`, zero `simd_all`) |
@@ -159,11 +157,11 @@
 | `msl_qw4_round_clamp_lat_i4` | `native/src/metal/scar_infer_shaders.metal` | MSL | Arredondador inteiro UB-safe `[-8..+8]` para carga da LUT `E8`/`D4` em SRAM (`msl_qw4_init_lat_lut_smem`) |
 | `msl_qw4_init_lat_lut_smem` | `native/src/metal/scar_infer_shaders.metal` | MSL | Inicializador cooperativo de `Qw4LatLutSmem` (`0` leituras/`0` barreiras em `INT4_BLK64`; `block_gemv` + `block_gemm` + `i4_sgm`) |
 | `msl_qw4_d4_unpack_quad_f32x4` | `native/src/metal/scar_infer_shaders.metal` | MSL | Desempacotador `0.0-ULP` de quadra `D4 VQ4` via `Qw4LatLutSmem` (`d4_quad_dot` + `block_gemm` + `i4_sgm`) |
-| `msl_qw4_e8_octad_dot_f32` | `native/src/metal/scar_infer_shaders.metal` | MSL | Produto interno FMA-fundido `0.0-ULP` de octeto `Gosset E8`/`E8-MS` via `Qw4LatLutSmem` (`sub4_dot` + `block_gemv`) |
-| `msl_qw4_d4_quad_dot_f32` | `native/src/metal/scar_infer_shaders.metal` | MSL | Produto interno `0.0-ULP` de quadra `D4 VQ4` via `msl_qw4_d4_unpack_quad_f32x4` (`sub4_dot` + `block_gemv`) |
+| `msl_qw4_e8_octad_dot_f32` | `native/src/metal/scar_infer_shaders.metal` | MSL | Produto interno FMA-fundido `0.0-ULP` de octeto `Gosset E8`/`E8-MS` via `Qw4LatLutSmem` (`code0` + `code1` em `msl_qw4_block_sub4_dot`) |
+| `msl_qw4_block_sub4_dot` | `native/src/metal/scar_infer_shaders.metal` | MSL | Dot unificado 16-colunas `INT4_BLK64`/`GOSSET_E8` (`ushort` fast-skip)/`D4_VQ4` (`uint` fast-skip) compartilhado por `k_qw4_block_gemv` (`{1,2,4}`-row/SG fast+slow) e `k_qw4_block_gemm_i4_sgm` |
 | `msl_qw4_scar_tb_val_f32` | `native/src/metal/scar_infer_shaders.metal` | MSL | Extrator único de peso `TB[r,k]` (`2-bit` ou `INT4_SCAR`) |
 | `msl_qw4_scar_add_term_2e` | `native/src/metal/scar_infer_shaders.metal` | MSL | Acumulador `2^E` de termo de cicatriz (`2-bit`/`INT4_SCAR`) |
-| `msl_qw4_col_spike_accum_xm_2e` | `native/src/metal/scar_infer_shaders.metal` | MSL | Acumulador `2^E` `COL_SPIKE_FP16` sobre `(xm, xe)` pré-carregado (`msl_qw4_col_spike_term_2e` + `r0`/`r1` em `k_qw4_block_gemv`) |
+| `msl_qw4_col_spike_accum_xm_2e` | `native/src/metal/scar_infer_shaders.metal` | MSL | Acumulador `2^E` `COL_SPIKE_FP16` sobre `(xm, xe)` pré-carregado (`msl_qw4_col_spike_term_2e` + `sub = 0..rps-1` em `k_qw4_block_gemv`) |
 | `msl_qw4_col_spikes_accum_row_2e` | `native/src/metal/scar_infer_shaders.metal` | MSL | Loop `2^E` unificado `COL_SPIKE_FP16` |
 
 ### Estado 2 — Uso Único (`<= 1` uso direto ou `1` TU local, Alvo de Promoção Definido)
@@ -183,7 +181,9 @@
 | `msl_qw4_biorth_woodbury_update` | `native/src/metal/scar_infer_shaders.metal` | Atualização incremental slim Schur–Woodbury $\mathcal{O}(M^2)$ de $G^{-1}$ e `u_loo`, zero polos duais, `1×` em `k_qw4_scache_mh_biorth_update` |
 | `msl_qw4_f16x4_is_fast_normal` | `native/src/metal/scar_infer_shaders.metal` | Predicado `ushort4` FP16 fast-normal, `1×` em `msl_qw4_simd32_dot_2e_tg_dev_f16` |
 | `msl_qw4_simd32_dot_2e_tg_dev_f16` | `native/src/metal/scar_infer_shaders.metal` | Dot SIMD32 `ushort4` + `2^E` FTZ-imune para `Ring FP16`, `1×` em `msl_qw4_ring_slot_score_sg` |
-| `msl_qw4_block_sub4_dot` | `native/src/metal/scar_infer_shaders.metal` | Dot 16-colunas `INT4_BLK64`/`GOSSET_E8`/`D4_VQ4` em Step C de `k_qw4_block_gemm_i4_sgm` |
+| `msl_qw4_int4_unpack16_u2` | `native/src/metal/scar_infer_shaders.metal` | Desempacotador `INT4_BLK64` 16-nibbles via `uint2` + `extract_bits` para reuso multi-token, `1×` em `k_qw4_block_gemm` |
+| `msl_qw4_int4_dot16_u2` | `native/src/metal/scar_infer_shaders.metal` | Produto escalar `INT4_BLK64` 16-elementos *word-streamed* `4-GPR` `0.0-ULP` (associação esq->dir idêntica), `1×` em `msl_qw4_block_sub4_dot` |
+| `msl_qw4_d4_quad_dot_f32` | `native/src/metal/scar_infer_shaders.metal` | Produto interno `0.0-ULP` de quadra `D4 VQ4` via `msl_qw4_d4_unpack_quad_f32x4`, `1×` em `msl_qw4_block_sub4_dot` |
 
 ### Estado 3 — Dívida DRY Aberta
 - **0 itens.**

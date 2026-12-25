@@ -923,6 +923,7 @@ int main(int argc, char** argv) {
                 exit_code = 1;
                 goto done;
             }
+            scar_qw4_token_drafter_set_ssd_mode(drafter, (info.moe_lru_active != 0u) ? 1 : 0);
             scar_qw4_token_drafter_push_batch(drafter, prompt_ids, prompt_len);
         }
         uint32_t gen_tokens = 0u;

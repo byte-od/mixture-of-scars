@@ -887,7 +887,9 @@ static void qw4_encode_raw_f16_gemv(
     uint32_t mode,
     uint32_t use_alpha,
     float alpha,
-    NSUInteger x_off = 0u
+    NSUInteger x_off = 0u,
+    id<MTLBuffer> h_norm_opt = nil,
+    NSUInteger h_norm_off = 0u
 );
 static void qw4_encode_raw_f16_gemm(
     ScarQw4MetalEngine* eng,
@@ -930,7 +932,9 @@ static inline bool qw4_drain_cb(__strong id<MTLCommandBuffer>& cb_ref) {
 
 static inline bool qw4_gp_can_use_prep_blk64(const ScarGpuBlockGemvParams& gp) {
     return ((gp.subflags2d & SCAR_SCI2D_SUBFLAG_FWHT_WIDE) == 0u) &&
-           (gp.codec_mode == SCAR_SCI2D_CODEC_INT4_BLK64) &&
+           ((gp.codec_mode == SCAR_SCI2D_CODEC_INT4_BLK64) ||
+            (gp.codec_mode == SCAR_SCI2D_CODEC_GOSSET_E8)  ||
+            (gp.codec_mode == SCAR_SCI2D_CODEC_D4_VQ4)) &&
            (scar_core_qw4_gemv_tile_w(gp.subflags2d, gp.fwht_width) == 64u);
 }
 
@@ -1070,7 +1074,7 @@ static inline bool qw4_prep_blk64_params(
 }
 
 /* Single-source prep-tiles dispatch shared across block GEMV, block GEMM, MoE slot GEMV & MoE grouped GEMM.
- * Automatically selects zero-SRAM 1-SIMDgroup/tile k_qw4_gemv_prep_tiles_blk64 for pure INT4_BLK64 non-FWHT matrices. */
+ * Automatically selects zero-SRAM 1-SIMDgroup/tile k_qw4_gemv_prep_tiles_blk64 for INT4_BLK64, GOSSET_E8 & D4_VQ4 non-FWHT-wide matrices. */
 static void qw4_encode_prep_tiles_dispatch(
     ScarQw4MetalEngine* eng,
     id<MTLComputeCommandEncoder> enc,
@@ -1150,7 +1154,7 @@ static void qw4_encode_block_gemv(
     ep.group_dim = eng->gemv_tile_stride;
     ep.mode      = 0u;
 
-    /* 1. Prep tiles (zero-SRAM blk64 for INT4_BLK64 non-FWHT; 64T/256T fallback for E8/D4/FWHT-wide) */
+    /* 1. Prep tiles (zero-SRAM blk64 for INT4_BLK64/GOSSET_E8/D4_VQ4 non-FWHT-wide; 64T/256T fallback for FWHT-wide) */
     uint32_t tile_w = scar_core_qw4_gemv_tile_w(mat.gp.subflags2d, mat.gp.fwht_width);
     qw4_encode_prep_tiles_dispatch(
         eng, enc, mat.gp, mat.buf, mat.rel_off,
@@ -1179,8 +1183,8 @@ static void qw4_encode_block_gemv(
             threadsPerThreadgroup:MTLSizeMake(scar_metal_clamped_tg(eng->pso_prep_scar, 128u), 1, 1)];
     }
 
-    /* 3. Block-GEMV rows (2 rows/SG = 8 rows/TG) */
-    uint32_t row_tgs = qw4_row_tgs(mat.rows, SCAR_QW4_GEMV_ROWS_PER_TG);
+    /* 3. Block-GEMV rows (adaptive {1, 2, 4} rows/SG = {4, 8, 16} rows/TG) */
+    uint32_t row_tgs = qw4_row_tgs(mat.rows, scar_core_qw4_block_gemv_rows_per_tg(mat.rows, 1u));
     [enc setComputePipelineState:eng->pso_block_gemv];
     [enc setBytes:&mat.gp length:sizeof(mat.gp) atIndex:0];
     [enc setBuffer:mat.buf offset:mat.rel_off atIndex:1];
@@ -1353,7 +1357,7 @@ static void qw4_encode_moe_slot_gemv(
     }
 
     ep.aux1 = y_stride;
-    uint32_t row_tgs = qw4_row_tgs(out_rows, SCAR_QW4_GEMV_ROWS_PER_TG);
+    uint32_t row_tgs = qw4_row_tgs(out_rows, scar_core_qw4_block_gemv_rows_per_tg(out_rows, n_slots));
     [enc setComputePipelineState:eng->pso_block_gemv];
     [enc setBytes:&dummy_gp length:sizeof(dummy_gp) atIndex:0];
     [enc setBuffer:blob_buf0 offset:blob_off0 atIndex:1];
@@ -1665,11 +1669,14 @@ static void qw4_encode_raw_f16_gemv(
     id<MTLBuffer> x_buf,
     id<MTLBuffer> y_buf,
     NSUInteger y_off,
-    uint32_t mode,      /* 0=raw, 1=c1_logistic, 2=c1_x_logistic, 3=2*c1_logistic */
+    uint32_t mode,      /* 0=raw, 1=c1_logistic, 2=c1_x_logistic, 3=2*c1_logistic, 4=hc4_contract */
     uint32_t use_alpha, /* 1 to apply 2^E pre-activation scaling by alpha */
     float alpha,
-    NSUInteger x_off
+    NSUInteger x_off,
+    id<MTLBuffer> h_norm_opt,
+    NSUInteger h_norm_off
 ) {
+    const bool fuse_hc4 = (mode == SCAR_QW4_RAW_ACT_HC4_CONTRACT);
     ScarGpuQw4ElemParams ep = {};
     ep.dim       = w.rows;
     ep.group_dim = w.cols;
@@ -1677,12 +1684,17 @@ static void qw4_encode_raw_f16_gemv(
     ep.aux0      = use_alpha;
     ep.aux1      = qw4_raw_f16_use_vec4(w.rel_off, x_off, w.cols);
     ep.alpha     = alpha;
-    uint32_t row_tgs = qw4_row_tgs(w.rows, scar_core_qw4_raw_gemv_rows_per_tg(w.rows));
+    uint32_t row_tgs = fuse_hc4
+        ? qw4_row_tgs(w.rows >> 2, SCAR_QW4_HC_UP_CHANNELS_PER_TG)
+        : qw4_row_tgs(w.rows, scar_core_qw4_raw_gemv_rows_per_tg(w.rows));
+    id<MTLBuffer> h_buf = (h_norm_opt != nil) ? h_norm_opt : eng->d_dummy;
+    NSUInteger    h_off = (h_norm_opt != nil) ? h_norm_off : 0u;
     [enc setComputePipelineState:eng->pso_raw_f16_gemv];
     [enc setBuffer:w.buf offset:w.rel_off atIndex:0];
     [enc setBuffer:x_buf offset:x_off atIndex:1];
     [enc setBuffer:y_buf offset:y_off atIndex:2];
     [enc setBytes:&ep length:sizeof(ep) atIndex:3];
+    [enc setBuffer:h_buf offset:h_off atIndex:4];
     [enc dispatchThreadgroups:MTLSizeMake(row_tgs, 1, 1)
         threadsPerThreadgroup:MTLSizeMake(128u, 1, 1)];
 }
@@ -2895,30 +2907,38 @@ static void qw4_encode_hc_mix_input(
     NSUInteger out_inj_off = 0u
 ) {
     uint32_t D = eng->info.d_model;
+    const bool fuse_b1_hc4 = (batch_size == 1u) && (hc_up.rows == 4u * D);
     qw4_encode_rms_2e(eng, enc, h_buf, &hc_norm, 4u, D, 1u, 1u, eng->d_h_tmp, h_off, batch_size);
     qw4_encode_raw_f16_gemm(eng, enc, hc_down, eng->d_h_tmp, eng->d_work_a, 0u, batch_size, hc_down.rows,
                             SCAR_QW4_RAW_ACT_C1_X_LOGISTIC, 1u, SCAR_QW4_HC4_MEAN_SCALE_F32);
-    qw4_encode_raw_f16_gemm(eng, enc, hc_up,   eng->d_work_a, eng->d_work_c, 0u, batch_size, hc_up.rows,
-                            SCAR_QW4_RAW_ACT_NONE, 0u, 1.0f);
+    if (fuse_b1_hc4) {
+        qw4_encode_raw_f16_gemv(eng, enc, hc_up, eng->d_work_a, out_mixed, out_mixed_off,
+                                SCAR_QW4_RAW_ACT_HC4_CONTRACT, 0u, 1.0f, 0u, eng->d_h_tmp, 0u);
+    } else {
+        qw4_encode_raw_f16_gemm(eng, enc, hc_up, eng->d_work_a, eng->d_work_c, 0u, batch_size, hc_up.rows,
+                                SCAR_QW4_RAW_ACT_NONE, 0u, 1.0f);
+    }
     if (hc_inject_opt != nullptr && hc_inject_opt->present && out_inj_opt != nil) {
         qw4_encode_raw_f16_gemm(eng, enc, *hc_inject_opt, eng->d_h_tmp, out_inj_opt, out_inj_off, batch_size, 4u,
                                 SCAR_QW4_RAW_ACT_TWO_C1_LOGISTIC, 1u, SCAR_QW4_HC4_MEAN_SCALE_F32);
     }
-    ScarGpuQw4ElemParams ep = {};
-    ep.dim        = D;
-    ep.num_groups = 4u;
-    ep.mode       = SCAR_QW4_ELEM_MODE_HC_CONTRACT;
-    NSUInteger e_tg = scar_metal_clamped_tg_256(eng->pso_elem_op);
-    [enc setComputePipelineState:eng->pso_elem_op];
-    [enc setBytes:&ep length:sizeof(ep) atIndex:0];
-    [enc setBuffer:eng->d_h_tmp offset:0 atIndex:1];
-    [enc setBuffer:eng->d_work_c offset:0 atIndex:2];
-    [enc setBuffer:eng->d_dummy offset:0 atIndex:3];
-    [enc setBuffer:out_mixed offset:out_mixed_off atIndex:4];
-    [enc setBuffer:eng->d_dummy offset:0 atIndex:5];
-    [enc setBuffer:eng->d_dummy offset:0 atIndex:6];
-    [enc dispatchThreadgroups:MTLSizeMake(((NSUInteger)D + e_tg - 1u) / e_tg, batch_size, 1)
-        threadsPerThreadgroup:MTLSizeMake(e_tg, 1, 1)];
+    if (!fuse_b1_hc4) {
+        ScarGpuQw4ElemParams ep = {};
+        ep.dim        = D;
+        ep.num_groups = 4u;
+        ep.mode       = SCAR_QW4_ELEM_MODE_HC_CONTRACT;
+        NSUInteger e_tg = scar_metal_clamped_tg_256(eng->pso_elem_op);
+        [enc setComputePipelineState:eng->pso_elem_op];
+        [enc setBytes:&ep length:sizeof(ep) atIndex:0];
+        [enc setBuffer:eng->d_h_tmp offset:0 atIndex:1];
+        [enc setBuffer:eng->d_work_c offset:0 atIndex:2];
+        [enc setBuffer:eng->d_dummy offset:0 atIndex:3];
+        [enc setBuffer:out_mixed offset:out_mixed_off atIndex:4];
+        [enc setBuffer:eng->d_dummy offset:0 atIndex:5];
+        [enc setBuffer:eng->d_dummy offset:0 atIndex:6];
+        [enc dispatchThreadgroups:MTLSizeMake(((NSUInteger)D + e_tg - 1u) / e_tg, batch_size, 1)
+            threadsPerThreadgroup:MTLSizeMake(e_tg, 1, 1)];
+    }
 }
 
 struct Qw4MetalSharedCtx {
@@ -3350,18 +3370,13 @@ int scar_qw4_metal_open(
         }
 
         scar_qw4_init_model_info_base(&eng->info, h, &cfg);
+        eng->info.moe_lru_active = eng->moe_lru_enabled ? 1u : 0u;
 
-        /* 2. Optional CPU-only SCARENG1 (unified O(1) ScarEngramReader: zero-lock mmap when RWSS headroom permits
-         * on 64+ GB Full-ZC Macs, or fixed 32 MiB F_NOCACHE 4-way cache on 16/24/32 GB Unified Memory Macs). */
+        /* 2. Optional CPU-only SCARENG1 (Wave 2K-2 two-stage single-FD anti-TOCTOU open:
+         * stage Law-1 hdr+meta now, finalize mmap vs 32 MiB F_NOCACHE row cache after Step 9c GPU RWSS sizing!). */
         scar_engram_reader_init(&eng->eng_reader);
         if (engram_path_opt != nullptr && engram_path_opt[0] != '\0') {
-            const uint64_t wired_so_far = (uint64_t)eng->qw4_zc.total_window_bytes();
-            const uint64_t eng_mmap_cap = (!eng->moe_lru_enabled && rwss_thresh > wired_so_far)
-                ? std::max<uint64_t>(SCAR_ENGRAM_READER_DEFAULT_MMAP_MAX_BYTES, rwss_thresh - wired_so_far)
-                : SCAR_ENGRAM_READER_DEFAULT_MMAP_MAX_BYTES;
-            if (scar_engram_reader_open_ex(engram_path_opt, cfg.verify_crc ? 1 : 0,
-                                           eng_mmap_cap, (size_t)SCAR_ENGRAM_READER_DEFAULT_CACHE_BYTES,
-                                           &eng->eng_reader) != 0) {
+            if (scar_engram_reader_stage_hdr(engram_path_opt, &eng->eng_reader) != 0) {
                 goto fail;
             }
             eng->has_engram = true;
@@ -4690,6 +4705,29 @@ int scar_qw4_metal_open(
             if (eng->moe_ev_listener == nil) goto fail;
             eng->moe_ev_waiter = std::make_shared<Qw4SharedEventWaiter>();
             eng->moe_ev_val = 0ULL;
+        }
+
+        /* 9d. Wave 2K-2: Finalize single-FD ScarEngramReader against exact post-9c GPU resident working set vs rwss_bytes.
+         * Selects zero-lock mmap on non-MoE-LRU models whenever rwss_bytes has room after wired + state + scratch + slab_stream + 256 MiB,
+         * while keeping 8.4+ GiB Full-ZC and SSD-streamed MoE-LRU models on 16 GB Macs on the fixed 32 MiB F_NOCACHE
+         * QD=8 page-coalesced row cache (zero 3.58 GiB UBC thrash / zero swap). */
+        if (eng->has_engram) {
+            uint64_t total_metal_res = (uint64_t)eng->qw4_zc.total_window_bytes();
+            bool res_ok = (scar_checked_add_u64(&total_metal_res, state_bytes) == 0 &&
+                           scar_checked_add_u64(&total_metal_res, total_scratch_bytes) == 0 &&
+                           (!eng->moe_slab_stream_enabled ||
+                            scar_checked_add_u64(&total_metal_res, slab_stream_total_bytes) == 0) &&
+                           (!eng->moe_lru_enabled ||
+                            scar_checked_add_u64(&total_metal_res, eng->moe_lru.pool_bytes) == 0) &&
+                           scar_checked_add_u64(&total_metal_res, 256ULL * 1024ULL * 1024ULL) == 0);
+            const uint64_t eng_mmap_cap = (!eng->moe_lru_enabled && res_ok && rwss_bytes > total_metal_res)
+                ? std::max<uint64_t>(SCAR_ENGRAM_READER_DEFAULT_MMAP_MAX_BYTES, rwss_bytes - total_metal_res)
+                : SCAR_ENGRAM_READER_DEFAULT_MMAP_MAX_BYTES;
+            if (scar_engram_reader_finalize_open(
+                    &eng->eng_reader, cfg.verify_crc ? 1 : 0,
+                    eng_mmap_cap, (size_t)SCAR_ENGRAM_READER_DEFAULT_CACHE_BYTES) != 0) {
+                goto fail;
+            }
         }
 
         uint32_t ple_pad_id = scar_qw4_ple_pad_token_id(
@@ -7058,24 +7096,6 @@ static int qw4_metal_encode_layer_moe_lru_batch(
  *     (0 host router syncs, 0 LRU misses during prefill, 0-bubble overlap + Top-K S3-FIFO warm-up on is_last_super!)
  *   - Budgeted MoE LRU (S < SCAR_QW4_SLAB_STREAM_MIN_S or slab-stream disabled): Layer-First S3-FIFO with active-layer soft-pin
  *   - Strictly O(1) persistent state (delta_bytes == 0), zero per-prefill buffer allocations! */
-/* Plain-C parallel Engram batch decode context for dispatch_apply_f (zero ObjC/ARC inside workers!). */
-struct Qw4EngramBatchCtx {
-    const ScarEngramReader* eng_reader;
-    const uint32_t*         hist_triples;
-    float*                  dst_cat;
-    uint32_t                e_dim;
-    std::atomic<int>*       err_flag;
-};
-
-static void qw4_engram_batch_dispatch_fn(void* ctx, size_t idx) {
-    const Qw4EngramBatchCtx* c = static_cast<const Qw4EngramBatchCtx*>(ctx);
-    if (c->err_flag->load(std::memory_order_relaxed) != 0) return;
-    if (scar_qw4_decode_engram_reader_step_f32(c->eng_reader, c->hist_triples + idx * 3u,
-                                               c->dst_cat + idx * (size_t)c->e_dim) != 0) {
-        c->err_flag->store(1, std::memory_order_relaxed);
-    }
-}
-
 static int qw4_metal_prefill_super_chunk(
     ScarQw4MetalEngine* eng,
     const uint32_t* chunk_tokens,
@@ -7113,7 +7133,6 @@ static int qw4_metal_prefill_super_chunk(
     @autoreleasepool {
         if (eng->has_engram && eng->any_ple) {
             if (eng->ple_step_hist_buf.size() < 3u * (size_t)S) return -1;
-            const uint32_t e_dim = eng->eng_reader.view.hdr.num_heads * eng->eng_reader.view.hdr.row_dim;
             float* dst_cat = static_cast<float*>([eng->d_engram_cat contents]);
             if (dst_cat == nullptr) return -1;
             uint32_t* hbuf = eng->ple_step_hist_buf.data();
@@ -7123,20 +7142,8 @@ static int qw4_metal_prefill_super_chunk(
                                        hbuf + (size_t)b * 3u, next_h);
                 memcpy(cur_ple_hist, next_h, sizeof(cur_ple_hist));
             }
-            if (S >= 16u) {
-                std::atomic<int> eng_err{0};
-                Qw4EngramBatchCtx ectx = { &eng->eng_reader, hbuf, dst_cat, e_dim, &eng_err };
-                dispatch_apply_f((size_t)S,
-                                 dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0),
-                                 &ectx, qw4_engram_batch_dispatch_fn);
-                if (eng_err.load(std::memory_order_relaxed) != 0) return -1;
-            } else {
-                for (uint32_t b = 0u; b < S; ++b) {
-                    if (scar_qw4_decode_engram_reader_step_f32(&eng->eng_reader, hbuf + (size_t)b * 3u,
-                                                               dst_cat + (size_t)b * (size_t)e_dim) != 0) {
-                        return -1;
-                    }
-                }
+            if (scar_qw4_decode_engram_reader_batch_f32(&eng->eng_reader, hbuf, S, dst_cat) != 0) {
+                return -1;
             }
         } else {
             for (uint32_t b = 0u; b < S; ++b) {
@@ -7656,14 +7663,10 @@ int scar_qw4_metal_spec_verify_tokens(
                 memcpy(cur_h, ple_commit_hist_at[b], sizeof(cur_h));
             }
             if (eng->has_engram && eng->any_ple) {
-                const uint32_t e_dim = eng->eng_reader.view.hdr.num_heads * eng->eng_reader.view.hdr.row_dim;
                 float* dst_cat = static_cast<float*>([eng->d_engram_cat contents]);
                 if (dst_cat == nullptr) return -1;
-                for (uint32_t b = 0u; b < B; ++b) {
-                    if (scar_qw4_decode_engram_reader_step_f32(&eng->eng_reader, step_h_all[b],
-                                                               dst_cat + (size_t)b * (size_t)e_dim) != 0) {
-                        return -1;
-                    }
+                if (scar_qw4_decode_engram_reader_batch_f32(&eng->eng_reader, &step_h_all[0][0], B, dst_cat) != 0) {
+                    return -1;
                 }
             }
         }
