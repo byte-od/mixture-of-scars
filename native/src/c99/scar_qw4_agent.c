@@ -202,6 +202,9 @@ static int qw4_cpu_wrap_save_f(const void* c, const char* p) { return scar_qw4_c
 static int qw4_cpu_wrap_load_f(void* c, const char* p, int vc) { return scar_qw4_cpu_load_state_file((ScarQw4CpuEngine*)c, p, vc); }
 static uint64_t qw4_cpu_wrap_geom_hash(const void* c) { return scar_qw4_cpu_state_geom_hash((const ScarQw4CpuEngine*)c); }
 static uint64_t qw4_cpu_wrap_uscar_fp(const void* c) { return scar_qw4_cpu_uscar_fingerprint((const ScarQw4CpuEngine*)c); }
+static int qw4_cpu_wrap_calib(void* c, const uint32_t* ids, uint32_t n, float* gu, float* em) {
+    return scar_qw4_cpu_collect_calib_stats((ScarQw4CpuEngine*)c, ids, n, gu, em);
+}
 
 int scar_qw4_backend_init_cpu(ScarQw4CpuEngine* eng, ScarQw4BackendOps* out_ops) {
     if (eng == NULL || out_ops == NULL) return -1;
@@ -230,6 +233,7 @@ int scar_qw4_backend_init_cpu(ScarQw4CpuEngine* eng, ScarQw4BackendOps* out_ops)
     out_ops->load_state_file      = qw4_cpu_wrap_load_f;
     out_ops->state_geom_hash      = qw4_cpu_wrap_geom_hash;
     out_ops->uscar_fingerprint    = qw4_cpu_wrap_uscar_fp;
+    out_ops->collect_calib_stats  = qw4_cpu_wrap_calib;
     return 0;
 }
 

@@ -718,6 +718,9 @@ struct ScarQw4MetalEngine {
     uint32_t              cap_cur_obs       = 0u;
     uint32_t              cap_stride_tokens = 1u;
     uint32_t              cap_step_counter  = 0u;
+    /* Transient empirical calibration 2^E accumulators (nil outside scar_qw4_metal_collect_calib_stats; 0 B in state_bytes) */
+    id<MTLBuffer>         d_cal_gu_me       = nil; /* [L * 2 * D] float/int32 (m, e) */
+    id<MTLBuffer>         d_cal_exp_me      = nil; /* [L * 2 * max(E, 1)] float/int32 (m, e) */
 
     /* Constant canonical LUTs uploaded once */
     id<MTLBuffer>         d_e8_lut  = nil;
@@ -944,12 +947,62 @@ static inline bool qw4_gp_needs_x_col(
     return (eff_tg == 0u) || (tile_w > eff_tg * 4u);
 }
 
-/* Stage 2F-2: Single-source Apple7+ simdgroup_matrix eligibility for INT4_BLK64 (incl. FWHT_WIDE & COL_SPIKE_FP16). */
+/* Stage 2F-2 / Wave 2J-4: Single-source Apple7+ simdgroup_matrix eligibility for SC2DSCAR v2
+ * (INT4_BLK64, GOSSET_E8 [+E8-MS], D4_VQ4, FWHT_WIDE, COL_SPIKE_FP16, and 2-bit/INT4_SCAR r <= 64;
+ *  requires rows >= 16 and blocks_per_row >= 4 [padded_cols >= 256] so K-loop amortizes 64x64 SRAM barriers). */
 static inline bool qw4_gp_can_use_i4_sgm(const ScarGpuBlockGemvParams& gp) {
-    return (gp.codec_mode == SCAR_SCI2D_CODEC_INT4_BLK64) &&
+    return ((gp.codec_mode == SCAR_SCI2D_CODEC_INT4_BLK64) ||
+            (gp.codec_mode == SCAR_SCI2D_CODEC_GOSSET_E8) ||
+            (gp.codec_mode == SCAR_SCI2D_CODEC_D4_VQ4)) &&
            ((gp.subflags2d & SCAR_SCI2D_SUBFLAG_FP16_SCALES) != 0u) &&
-           (gp.scar_rank == 0u) &&
-           (gp.rows > 0u) && (gp.cols > 0u) && (gp.blocks_per_row > 0u);
+           (gp.scar_rank <= 64u) &&
+           (gp.rows >= SCAR_QW4_SGM_BLOCK_MIN_ROWS) && (gp.cols > 0u) &&
+           (gp.blocks_per_row >= SCAR_QW4_SGM_BLOCK_MIN_BPR);
+}
+
+/* Wave 2J-4 DRY: Single-source routed MoE slot capability accumulator shared across open(), S3-FIFO LRU & Slab-Stream. */
+struct Qw4RoutedSlotCaps {
+    uint32_t max_tiles_gu    = 1u;
+    uint32_t max_tiles_dn    = 1u;
+    uint32_t max_scar_gu     = 0u;
+    uint32_t max_scar_dn     = 0u;
+    bool     all_blk64_gu    = true;
+    bool     all_blk64_dn    = true;
+    bool     all_i4_sgm      = true;
+    bool     any_needs_x_col = false;
+};
+
+static inline void qw4_merge_routed_slot_caps(
+    const ScarGpuBlockGemvParams& gp,
+    uint32_t proj_kind,
+    uint32_t prep_tg_64,
+    uint32_t prep_tg_256,
+    Qw4RoutedSlotCaps* io
+) {
+    const uint32_t nt = qw4_gemv_num_tiles(gp);
+    const bool b64 = qw4_gp_can_use_prep_blk64(gp);
+    if (!qw4_gp_can_use_i4_sgm(gp)) io->all_i4_sgm = false;
+    if (qw4_gp_needs_x_col(gp, prep_tg_64, prep_tg_256)) io->any_needs_x_col = true;
+    if (proj_kind == 0u) {
+        if (nt > io->max_tiles_gu) io->max_tiles_gu = nt;
+        if (gp.scar_rank > io->max_scar_gu) io->max_scar_gu = gp.scar_rank;
+        if (!b64) io->all_blk64_gu = false;
+    } else {
+        if (nt > io->max_tiles_dn) io->max_tiles_dn = nt;
+        if (gp.scar_rank > io->max_scar_dn) io->max_scar_dn = gp.scar_rank;
+        if (!b64) io->all_blk64_dn = false;
+    }
+}
+
+static inline void qw4_layer_apply_routed_caps(Qw4MtlLayer& ly, const Qw4RoutedSlotCaps& c) {
+    ly.moe_max_tiles_gu    = c.max_tiles_gu;
+    ly.moe_max_tiles_dn    = c.max_tiles_dn;
+    ly.moe_max_scar_gu     = c.max_scar_gu;
+    ly.moe_max_scar_dn     = c.max_scar_dn;
+    ly.moe_all_blk64_gu    = c.all_blk64_gu;
+    ly.moe_all_blk64_dn    = c.all_blk64_dn;
+    ly.moe_all_i4_sgm      = c.all_i4_sgm;
+    ly.moe_any_needs_x_col = c.any_needs_x_col;
 }
 
 static inline bool qw4_can_use_i4_sgm_batch(
@@ -959,6 +1012,34 @@ static inline bool qw4_can_use_i4_sgm_batch(
 ) {
     return (eng != nullptr) && eng->supports_sgm && (eng->pso_block_gemm_i4_sgm != nil) &&
            (batch_size >= SCAR_QW4_SGM_MIN_BATCH) && gp_eligible;
+}
+
+static inline bool qw4_can_use_i4_sgm_moe_batch(
+    const ScarQw4MetalEngine* eng,
+    uint32_t batch_size,
+    bool gp_eligible
+) {
+    return (batch_size >= SCAR_QW4_SGM_MOE_MIN_BATCH) &&
+           qw4_can_use_i4_sgm_batch(eng, batch_size, gp_eligible);
+}
+
+/* Wave 2J-4 DRY: Aligns cross-microbatch MoE indirect window before any sub-SCAR_QW4_SGM_MOE_MIN_BATCH ragged tail
+ * so Full-ZC, Slab-Stream, Wave-LRU, and all SCAR_METAL_PREFILL_SUPER_BATCH sizes stay 0.0-ULP bit-identical! */
+static inline uint32_t qw4_next_moe_indirect_win(
+    uint32_t S,
+    uint32_t w_off,
+    uint32_t moe_win_max,
+    uint32_t b_max
+) {
+    const uint32_t rem  = S - w_off;
+    const uint32_t cand = std::min(moe_win_max, rem);
+    if (b_max > 0u && cand > b_max) {
+        const uint32_t tail = cand % b_max;
+        if (tail > 0u && tail < SCAR_QW4_SGM_MOE_MIN_BATCH) {
+            return cand - tail;
+        }
+    }
+    return cand;
 }
 
 static inline bool qw4_can_use_raw_f16_sgm(
@@ -1597,7 +1678,7 @@ static void qw4_encode_raw_f16_gemv(
     ep.aux0      = use_alpha;
     ep.aux1      = qw4_raw_f16_use_vec4(w.rel_off, x_off, w.cols);
     ep.alpha     = alpha;
-    uint32_t row_tgs = qw4_row_tgs(w.rows, SCAR_QW4_GEMV_ROWS_PER_TG);
+    uint32_t row_tgs = qw4_row_tgs(w.rows, scar_core_qw4_raw_gemv_rows_per_tg(w.rows));
     [enc setComputePipelineState:eng->pso_raw_f16_gemv];
     [enc setBuffer:w.buf offset:w.rel_off atIndex:0];
     [enc setBuffer:x_buf offset:x_off atIndex:1];
@@ -1724,6 +1805,35 @@ static void qw4_encode_moe_route(
     [enc setBuffer:eng->d_moe_topk_w offset:topk_off atIndex:3];
     [enc dispatchThreadgroups:MTLSizeMake(batch_size, 1, 1)
         threadsPerThreadgroup:MTLSizeMake(scar_metal_clamped_tg(eng->pso_moe_route, 128u), 1, 1)];
+
+    /* Wave 2J-4: Optional Zero-Sync 2^E calibration accumulation across all Full-ZC / Slab-Stream / S3-FIFO prefill paths */
+    if (eng->d_cal_gu_me != nil && eng->d_cal_exp_me != nil && batch_size > 0u &&
+        &ly >= eng->layers.data() && &ly < eng->layers.data() + eng->layers.size()) {
+        const uint32_t l_idx   = (uint32_t)(&ly - eng->layers.data());
+        const uint32_t D       = eng->info.d_model;
+        const uint32_t E       = ly.moe_num_experts;
+        const uint32_t max_de  = std::max(D, E);
+        const NSUInteger c_tg  = scar_metal_clamped_tg_256(eng->pso_elem_op);
+        const NSUInteger gu_off  = (NSUInteger)((size_t)l_idx * 2u * (size_t)D * sizeof(float));
+        const NSUInteger exp_off = (NSUInteger)((size_t)l_idx * 2u * (size_t)std::max(E, 1u) * sizeof(float));
+        ScarGpuQw4ElemParams cep = {};
+        cep.dim        = D;
+        cep.num_groups = E;
+        cep.group_dim  = (norm_in == eng->d_batch_h_state) ? (eng->info.hc_count * D) : D;
+        cep.mode       = SCAR_QW4_ELEM_MODE_CALIB_ACCUM;
+        cep.aux0       = batch_size;
+        cep.aux1       = K;
+        [enc setComputePipelineState:eng->pso_elem_op];
+        [enc setBytes:&cep length:sizeof(cep) atIndex:0];
+        [enc setBuffer:norm_in offset:norm_in_off atIndex:1];
+        [enc setBuffer:eng->d_moe_topk_w offset:topk_off atIndex:2];
+        [enc setBuffer:eng->d_dummy offset:0 atIndex:3];
+        [enc setBuffer:eng->d_cal_gu_me offset:gu_off atIndex:4];
+        [enc setBuffer:eng->d_cal_exp_me offset:exp_off atIndex:5];
+        [enc setBuffer:eng->d_moe_topk_ids offset:topk_off atIndex:6];
+        [enc dispatchThreadgroups:MTLSizeMake(((NSUInteger)max_de + c_tg - 1u) / c_tg, 1, 1)
+            threadsPerThreadgroup:MTLSizeMake(c_tg, 1, 1)];
+    }
 }
 
 /* DRY single-source MoE weighted accumulate encoder (shared by decode, indirect window & wave-LRU). */
@@ -2215,9 +2325,18 @@ static int qw4_moe_lru_load_expert_set(
                 meta.gu_slot   = jb.gu_slot;
                 meta.dn_slot   = jb.dn_slot;
                 meta.validated = true;
-                if (!qw4_gp_can_use_i4_sgm(meta.gu_slot.gemv) || !qw4_gp_can_use_i4_sgm(meta.dn_slot.gemv)) {
-                    ly.moe_all_i4_sgm = false;
-                }
+                Qw4RoutedSlotCaps lcaps;
+                lcaps.max_tiles_gu    = ly.moe_max_tiles_gu;
+                lcaps.max_tiles_dn    = ly.moe_max_tiles_dn;
+                lcaps.max_scar_gu     = ly.moe_max_scar_gu;
+                lcaps.max_scar_dn     = ly.moe_max_scar_dn;
+                lcaps.all_blk64_gu    = ly.moe_all_blk64_gu;
+                lcaps.all_blk64_dn    = ly.moe_all_blk64_dn;
+                lcaps.all_i4_sgm      = ly.moe_all_i4_sgm;
+                lcaps.any_needs_x_col = ly.moe_any_needs_x_col;
+                qw4_merge_routed_slot_caps(meta.gu_slot.gemv, 0u, eng->prep_tg_64, eng->prep_tg_256, &lcaps);
+                qw4_merge_routed_slot_caps(meta.dn_slot.gemv, 1u, eng->prep_tg_64, eng->prep_tg_256, &lcaps);
+                qw4_layer_apply_routed_caps(ly, lcaps);
             }
             lru.slot_to_expert[jb.slot] = jb.key;
             lru.expert_to_slot[jb.key]  = jb.slot;
@@ -2236,10 +2355,8 @@ static int qw4_moe_lru_load_expert_set(
     }
     if (any_err) return -1;
 
-    /* Populate d_moe_active_slots[stage_idx][0..2*num_uniq-1] & compute tight per-wave max_tiles/max_scar/blk64 */
-    uint32_t eff_tiles_gu = 1u, eff_tiles_dn = 1u;
-    uint32_t eff_scar_gu  = 0u, eff_scar_dn  = 0u;
-    bool all_blk64_gu = true, all_blk64_dn = true, all_i4_sgm = true;
+    /* Populate d_moe_active_slots[stage_idx][0..2*num_uniq-1] & compute tight per-wave max_tiles/max_scar/blk64/sgm */
+    Qw4RoutedSlotCaps wcaps;
     for (uint32_t u = 0u; u < num_uniq; ++u) {
         const uint32_t eid = uniq_eids[u];
         const uint32_t key = (uint32_t)((uint64_t)layer_idx * (uint64_t)lru.num_experts + (uint64_t)eid);
@@ -2261,25 +2378,16 @@ static int qw4_moe_lru_load_expert_set(
         act_slots[u * 2u + 1u].blob_rel_offset = (uint32_t)(local_off + down_rel64);
         act_slots[u * 2u + 1u].pool_idx        = pidx;
 
-        const uint32_t nt_gu = qw4_gemv_num_tiles(meta.gu_slot.gemv);
-        const uint32_t nt_dn = qw4_gemv_num_tiles(meta.dn_slot.gemv);
-        if (nt_gu > eff_tiles_gu) eff_tiles_gu = nt_gu;
-        if (nt_dn > eff_tiles_dn) eff_tiles_dn = nt_dn;
-        if (meta.gu_slot.gemv.scar_rank > eff_scar_gu) eff_scar_gu = meta.gu_slot.gemv.scar_rank;
-        if (meta.dn_slot.gemv.scar_rank > eff_scar_dn) eff_scar_dn = meta.dn_slot.gemv.scar_rank;
-        if (!qw4_gp_can_use_prep_blk64(meta.gu_slot.gemv)) all_blk64_gu = false;
-        if (!qw4_gp_can_use_prep_blk64(meta.dn_slot.gemv)) all_blk64_dn = false;
-        if (!qw4_gp_can_use_i4_sgm(meta.gu_slot.gemv) || !qw4_gp_can_use_i4_sgm(meta.dn_slot.gemv)) {
-            all_i4_sgm = false;
-        }
+        qw4_merge_routed_slot_caps(meta.gu_slot.gemv, 0u, eng->prep_tg_64, eng->prep_tg_256, &wcaps);
+        qw4_merge_routed_slot_caps(meta.dn_slot.gemv, 1u, eng->prep_tg_64, eng->prep_tg_256, &wcaps);
     }
-    if (out_max_tiles_gu != nullptr) *out_max_tiles_gu = eff_tiles_gu;
-    if (out_max_tiles_dn != nullptr) *out_max_tiles_dn = eff_tiles_dn;
-    if (out_max_scar_gu  != nullptr) *out_max_scar_gu  = eff_scar_gu;
-    if (out_max_scar_dn  != nullptr) *out_max_scar_dn  = eff_scar_dn;
-    if (out_all_blk64_gu != nullptr) *out_all_blk64_gu = all_blk64_gu;
-    if (out_all_blk64_dn != nullptr) *out_all_blk64_dn = all_blk64_dn;
-    if (out_all_i4_sgm   != nullptr) *out_all_i4_sgm   = all_i4_sgm;
+    if (out_max_tiles_gu != nullptr) *out_max_tiles_gu = wcaps.max_tiles_gu;
+    if (out_max_tiles_dn != nullptr) *out_max_tiles_dn = wcaps.max_tiles_dn;
+    if (out_max_scar_gu  != nullptr) *out_max_scar_gu  = wcaps.max_scar_gu;
+    if (out_max_scar_dn  != nullptr) *out_max_scar_dn  = wcaps.max_scar_dn;
+    if (out_all_blk64_gu != nullptr) *out_all_blk64_gu = wcaps.all_blk64_gu;
+    if (out_all_blk64_dn != nullptr) *out_all_blk64_dn = wcaps.all_blk64_dn;
+    if (out_all_i4_sgm   != nullptr) *out_all_i4_sgm   = wcaps.all_i4_sgm;
     return 0;
 }
 
@@ -2610,34 +2718,13 @@ static int qw4_slab_commit_and_build_slots(
                 meta.validated = true;
             }
         }
-        uint32_t max_t_gu = 1u, max_t_dn = 1u, max_s_gu = 0u, max_s_dn = 0u;
-        bool all_b64_gu = true, all_b64_dn = true, all_sgm = true, any_x_col = false;
+        Qw4RoutedSlotCaps lcaps;
         for (uint32_t e = 0u; e < ly.moe_num_experts; ++e) {
             const Qw4MtlLayer::Qw4MoeLruExpertMeta& meta = ly.moe_lru_experts[(size_t)e];
-            const uint32_t nt_gu = qw4_gemv_num_tiles(meta.gu_slot.gemv);
-            const uint32_t nt_dn = qw4_gemv_num_tiles(meta.dn_slot.gemv);
-            if (nt_gu > max_t_gu) max_t_gu = nt_gu;
-            if (nt_dn > max_t_dn) max_t_dn = nt_dn;
-            if (meta.gu_slot.gemv.scar_rank > max_s_gu) max_s_gu = meta.gu_slot.gemv.scar_rank;
-            if (meta.dn_slot.gemv.scar_rank > max_s_dn) max_s_dn = meta.dn_slot.gemv.scar_rank;
-            if (!qw4_gp_can_use_prep_blk64(meta.gu_slot.gemv)) all_b64_gu = false;
-            if (!qw4_gp_can_use_prep_blk64(meta.dn_slot.gemv)) all_b64_dn = false;
-            if (!qw4_gp_can_use_i4_sgm(meta.gu_slot.gemv) || !qw4_gp_can_use_i4_sgm(meta.dn_slot.gemv)) {
-                all_sgm = false;
-            }
-            if (qw4_gp_needs_x_col(meta.gu_slot.gemv, eng->prep_tg_64, eng->prep_tg_256) ||
-                qw4_gp_needs_x_col(meta.dn_slot.gemv, eng->prep_tg_64, eng->prep_tg_256)) {
-                any_x_col = true;
-            }
+            qw4_merge_routed_slot_caps(meta.gu_slot.gemv, 0u, eng->prep_tg_64, eng->prep_tg_256, &lcaps);
+            qw4_merge_routed_slot_caps(meta.dn_slot.gemv, 1u, eng->prep_tg_64, eng->prep_tg_256, &lcaps);
         }
-        ly.moe_max_tiles_gu    = max_t_gu;
-        ly.moe_max_tiles_dn    = max_t_dn;
-        ly.moe_max_scar_gu     = max_s_gu;
-        ly.moe_max_scar_dn     = max_s_dn;
-        ly.moe_all_blk64_gu    = all_b64_gu;
-        ly.moe_all_blk64_dn    = all_b64_dn;
-        ly.moe_all_i4_sgm      = all_sgm;
-        ly.moe_any_needs_x_col = any_x_col;
+        qw4_layer_apply_routed_caps(ly, lcaps);
         ly.moe_all_validated   = true;
     }
 
@@ -3561,13 +3648,8 @@ int scar_qw4_metal_open(
                     ly.moe_slab_byte_len = (uint32_t)blen;
                     ly.moe_num_experts   = E;
                     ly.moe_has_shared    = sh;
-                    ly.moe_max_tiles_gu  = 1u;
-                    ly.moe_max_tiles_dn  = 1u;
-                    ly.moe_max_scar_gu   = 0u;
-                    ly.moe_max_scar_dn   = 0u;
-                    ly.moe_all_blk64_gu  = true;
-                    ly.moe_all_blk64_dn  = true;
-                    ly.moe_all_i4_sgm    = true;
+                    Qw4RoutedSlotCaps ly_caps;
+                    qw4_layer_apply_routed_caps(ly, ly_caps);
 
                     /* Law-1 Lazy Routed Open: strictly when LRU Mode AND --no-verify-crc (vc == 0).
                      * Shared experts (proj_kind 2..4) and expert_id == 0 are ALWAYS validated eagerly;
@@ -3608,21 +3690,9 @@ int scar_qw4_metal_open(
                                 uint32_t nt = qw4_gemv_num_tiles(sl.gemv);
                                 if (nt > max_tiles_any) max_tiles_any = nt;
                                 if (nt > max_moe_tiles_any) max_moe_tiles_any = nt;
-                                const bool is_blk64 = qw4_gp_can_use_prep_blk64(sl.gemv);
-                                if (!qw4_gp_can_use_i4_sgm(sl.gemv)) ly.moe_all_i4_sgm = false;
-                                if (qw4_gp_needs_x_col(sl.gemv, eng->prep_tg_64, eng->prep_tg_256)) {
-                                    ly.moe_any_needs_x_col = true;
-                                    any_moe_needs_x_col    = true;
-                                }
-                                if (ent.proj_kind == 0u) {
-                                    if (nt > ly.moe_max_tiles_gu) ly.moe_max_tiles_gu = nt;
-                                    if (sl.gemv.scar_rank > ly.moe_max_scar_gu) ly.moe_max_scar_gu = sl.gemv.scar_rank;
-                                    if (!is_blk64) ly.moe_all_blk64_gu = false;
-                                } else {
-                                    if (nt > ly.moe_max_tiles_dn) ly.moe_max_tiles_dn = nt;
-                                    if (sl.gemv.scar_rank > ly.moe_max_scar_dn) ly.moe_max_scar_dn = sl.gemv.scar_rank;
-                                    if (!is_blk64) ly.moe_all_blk64_dn = false;
-                                }
+                                qw4_merge_routed_slot_caps(sl.gemv, ent.proj_kind, eng->prep_tg_64, eng->prep_tg_256, &ly_caps);
+                                qw4_layer_apply_routed_caps(ly, ly_caps);
+                                if (ly_caps.any_needs_x_col) any_moe_needs_x_col = true;
                             }
                             if (!eng->moe_lru_enabled) {
                                 slots[slot_idx] = sl;
@@ -4699,6 +4769,7 @@ void scar_qw4_metal_close(ScarQw4MetalEngine* eng) {
         eng->d_work_d = nil; eng->d_work_e = nil; eng->d_work_sc = nil;
         eng->d_sc_pre_scores = nil; eng->d_sc_dirty_log = nil;
         eng->d_uscar_tmp = nil; eng->d_uscar_hits = nil; eng->d_engram_cat = nil;
+        eng->d_cal_gu_me = nil; eng->d_cal_exp_me = nil;
         eng->d_moe_scores = nil; eng->d_moe_topk_ids = nil; eng->d_moe_topk_w = nil; eng->d_moe_sh_gate = nil;
         eng->d_moe_gu = nil; eng->d_moe_act = nil; eng->d_moe_exp_out = nil; eng->d_moe_sh_out = nil;
         for (uint32_t st = 0u; st < 2u; ++st) {
@@ -6789,7 +6860,7 @@ static void qw4_metal_encode_layer_moe_indirect_window(
         qw4_prep_blk64_params(eng, ly.moe_max_tiles_gu, nullptr, &prep_gx_gu);
     const bool use_blk64_dn = ly.moe_all_blk64_dn &&
         qw4_prep_blk64_params(eng, ly.moe_max_tiles_dn, nullptr, &prep_gx_dn);
-    const bool use_sgm_moe = qw4_can_use_i4_sgm_batch(eng, B_w, ly.moe_all_i4_sgm);
+    const bool use_sgm_moe = qw4_can_use_i4_sgm_moe_batch(eng, B_w, ly.moe_all_i4_sgm);
     const uint32_t rpt_moe = use_sgm_moe ? (uint32_t)SCAR_QW4_SGM_ROWS_PER_TG : (uint32_t)SCAR_QW4_GEMM_ROWS_PER_TG;
 
     ScarGpuMoeGroupSortParams sp = {};
@@ -6908,7 +6979,7 @@ static int qw4_metal_encode_layer_moe_lru_batch(
                     &h_t_gu, &h_t_dn, &h_s_gu, &h_s_dn, &h_b64_gu, &h_b64_dn, &h_i4_sgm) != 0) {
                 return -1;
             }
-            const bool h_use_sgm = qw4_can_use_i4_sgm_batch(eng, B_m, ly.moe_all_i4_sgm && h_i4_sgm);
+            const bool h_use_sgm = qw4_can_use_i4_sgm_moe_batch(eng, B_m, ly.moe_all_i4_sgm && h_i4_sgm);
             uint32_t h_assign = 0u, h_chunks = 0u;
             if (qw4_populate_moe_wave_staging(
                     eng, plan, 0u, h_cnt, 0u, &h_assign, &h_chunks,
@@ -6935,7 +7006,7 @@ static int qw4_metal_encode_layer_moe_lru_batch(
                     &m1_t_gu, &m1_t_dn, &m1_s_gu, &m1_s_dn, &m1_b64_gu, &m1_b64_dn, &m1_i4_sgm) != 0) {
                 return -1;
             }
-            const bool m1_use_sgm = qw4_can_use_i4_sgm_batch(eng, B_m, ly.moe_all_i4_sgm && m1_i4_sgm);
+            const bool m1_use_sgm = qw4_can_use_i4_sgm_moe_batch(eng, B_m, ly.moe_all_i4_sgm && m1_i4_sgm);
             uint32_t m1_assign = 0u, m1_chunks = 0u;
             if (qw4_populate_moe_wave_staging(
                     eng, plan, h_cnt, m1_cnt, 1u, &m1_assign, &m1_chunks,
@@ -6973,7 +7044,7 @@ static int qw4_metal_encode_layer_moe_lru_batch(
                     &eff_t_gu, &eff_t_dn, &eff_s_gu, &eff_s_dn, &eff_b64_gu, &eff_b64_dn, &eff_i4_sgm) != 0) {
                 return -1;
             }
-            const bool w_use_sgm = qw4_can_use_i4_sgm_batch(eng, B_m, ly.moe_all_i4_sgm && eff_i4_sgm);
+            const bool w_use_sgm = qw4_can_use_i4_sgm_moe_batch(eng, B_m, ly.moe_all_i4_sgm && eff_i4_sgm);
             uint32_t w_assign = 0u, w_chunks = 0u;
             if (qw4_populate_moe_wave_staging(
                     eng, plan, u_pos, w_cnt, 0u, &w_assign, &w_chunks,
@@ -7150,11 +7221,12 @@ static int qw4_metal_prefill_super_chunk(
                     if (!eng->moe_lru_enabled) {
                         const uint32_t moe_win_max = qw4_cap_moe_win_for_x_col(eng, ly, raw_moe_win);
                         if (moe_win_max == 0u) goto chunk_fail;
-                        for (uint32_t w_off = 0u; w_off < S; w_off += moe_win_max) {
-                            const uint32_t B_w = std::min(moe_win_max, S - w_off);
+                        for (uint32_t w_off = 0u; w_off < S; ) {
+                            const uint32_t B_w = qw4_next_moe_indirect_win(S, w_off, moe_win_max, B_max);
                             qw4_metal_encode_layer_moe_indirect_window(
                                 eng, ly, w_off, B_w,
                                 ly.moe_slab_buf, ly.moe_slab_rel_off, ly.moe_slots_buf, 0u, cbs.enc);
+                            w_off += B_w;
                         }
                     } else {
                         const uint32_t cur_slot  = moe_ord & 1u;
@@ -7166,12 +7238,13 @@ static int qw4_metal_prefill_super_chunk(
 
                         const uint32_t moe_win_max = qw4_cap_moe_win_for_x_col(eng, ly, raw_moe_win);
                         if (moe_win_max == 0u) goto chunk_fail;
-                        for (uint32_t w_off = 0u; w_off < S; w_off += moe_win_max) {
-                            const uint32_t B_w = std::min(moe_win_max, S - w_off);
+                        for (uint32_t w_off = 0u; w_off < S; ) {
+                            const uint32_t B_w = qw4_next_moe_indirect_win(S, w_off, moe_win_max, B_max);
                             qw4_metal_encode_layer_moe_indirect_window(
                                 eng, ly, w_off, B_w,
                                 eng->moe_slab_stream_bufs[cur_slot], 0u, eng->d_moe_slab_slots[cur_slot],
                                 cur_slot, cbs.enc);
+                            w_off += B_w;
                         }
 
                         /* Commit CB(l) BEFORE draining CB(l-1) -> 0.0 ms GPU idle gap between layers! */
@@ -7846,6 +7919,63 @@ int scar_qw4_metal_spec_verify_tokens(
         *out_n_accepted = n_acc;
         return 0;
     }
+}
+
+int scar_qw4_metal_collect_calib_stats(
+    ScarQw4MetalEngine* eng,
+    const uint32_t* token_ids,
+    uint32_t count,
+    float* out_gu_col_rms,
+    float* out_exp_mass
+) {
+    if (eng == nullptr || eng->state_poisoned) return -1;
+    const uint32_t L = eng->info.num_layers;
+    const uint32_t D = eng->info.d_model;
+    const uint32_t E = eng->info.num_experts;
+    if (scar_qw4_validate_collect_calib_args(
+            token_ids, count, eng->info.vocab_size, L, D, E, out_gu_col_rms, out_exp_mass) != 0) {
+        return -1;
+    }
+
+    size_t gu_me_bytes = 0u, exp_me_bytes = 0u;
+    const uint32_t E_alloc = std::max(E, 1u);
+    if (scar_checked_mul3_sz((size_t)L, (size_t)(2u * D), sizeof(float), &gu_me_bytes) != 0 ||
+        scar_checked_mul3_sz((size_t)L, (size_t)(2u * E_alloc), sizeof(float), &exp_me_bytes) != 0) {
+        return -1;
+    }
+    if (scar_qw4_metal_reset_state(eng) != 0) return -1;
+
+    int rc = -1;
+    @autoreleasepool {
+        __strong id<MTLBuffer> cal_gu  = [eng->device newBufferWithLength:(NSUInteger)gu_me_bytes options:MTLResourceStorageModeShared];
+        __strong id<MTLBuffer> cal_exp = [eng->device newBufferWithLength:(NSUInteger)exp_me_bytes options:MTLResourceStorageModeShared];
+        if (cal_gu == nil || cal_exp == nil || [cal_gu contents] == nullptr || [cal_exp contents] == nullptr) {
+            return -1;
+        }
+        memset([cal_gu contents], 0, gu_me_bytes);
+        memset([cal_exp contents], 0, exp_me_bytes);
+        eng->d_cal_gu_me  = cal_gu;
+        eng->d_cal_exp_me = cal_exp;
+
+        rc = scar_qw4_metal_prefill_tokens(
+            eng, token_ids, count,
+            SCAR_QW4_STEP_SKIP_READOUT | SCAR_QW4_STEP_MUTE_USCAR,
+            nullptr, nullptr);
+
+        eng->d_cal_gu_me  = nil;
+        eng->d_cal_exp_me = nil;
+
+        if (rc == 0) {
+            scar_qw4_finalize_calib_2e_host(
+                static_cast<const uint8_t*>([cal_gu contents]),
+                static_cast<const uint8_t*>([cal_exp contents]),
+                L, D, E, count, out_gu_col_rms, out_exp_mass);
+        }
+        cal_gu  = nil;
+        cal_exp = nil;
+    }
+    if (!eng->state_poisoned && scar_qw4_metal_reset_state(eng) != 0) return -1;
+    return rc;
 }
 
 } /* extern "C" */

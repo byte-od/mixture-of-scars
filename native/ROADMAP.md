@@ -427,7 +427,7 @@
 
 ---
 
-## 30. Onda de Fronteira PoC & Transferência 1:1 para Titan Soberano (`Onda 2J` — Em Andamento: Ondas 1 `2J-1a`/`2J-1b` + Onda 2 `2J-2` + Onda 3 `2J-3` CONCLUÍDAS & VALIDADAS AO VIVO, `4/4 CLEAN_ZERO_BUGS`)
+## 30. Onda de Fronteira PoC & Transferência 1:1 para Titan Soberano (`Onda 2J` — CONCLUÍDA: Ondas 1 `2J-1a`/`2J-1b` + Onda 2 `2J-2` + Onda 3 `2J-3` + Onda 4 `2J-4` VALIDADAS AO VIVO, `4/4 CLEAN_ZERO_BUGS`)
 
 > **Validação Prévia de Inteligência Real (Anti-NIAH, `5fc9a81`):** antes de abrir a Onda `2J`, o motor `Qwen4-35B-SCache` foi submetido a bateria adversária real além de NIAH: **H2H BF16 Logits** (`Top-1000 cos = 0,9668`, `Full-Vocab cos = 0,8818`, `4/4 Top-1`), **Multi-Hop 12,2K + Emenda Temporal** (PASS), **Caça a Bug C11 em Codebase 11,6K** (PASS) e **Recusa Epistêmica 5K** (PASS). Toda melhoria da Onda `2J` é projetada em **DRY-First** para transferir 1:1 ao **Titan Soberano (`SCARFD10`, `CUDA 80GB`)**.
 
@@ -466,8 +466,18 @@
     - **Refatoração C11 (`w1_code_edit`, `220` tok):** **`2,92 -> 4,57 tok/s` (`+56,5%` / `1,57×`!)**, `29` rodadas, `189/218` rascunhos aceitos (**`86,7%`**, `7,59 tok/rodada`), `Peak RSS = 2,82 GiB`;
     - **Achado Científico (Taxa de Miss SSD em MoE-LRU vs Onda 4):** em prosa pura (`w4_logic_5d`, `26,1%` aceitos, `3,54 -> 2,95 tok/s`) e diagnóstico 8K (`w3_bugfix_8k`, `17,6%` aceitos, `3,13 -> 2,31 tok/s`), falsos positivos 2-gram elevam misses SSD do MoE (`+48%..+70%`) no arquivo `18 GiB`; por isso `--spec-draft 0` é o default seguro em streaming SSD e `--spec-draft 8` acelera edição/refatoração/código em **`+56,5%`** hoje — e multiplicará livremente sem penalidade de SSD na **Onda 4 (`Compact 6,5 GiB` Zero-SSD)**.
 
-- **Próxima Onda Planejada (`2J-4`, aguardando priorização):**
-  - **Onda 4 (`2J-4`):** Conversão/Calibração `E8-MultiShell + 2-bit` / `Compact 6,5 GiB` Zero-SSD (`100%` residente em RAM em Mac 16 GB $\to$ salto estrutural de decode `3,5 -> 15–25+ tok/s`, amplificado por `2J-3` especulativo sem misses SSD).
+- **Onda 4 (`2J-4`) — Calibração Empírica `SCARQW4C`, Transcodificação Zero-Safetensors `--from-qw4` (`Compact v2 8,42 GiB` Zero-SSD), `Qw4LatLutSmem` `0.0-ULP`, `INT4_SCAR` SGM (`2^-8`) & `k_qw4_raw_f16_gemv` Adaptativo (CONCLUÍDA — `4/4 CLEAN_ZERO_BUGS` em R5, Gates `39`, `27n-2`, `27aj` & `C7`):**
+  - **Arquitetura & Fundação DRY (`1819 E1 + 604 E2 = 2423` símbolos, `0 E3`, `16` shards `< 44 KiB`):**
+    1. Container soberano `SCARQW4C` (`ScarQw4CalibHeaderV1` `64B` + Lei 1 completa + `scar_dst_path_reject_nonreg` anti-symlink/`ELOOP` + coleta Zero-Sync `C99`/`Metal`/`CUDA` via `scar-qw4-infer --collect-calib`);
+    2. Transcodificação direta `--from-qw4` (`744` tensores densos copiados lossless sem dupla quantização + `40` `LayerMoESlab` re-empacotadas com massa empírica `48/256` `Hot-D4 2,0 bpw + r=4` cicatriz acoplada + `208/256` `Cold-E8-MS 1,5 bpw`, Ruiz contínuo `[+0.0f, 1e-12f] -> 1e-6 / 8.0×` e sondas `SplitMix64` isotrópicas Zero-Gaussianas `scar_core_qmc_iso_unit_rms_f32`);
+    3. `Qw4LatLutSmem` (`2 KiB` SRAM `half4` `0.0-ULP` em `k_qw4_{block,moe_routed}_gemv_lat`, preservando `8 TG/core` no GEMV `INT4`), `INT4_SCAR` (`r <= 64`) em `k_qw4_block_gemm_i4_sgm` (`21.360 B <= 21.840 B` SRAM = `3 TG/core`, guarda pós-cicatriz `scar_core_qw4_sgm_post_scar_fail_f32` `2^-8` AGX-FTZ-imune), `k_qw4_raw_f16_gemv` adaptativo `{1, 2, 4}` linhas/SG e orçamento Zero-Copy `9,0 GiB` em Macs `>= 16 GiB`.
+  - **Resultados Empíricos Ao Vivo (Apple M2 16 GB, `delta_bytes = 0`, `0 swaps`):**
+    - **Anti-Regressão `Tier-2 INT4` (`18 GiB`):** H2H BF16 Logit Cosine **`0,875825`** (`0,000000` delta, `4/4` Top-1) e `w1_code_edit` `sd0 == sd8` **`100%` byte-a-byte exato** (`3,35 -> 5,11 tok/s`, **`+52,5%`**, `82,4%` aceitos);
+    - **Salto `Compact v2` (`8,420 GiB` Zero-SSD, `zc=1`, `wired_mb=8622,1/8622,1`, `0` misses/evicts):**
+      - **H2H BF16 Full-Vocab Logit Cosine (`4 × 248.320`):** **`0,369196` (Legacy `6,5 GiB`, `0/4` Top-1) $\to$ `0,639143` (`+0,2700` uplift, `4/4` Top-1 matches!)**;
+      - **Velocidade `B=1` Quente & Prefill Curto:** decode `B=1` **`4,33 tok/s`** (`+16,1%` vs `3,73 tok/s` Tier-2 SSD), prefill curto **`24,38 tok/s`** (`2,32×` vs `10,53 tok/s` Tier-2 SSD);
+      - **Gates Cognitivos (`NIAH` & Inteligência Real):** `NIAH 4K` **`BRZ-4192-KILO` 100% HIT + `sd0 == sd8` byte-a-byte exato**; `IQ-5` Recusa Epistêmica `5K` **100% PASS** (`45,39 tok/s` prefill); `IQ-6` PT-BR JSON sintaxe estrita **PASS**;
+      - **Gargalos Físicos e Matemáticos Diagnosticados para a Próxima Onda Exploratória (`2K`):** (a) em MoE load-balanced (`top_k=8/256`), `81,25%` (`208/256`) dos experts roteados caem em `Cold-E8-MS 1,5 bpw` (`FWHT-64`), deixando gap `0,6391 vs 0,8758` (desvio de 1 dígito em `NIAH 16K` `MND-8836` vs `8834` após recuperar data/estação verbatim, e deriva em geração longa C11/Monty Hall); (b) decode `B=1` (`4,33 tok/s` = `231 ms/tok`) utiliza apenas `~6,7 GB/s` dos `100 GB/s` LPDDR5 do M2; (c) prefill longo `Full-ZC` (`46,4–47,2 tok/s` em `16K–32K` vs `70,2 tok/s` `Tier-2`) carece de kernel `simdgroup_matrix` MMA para `E8/D4` e streaming por camada de `MTLCommandBuffer`.
 
 
 

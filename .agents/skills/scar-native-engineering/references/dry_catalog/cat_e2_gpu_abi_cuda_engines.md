@@ -1,6 +1,6 @@
 # Categoria E2 — Structs ABI GPU (`scar_gpu_abi_structs.inc`) & Motores/Kernels `CUDA` (`src/cuda/*.cu`)
 
-> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `E2`** · **`88` Estado 1 + `35` Estado 2 = `123` símbolos (`0` Estado 3)**
+> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `E2`** · **`89` Estado 1 + `37` Estado 2 = `126` símbolos (`0` Estado 3)**
 
 ## Categoria E2 — Structs ABI GPU (`scar_gpu_abi_structs.inc`) & Motores/Kernels `CUDA` (`src/cuda/*.cu`)
 
@@ -41,7 +41,7 @@
 | `ScarGpuQw4SampleParams` | `native/include/scar_gpu_abi_structs.inc` | C11 / C++20 / CUDA / MSL | ABI `48B` amostragem `Tsallis-1.5` + `m_8` auto-temp + reativo + `0xFFFFFFFFu` vácuo + `Noble-8 QMC` (`scar_qw4_internal.h` + `scar_infer_shaders.metal` + `scar_qw4_metal.mm` + `scar_qw4_cuda.cu`, Wave 2D-3) |
 | `ScarGpuMoeExpertSlot` | `native/include/scar_gpu_abi_structs.inc` | C11 / C++20 / CUDA / MSL | ABI `80B` slot pré-indexado de especialista (`pool_idx` multi-pool `0..3`) em `LayerMoESlab` para despacho GPU-only Zero-Sync (`scar_infer_shaders.metal` + `scar_qw4_metal.mm`) |
 | `ScarGpuQw4ScacheParams` | `native/include/scar_gpu_abi_structs.inc` | C11 / C++20 / CUDA / MSL | ABI `96B` passo `SCache MH` $\mathcal{O}(1)$ (`W_fast` + `ScarRingBank` + `Pinned Sinks` + `BiorthDualWheel` LOO + fase `SO(2)` + `bank_cfg`, `scar_infer_shaders.metal` + `scar_qw4_metal.mm` + `scar_qw4_cuda.cu`, Wave 2D-0) |
-| `ScarGpuQw4ElemParams` | `native/include/scar_gpu_abi_structs.inc` | C11 / C++20 / CUDA / MSL | ABI `32B` unificada para `2^E` RMS, porta $C^1$, residual, acumulação MoE e acabamento SCache (`scar_infer_shaders.metal` + `scar_qw4_metal.mm`) |
+| `ScarGpuQw4ElemParams` | `native/include/scar_gpu_abi_structs.inc` | C11 / C++20 / CUDA / MSL | ABI `32B` unificada para `2^E` RMS, porta $C^1$, residual, acumulação MoE, SCache e `CALIB_ACCUM` (`scar_infer_shaders.metal` + `scar_qw4_metal.mm` + `scar_qw4_cuda.cu`, Wave 2J-4) |
 | `ScarGpuMoeGemmChunk` | `native/include/scar_gpu_abi_structs.inc` | C11 / C++20 / CUDA / MSL | ABI `16B` descritor de micro-chunk MoE (`slot_idx`, `start_assign`, `t_cnt`, `flags`) emitido por `k_qw4_moe_group_sort` (`scar_infer_shaders.metal` + `scar_qw4_metal.mm`) |
 | `ScarGpuMoeGroupSortParams` | `native/include/scar_gpu_abi_structs.inc` | C11 / C++20 / CUDA / MSL | ABI `48B` parâmetros de agrupamento bitônico GPU-side + geração de `ScarGpuIndirectArgs[7]` (`scar_infer_shaders.metal` + `scar_qw4_metal.mm` + `scar_qw4_cuda.cu`) |
 | `SCAR_QW4_ELEM_MODE_RMS_2E` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Modo `0u` de `k_qw4_elem_op` (`2^E` RMS, `MSL` + `CUDA`, Step 2B) |
@@ -95,6 +95,7 @@
 | `scar_qw4_cuda_save_state_file` | `native/include/scar_qw4_engine.h` | C11 / C++20 / CUDA | Snapshot binário atômico `SCARQW4S v1/v2` em disco em CUDA (Step 2B / Wave 2D-0) |
 | `scar_qw4_cuda_load_state_file` | `native/include/scar_qw4_engine.h` | C11 / C++20 / CUDA | Restauração transacional `SCARQW4S v1/v2` de disco em CUDA (Step 2B / Wave 2D-0) |
 | `scar_qw4_cuda_spec_verify_tokens` | `native/include/scar_qw4_engine.h` | C11 / C++20 / CUDA | Verificação especulativa sequencial early-exit em CUDA delegando a `scar_qw4_spec_verify_seq_cb` (Wave 2J-3) |
+| `scar_qw4_cuda_collect_calib_stats` | `native/include/scar_qw4_engine.h` | C11 / C++20 / CUDA | Coletor empírico `SCARQW4C` Zero-Sync `2^E` em CUDA (`scar_qw4_cuda.cu` + `scar_qw4_agent.h`, Wave 2J-4) |
 
 ### Estado 2 — Uso Único (`<= 1` uso direto ou `1` TU local, Alvo de Promoção Definido)
 | Símbolo (`<= 1` / Local) | Local Atual | Alvo de Promoção no 2º Consumidor |
@@ -134,6 +135,8 @@
 | `SCAR_QW4_RMS_AUX0_SKIP_RMS_BIT` | `native/include/scar_math_2e_core.inc` | Já em `scar_math_2e_core.inc` (bit `0x02u` `skip_rms` em `ep.aux0`, Wave 2G-1) |
 | `SCAR_QW4_RMS_AUX0_Z_GATE_BIT` | `native/include/scar_math_2e_core.inc` | Já em `scar_math_2e_core.inc` (bit `0x04u` `apply_z_gate` em `ep.aux0`, Wave 2G-1) |
 | `SCAR_QW4_RMS_AUX0_STRIDE_SHIFT` | `native/include/scar_math_2e_core.inc` | Já em `scar_math_2e_core.inc` (shift `3u` de `row_stride` em `ep.aux0`, Wave 2G-1) |
+| `qw4_cu_alloc_zero` | `native/src/cuda/scar_qw4_cuda.cu` | `native/src/cuda/scar_cuda_common.cuh` (alocador assíncrono `cudaMalloc` + `cudaMemsetAsync` com rollback fail-closed, `28×` local em `scar_qw4_cuda.cu`, Wave 2J-4 R4) |
+| `qw4_cu_launch_moe_route` | `native/src/cuda/scar_qw4_cuda.cu` | `native/src/cuda/scar_cuda_common.cuh` (lançador único `moe_gate` GEMM/GEMV + `k_qw4_moe_route_tsallis15` + `CALIB_ACCUM` compartilhado por `step_token_ex` e `prefill_chunk_async`, `2×` local em `scar_qw4_cuda.cu`, Wave 2J-4 R2) |
 
 ### Estado 3 — Dívida DRY Aberta
 - **0 itens.**

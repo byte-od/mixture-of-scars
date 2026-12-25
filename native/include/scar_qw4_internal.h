@@ -950,6 +950,158 @@ int scar_qw4_uscar_mint_from_cap_rows(
     int* out_host_mutated_opt
 );
 
+/* Wave 2J-4 DRY (Estado 2 -> Estado 1): Alignment-safe little-endian RAW_FP16 matrix-vector multiply
+ * shared by C99 CPU engine (scar_qw4_engine_cpu.c) and analytical router probes (scar_qw4_convert.c). */
+static inline void scar_qw4_raw_f16_matvec(
+    const uint8_t* raw_f16_le,
+    uint32_t rows,
+    uint32_t cols,
+    const float* x,
+    float* out_y
+) {
+    if (raw_f16_le == NULL || x == NULL || out_y == NULL) return;
+    for (uint32_t r = 0u; r < rows; ++r) {
+        const uint8_t* rp = raw_f16_le + (size_t)r * (size_t)cols * 2u;
+        double acc = 0.0;
+        for (uint32_t c = 0u; c < cols; ++c) {
+            float w = scar_f16_bits_to_f32(scar_ld_le16(rp + (size_t)c * 2u));
+            acc += (double)w * (double)scar_core_sanitize_f32(x[c]);
+        }
+        out_y[r] = scar_clamp_f64_to_f32(acc);
+    }
+}
+
+/* Wave 2J-4 DRY: Deterministic Top-K + Tsallis-1.5 K-simplex MoE router shared by C99 CPU engine & converter probes.
+ * Tie-breaks strictly by lower expert ID and returns K_eff = min(top_k, min(num_experts, SCAR_MOE_MAX_TOPK)). */
+static inline uint32_t scar_qw4_moe_route_topk_tsallis15_f32(
+    const float* router_logits,
+    uint32_t num_experts,
+    uint32_t top_k,
+    uint32_t out_ids[SCAR_MOE_MAX_TOPK],
+    float out_w[SCAR_MOE_MAX_TOPK]
+) {
+    for (uint32_t k = 0u; k < SCAR_MOE_MAX_TOPK; ++k) {
+        out_ids[k] = 0xFFFFFFFFu;
+        out_w[k]   = 0.0f;
+    }
+    if (router_logits == NULL || num_experts == 0u || top_k == 0u) return 0u;
+    uint32_t K = top_k;
+    if (K > num_experts) K = num_experts;
+    if (K > (uint32_t)SCAR_MOE_MAX_TOPK) K = (uint32_t)SCAR_MOE_MAX_TOPK;
+    float top_val[SCAR_MOE_MAX_TOPK];
+    for (uint32_t k = 0u; k < K; ++k) top_val[k] = -FLT_MAX;
+    for (uint32_t e = 0u; e < num_experts; ++e) {
+        float v = scar_core_sanitize_f32(router_logits[e]);
+        for (uint32_t k = 0u; k < K; ++k) {
+            if (out_ids[k] == 0xFFFFFFFFu || v > top_val[k]) {
+                for (uint32_t m = K - 1u; m > k; --m) {
+                    top_val[m] = top_val[m - 1u];
+                    out_ids[m] = out_ids[m - 1u];
+                }
+                top_val[k] = v;
+                out_ids[k] = e;
+                break;
+            }
+        }
+    }
+    if (K == 1u) {
+        out_w[0] = 1.0f;
+    } else {
+        float inv_t_moe = scar_core_tsallis15_simplex_inv_temp_f32(K);
+        for (uint32_t k = 0u; k < K; ++k) {
+            top_val[k] = scar_core_sanitize_f32(scar_core_sanitize_f32(top_val[k]) * inv_t_moe);
+        }
+        float moe_lam = 0.0f;
+        (void)scar_tsallis15_probs_f32(top_val, out_w, &moe_lam, (int)K);
+    }
+    return K;
+}
+
+/* Wave 2J-4 DRY: Single-source fail-closed validator (bounds + overflow + aliasing) for collect_calib_stats across C99, Metal & CUDA. */
+static inline int scar_qw4_validate_collect_calib_args(
+    const uint32_t* token_ids,
+    uint32_t count,
+    uint32_t vocab_size,
+    uint32_t num_layers,
+    uint32_t d_model,
+    uint32_t num_experts,
+    const float* out_gu_col_rms,
+    const float* out_exp_mass
+) {
+    if (token_ids == NULL || out_gu_col_rms == NULL ||
+        count == 0u || count > SCAR_QW4_CALIB_MAX_TOKENS ||
+        vocab_size == 0u || num_layers == 0u || num_layers > SCAR_QW4_CALIB_MAX_LAYERS ||
+        d_model < 64u || (d_model & 63u) != 0u || d_model > SCAR_QW4_CALIB_MAX_DIM ||
+        num_experts > SCAR_QW4_CALIB_MAX_EXPERTS) {
+        return -1;
+    }
+    if (num_experts > 0u && out_exp_mass == NULL) return -1;
+    size_t tok_b = 0u, gu_b = 0u, exp_b = 0u;
+    if (scar_checked_mul_sz((size_t)count, sizeof(uint32_t), &tok_b) != 0 ||
+        scar_checked_mul3_sz((size_t)num_layers, (size_t)d_model, sizeof(float), &gu_b) != 0 ||
+        scar_checked_mul3_sz((size_t)num_layers, (size_t)num_experts, sizeof(float), &exp_b) != 0) {
+        return -1;
+    }
+    if (scar_byte_ranges_overlap(token_ids, tok_b, out_gu_col_rms, gu_b)) return -1;
+    if (exp_b > 0u && out_exp_mass != NULL) {
+        if (scar_byte_ranges_overlap(token_ids, tok_b, out_exp_mass, exp_b) ||
+            scar_byte_ranges_overlap(out_gu_col_rms, gu_b, out_exp_mass, exp_b)) {
+            return -1;
+        }
+    }
+    for (uint32_t i = 0u; i < count; ++i) {
+        if (token_ids[i] >= vocab_size) return -1;
+    }
+    return 0;
+}
+
+static inline float scar_qw4_calib_sq_to_rms_f32(double sq_sum, double inv_n) {
+    double sq = sq_sum * inv_n;
+    float  rv = (sq > 0.0 && scar_isfinite_f64(sq)) ? scar_clamp_f64_to_f32(sqrt(sq)) : 0.0f;
+    return (rv > 0.0f && scar_isfinite_f32(rv)) ? rv : 0.0f;
+}
+
+static inline float scar_qw4_calib_mass_to_f32(double mass_d) {
+    float fv = (mass_d > 0.0 && scar_isfinite_f64(mass_d)) ? scar_clamp_f64_to_f32(mass_d) : 0.0f;
+    return (fv > 0.0f && scar_isfinite_f32(fv)) ? fv : 0.0f;
+}
+
+/* Single-source alignment-safe 2^E (float m, int32_t e) GPU calibration buffer finalizer (shared by Metal & CUDA). */
+static inline void scar_qw4_finalize_calib_2e_host(
+    const uint8_t* gu_me_bytes,
+    const uint8_t* exp_me_bytes,
+    uint32_t num_layers,
+    uint32_t d_model,
+    uint32_t num_experts,
+    uint32_t count,
+    float* out_gu_col_rms,
+    float* out_exp_mass
+) {
+    const double inv_n = 1.0 / (double)count;
+    for (uint32_t l = 0u; l < num_layers; ++l) {
+        const uint8_t* gm_p = gu_me_bytes + (size_t)l * 2u * (size_t)d_model * sizeof(float);
+        const uint8_t* ge_p = gm_p + (size_t)d_model * sizeof(float);
+        float* dst_g = out_gu_col_rms + (size_t)l * (size_t)d_model;
+        for (uint32_t c = 0u; c < d_model; ++c) {
+            float   gm = scar_ld_f32(gm_p + (size_t)c * 4u);
+            int32_t ge = (int32_t)scar_ld_u32(ge_p + (size_t)c * 4u);
+            double  sq = (gm > 0.0f && scar_isfinite_f32(gm)) ? ldexp((double)gm, (int)ge) : 0.0;
+            dst_g[c]   = scar_qw4_calib_sq_to_rms_f32(sq, inv_n);
+        }
+        if (num_experts > 0u && out_exp_mass != NULL && exp_me_bytes != NULL) {
+            const uint8_t* em_p = exp_me_bytes + (size_t)l * 2u * (size_t)num_experts * sizeof(float);
+            const uint8_t* ee_p = em_p + (size_t)num_experts * sizeof(float);
+            float* dst_e = out_exp_mass + (size_t)l * (size_t)num_experts;
+            for (uint32_t e = 0u; e < num_experts; ++e) {
+                float   em = scar_ld_f32(em_p + (size_t)e * 4u);
+                int32_t ee = (int32_t)scar_ld_u32(ee_p + (size_t)e * 4u);
+                double  mv = (em > 0.0f && scar_isfinite_f32(em)) ? ldexp((double)em, (int)ee) : 0.0;
+                dst_e[e]   = scar_qw4_calib_mass_to_f32(mv);
+            }
+        }
+    }
+}
+
 #ifdef __cplusplus
 }
 #endif

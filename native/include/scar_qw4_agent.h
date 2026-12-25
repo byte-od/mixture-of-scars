@@ -81,6 +81,8 @@ typedef struct {
     int      (*load_state_file)(void* ctx, const char* path, int verify_crc);
     uint64_t (*state_geom_hash)(const void* ctx);
     uint64_t (*uscar_fingerprint)(const void* ctx);
+    int      (*collect_calib_stats)(void* ctx, const uint32_t* token_ids, uint32_t count,
+                                    float* out_gu_col_rms, float* out_exp_mass);
 } ScarQw4BackendOps;
 
 int scar_qw4_backend_init_cpu(ScarQw4CpuEngine* eng, ScarQw4BackendOps* out_ops);
@@ -129,6 +131,9 @@ static inline int scar_qw4_mtl_wrap_save_f(const void* c, const char* p) { retur
 static inline int scar_qw4_mtl_wrap_load_f(void* c, const char* p, int vc) { return scar_qw4_metal_load_state_file((ScarQw4MetalEngine*)c, p, vc); }
 static inline uint64_t scar_qw4_mtl_wrap_geom_hash(const void* c) { return scar_qw4_metal_state_geom_hash((const ScarQw4MetalEngine*)c); }
 static inline uint64_t scar_qw4_mtl_wrap_uscar_fp(const void* c) { return scar_qw4_metal_uscar_fingerprint((const ScarQw4MetalEngine*)c); }
+static inline int scar_qw4_mtl_wrap_calib(void* c, const uint32_t* ids, uint32_t n, float* gu, float* em) {
+    return scar_qw4_metal_collect_calib_stats((ScarQw4MetalEngine*)c, ids, n, gu, em);
+}
 
 static inline int scar_qw4_backend_init_metal(ScarQw4MetalEngine* eng, ScarQw4BackendOps* out_ops) {
     if (eng == NULL || out_ops == NULL) return -1;
@@ -157,6 +162,7 @@ static inline int scar_qw4_backend_init_metal(ScarQw4MetalEngine* eng, ScarQw4Ba
     out_ops->load_state_file      = scar_qw4_mtl_wrap_load_f;
     out_ops->state_geom_hash      = scar_qw4_mtl_wrap_geom_hash;
     out_ops->uscar_fingerprint    = scar_qw4_mtl_wrap_uscar_fp;
+    out_ops->collect_calib_stats  = scar_qw4_mtl_wrap_calib;
     return 0;
 }
 
@@ -204,6 +210,9 @@ static inline int scar_qw4_cuda_wrap_save_f(const void* c, const char* p) { retu
 static inline int scar_qw4_cuda_wrap_load_f(void* c, const char* p, int vc) { return scar_qw4_cuda_load_state_file((ScarQw4CudaEngine*)c, p, vc); }
 static inline uint64_t scar_qw4_cuda_wrap_geom_hash(const void* c) { return scar_qw4_cuda_state_geom_hash((const ScarQw4CudaEngine*)c); }
 static inline uint64_t scar_qw4_cuda_wrap_uscar_fp(const void* c) { return scar_qw4_cuda_uscar_fingerprint((const ScarQw4CudaEngine*)c); }
+static inline int scar_qw4_cuda_wrap_calib(void* c, const uint32_t* ids, uint32_t n, float* gu, float* em) {
+    return scar_qw4_cuda_collect_calib_stats((ScarQw4CudaEngine*)c, ids, n, gu, em);
+}
 
 static inline int scar_qw4_backend_init_cuda(ScarQw4CudaEngine* eng, ScarQw4BackendOps* out_ops) {
     if (eng == NULL || out_ops == NULL) return -1;
@@ -232,6 +241,7 @@ static inline int scar_qw4_backend_init_cuda(ScarQw4CudaEngine* eng, ScarQw4Back
     out_ops->load_state_file      = scar_qw4_cuda_wrap_load_f;
     out_ops->state_geom_hash      = scar_qw4_cuda_wrap_geom_hash;
     out_ops->uscar_fingerprint    = scar_qw4_cuda_wrap_uscar_fp;
+    out_ops->collect_calib_stats  = scar_qw4_cuda_wrap_calib;
     return 0;
 }
 

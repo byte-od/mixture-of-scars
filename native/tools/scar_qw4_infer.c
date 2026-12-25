@@ -350,6 +350,7 @@ static void qw4_print_usage(void) {
         "  --no-verify-crc          Skip full payload CRC32 at open (default; Law-1 checks remain)\n"
         "  --bench-o1 <steps>       Run N-step O(1) streaming benchmark (verifies delta_bytes==0)\n"
         "  --bench-prefill <tokens> Run N-token batched prompt prefill benchmark (verifies delta_bytes==0)\n"
+        "  --collect-calib <path>   Collect empirical MoE channel RMS & router mass over prompt (<=8192 toks) -> SCARQW4C\n"
         "  --gdpr-wipe <hex64>      Execute live <1 ms GDPR 0x00 wipe on attached .uscar v2\n"
         "  --self-test              Run full synthetic end-to-end verification\n"
         "  -h, --help               Show this help\n"
@@ -389,6 +390,7 @@ int main(int argc, char** argv) {
 
     const char* prompt_str  = NULL;
     const char* prompt_csv  = NULL;
+    const char* collect_calib_path = NULL;
     uint32_t max_tokens     = 16u;
     uint32_t bench_steps    = 0u;
     uint32_t bench_prefill  = 0u;
@@ -419,6 +421,8 @@ int main(int argc, char** argv) {
             if (++i >= argc || scar_cli_parse_u32_bounded("scar-qw4-infer:", "--bench-o1", argv[i], 1u, 10000000u, &bench_steps) != 0) return 1;
         } else if (strcmp(a, "--bench-prefill") == 0) {
             if (++i >= argc || scar_cli_parse_u32_bounded("scar-qw4-infer:", "--bench-prefill", argv[i], 1u, 10000000u, &bench_prefill) != 0) return 1;
+        } else if (strcmp(a, "--collect-calib") == 0) {
+            if (scar_cli_parse_path_arg("scar-qw4-infer:", "--collect-calib", argc, argv, &i, &collect_calib_path) != 0) return 1;
         } else if (strcmp(a, "--gdpr-wipe") == 0) {
             if (++i >= argc || qw4_parse_hex_u64_strict("--gdpr-wipe", argv[i], &gdpr_hash) != 0) return 1;
             do_gdpr_wipe = 1;
@@ -429,6 +433,14 @@ int main(int argc, char** argv) {
     }
 
     if (opts.do_self_test) {
+        if (collect_calib_path != NULL || opts.model_path != NULL || opts.engram_path != NULL ||
+            opts.bpe_path != NULL || opts.uscar_path != NULL || opts.uscar_create != 0 ||
+            opts.state_dir != NULL || opts.load_state_path != NULL || opts.save_state_path != NULL ||
+            opts.prompt_file_path != NULL || prompt_str != NULL || prompt_csv != NULL ||
+            bench_steps > 0u || bench_prefill > 0u || do_gdpr_wipe || opts.spec_draft > 0u) {
+            fprintf(stderr, "scar-qw4-infer: --self-test cannot be combined with operational/model/calib options\n");
+            return 1;
+        }
         return qw4_run_self_test();
     }
     if (bench_steps > 0u && bench_prefill > 0u) {
@@ -469,6 +481,49 @@ int main(int argc, char** argv) {
     if (opts.model_path == NULL) {
         fprintf(stderr, "scar-qw4-infer: --model <path> is required (or pass --self-test)\n");
         return 1;
+    }
+    if (collect_calib_path != NULL) {
+        if (bench_steps > 0u || bench_prefill > 0u || do_gdpr_wipe || opts.auto_rrr_drain ||
+            opts.spec_draft > 0u || opts.state_dir != NULL ||
+            opts.load_state_path != NULL || opts.save_state_path != NULL ||
+            opts.uscar_path != NULL || opts.uscar_create != 0) {
+            fprintf(stderr, "scar-qw4-infer: --collect-calib cannot be combined with bench/gdpr/uscar/rrr/spec/state options\n");
+            return 1;
+        }
+        const int has_cal_prompt = ((prompt_str != NULL && prompt_str[0] != '\0') ||
+                                    opts.prompt_file_path != NULL ||
+                                    (prompt_csv != NULL && prompt_csv[0] != '\0')) ? 1 : 0;
+        if (!has_cal_prompt) {
+            fprintf(stderr, "scar-qw4-infer: --collect-calib requires an explicit non-empty --prompt, --prompt-file, or --prompt-tokens\n");
+            return 1;
+        }
+        if (prompt_csv != NULL) {
+            uint32_t* pre_ids = NULL;
+            size_t    pre_len = 0u;
+            if (qw4_parse_token_csv(prompt_csv, UINT32_MAX, &pre_ids, &pre_len) != 0 ||
+                pre_len == 0u || pre_len > (size_t)SCAR_QW4_CALIB_MAX_TOKENS) {
+                fprintf(stderr, "scar-qw4-infer: --collect-calib requires 1..%u valid --prompt-tokens\n",
+                        (unsigned)SCAR_QW4_CALIB_MAX_TOKENS);
+                free(pre_ids);
+                return 1;
+            }
+            free(pre_ids);
+        }
+        if (scar_cli_check_output_regular_or_enoent("scar-qw4-infer:", "--collect-calib", collect_calib_path) != 0) {
+            return 1;
+        }
+        const char* out_names[1] = { "--collect-calib" };
+        const char* out_paths[1] = { collect_calib_path };
+        const char* in_names[4];
+        const char* in_paths[4];
+        size_t n_in = 0u;
+        in_names[n_in] = "--model"; in_paths[n_in] = opts.model_path; n_in++;
+        if (opts.engram_path != NULL)      { in_names[n_in] = "--engram";      in_paths[n_in] = opts.engram_path;      n_in++; }
+        if (opts.bpe_path != NULL)         { in_names[n_in] = "--bpe";         in_paths[n_in] = opts.bpe_path;         n_in++; }
+        if (opts.prompt_file_path != NULL) { in_names[n_in] = "--prompt-file"; in_paths[n_in] = opts.prompt_file_path; n_in++; }
+        if (scar_cli_check_path_aliasing("scar-qw4-infer:", out_names, out_paths, 1u, in_names, in_paths, n_in) != 0) {
+            return 1;
+        }
     }
 
     /* Validate & read --prompt-file BEFORE scar_qw4_tool_open_engine so bad inputs fail before
@@ -697,6 +752,55 @@ int main(int argc, char** argv) {
         if (prompt_ids == NULL) { exit_code = 1; goto done; }
         prompt_ids[0] = (bpe != NULL && bpe->hdr.bos_id < info.vocab_size) ? bpe->hdr.bos_id : 0u;
         prompt_len = 1u;
+    }
+
+    if (collect_calib_path != NULL) {
+        if (prompt_len == 0u || prompt_len > (size_t)SCAR_QW4_CALIB_MAX_TOKENS) {
+            fprintf(stderr, "scar-qw4-infer: --collect-calib requires 1..%u prompt tokens (got %zu)\n",
+                    (unsigned)SCAR_QW4_CALIB_MAX_TOKENS, prompt_len);
+            free(prompt_ids);
+            exit_code = 1;
+            goto done;
+        }
+        size_t gu_cnt = 0u, exp_cnt = 0u;
+        if (scar_checked_mul_sz((size_t)info.num_layers, (size_t)info.d_model, &gu_cnt) != 0 ||
+            (info.num_experts > 0u &&
+             scar_checked_mul_sz((size_t)info.num_layers, (size_t)info.num_experts, &exp_cnt) != 0)) {
+            free(prompt_ids);
+            exit_code = 1;
+            goto done;
+        }
+        float* gu_rms   = (float*)calloc(gu_cnt, sizeof(float));
+        float* exp_mass = (info.num_experts > 0u) ? (float*)calloc(exp_cnt, sizeof(float)) : NULL;
+        if (gu_rms == NULL || (info.num_experts > 0u && exp_mass == NULL)) {
+            free(gu_rms);
+            free(exp_mass);
+            free(prompt_ids);
+            exit_code = 1;
+            goto done;
+        }
+        double t_cal0 = scar_monotonic_ms();
+        int cal_rc = (te.ops.collect_calib_stats != NULL)
+            ? te.ops.collect_calib_stats(te.ops.ctx, prompt_ids, (uint32_t)prompt_len, gu_rms, exp_mass)
+            : -1;
+        double cal_ms = scar_monotonic_ms() - t_cal0;
+        if (cal_rc != 0 ||
+            scar_qw4_calib_write_file_atomic(
+                collect_calib_path, info.num_layers, info.d_model, info.num_experts,
+                (uint32_t)prompt_len, gu_rms, (info.num_experts > 0u) ? exp_mass : NULL) != 0) {
+            fprintf(stderr, "scar-qw4-infer: --collect-calib failed (rc=%d) -> '%s'\n", cal_rc, collect_calib_path);
+            free(gu_rms);
+            free(exp_mass);
+            free(prompt_ids);
+            exit_code = 1;
+            goto done;
+        }
+        printf("[scar-qw4-infer] collect_calib tokens=%zu layers=%u d_model=%u experts=%u elapsed_ms=%.1f -> %s\n",
+               prompt_len, info.num_layers, info.d_model, info.num_experts, cal_ms, collect_calib_path);
+        free(gu_rms);
+        free(exp_mass);
+        free(prompt_ids);
+        goto done;
     }
 
     if (prompt_len > 0u) {

@@ -674,15 +674,18 @@ size_t scar_sci2d_pack_precomputed_to_buf(
     size_t dst_cap
 );
 
-/* Extended SC2DSCAR v2 encoder configuration (E8-MultiShell / INT4-B64 / FWHT-Wide / INT4_SCAR / COL_SPIKE_FP16). */
+/* Extended SC2DSCAR v2 encoder configuration (E8-MultiShell / INT4-B64 / FWHT-Wide / INT4_SCAR / COL_SPIKE_FP16 / Calibrated Ruiz & 2-Pass Coupled Scar). */
 typedef struct {
-    uint32_t codec_mode;         /* D4_VQ4 (0), GOSSET_E8 (1), or INT4_BLK64 (2) */
-    uint32_t use_fp16_scales;    /* 1 = FP16 block scales, 0 = FP32 */
-    uint32_t use_e8_multishell;  /* 1 = E8-MultiShell (requires GOSSET_E8) */
-    uint32_t use_fwht_wide;      /* 1 = FWHT-512/1024 pre-rotation (auto-disabled if cols % 512 != 0 when auto) */
-    uint32_t scar_rank;          /* 0..64 residual low-rank scar */
-    uint32_t use_int4_scar;      /* 1 = INT4-B64 scar (requires scar_rank > 0), 0 = 2-bit ternary scar */
-    uint32_t num_col_spikes;     /* 0..cols top outlier columns preserved exact in FP16 */
+    uint32_t     codec_mode;          /* D4_VQ4 (0), GOSSET_E8 (1), or INT4_BLK64 (2) */
+    uint32_t     use_fp16_scales;     /* 1 = FP16 block scales, 0 = FP32 */
+    uint32_t     use_e8_multishell;   /* 1 = E8-MultiShell (requires GOSSET_E8) */
+    uint32_t     use_fwht_wide;       /* 1 = FWHT-512/1024 pre-rotation (auto-disabled if cols % 512 != 0 when auto) */
+    uint32_t     scar_rank;           /* 0..64 residual low-rank scar */
+    uint32_t     use_int4_scar;       /* 1 = INT4-B64 scar (requires scar_rank > 0), 0 = 2-bit ternary scar */
+    uint32_t     num_col_spikes;      /* 0..cols top outlier columns preserved exact in FP16 */
+    const float* col_importance_opt;  /* Optional [cols] upstream channel RMS s_c (NULL = standard unweighted Ruiz) */
+    float        col_imp_alpha;       /* Importance exponent in [0.0f, SCAR_SCI2D_IMP_ALPHA_MAX_F32] (0.0f = off) */
+    uint32_t     coupled_scar_passes; /* 0 or 1 = 1-pass; 2 = monotonic 2-pass coupled Lattice <-> 2-bit Scar refinement */
 } ScarSci2DExtConfig;
 
 void scar_sci2d_default_ext_config(ScarSci2DExtConfig* cfg, uint32_t codec_mode);

@@ -18,12 +18,14 @@
 #include "scar_codec_internal.h"
 #include "scar_model_layout.h"
 
+#include <errno.h>
 #include <float.h>
 #include <inttypes.h>
 #include <limits.h>
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -3662,6 +3664,29 @@ const char* scar_grow_trigger_str(uint32_t reason, int verbose) {
         default:
             return "NONE";
     }
+}
+
+int scar_cli_check_output_regular_or_enoent(
+    const char* prog_tag,
+    const char* flag_name,
+    const char* out_path
+) {
+    const char* tag  = (prog_tag != NULL) ? prog_tag : "Error:";
+    const char* flag = (flag_name != NULL) ? flag_name : "output";
+    if (out_path == NULL || out_path[0] == '\0') {
+        fprintf(stderr, "%s missing output path for %s\n", tag, flag);
+        return -1;
+    }
+    if (scar_dst_path_reject_nonreg(out_path) != 0) {
+        int saved_err = errno;
+        if (saved_err == EINVAL) {
+            fprintf(stderr, "%s %s '%s' exists and is not a regular file\n", tag, flag, out_path);
+        } else {
+            fprintf(stderr, "%s cannot stat %s '%s' (errno=%d)\n", tag, flag, out_path, saved_err);
+        }
+        return -1;
+    }
+    return 0;
 }
 
 int scar_cli_check_path_aliasing(

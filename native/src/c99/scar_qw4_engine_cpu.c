@@ -134,24 +134,6 @@ static void qw4_so2_rotate_head_u32_f32(
     }
 }
 
-static void qw4_raw_f16_matvec(
-    const uint8_t* raw_f16_le,
-    uint32_t rows,
-    uint32_t cols,
-    const float* x,
-    float* out_y
-) {
-    for (uint32_t r = 0u; r < rows; ++r) {
-        const uint8_t* rp = raw_f16_le + (size_t)r * (size_t)cols * 2u;
-        double acc = 0.0;
-        for (uint32_t c = 0u; c < cols; ++c) {
-            float w = scar_f16_bits_to_f32(scar_ld_le16(rp + (size_t)c * 2u));
-            acc += (double)w * (double)scar_core_sanitize_f32(x[c]);
-        }
-        out_y[r] = scar_clamp_f64_to_f32(acc);
-    }
-}
-
 /* ============================================================================
  * 2. Exact Orthogonal-Adjoint Extended SC2DSCAR v2 Block-GEMV (Per-Tile 2^E)
  * ============================================================================ */
@@ -648,6 +630,9 @@ struct ScarQw4CpuEngine {
     float*              cap_innov;
     uint32_t            cap_max_obs;
     uint32_t            cap_cur_obs;
+    /* Transient empirical calibration FP64 accumulators (NULL outside scar_qw4_cpu_collect_calib_stats; 0 B in state_bytes) */
+    double*             cal_gu_sq;
+    double*             cal_exp_mass;
     uint32_t            cap_stride_tokens;
     uint32_t            cap_step_counter;
 
@@ -802,7 +787,7 @@ static int qw4_mat_gemv_f32(
             scar_byte_ranges_overlap(in_x, x_bytes, out_y, y_bytes)) {
             return -1;
         }
-        qw4_raw_f16_matvec(slot->raw_ptr, slot->rows, slot->cols, in_x, out_y);
+        scar_qw4_raw_f16_matvec(slot->raw_ptr, slot->rows, slot->cols, in_x, out_y);
         return 0;
     }
     return qw4_cpu_block_gemv_with_scratch_f32(&slot->view, in_x, out_y, scratch);
@@ -819,7 +804,7 @@ static int qw4_bind_moe_slab_cpu(
     if (out_slab->present) return -1;
     ScarMoeSlabHeaderV1 sh;
     if (scar_qw4_validate_moe_slab(slab_ptr, slab_len, &sh) != 0) return -1;
-    if (sh.num_experts != expected_E || expected_E == 0u || expected_E > 4096u) return -1;
+    if (sh.num_experts != expected_E || expected_E == 0u || expected_E > SCAR_QW4_MAX_EXPERTS) return -1;
 
     out_slab->routed_gate_up = (Qw4MatSlot*)calloc(expected_E, sizeof(Qw4MatSlot));
     out_slab->routed_down    = (Qw4MatSlot*)calloc(expected_E, sizeof(Qw4MatSlot));
@@ -3230,6 +3215,7 @@ static int qw4_run_deltanet_layer(
 
 static int qw4_run_moe_layer(
     ScarQw4CpuEngine* eng,
+    uint32_t layer_idx,
     Qw4CpuLayer* ly,
     const float* x_norm,
     float* out_y
@@ -3242,42 +3228,32 @@ static int qw4_run_moe_layer(
     float* act_buf       = eng->work_c; /* [max(moe_inter, sh_inter)] */
     float* exp_out       = eng->work_d; /* [D] */
 
-    qw4_raw_f16_matvec(ly->moe_gate.ptr, E, D, x_norm, router_logits);
+    scar_qw4_raw_f16_matvec(ly->moe_gate.ptr, E, D, x_norm, router_logits);
 
-    /* Deterministic Top-K selection (tie-break by lower expert ID) */
     uint32_t top_ids[SCAR_MOE_MAX_TOPK];
-    float    top_val[SCAR_MOE_MAX_TOPK];
     float    top_w[SCAR_MOE_MAX_TOPK];
-    for (uint32_t k = 0u; k < K; ++k) { top_ids[k] = 0xFFFFFFFFu; top_val[k] = -FLT_MAX; top_w[k] = 0.0f; }
-    for (uint32_t e = 0u; e < E; ++e) {
-        float v = scar_core_sanitize_f32(router_logits[e]);
-        for (uint32_t k = 0u; k < K; ++k) {
-            if (top_ids[k] == 0xFFFFFFFFu || v > top_val[k]) {
-                for (uint32_t m = K - 1u; m > k; --m) {
-                    top_val[m] = top_val[m - 1u];
-                    top_ids[m] = top_ids[m - 1u];
-                }
-                top_val[k] = v;
-                top_ids[k] = e;
-                break;
-            }
+    const uint32_t K_eff = scar_qw4_moe_route_topk_tsallis15_f32(router_logits, E, K, top_ids, top_w);
+
+    if (eng->cal_gu_sq != NULL) {
+        double* gsq = eng->cal_gu_sq + (size_t)layer_idx * (size_t)D;
+        for (uint32_t c = 0u; c < D; ++c) {
+            double xv = (double)scar_core_sanitize_f32(x_norm[c]);
+            gsq[c] += xv * xv;
         }
     }
-    /* Sovereign Tsallis-1.5 sparse routing weights over Top-K (with K-simplex curvature alignment 1/sqrt(K)) */
-    if (K == 1u) {
-        top_w[0] = 1.0f;
-    } else if (K > 1u) {
-        float inv_t_moe = scar_core_tsallis15_simplex_inv_temp_f32(K);
-        for (uint32_t k = 0u; k < K; ++k) {
-            top_val[k] = scar_core_sanitize_f32(scar_core_sanitize_f32(top_val[k]) * inv_t_moe);
+    if (eng->cal_exp_mass != NULL && eng->info.num_experts > 0u) {
+        double* em = eng->cal_exp_mass + (size_t)layer_idx * (size_t)eng->info.num_experts;
+        for (uint32_t k = 0u; k < K_eff; ++k) {
+            float w = top_w[k];
+            if (scar_isfinite_f32(w) && w > 0.0f && top_ids[k] < eng->info.num_experts) {
+                em[top_ids[k]] += (double)w;
+            }
         }
-        float moe_lam = 0.0f;
-        scar_tsallis15_probs_f32(top_val, top_w, &moe_lam, (int)K);
     }
 
     memset(out_y, 0, (size_t)D * sizeof(float));
     const uint32_t inter = ly->moe_slab.moe_inter;
-    for (uint32_t k = 0u; k < K; ++k) {
+    for (uint32_t k = 0u; k < K_eff; ++k) {
         float w = top_w[k];
         if (!(w > 0.0f)) continue;
         uint32_t eid = top_ids[k];
@@ -3298,7 +3274,7 @@ static int qw4_run_moe_layer(
         float sg = 1.0f;
         if (ly->moe_shared_gate.present) {
             float dot_sg = 0.0f;
-            qw4_raw_f16_matvec(ly->moe_shared_gate.ptr, 1u, D, x_norm, &dot_sg);
+            scar_qw4_raw_f16_matvec(ly->moe_shared_gate.ptr, 1u, D, x_norm, &dot_sg);
             sg = scar_core_c1_logistic_f32(dot_sg);
         }
         const uint32_t si = ly->moe_slab.sh_inter;
@@ -3416,11 +3392,11 @@ static void qw4_hc_mix_input(
     float* low     = eng->work_a;
     float* mix_raw = eng->work_c;
     qw4_rms_norm_2e_f32(eng->h_state, (const float*)hc_norm->ptr, 4u, D, 1, 1, h_norm);
-    qw4_raw_f16_matvec(hc_down->ptr, hc_lowrank, H4, h_norm, low);
+    scar_qw4_raw_f16_matvec(hc_down->ptr, hc_lowrank, H4, h_norm, low);
     for (uint32_t i = 0u; i < hc_lowrank; ++i) {
         low[i] = scar_core_c1_x_logistic_f32(scar_clamp_f64_to_f32((double)low[i] * (double)SCAR_QW4_HC4_MEAN_SCALE_F32));
     }
-    qw4_raw_f16_matvec(hc_up->ptr, H4, hc_lowrank, low, mix_raw);
+    scar_qw4_raw_f16_matvec(hc_up->ptr, H4, hc_lowrank, low, mix_raw);
     for (uint32_t c = 0u; c < D; ++c) {
         double acc = 0.0;
         for (uint32_t s = 0u; s < 4u; ++s) {
@@ -3433,7 +3409,7 @@ static void qw4_hc_mix_input(
     }
     if (hc_inject_opt != NULL && hc_inject_opt->present && out_inj_opt != NULL) {
         float inj_raw[4];
-        qw4_raw_f16_matvec(hc_inject_opt->ptr, 4u, H4, h_norm, inj_raw);
+        scar_qw4_raw_f16_matvec(hc_inject_opt->ptr, 4u, H4, h_norm, inj_raw);
         for (uint32_t s = 0u; s < 4u; ++s) {
             out_inj_opt[s] = 2.0f * scar_core_c1_logistic_f32(scar_clamp_f64_to_f32((double)inj_raw[s] * (double)SCAR_QW4_HC4_MEAN_SCALE_F32));
         }
@@ -3535,7 +3511,7 @@ int scar_qw4_cpu_step_token_ex(
             } else {
                 memcpy(eng->x_norm, eng->x_in, (size_t)D * sizeof(float));
             }
-            if (qw4_run_moe_layer(eng, ly, eng->x_norm, eng->sub_out) != 0) return -1;
+            if (qw4_run_moe_layer(eng, l, ly, eng->x_norm, eng->sub_out) != 0) return -1;
             for (uint32_t s = 0u; s < eng->info.hc_count; ++s) {
                 double iw = ly->has_hc ? (double)eng->hc_inj[s] : 1.0;
                 float* hs = eng->h_state + (size_t)s * (size_t)D;
@@ -3828,4 +3804,57 @@ int scar_qw4_cpu_spec_verify_tokens(
     }
     return scar_qw4_spec_verify_seq_cb(
         eng, qw4_cpu_spec_step_cb, token_ids, count, step_flags, out_metrics, out_n_accepted);
+}
+
+int scar_qw4_cpu_collect_calib_stats(
+    ScarQw4CpuEngine* eng,
+    const uint32_t* token_ids,
+    uint32_t count,
+    float* out_gu_col_rms,
+    float* out_exp_mass
+) {
+    if (eng == NULL) return -1;
+    const uint32_t L = eng->info.num_layers;
+    const uint32_t D = eng->info.d_model;
+    const uint32_t E = eng->info.num_experts;
+    if (scar_qw4_validate_collect_calib_args(
+            token_ids, count, eng->info.vocab_size, L, D, E, out_gu_col_rms, out_exp_mass) != 0) {
+        return -1;
+    }
+    if (scar_qw4_cpu_reset_state(eng) != 0) return -1;
+
+    size_t gu_cnt = (size_t)L * (size_t)D;
+    double* gu_sq = (double*)calloc(gu_cnt, sizeof(double));
+    double* exp_m = (E > 0u) ? (double*)calloc((size_t)L * (size_t)E, sizeof(double)) : NULL;
+    if (gu_sq == NULL || (E > 0u && exp_m == NULL)) {
+        free(gu_sq);
+        free(exp_m);
+        (void)scar_qw4_cpu_reset_state(eng);
+        return -1;
+    }
+
+    eng->cal_gu_sq    = gu_sq;
+    eng->cal_exp_mass = exp_m;
+    int rc = scar_qw4_cpu_prefill_tokens(
+        eng, token_ids, count, SCAR_QW4_STEP_SKIP_READOUT | SCAR_QW4_STEP_MUTE_USCAR, NULL, NULL);
+    eng->cal_gu_sq    = NULL;
+    eng->cal_exp_mass = NULL;
+
+    if (rc == 0) {
+        const double inv_n = 1.0 / (double)count;
+        for (size_t i = 0u; i < gu_cnt; ++i) {
+            out_gu_col_rms[i] = scar_qw4_calib_sq_to_rms_f32(gu_sq[i], inv_n);
+        }
+        if (E > 0u && out_exp_mass != NULL) {
+            size_t real_exp_cnt = (size_t)L * (size_t)E;
+            for (size_t i = 0u; i < real_exp_cnt; ++i) {
+                out_exp_mass[i] = scar_qw4_calib_mass_to_f32(exp_m[i]);
+            }
+        }
+    }
+
+    free(gu_sq);
+    free(exp_m);
+    if (scar_qw4_cpu_reset_state(eng) != 0) return -1;
+    return rc;
 }

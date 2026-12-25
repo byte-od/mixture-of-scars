@@ -17554,6 +17554,510 @@ static int test_gate38_wave2j3_speculative_decode_c99(void) {
     return 0;
 }
 
+/* ============================================================================
+ * Gate 39: Wave 2J-4 Calibrated SC2DSCAR v2 (0.0-ULP D4 Shell Helpers,
+ *          Activation-Weighted Ruiz, 2-Pass Coupled Scar, 16x FWHT-Wide Decode,
+ *          Law-1 SCARQW4C Container & Empirical CPU Calibration Collector)
+ * ============================================================================ */
+static int test_gate39_wave2j4_calibrated_sc2d_and_qw4cal_c99(void) {
+    /* 39a: 0.0-ULP canonical D4 shell helpers across all 256 x 4 entries + SGM row_mw & constants */
+    {
+        CHECK_TRUE(SCAR_QW4_RAW_GEMV_ROWS_PER_TG == 16u &&
+                   scar_core_qw4_raw_gemv_rows_per_sg(4u) == 1u &&
+                   scar_core_qw4_raw_gemv_rows_per_sg(32u) == 1u &&
+                   scar_core_qw4_raw_gemv_rows_per_sg(64u) == 2u &&
+                   scar_core_qw4_raw_gemv_rows_per_sg(256u) == 2u &&
+                   scar_core_qw4_raw_gemv_rows_per_sg(512u) == 4u &&
+                   scar_core_qw4_raw_gemv_rows_per_tg(4u) == 4u &&
+                   scar_core_qw4_raw_gemv_rows_per_tg(256u) == 8u &&
+                   scar_core_qw4_raw_gemv_rows_per_tg(8192u) == 16u &&
+                   SCAR_QW4_SGM_LAT_F16_SCALE_EXP_MIN == 3u &&
+                   SCAR_QW4_SGM_BLOCK_MIN_ROWS == 16u &&
+                   SCAR_QW4_SGM_BLOCK_MIN_BPR == 4u &&
+                   SCAR_QW4_SGM_MOE_MIN_BATCH == 16u &&
+                   SCAR_QW4_ELEM_MODE_CALIB_ACCUM == 11u &&
+                   SCAR_SCI2D_IMP_DAMP_MIN_F64 == 0.125 &&
+                   SCAR_SCI2D_IMP_DAMP_MAX_F64 == 8.0 &&
+                   SCAR_SCI2D_IMP_MAX_POS_F64 == 1.0e12 &&
+                   SCAR_SCI2D_IMP_ALPHA_MAX_F32 == 2.0f &&
+                   SCAR_SCI2D_IMP_MIN_POS_F32 == 1.0e-12f &&
+                   fabsf(SCAR_D4_CANON_INV_SQRT2_F32 * SCAR_D4_CANON_SQRT2_F32 - 1.0f) < 1.0e-6f,
+                   "Gate 39a: Wave 2J-4 core constants check");
+        CHECK_TRUE(scar_core_qw4_sgm_row_mw_mul_f32(SCAR_SCI2D_CODEC_INT4_BLK64, 0u) == 8.0f &&
+                   scar_core_qw4_sgm_row_mw_mul_f32(SCAR_SCI2D_CODEC_GOSSET_E8, 0u) == 2.0f &&
+                   scar_core_qw4_sgm_row_mw_mul_f32(SCAR_SCI2D_CODEC_GOSSET_E8, SCAR_SCI2D_SUBFLAG_E8_MULTISHELL) == 2.0f * SCAR_E8_MS_SHELL3_F32 &&
+                   scar_core_qw4_sgm_row_mw_mul_f32(SCAR_SCI2D_CODEC_D4_VQ4, 0u) == 2.5f,
+                   "Gate 39a: scar_core_qw4_sgm_row_mw_mul_f32 bounds");
+
+        float d4[256][4];
+        scar_sci_build_default_d4_lut(d4);
+        for (uint32_t code = 0u; code < 256u; ++code) {
+            float sm  = scar_core_d4_canon_shell_mul_f32(code);
+            float ism = scar_core_d4_canon_inv_shell_mul_f32(code);
+            if (code == 0u || code > 248u) {
+                CHECK_TRUE(sm == 0.0f && ism == 0.0f &&
+                           d4[code][0] == 0.0f && d4[code][1] == 0.0f &&
+                           d4[code][2] == 0.0f && d4[code][3] == 0.0f,
+                           "Gate 39a: D4 vacuum/unused shell mul must be 0");
+            } else {
+                for (uint32_t j = 0u; j < 4u; ++j) {
+                    int q = (int)lrintf(d4[code][j] * ism);
+                    CHECK_TRUE(q >= -5 && q <= 5, "Gate 39a: D4 integer lattice coord in [-5..+5]");
+                    float rec = (float)q * sm;
+                    CHECK_TRUE(scar_f32_to_bits(rec) == scar_f32_to_bits(d4[code][j]),
+                               "Gate 39a: 0.0-ULP canonical D4 shell reconstruction mismatch");
+                }
+            }
+        }
+    }
+
+    /* 39b: Activation-Weighted Ruiz + 2-Pass Coupled Scar + 16x Tile-Hoisted FWHT-1024 0.0-ULP Decode */
+    {
+        const uint32_t R = 128u, C = 128u;
+        float* W = (float*)malloc((size_t)R * C * sizeof(float));
+        float* imp = (float*)malloc(C * sizeof(float));
+        float* imp_zero = (float*)calloc(C, sizeof(float));
+        float* dec0 = (float*)malloc((size_t)R * C * sizeof(float));
+        float* dec1 = (float*)malloc((size_t)R * C * sizeof(float));
+        CHECK_TRUE(W && imp && imp_zero && dec0 && dec1, "Gate 39b: alloc");
+
+        /* Low-rank + anisotropic harmonic weight matrix with 8 hot columns (100x activation weight) */
+        for (uint32_t c = 0u; c < C; ++c) {
+            imp[c] = (c < 8u) ? 10.0f : 0.1f;
+        }
+        for (uint32_t r = 0u; r < R; ++r) {
+            float u0 = sinf(0.17f * (float)(r + 1u));
+            float u1 = cosf(0.29f * (float)(r + 3u));
+            for (uint32_t c = 0u; c < C; ++c) {
+                float v0 = cosf(0.13f * (float)(c + 1u));
+                float v1 = sinf(0.31f * (float)(c + 5u));
+                uint64_t h = scar_core_splitmix64(((uint64_t)r << 16) ^ (uint64_t)c ^ 0x2A4ULL);
+                float fine = 0.22f * sinf((float)(h & 0xFFFFULL) * 0.0001f);
+                /* Cold column outlier challenges unweighted Ruiz while hot columns carry 100x activation energy */
+                float col_gain = (c == 99u) ? 6.0f : 1.0f;
+                W[(size_t)r * C + c] = col_gain * (0.45f * u0 * v0 + 0.35f * u1 * v1 + fine);
+            }
+        }
+
+        /* Fail-closed invalid ScarSci2DExtConfig checks (even when dst == NULL!) */
+        ScarSci2DExtConfig bad_cfg;
+        scar_sci2d_default_ext_config(&bad_cfg, SCAR_SCI2D_CODEC_GOSSET_E8);
+        bad_cfg.col_importance_opt = imp;
+        bad_cfg.col_imp_alpha = -0.1f;
+        CHECK_TRUE(scar_sci2d_encode_extended_to_buf(W, R, C, &bad_cfg, NULL, 0u) == 0u, "Gate 39b: reject alpha < 0");
+        bad_cfg.col_imp_alpha = 2.5f;
+        CHECK_TRUE(scar_sci2d_encode_extended_to_buf(W, R, C, &bad_cfg, NULL, 0u) == 0u, "Gate 39b: reject alpha > 2");
+        bad_cfg.col_imp_alpha = (float)NAN;
+        CHECK_TRUE(scar_sci2d_encode_extended_to_buf(W, R, C, &bad_cfg, NULL, 0u) == 0u, "Gate 39b: reject NaN alpha");
+        bad_cfg.col_imp_alpha = SCAR_SCI2D_IMP_DEFAULT_ALPHA_F32;
+        bad_cfg.coupled_scar_passes = 3u;
+        CHECK_TRUE(scar_sci2d_encode_extended_to_buf(W, R, C, &bad_cfg, NULL, 0u) == 0u, "Gate 39b: reject passes > 2");
+
+        /* Unweighted 1-pass vs Calibrated 2-pass E8-MS + 2-bit r=8 */
+        ScarSci2DExtConfig c_base, c_cal, c_zimp;
+        scar_sci2d_default_ext_config(&c_base, SCAR_SCI2D_CODEC_GOSSET_E8);
+        c_base.use_fp16_scales = 1u; c_base.use_e8_multishell = 1u; c_base.scar_rank = 8u;
+        c_cal = c_base;
+        c_cal.col_importance_opt  = imp;
+        c_cal.col_imp_alpha       = SCAR_SCI2D_IMP_DEFAULT_ALPHA_F32;
+        c_cal.coupled_scar_passes = 2u;
+        c_zimp = c_base;
+        c_zimp.col_importance_opt = imp_zero;
+        c_zimp.col_imp_alpha      = SCAR_SCI2D_IMP_DEFAULT_ALPHA_F32;
+
+        size_t cap = scar_sci2d_encode_extended_to_buf(W, R, C, &c_cal, NULL, 0u);
+        uint8_t* b_base = (uint8_t*)malloc(cap);
+        uint8_t* b_cal  = (uint8_t*)malloc(cap);
+        uint8_t* b_zimp = (uint8_t*)malloc(cap);
+        CHECK_TRUE(cap > 0u && b_base && b_cal && b_zimp, "Gate 39b: blob alloc");
+        /* Overlap rejection: col_importance_opt aliasing dst */
+        ScarSci2DExtConfig c_ovl = c_cal;
+        c_ovl.col_importance_opt = (const float*)(const void*)b_cal;
+        CHECK_TRUE(scar_sci2d_encode_extended_to_buf(W, R, C, &c_ovl, b_cal, cap) == 0u,
+                   "Gate 39b: reject col_importance_opt overlapping dst");
+
+        size_t n_base = scar_sci2d_encode_extended_to_buf(W, R, C, &c_base, b_base, cap);
+        size_t n_cal  = scar_sci2d_encode_extended_to_buf(W, R, C, &c_cal,  b_cal,  cap);
+        size_t n_zimp = scar_sci2d_encode_extended_to_buf(W, R, C, &c_zimp, b_zimp, cap);
+        ScarBlockViewV6 bv_base, bv_cal;
+        const size_t raw_f32_bytes = (size_t)R * (size_t)C * sizeof(float);
+        CHECK_TRUE(n_base > 0u && n_cal > 0u && n_base < raw_f32_bytes && n_cal < raw_f32_bytes &&
+                   scar_block_view_v6_bind(b_base, n_base, 1, &bv_base) == 0 &&
+                   scar_block_view_v6_bind(b_cal,  n_cal,  1, &bv_cal)  == 0 &&
+                   (bv_base.subflags2d & SCAR_SCI2D_SUBFLAG_RAW_BYPASS) == 0u &&
+                   (bv_cal.subflags2d  & SCAR_SCI2D_SUBFLAG_RAW_BYPASS) == 0u &&
+                   n_zimp == n_base && memcmp(b_base, b_zimp, n_base) == 0,
+                   "Gate 39b: non-RAW_BYPASS compression & all-zero col_importance_opt 0-ULP baseline parity");
+
+        uint32_t dr = 0u, dc = 0u;
+        CHECK_TRUE(scar_sci2d_decode_from_buf(b_base, n_base, NULL, dec0, (size_t)R * C, &dr, &dc) == (size_t)R * C &&
+                   scar_sci2d_decode_from_buf(b_cal,  n_cal,  NULL, dec1, (size_t)R * C, &dr, &dc) == (size_t)R * C,
+                   "Gate 39b: decode base & calibrated");
+        double werr_base = 0.0, werr_cal = 0.0;
+        for (uint32_t r = 0u; r < R; ++r) {
+            for (uint32_t c = 0u; c < C; ++c) {
+                double w = (double)W[(size_t)r * C + c];
+                double s = (double)imp[c];
+                double d0 = (w - (double)dec0[(size_t)r * C + c]) * s;
+                double d1 = (w - (double)dec1[(size_t)r * C + c]) * s;
+                werr_base += d0 * d0;
+                werr_cal  += d1 * d1;
+            }
+        }
+        CHECK_TRUE(werr_cal < 0.85 * werr_base, "Gate 39b: calibrated 2-pass E8-MS+2bit must strictly reduce weighted error");
+
+        /* Adversarial IEEE-754 col_importance_opt (sNaN, qNaN, +-Inf, -0.0f, -5.0f, 1e-30f, FLT_MAX) */
+        uint32_t snan_u = 0x7F800001u;
+        memcpy(&imp[0], &snan_u, 4u);
+        imp[1] = (float)NAN;
+        imp[2] = (float)INFINITY;
+        imp[3] = -(float)INFINITY;
+        imp[4] = -0.0f;
+        imp[5] = -5.0f;
+        imp[6] = 1.0e-30f;
+        imp[7] = FLT_MAX;
+        ScarSci2DExtConfig c_adv = c_cal;
+        c_adv.codec_mode = SCAR_SCI2D_CODEC_D4_VQ4;
+        c_adv.use_e8_multishell = 0u;
+        size_t cap_d4 = scar_sci2d_encode_extended_to_buf(W, R, C, &c_adv, NULL, 0u);
+        uint8_t* b_adv = (uint8_t*)malloc(cap_d4);
+        size_t n_adv = b_adv ? scar_sci2d_encode_extended_to_buf(W, R, C, &c_adv, b_adv, cap_d4) : 0u;
+        ScarBlockViewV6 bv_adv;
+        CHECK_TRUE(n_adv > 0u && n_adv < raw_f32_bytes &&
+                   scar_block_view_v6_bind(b_adv, n_adv, 1, &bv_adv) == 0 &&
+                   (bv_adv.subflags2d & SCAR_SCI2D_SUBFLAG_RAW_BYPASS) == 0u &&
+                   scar_sci2d_decode_from_buf(b_adv, n_adv, NULL, dec1, (size_t)R * C, &dr, &dc) == (size_t)R * C,
+                   "Gate 39b: adversarial sNaN/Inf/FLT_MAX col_importance_opt D4 2-pass non-RAW_BYPASS encode/decode");
+        for (size_t i = 0u; i < (size_t)R * C; ++i) {
+            CHECK_TRUE(scar_isfinite_f32(dec1[i]), "Gate 39b: decoded D4 finite");
+        }
+        free(b_adv); free(b_base); free(b_cal); free(b_zimp);
+        free(W); free(imp); free(imp_zero); free(dec0); free(dec1);
+
+        /* 16x tile-hoisted FWHT-1024 scar_sci2d_decode_from_buf vs per-block scar_v6_read_2d_block_o1 0.0-ULP parity */
+        const uint32_t Rw = 4u, Cw = 1024u;
+        float* Ww = (float*)malloc((size_t)Rw * Cw * sizeof(float));
+        float* dw_full = (float*)malloc((size_t)Rw * Cw * sizeof(float));
+        CHECK_TRUE(Ww && dw_full, "Gate 39b: fwht1024 alloc");
+        scar_test_qw4_fill_harmonic(Ww, Rw, Cw, 391u, 0.3f);
+        ScarSci2DExtConfig cw;
+        scar_sci2d_default_ext_config(&cw, SCAR_SCI2D_CODEC_GOSSET_E8);
+        cw.use_fp16_scales = 1u; cw.use_e8_multishell = 1u; cw.use_fwht_wide = 1u; cw.scar_rank = 4u; cw.num_col_spikes = 3u;
+        size_t cap_w = scar_sci2d_encode_extended_to_buf(Ww, Rw, Cw, &cw, NULL, 0u);
+        uint8_t* bw = (uint8_t*)malloc(cap_w);
+        size_t nw = bw ? scar_sci2d_encode_extended_to_buf(Ww, Rw, Cw, &cw, bw, cap_w) : 0u;
+        ScarBlockViewV6 bvw;
+        CHECK_TRUE(nw > 0u && nw < (size_t)Rw * (size_t)Cw * sizeof(float) &&
+                   scar_block_view_v6_bind(bw, nw, 1, &bvw) == 0 &&
+                   (bvw.subflags2d & SCAR_SCI2D_SUBFLAG_RAW_BYPASS) == 0u &&
+                   scar_sci2d_decode_from_buf(bw, nw, NULL, dw_full, (size_t)Rw * Cw, NULL, NULL) == (size_t)Rw * Cw,
+                   "Gate 39b: fwht1024 non-RAW_BYPASS encode/decode");
+        float blk64[64];
+        for (uint32_t r = 0u; r < Rw; ++r) {
+            for (uint32_t cb = 0u; cb < (Cw >> 6); ++cb) {
+                CHECK_TRUE(scar_v6_read_2d_block_o1(&bvw, r, cb, blk64) == 0 &&
+                           memcmp(blk64, dw_full + (size_t)r * Cw + (size_t)(cb << 6), 64u * sizeof(float)) == 0,
+                           "Gate 39b: 16x tile-hoisted FWHT-1024 decode 0.0-ULP parity with scar_v6_read_2d_block_o1");
+            }
+        }
+        free(bw); free(Ww); free(dw_full);
+    }
+
+    /* 39c: Law-1 SCARQW4C container positive + forged adversarial suite + scar_qw4_cpu_collect_calib_stats */
+    {
+        const uint32_t L = 2u, D = 64u, E = 4u, NT = 12u;
+        float gu[2u * 64u], em[2u * 4u];
+        for (uint32_t i = 0u; i < L * D; ++i) gu[i] = 0.05f * (float)(i + 1u);
+        for (uint32_t i = 0u; i < L * E; ++i) em[i] = (i == 0u) ? 0.0f : (1.5f * (float)i);
+
+        /* Dense-only (E=0) & MoE (E=4) round-trip */
+        size_t sz_d = scar_qw4_calib_pack_to_buf(L, D, 0u, NT, gu, NULL, NULL, 0u);
+        uint8_t* bd = (uint8_t*)scar_aligned_alloc64(sz_d);
+        ScarQw4CalibView vd;
+        CHECK_TRUE(sz_d > 64u && bd != NULL &&
+                   scar_qw4_calib_pack_to_buf(L, D, 0u, NT, gu, NULL, bd, sz_d) == sz_d &&
+                   scar_qw4_calib_view_bind(bd, sz_d, 1, &vd) == 0 &&
+                   vd.hdr.num_experts == 0u && vd.exp_mass == NULL &&
+                   memcmp(vd.gu_col_rms, gu, sizeof(gu)) == 0,
+                   "Gate 39c: dense-only SCARQW4C round-trip");
+        free(bd);
+
+        char pcal[512];
+        int pid = (int)getpid();
+        (void)scar_fmt_tmp_path(pcal, sizeof(pcal), "scar_g39_cal_%d.qw4cal", pid);
+        (void)unlink(pcal);
+        CHECK_TRUE(scar_qw4_calib_write_file_atomic(pcal, L, D, E, NT, gu, em) == 0, "Gate 39c: atomic write");
+        ScarMmapView mv;
+        CHECK_TRUE(scar_mmap_open(pcal, 0, &mv) == 0, "Gate 39c: mmap open");
+        ScarQw4CalibView vc;
+        CHECK_TRUE(scar_qw4_calib_view_bind((const uint8_t*)mv.base_ptr, mv.byte_len, 1, &vc) == 0 &&
+                   vc.hdr.num_layers == L && vc.hdr.d_model == D && vc.hdr.num_experts == E &&
+                   vc.hdr.num_tokens == NT &&
+                   memcmp(vc.gu_col_rms, gu, sizeof(gu)) == 0 &&
+                   memcmp(vc.exp_mass, em, sizeof(em)) == 0,
+                   "Gate 39c: MoE SCARQW4C mmap bind");
+
+        /* Pack Rejections: -0.0f, -1.0f, sNaN */
+        float bad_gu[2u * 64u];
+        memcpy(bad_gu, gu, sizeof(gu));
+        bad_gu[3] = -0.0f;
+        CHECK_TRUE(scar_qw4_calib_pack_to_buf(L, D, E, NT, bad_gu, em, NULL, 0u) == 0u, "Gate 39c: pack rejects -0.0f");
+        bad_gu[3] = -1.0f;
+        CHECK_TRUE(scar_qw4_calib_pack_to_buf(L, D, E, NT, bad_gu, em, NULL, 0u) == 0u, "Gate 39c: pack rejects -1.0f");
+        uint32_t snan_u = 0x7F800001u;
+        memcpy(&bad_gu[3], &snan_u, 4u);
+        CHECK_TRUE(scar_qw4_calib_pack_to_buf(L, D, E, NT, bad_gu, em, NULL, 0u) == 0u, "Gate 39c: pack rejects sNaN");
+
+        /* Forged buffer Law-1 rejections */
+        const size_t blen = mv.byte_len;
+        uint8_t* fbuf = (uint8_t*)scar_aligned_alloc64(blen + 64u);
+        CHECK_TRUE(fbuf != NULL, "Gate 39c: fbuf alloc");
+        /* 1) Misaligned base + 1 */
+        memcpy(fbuf + 1u, mv.base_ptr, blen);
+        CHECK_TRUE(scar_qw4_calib_view_bind(fbuf + 1u, blen, 1, &vc) != 0, "Gate 39c: reject unaligned base");
+        /* Helper to reseal CRCs on forged fbuf */
+        #define G39_RESEAL_CAL(buf_ptr, len_val, fix_pcrc, fix_hcrc) do { \
+            ScarQw4CalibHeaderV1 _h; memcpy(&_h, (buf_ptr), sizeof(_h)); \
+            if (fix_pcrc) _h.payload_crc32 = scar_crc32_compute((buf_ptr) + 64u, (len_val) - 64u, 0u); \
+            if (fix_hcrc) _h.hdr_crc32 = scar_crc32_compute(&_h, offsetof(ScarQw4CalibHeaderV1, hdr_crc32), 0u); \
+            memcpy((buf_ptr), &_h, sizeof(_h)); \
+        } while (0)
+        /* 2) Bad magic */
+        memcpy(fbuf, mv.base_ptr, blen); fbuf[0] ^= 0xFFu;
+        CHECK_TRUE(scar_qw4_calib_view_bind(fbuf, blen, 1, &vc) != 0, "Gate 39c: reject bad magic");
+        /* 3) Bad version */
+        memcpy(fbuf, mv.base_ptr, blen);
+        { ScarQw4CalibHeaderV1 h; memcpy(&h, fbuf, sizeof(h)); h.version = 2u; memcpy(fbuf, &h, sizeof(h)); }
+        G39_RESEAL_CAL(fbuf, blen, 0, 1);
+        CHECK_TRUE(scar_qw4_calib_view_bind(fbuf, blen, 1, &vc) != 0, "Gate 39c: reject bad version");
+        /* 4) Non-zero flags */
+        memcpy(fbuf, mv.base_ptr, blen);
+        { ScarQw4CalibHeaderV1 h; memcpy(&h, fbuf, sizeof(h)); h.flags = 1u; memcpy(fbuf, &h, sizeof(h)); }
+        G39_RESEAL_CAL(fbuf, blen, 0, 1);
+        CHECK_TRUE(scar_qw4_calib_view_bind(fbuf, blen, 1, &vc) != 0, "Gate 39c: reject non-zero flags");
+        /* 5) Bad hdr_crc32 */
+        memcpy(fbuf, mv.base_ptr, blen); fbuf[60] ^= 1u;
+        CHECK_TRUE(scar_qw4_calib_view_bind(fbuf, blen, 0, &vc) != 0, "Gate 39c: reject bad hdr_crc32 even when verify_crc==0");
+        /* 6) Overlapping spans */
+        memcpy(fbuf, mv.base_ptr, blen);
+        { ScarQw4CalibHeaderV1 h; memcpy(&h, fbuf, sizeof(h)); h.exp_mass_offset = h.gu_rms_offset; memcpy(fbuf, &h, sizeof(h)); }
+        G39_RESEAL_CAL(fbuf, blen, 0, 1);
+        CHECK_TRUE(scar_qw4_calib_view_bind(fbuf, blen, 1, &vc) != 0, "Gate 39c: reject overlapping spans");
+        /* 7) Non-zero tail padding in exp_mass (2*4*4 = 32 B -> byte 32..63 must be 0) */
+        memcpy(fbuf, mv.base_ptr, blen);
+        { ScarQw4CalibHeaderV1 h; memcpy(&h, fbuf, sizeof(h)); fbuf[(size_t)h.exp_mass_offset + 33u] = 0x7Fu; }
+        G39_RESEAL_CAL(fbuf, blen, 1, 1);
+        CHECK_TRUE(scar_qw4_calib_view_bind(fbuf, blen, 1, &vc) != 0, "Gate 39c: reject non-zero padding");
+        /* 8) Forged sNaN & -0.0f in payload */
+        memcpy(fbuf, mv.base_ptr, blen);
+        scar_st_le32(fbuf + 64u, 0x7F800001u);
+        G39_RESEAL_CAL(fbuf, blen, 1, 1);
+        CHECK_TRUE(scar_qw4_calib_view_bind(fbuf, blen, 1, &vc) != 0, "Gate 39c: reject sNaN in payload");
+        memcpy(fbuf, mv.base_ptr, blen);
+        scar_st_le32(fbuf + 64u, 0x80000000u);
+        G39_RESEAL_CAL(fbuf, blen, 1, 1);
+        CHECK_TRUE(scar_qw4_calib_view_bind(fbuf, blen, 1, &vc) != 0, "Gate 39c: reject -0.0f in payload");
+        /* 9) Bad payload_crc32 when verify_crc == 1 */
+        memcpy(fbuf, mv.base_ptr, blen);
+        { ScarQw4CalibHeaderV1 h; memcpy(&h, fbuf, sizeof(h)); h.payload_crc32 ^= 1u; memcpy(fbuf, &h, sizeof(h)); }
+        G39_RESEAL_CAL(fbuf, blen, 0, 1);
+        CHECK_TRUE(scar_qw4_calib_view_bind(fbuf, blen, 1, &vc) != 0 &&
+                   scar_qw4_calib_view_bind(fbuf, blen, 0, &vc) == 0,
+                   "Gate 39c: verify_crc==1 rejects bad payload_crc32, verify_crc==0 skips payload CRC");
+        #undef G39_RESEAL_CAL
+        free(fbuf);
+        scar_mmap_close(&mv);
+        /* Law-10 symlink rejection on scar_qw4_calib_write_file_atomic */
+        {
+            char psym_cal[512];
+            (void)scar_fmt_tmp_path(psym_cal, sizeof(psym_cal), "scar_g39_sym_%d.qw4cal", pid);
+            (void)unlink(psym_cal);
+            CHECK_TRUE(symlink(pcal, psym_cal) == 0, "Gate 39c: create calib symlink");
+            CHECK_TRUE(scar_qw4_calib_write_file_atomic(psym_cal, L, D, E, NT, gu, em) != 0,
+                       "Gate 39c: scar_qw4_calib_write_file_atomic rejects symlink destination");
+            (void)unlink(psym_cal);
+        }
+        (void)unlink(pcal);
+
+        /* CPU calibration collector end-to-end + state reset + overlap guard */
+        char pm[512], pe[512], pb[512], pu[512];
+        (void)scar_fmt_tmp_path(pm, sizeof(pm), "scar_g39_m_%d.qw4.scar", pid);
+        (void)scar_fmt_tmp_path(pe, sizeof(pe), "scar_g39_e_%d.eng.scar", pid);
+        (void)scar_fmt_tmp_path(pb, sizeof(pb), "scar_g39_b_%d.bpe.scar", pid);
+        (void)scar_fmt_tmp_path(pu, sizeof(pu), "scar_g39_u_%d.uscar",    pid);
+        uint64_t ch39 = 0ULL;
+        (void)unlink(pm); (void)unlink(pe); (void)unlink(pb); (void)unlink(pu);
+        CHECK_TRUE(scar_test_qw4_build_full_fixture(pm, pe, pb, pu, &ch39) == 0, "Gate 39c: fixture");
+        ScarQw4EngineConfig ec;
+        scar_qw4_default_engine_config(&ec);
+        ec.verify_crc = 0; ec.ring_len = 32u; ec.biorth_slots = 16u; ec.sink_len = 2u;
+        ScarQw4CpuEngine* ceng = NULL;
+        CHECK_TRUE(scar_qw4_cpu_open(pm, pe, pb, NULL, &ec, &ceng) == 0 && ceng != NULL, "Gate 39c: open CPU");
+        uint64_t sb0 = scar_qw4_cpu_state_bytes(ceng);
+        const uint32_t toks[10] = { 2u, 7u, 13u, 19u, 23u, 29u, 31u, 37u, 41u, 43u };
+        /* Overlap & invalid args rejected */
+        CHECK_TRUE(scar_qw4_cpu_collect_calib_stats(ceng, toks, 0u, gu, em) != 0 &&
+                   scar_qw4_cpu_collect_calib_stats(ceng, toks, SCAR_QW4_CALIB_MAX_TOKENS + 1u, gu, em) != 0 &&
+                   scar_qw4_cpu_collect_calib_stats(ceng, toks, 10u, gu, gu) != 0,
+                   "Gate 39c: collect_calib_stats fail-closed guards");
+        CHECK_TRUE(scar_qw4_cpu_collect_calib_stats(ceng, toks, 10u, gu, em) == 0 &&
+                   scar_qw4_cpu_state_bytes(ceng) == sb0,
+                   "Gate 39c: collect_calib_stats success & delta_bytes==0");
+        for (uint32_t l = 0u; l < L; ++l) {
+            double rsum = 0.0, msum = 0.0;
+            for (uint32_t c = 0u; c < D; ++c) {
+                CHECK_TRUE(scar_isfinite_f32(gu[l * D + c]) && gu[l * D + c] >= 0.0f, "Gate 39c: gu finite >= 0");
+                rsum += (double)gu[l * D + c];
+            }
+            for (uint32_t e = 0u; e < E; ++e) {
+                CHECK_TRUE(scar_isfinite_f32(em[l * E + e]) && em[l * E + e] >= 0.0f, "Gate 39c: em finite >= 0");
+                msum += (double)em[l * E + e];
+            }
+            CHECK_TRUE(rsum > 0.1 && fabs(msum - 10.0) < 1.0e-4, "Gate 39c: Tsallis-1.5 expert mass sum == count");
+        }
+        /* State must be cleanly reset to step_idx == 0 after calibration */
+        ScarQw4StepMetrics sm_after;
+        CHECK_TRUE(scar_qw4_cpu_step_token(ceng, 5u, NULL, &sm_after) == 0 &&
+                   sm_after.step_idx == 0ULL && sm_after.delta_bytes == 0,
+                   "Gate 39c: engine state reset to step_idx==0 after collect_calib_stats");
+        scar_qw4_cpu_close(ceng);
+
+        /* Unit-test scar_core_qw4_sgm_post_scar_fail_f32, scar_core_qmc_iso_unit_rms_f32, +0.0f cold-imp continuity & scar_unpack_le16_to_f32 */
+        {
+            const float s_nan = scar_bits_to_f32(0x7F800001u);
+            const float p_inf = scar_bits_to_f32(0x7F800000u);
+            const float n_sub = scar_bits_to_f32(0x80000001u); /* -1.4e-45f */
+            CHECK_TRUE(SCAR_QW4_SGM_POST_SCAR_CANCEL_RATIO_F32 == 0.00390625f, "Gate 39d: cancel ratio 2^-8");
+            CHECK_TRUE(scar_core_qw4_sgm_post_scar_fail_f32(s_nan, 1.0f, 1.0f, 0.0f) == 1 &&
+                       scar_core_qw4_sgm_post_scar_fail_f32(1.0f, s_nan, 1.0f, 0.0f) == 1 &&
+                       scar_core_qw4_sgm_post_scar_fail_f32(1.0f, 1.0f, p_inf, 0.0f) == 1 &&
+                       scar_core_qw4_sgm_post_scar_fail_f32(1.0f, 1.0f, 1.0f, n_sub) == 1 &&
+                       scar_core_qw4_sgm_post_scar_fail_f32(1.4141f, -7.55e-5f, 2.5f, 0.0f) == 1 &&
+                       scar_core_qw4_sgm_post_scar_fail_f32(1.4141f, -7.55e-5f, 2.5f, 1.0e-10f) == 1 &&
+                       scar_core_qw4_sgm_post_scar_fail_f32(1.0e-42f, 0.0f, 1.0f, 0.0f) == 1 &&
+                       scar_core_qw4_sgm_post_scar_fail_f32(1.0f, 0.010f, 2.5f, 0.0f) == 0 &&
+                       scar_core_qw4_sgm_post_scar_fail_f32(1.0f, 0.002f, 2.5f, 0.0f) == 1 &&
+                       scar_core_qw4_sgm_post_scar_fail_f32(0.0f, 0.50f, 0.0f, 1.0e-10f) == 0 &&
+                       scar_core_qw4_sgm_post_scar_fail_f32(0.25f, 0.25f, 0.0f, 0.0f) == 1,
+                       "Gate 39d: scar_core_qw4_sgm_post_scar_fail_f32 IEEE-754 & >=8-bit cancel guards");
+
+            /* Verify full-rank isotropy of scar_core_qmc_iso_unit_rms_f32 across (c, c+8) sharing octad lane */
+            double sum_z = 0.0, sum_z2 = 0.0, cov08 = 0.0;
+            for (uint32_t p = 0u; p < 256u; ++p) {
+                double z0 = (double)scar_core_qmc_iso_unit_rms_f32(p, 7u, 3u);
+                double z8 = (double)scar_core_qmc_iso_unit_rms_f32(p, 7u, 11u);
+                sum_z  += z0;
+                sum_z2 += z0 * z0;
+                cov08  += z0 * z8;
+            }
+            CHECK_TRUE(fabs(sum_z / 256.0) < 0.15 &&
+                       fabs(sum_z2 / 256.0 - 1.0) < 0.15 &&
+                       fabs(cov08 / 256.0) < 0.15,
+                       "Gate 39d: scar_core_qmc_iso_unit_rms_f32 unit-RMS & zero octad-lane aliasing");
+
+            /* Verify +0.0f dead-channel continuity vs sub-floor cold channels (bit-exact) AND active-channel RMSE gain */
+            float w64[64u * 64u], dec_d0[64u * 64u], dec_uw[64u * 64u];
+            float imp_dead[64], imp_tiny[64];
+            for (uint32_t r = 0u; r < 64u; ++r) {
+                for (uint32_t c = 0u; c < 64u; ++c) {
+                    float base_v = 0.35f * sinf(0.17f * (float)(r + 1u)) * cosf(0.13f * (float)(c + 1u))
+                                 + 0.15f * cosf(0.29f * (float)(r * 3u + c + 1u));
+                    w64[r * 64u + c] = (c < 8u) ? (4.0f * base_v) : base_v;
+                }
+            }
+            for (uint32_t c = 0u; c < 64u; ++c) {
+                imp_dead[c] = (c < 8u) ? 0.0f     : 2.0f;
+                imp_tiny[c] = (c < 8u) ? 5.0e-13f : 2.0f;
+            }
+            ScarSci2DExtConfig cuw, cd0, cdt;
+            scar_sci2d_default_ext_config(&cuw, SCAR_SCI2D_CODEC_GOSSET_E8);
+            cuw.use_fp16_scales = 1u; cuw.scar_rank = 4u; cuw.coupled_scar_passes = 2u;
+            cd0 = cuw; cd0.col_imp_alpha = 0.75f; cd0.col_importance_opt = imp_dead;
+            cdt = cd0; cdt.col_importance_opt = imp_tiny;
+            size_t nb64 = scar_sci2d_encode_extended_to_buf(w64, 64u, 64u, &cd0, NULL, 0u);
+            uint8_t *b_uw = (uint8_t*)malloc(nb64), *b_d0 = (uint8_t*)malloc(nb64), *b_dt = (uint8_t*)malloc(nb64);
+            CHECK_TRUE(nb64 > 0u && b_uw != NULL && b_d0 != NULL && b_dt != NULL &&
+                       scar_sci2d_encode_extended_to_buf(w64, 64u, 64u, &cuw, b_uw, nb64) == nb64 &&
+                       scar_sci2d_encode_extended_to_buf(w64, 64u, 64u, &cd0, b_d0, nb64) == nb64 &&
+                       scar_sci2d_encode_extended_to_buf(w64, 64u, 64u, &cdt, b_dt, nb64) == nb64 &&
+                       memcmp(b_d0, b_dt, nb64) == 0 &&
+                       scar_sci2d_decode_from_buf(b_uw, nb64, NULL, dec_uw, 64u * 64u, NULL, NULL) == 64u * 64u &&
+                       scar_sci2d_decode_from_buf(b_d0, nb64, NULL, dec_d0, 64u * 64u, NULL, NULL) == 64u * 64u,
+                       "Gate 39d: +0.0f dead channels match sub-floor cold channels bit-for-bit");
+            double err_act_uw = 0.0, err_act_d0 = 0.0;
+            for (uint32_t r = 0u; r < 64u; ++r) {
+                for (uint32_t c = 8u; c < 64u; ++c) {
+                    double du = (double)dec_uw[r * 64u + c] - (double)w64[r * 64u + c];
+                    double dd = (double)dec_d0[r * 64u + c] - (double)w64[r * 64u + c];
+                    err_act_uw += du * du;
+                    err_act_d0 += dd * dd;
+                }
+            }
+            CHECK_TRUE(err_act_d0 < err_act_uw, "Gate 39d: +0.0f dead channels properly damped so active channels improve");
+            free(b_uw); free(b_d0); free(b_dt);
+            uint8_t le16[6];
+            scar_st_le16(le16 + 0u, 0x3C00u); /* +1.0f */
+            scar_st_le16(le16 + 2u, 0xC000u); /* -2.0f */
+            scar_st_le16(le16 + 4u, 0x3800u); /* +0.5f */
+            float up3[3] = { 0.0f, 0.0f, 0.0f };
+            scar_unpack_le16_to_f32(le16, 3u, up3);
+            CHECK_TRUE(up3[0] == 1.0f && up3[1] == -2.0f && up3[2] == 0.5f,
+                       "Gate 39d: scar_unpack_le16_to_f32 exact round-trip");
+        }
+
+        /* End-to-end subprocess verification of scar-qw4-infer --collect-calib + Law-10 rejections */
+        {
+            const char* cli_cands[4] = { "build_san/scar-qw4-infer", "./scar-qw4-infer",
+                                         "build/scar-qw4-infer", "native/build/scar-qw4-infer" };
+            const char* cli_bin = scar_test_find_cli_bin(cli_cands, 4u);
+            CHECK_TRUE(cli_bin != NULL, "Gate 39e: scar-qw4-infer binary found");
+            char p_pf39[512], p_cal39[512], p_dir39[512], cmd39[4096];
+            (void)scar_fmt_tmp_path(p_pf39,  sizeof(p_pf39),  "scar_g39_pf_%d.txt",     pid);
+            (void)scar_fmt_tmp_path(p_cal39, sizeof(p_cal39), "scar_g39_cli_%d.qw4cal", pid);
+            (void)scar_fmt_tmp_path(p_dir39, sizeof(p_dir39), "scar_g39_dir_%d",        pid);
+            (void)unlink(p_pf39); (void)unlink(p_cal39); (void)rmdir(p_dir39);
+            const char* cal_txt = "Sovereign calibration prompt across code, math, logic, and prose.";
+            CHECK_TRUE(scar_write_buffer_atomic(p_pf39, cal_txt, strlen(cal_txt)) == 0, "Gate 39e: write prompt");
+            CHECK_TRUE(mkdir(p_dir39, 0700) == 0, "Gate 39e: mkdir non-regular target");
+
+            /* Reject --self-test combined with --collect-calib */
+            snprintf(cmd39, sizeof(cmd39), "%s --self-test --collect-calib '%s' >/dev/null 2>&1", cli_bin, p_cal39);
+            CHECK_TRUE(scar_test_cli_rejected_cleanly(system(cmd39)), "Gate 39e: reject --self-test + --collect-calib");
+            /* Reject missing prompt */
+            snprintf(cmd39, sizeof(cmd39), "%s --backend cpu --model '%s' --collect-calib '%s' >/dev/null 2>&1", cli_bin, pm, p_cal39);
+            CHECK_TRUE(scar_test_cli_rejected_cleanly(system(cmd39)), "Gate 39e: reject --collect-calib without prompt");
+            /* Reject conflict with --bench-o1 */
+            snprintf(cmd39, sizeof(cmd39), "%s --backend cpu --model '%s' --prompt 'hi' --bench-o1 4 --collect-calib '%s' >/dev/null 2>&1", cli_bin, pm, p_cal39);
+            CHECK_TRUE(scar_test_cli_rejected_cleanly(system(cmd39)), "Gate 39e: reject --collect-calib + --bench-o1");
+            /* Reject path aliasing (--collect-calib == --prompt-file) */
+            snprintf(cmd39, sizeof(cmd39), "%s --backend cpu --model '%s' --prompt-file '%s' --collect-calib '%s' >/dev/null 2>&1", cli_bin, pm, p_pf39, p_pf39);
+            CHECK_TRUE(scar_test_cli_rejected_cleanly(system(cmd39)), "Gate 39e: reject --collect-calib aliasing --prompt-file");
+            /* Reject directory as --collect-calib target */
+            snprintf(cmd39, sizeof(cmd39), "%s --backend cpu --model '%s' --prompt-file '%s' --collect-calib '%s' >/dev/null 2>&1", cli_bin, pm, p_pf39, p_dir39);
+            CHECK_TRUE(scar_test_cli_rejected_cleanly(system(cmd39)), "Gate 39e: reject directory --collect-calib target");
+            /* Happy path producing valid Law-1 SCARQW4C */
+            snprintf(cmd39, sizeof(cmd39),
+                     "%s --backend cpu --model '%s' --engram '%s' --bpe '%s' --prompt-file '%s' "
+                     "--ring-len 32 --biorth-slots 16 --sink-len 2 --collect-calib '%s' >/dev/null 2>&1",
+                     cli_bin, pm, pe, pb, p_pf39, p_cal39);
+            CHECK_TRUE(system(cmd39) == 0, "Gate 39e: scar-qw4-infer --collect-calib happy path");
+            ScarMmapView mv39 = { NULL, 0u, -1, 0 };
+            ScarQw4CalibView cv39;
+            CHECK_TRUE(scar_mmap_open(p_cal39, 0, &mv39) == 0 &&
+                       scar_qw4_calib_view_bind((const uint8_t*)mv39.base_ptr, mv39.byte_len, 1, &cv39) == 0 &&
+                       cv39.hdr.num_layers == L && cv39.hdr.d_model == D && cv39.hdr.num_experts == E &&
+                       cv39.hdr.num_tokens > 0u,
+                       "Gate 39e: CLI-emitted SCARQW4C passes Law-1 + CRC32");
+            if (mv39.base_ptr != NULL) scar_mmap_close(&mv39);
+            (void)unlink(p_pf39); (void)unlink(p_cal39); (void)rmdir(p_dir39);
+        }
+        (void)unlink(pm); (void)unlink(pe); (void)unlink(pb); (void)unlink(pu);
+    }
+
+    printf("[PASS] Gate 39: Wave 2J-4 Calibrated SC2DSCAR v2 (0.0-ULP D4 Shell, Weighted Ruiz, 2-Pass Scar, 16x FWHT-1024 & SCARQW4C)\n");
+    return 0;
+}
+
 int main(void) {
     printf("=== Sovereign Native C99/C11 Phase 0 & Phase 4 Verification Suite ===\n");
     if (test_gate1_math_2e_and_tsallis() != 0) return 1;
@@ -17594,6 +18098,7 @@ int main(void) {
     if (test_gate36_wave2e1_bpe_nlogn_prompt_file_and_256k_cap() != 0) return 1;
     if (test_gate37_wave2e2_biorth_kb8_squared_energy_and_coherent_drain() != 0) return 1;
     if (test_gate38_wave2j3_speculative_decode_c99() != 0) return 1;
-    printf("=== ALL 38 SOVEREIGN C99 PHASE 0 & PHASE 4 GATES PASSED 100%% ===\n");
+    if (test_gate39_wave2j4_calibrated_sc2d_and_qw4cal_c99() != 0) return 1;
+    printf("=== ALL 39 SOVEREIGN C99 PHASE 0 & PHASE 4 GATES PASSED 100%% ===\n");
     return 0;
 }

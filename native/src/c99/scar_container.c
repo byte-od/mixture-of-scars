@@ -142,10 +142,21 @@ uint32_t scar_crc32_compute(const void* data, size_t len, uint32_t seed) {
  * ============================================================================ */
 
 int scar_dst_path_reject_nonreg(const char* dst_path) {
-    if (dst_path == NULL || dst_path[0] == '\0') return -1;
+    if (dst_path == NULL || dst_path[0] == '\0') {
+        errno = EINVAL;
+        return -1;
+    }
     struct stat st;
-    if (lstat(dst_path, &st) == 0 && !S_ISREG(st.st_mode)) {
-        return -1; /* Reject existing symlinks, directories, FIFOs before atomic writes (Law 10) */
+    errno = 0;
+    if (lstat(dst_path, &st) == 0) {
+        if (!S_ISREG(st.st_mode)) {
+            errno = EINVAL;
+            return -1; /* Reject existing symlinks, directories, FIFOs before atomic writes (Law 10) */
+        }
+        return 0;
+    }
+    if (errno != ENOENT) {
+        return -1; /* Fail closed on ELOOP / EACCES / ENOTDIR (preserving errno) */
     }
     return 0;
 }

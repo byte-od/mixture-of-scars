@@ -65,7 +65,7 @@ void scar_sci_build_default_signs64(float out_signs64[64]) {
 void scar_sci_build_default_d4_lut(float out_d4[256][4]) {
     memset(out_d4, 0, 256u * 4u * sizeof(float));
     int cnt = 1; /* code 0 = exact vacuum (0,0,0,0) */
-    const float inv_sqrt2 = 0.7071067811865475f;
+    const float inv_sqrt2 = SCAR_D4_CANON_INV_SQRT2_F32;
     /* 1. Fine inner axis shell: 8 vectors (+-0.5, 0, 0, 0) */
     for (int ax = 0; ax < 4; ++ax) {
         for (int sg = -1; sg <= 1; sg += 2) {
@@ -2275,6 +2275,42 @@ static inline float scar_ext_ruiz_apply_f32(
     return scar_clamp_f64_to_f32(eq_d);
 }
 
+/* Overflow-immune 2^(-e_ref)-normalized physical activation-weighted Frobenius squared error ||(W - W_hat) diag(s)||_F^2
+ * from equilibrated residual res_eq = x_eq - rec_eq - scar_eq (re_r + ce_c - e_ref <= 0 => zero FP64 overflow on +-FLT_MAX). */
+static double scar_ext_eval_phys_err_f64(
+    const float* res_eq,
+    uint32_t rows,
+    uint32_t cols,
+    const float* row_m_q,
+    const int16_t* row_exp2,
+    const float* col_m_q,
+    const int16_t* col_exp2,
+    const double* col_imp_norm_opt
+) {
+    int r_emax = -32768;
+    int c_emax = -32768;
+    for (uint32_t r = 0u; r < rows; ++r) {
+        if ((int)row_exp2[r] > r_emax) r_emax = (int)row_exp2[r];
+    }
+    for (uint32_t c = 0u; c < cols; ++c) {
+        if ((int)col_exp2[c] > c_emax) c_emax = (int)col_exp2[c];
+    }
+    const int e_ref = r_emax + c_emax;
+    double acc = 0.0;
+    for (uint32_t r = 0u; r < rows; ++r) {
+        const float* rrow = res_eq + (size_t)r * (size_t)cols;
+        const double rm = (double)row_m_q[r];
+        const int re = (int)row_exp2[r] - e_ref;
+        for (uint32_t c = 0u; c < cols; ++c) {
+            const double imp = (col_imp_norm_opt != NULL) ? col_imp_norm_opt[c] : 1.0;
+            const double w_m = rm * (double)col_m_q[c] * imp;
+            const double term = scar_scale_pow2_f64(w_m * (double)rrow[c], re + (int)col_exp2[c]);
+            acc += term * term;
+        }
+    }
+    return acc;
+}
+
 typedef struct {
     const float*    src_or_xeq;
     int             src_is_raw;
@@ -2448,7 +2484,12 @@ size_t scar_sci2d_encode_extended_to_buf(
     size_t dst_cap
 ) {
     if (cfg == NULL || rows == 0u || cols == 0u || cols > UINT32_MAX - 63u) return 0u;
-    if (cfg->scar_rank > 64u) return 0u;
+    if (cfg->scar_rank > 64u || cfg->coupled_scar_passes > 2u) return 0u;
+    if (!scar_isfinite_f32(cfg->col_imp_alpha) ||
+        cfg->col_imp_alpha < 0.0f ||
+        cfg->col_imp_alpha > SCAR_SCI2D_IMP_ALPHA_MAX_F32) {
+        return 0u;
+    }
     uint32_t code_stride = scar_core_sci2d_code_stride(cfg->codec_mode);
     if (code_stride == 0u) return 0u;
 
@@ -2507,20 +2548,28 @@ size_t scar_sci2d_encode_extended_to_buf(
     size_t src_bytes = 0u;
     if (scar_checked_mul_sz((size_t)numel64, sizeof(float), &src_bytes) != 0) return 0u;
     if (scar_byte_ranges_overlap(src, src_bytes, dst, dst_cap)) return 0u;
+    if (cfg->col_importance_opt != NULL) {
+        size_t imp_bytes = 0u;
+        if (scar_checked_mul_sz((size_t)cols, sizeof(float), &imp_bytes) != 0) return 0u;
+        if (scar_byte_ranges_overlap(cfg->col_importance_opt, imp_bytes, dst, dst_cap)) return 0u;
+    }
 
     scar_sci_ensure_luts();
     uint32_t bpr = (uint32_t)bpr64;
     uint32_t num_blocks = (uint32_t)num_blocks64;
+    const int use_col_imp = (cfg->col_importance_opt != NULL && cfg->col_imp_alpha > 0.0f) ? 1 : 0;
+    const int do_coupled2 = (cfg->scar_rank > 0u && !use_i4_scar && cfg->coupled_scar_passes == 2u) ? 1 : 0;
 
     /* 1. Bilateral Ruiz 2^E + FP16 Equilibration (reuses canonical scar_equilibrate_amax_2e_f64_f16) */
-    uint16_t* row_m_f16 = (uint16_t*)calloc(rows, sizeof(uint16_t));
-    int16_t*  row_exp2  = (int16_t*)calloc(rows, sizeof(int16_t));
-    float*    row_m_q   = (float*)calloc(rows, sizeof(float));
-    double*   row_amax  = (double*)calloc(rows, sizeof(double));
-    uint16_t* col_m_f16 = (uint16_t*)calloc(cols, sizeof(uint16_t));
-    int16_t*  col_exp2  = (int16_t*)calloc(cols, sizeof(int16_t));
-    float*    col_m_q   = (float*)calloc(cols, sizeof(float));
-    double*   col_amax  = (double*)calloc(cols, sizeof(double));
+    uint16_t* row_m_f16    = (uint16_t*)calloc(rows, sizeof(uint16_t));
+    int16_t*  row_exp2     = (int16_t*)calloc(rows, sizeof(int16_t));
+    float*    row_m_q      = (float*)calloc(rows, sizeof(float));
+    double*   row_amax     = (double*)calloc(rows, sizeof(double));
+    uint16_t* col_m_f16    = (uint16_t*)calloc(cols, sizeof(uint16_t));
+    int16_t*  col_exp2     = (int16_t*)calloc(cols, sizeof(int16_t));
+    float*    col_m_q      = (float*)calloc(cols, sizeof(float));
+    double*   col_amax     = (double*)calloc(cols, sizeof(double));
+    double*   col_imp_norm = (use_col_imp && do_coupled2) ? (double*)calloc(cols, sizeof(double)) : NULL;
 
     uint8_t*  codes      = (uint8_t*)calloc((size_t)num_blocks, (size_t)code_stride);
     uint16_t* shells_u16 = use_e8_ms ? (uint16_t*)calloc(num_blocks, sizeof(uint16_t)) : NULL;
@@ -2538,6 +2587,7 @@ size_t scar_sci2d_encode_extended_to_buf(
     size_t out_len = 0u;
     if (!row_m_f16 || !row_exp2 || !row_m_q || !row_amax ||
         !col_m_f16 || !col_exp2 || !col_m_q || !col_amax ||
+        (use_col_imp && do_coupled2 && !col_imp_norm) ||
         !codes || (use_e8_ms && !shells_u16) ||
         (!use_f16_sc && !scales_f32) || (use_f16_sc && !scales_f16)) {
         goto cleanup;
@@ -2565,7 +2615,67 @@ size_t scar_sci2d_encode_extended_to_buf(
         if (a > col_max_a) col_max_a = a;
         if (a > 0.0 && a < col_min_nz) col_min_nz = a;
     }
-    int col_first = scar_sci2d_ruiz_choose_col_first_f64(row_max_a, row_min_nz, col_max_a, col_min_nz);
+    int weighted_ruiz_active = 0;
+    if (use_col_imp) {
+        /* Single sNaN-safe bit-scan caching sanitized sf into col_m_q[0..cols-1] before Ruiz overwrites col_m_q:
+         *   cached_sf >  1e-12f : active positive channel (contributes to geometric mean)
+         *   cached_sf == 0.0f   : finite non-negative cold/dead channel in [+0.0f, 1e-12f] (clamped smoothly to cold floor)
+         *   cached_sf <  0.0f   : corrupted/invalid IEEE-754 entry (NaN/sNaN/+-Inf/-0.0f/<0 -> neutral 1.0 fallback). */
+        double log_sum = 0.0;
+        uint32_t valid_imp_cnt = 0u;
+        for (uint32_t c = 0u; c < cols; ++c) {
+            if (col_imp_norm != NULL) col_imp_norm[c] = 1.0;
+            float cached_sf = -1.0f;
+            uint32_t su = scar_ld_u32(&cfg->col_importance_opt[c]);
+            if (su == 0u) {
+                cached_sf = 0.0f;
+            } else if (scar_core_f32_bits_is_pos_finite(su)) {
+                float sf = scar_bits_to_f32(su);
+                if (sf > SCAR_SCI2D_IMP_MIN_POS_F32) {
+                    cached_sf = sf;
+                    log_sum += log(fmin((double)sf, SCAR_SCI2D_IMP_MAX_POS_F64));
+                    ++valid_imp_cnt;
+                } else {
+                    cached_sf = 0.0f;
+                }
+            }
+            col_m_q[c] = cached_sf;
+        }
+        if (valid_imp_cnt > 0u) {
+            double gmean = exp(log_sum / (double)valid_imp_cnt);
+            if (scar_isfinite_f64(gmean) && gmean > 0.0) {
+                for (uint32_t c = 0u; c < cols; ++c) {
+                    float sf = col_m_q[c];
+                    col_m_q[c] = 0.0f;
+                    if (sf > SCAR_SCI2D_IMP_MIN_POS_F32) {
+                        double ratio = fmin((double)sf, SCAR_SCI2D_IMP_MAX_POS_F64) / gmean;
+                        if (col_imp_norm != NULL) {
+                            double sn = ratio;
+                            if (sn < SCAR_SCI2D_IMP_NORM_MIN_F64) sn = SCAR_SCI2D_IMP_NORM_MIN_F64;
+                            else if (sn > SCAR_SCI2D_IMP_NORM_MAX_F64) sn = SCAR_SCI2D_IMP_NORM_MAX_F64;
+                            col_imp_norm[c] = sn;
+                        }
+                        double dc = pow(ratio, -(double)cfg->col_imp_alpha);
+                        if (!scar_isfinite_f64(dc)) dc = 1.0;
+                        else if (dc < SCAR_SCI2D_IMP_DAMP_MIN_F64) dc = SCAR_SCI2D_IMP_DAMP_MIN_F64;
+                        else if (dc > SCAR_SCI2D_IMP_DAMP_MAX_F64) dc = SCAR_SCI2D_IMP_DAMP_MAX_F64;
+                        if (col_amax[c] > 0.0) col_amax[c] *= dc;
+                    } else if (sf == 0.0f) {
+                        if (col_imp_norm != NULL) col_imp_norm[c] = SCAR_SCI2D_IMP_NORM_MIN_F64;
+                        if (col_amax[c] > 0.0) col_amax[c] *= SCAR_SCI2D_IMP_DAMP_MAX_F64;
+                    }
+                }
+                weighted_ruiz_active = 1;
+            } else {
+                memset(col_m_q, 0, (size_t)cols * sizeof(float));
+            }
+        } else {
+            memset(col_m_q, 0, (size_t)cols * sizeof(float));
+        }
+    }
+    int col_first = weighted_ruiz_active
+        ? 1
+        : scar_sci2d_ruiz_choose_col_first_f64(row_max_a, row_min_nz, col_max_a, col_min_nz);
     if (col_first) {
         scar_sci2d_ruiz_equilibrate_axis_f64(col_amax, cols, 0, col_m_f16, col_exp2, col_m_q);
         for (uint32_t r = 0u; r < rows; ++r) {
@@ -2681,11 +2791,8 @@ size_t scar_sci2d_encode_extended_to_buf(
     qctx.out_rec_eq_opt    = rec_eq;
     scar_parallel_chunks_run((size_t)rows, 32u, scar_ext_quant_row_worker, &qctx);
 
-    /* 4. Optional Residual Low-Rank Scar (2-bit ternary DRY or INT4-B64 zero-Gaussian power iter) */
+    /* 4. Optional Residual Low-Rank Scar (2-bit ternary DRY + optional 2-pass coupled refinement, or INT4-B64) */
     if (cfg->scar_rank > 0u) {
-        for (size_t i = 0u; i < (size_t)numel64; ++i) {
-            x_eq[i] = scar_clamp_f64_to_f32((double)x_eq[i] - (double)rec_eq[i]);
-        }
         gammas = (float*)calloc(cfg->scar_rank, sizeof(float));
         if (!gammas) goto cleanup;
 
@@ -2695,13 +2802,83 @@ size_t scar_sci2d_encode_extended_to_buf(
             ta_slab = (uint8_t*)calloc(1u, ta_b);
             tb_slab = (uint8_t*)calloc(1u, tb_b);
             if (!ta_slab || !tb_slab) goto cleanup;
+            /* Keep x_eq immutable; reuse rec_eq in-place for Pass-1 lattice residual & post-scar residual (0 extra [rows*cols] allocs!) */
+            for (size_t i = 0u; i < (size_t)numel64; ++i) {
+                rec_eq[i] = scar_clamp_f64_to_f32((double)x_eq[i] - (double)rec_eq[i]);
+            }
             int tr_rc = scar_extract_2d_deflated_ternary_ranks_f32(
-                x_eq, NULL, NULL, rows, cols, cfg->scar_rank,
-                ta_slab, tb_slab, gammas, &eff_rank, NULL, NULL);
+                rec_eq, NULL, NULL, rows, cols, cfg->scar_rank,
+                ta_slab, tb_slab, gammas, &eff_rank, do_coupled2 ? rec_eq : NULL, NULL);
             if (tr_rc != 0) eff_rank = 0u;
             /* Note: scar_extract_2d_deflated_ternary_ranks_f32 already packs tb_slab at stride
              * scar_ternary_row_bytes(eff_rank) — never re-stride with cfg->scar_rank! */
+
+            if (do_coupled2 && eff_rank > 0u) {
+                const double err1 = scar_ext_eval_phys_err_f64(
+                    rec_eq, rows, cols, row_m_q, row_exp2, col_m_q, col_exp2,
+                    weighted_ruiz_active ? col_imp_norm : NULL);
+                uint8_t*  codes2      = (uint8_t*)calloc((size_t)num_blocks, (size_t)code_stride);
+                uint16_t* shells2     = use_e8_ms ? (uint16_t*)calloc(num_blocks, sizeof(uint16_t)) : NULL;
+                float*    scales2_f32 = (!use_f16_sc) ? (float*)calloc(num_blocks, sizeof(float)) : NULL;
+                uint16_t* scales2_f16 = use_f16_sc ? (uint16_t*)calloc(num_blocks, sizeof(uint16_t)) : NULL;
+                uint8_t*  ta2         = (uint8_t*)calloc(1u, ta_b);
+                uint8_t*  tb2         = (uint8_t*)calloc(1u, tb_b);
+                float*    gammas2     = (float*)calloc(cfg->scar_rank, sizeof(float));
+                if (!codes2 || (use_e8_ms && !shells2) ||
+                    (!use_f16_sc && !scales2_f32) || (use_f16_sc && !scales2_f16) ||
+                    !ta2 || !tb2 || !gammas2) {
+                    free(gammas2); free(tb2); free(ta2);
+                    free(scales2_f16); free(scales2_f32); free(shells2); free(codes2);
+                    goto cleanup;
+                }
+                ScarSci2DPass2ResCtx p2_ctx;
+                p2_ctx.x_eq        = x_eq;
+                p2_ctx.x_fit       = rec_eq;
+                p2_ctx.ta_buf      = ta_slab;
+                p2_ctx.tb_buf      = tb_slab;
+                p2_ctx.gamma_ranks = gammas;
+                p2_ctx.cols        = cols;
+                p2_ctx.eff_rank    = eff_rank;
+                scar_parallel_chunks_run((size_t)rows, 32u, scar_sci2d_pass2_res_row_worker, &p2_ctx);
+
+                qctx.src_or_xeq          = rec_eq;
+                qctx.src_is_raw          = 0;
+                qctx.out_codes           = codes2;
+                qctx.out_shells_opt      = shells2;
+                qctx.out_scales_f32_opt  = scales2_f32;
+                qctx.out_scales_f16_opt  = scales2_f16;
+                qctx.out_rec_eq_opt      = rec_eq;
+                scar_parallel_chunks_run((size_t)rows, 32u, scar_ext_quant_row_worker, &qctx);
+
+                for (size_t i = 0u; i < (size_t)numel64; ++i) {
+                    rec_eq[i] = scar_clamp_f64_to_f32((double)x_eq[i] - (double)rec_eq[i]);
+                }
+                uint32_t eff_rank2 = 0u;
+                int tr2_rc = scar_extract_2d_deflated_ternary_ranks_f32(
+                    rec_eq, NULL, NULL, rows, cols, cfg->scar_rank,
+                    ta2, tb2, gammas2, &eff_rank2, rec_eq, NULL);
+                if (tr2_rc == 0) {
+                    const double err2 = scar_ext_eval_phys_err_f64(
+                        rec_eq, rows, cols, row_m_q, row_exp2, col_m_q, col_exp2,
+                        weighted_ruiz_active ? col_imp_norm : NULL);
+                    if (scar_isfinite_f64(err1) && scar_isfinite_f64(err2) && err2 < err1) {
+                        uint8_t*  tmp_c = codes;      codes      = codes2;      codes2      = tmp_c;
+                        uint16_t* tmp_s = shells_u16; shells_u16 = shells2;     shells2     = tmp_s;
+                        float*    tmp_f = scales_f32; scales_f32 = scales2_f32; scales2_f32 = tmp_f;
+                        uint16_t* tmp_h = scales_f16; scales_f16 = scales2_f16; scales2_f16 = tmp_h;
+                        uint8_t*  tmp_a = ta_slab;    ta_slab    = ta2;         ta2         = tmp_a;
+                        uint8_t*  tmp_b = tb_slab;    tb_slab    = tb2;         tb2         = tmp_b;
+                        float*    tmp_g = gammas;     gammas     = gammas2;     gammas2     = tmp_g;
+                        eff_rank = eff_rank2;
+                    }
+                }
+                free(gammas2); free(tb2); free(ta2);
+                free(scales2_f16); free(scales2_f32); free(shells2); free(codes2);
+            }
         } else {
+            for (size_t i = 0u; i < (size_t)numel64; ++i) {
+                x_eq[i] = scar_clamp_f64_to_f32((double)x_eq[i] - (double)rec_eq[i]);
+            }
             uint64_t ta_b64 = scar_core_int4_blk64_slab_bytes(cfg->scar_rank, cols);
             uint64_t tb_b64 = scar_core_int4_blk64_slab_bytes(cfg->scar_rank, rows);
             if (!scar_u64_fits_size_t(ta_b64) || !scar_u64_fits_size_t(tb_b64)) goto cleanup;
@@ -2861,6 +3038,7 @@ cleanup:
     free(col_sp_val); free(col_sp_ids);
     free(rec_eq); free(x_eq);
     free(scales_f16); free(scales_f32); free(shells_u16); free(codes);
+    free(col_imp_norm);
     free(col_amax); free(col_m_q); free(col_exp2); free(col_m_f16);
     free(row_amax); free(row_m_q); free(row_exp2); free(row_m_f16);
     return out_len;
@@ -3336,10 +3514,43 @@ static void scar_sci2d_apply_col_spikes_slice(
     }
 }
 
-int scar_v6_read_2d_block_o1(
+static inline uint32_t scar_sci2d_fwht_wide_width_for_view(const ScarBlockViewV6* view) {
+    uint32_t fw = scar_core_sci2d_fwht_wide_width(view->cols);
+    if (fw == 0u || (view->fwht_width != 0u && view->fwht_width != fw) || (view->cols % fw) != 0u) {
+        return 0u;
+    }
+    return fw;
+}
+
+static int scar_sci2d_decode_fwht_wide_tile_f32(
+    const ScarBlockViewV6* view,
+    uint32_t row_idx,
+    uint32_t tile_cb0,
+    uint32_t fw,
+    float out_tile[1024]
+) {
+    const uint32_t blks_per_tile = fw >> 6;
+    for (uint32_t tb = 0u; tb < blks_per_tile; ++tb) {
+        uint32_t cur_blk = row_idx * view->blocks_per_row + tile_cb0 + tb;
+        float cur_sc = scar_bv6_block_scale(view, cur_blk);
+        if (cur_sc <= 0.0f) {
+            memset(out_tile + tb * 64u, 0, 64u * sizeof(float));
+        } else {
+            float lat[64];
+            scar_sci2d_decode_raw_lattice64(view, cur_blk, lat);
+            for (uint32_t i = 0u; i < 64u; ++i) {
+                out_tile[tb * 64u + i] = scar_clamp_f64_to_f32(scar_apply_bscale_f64(lat[i], cur_sc));
+            }
+        }
+    }
+    return scar_fwht_wide_inplace_f32(out_tile, fw);
+}
+
+static int scar_v6_read_2d_block_with_tile_o1(
     const ScarBlockViewV6* view,
     uint32_t row_idx,
     uint32_t col_block_idx,
+    const float* pre_fwht_tile_opt,
     float out_block64[64]
 ) {
     if (view == NULL || out_block64 == NULL || !view->is_2d) return -1;
@@ -3392,31 +3603,25 @@ int scar_v6_read_2d_block_o1(
         if (has_fwht_wide) {
             /* Wide FWHT-512/1024 couples (fwht_width/64) consecutive Block-64 blocks, then flows
              * into the single unified scar + COL_SPIKE_FP16 + mask + bilateral unscale epilogue! */
-            uint32_t fw = scar_core_sci2d_fwht_wide_width(view->cols);
-            if (fw == 0u || (view->fwht_width != 0u && view->fwht_width != fw) || (view->cols % fw) != 0u) {
-                return -1;
-            }
+            uint32_t fw = (pre_fwht_tile_opt != NULL && view->fwht_width != 0u)
+                ? view->fwht_width
+                : scar_sci2d_fwht_wide_width_for_view(view);
+            if (fw == 0u) return -1;
             uint32_t blks_per_tile = fw >> 6;
             uint32_t tile_cb0 = (col_block_idx / blks_per_tile) * blks_per_tile;
             uint32_t local_cb = col_block_idx - tile_cb0;
-            float tile_buf[1024];
-            for (uint32_t tb = 0u; tb < blks_per_tile; ++tb) {
-                uint32_t cur_blk = row_idx * view->blocks_per_row + tile_cb0 + tb;
-                float cur_sc = scar_bv6_block_scale(view, cur_blk);
-                if (cur_sc <= 0.0f) {
-                    memset(tile_buf + tb * 64u, 0, 64u * sizeof(float));
-                } else {
-                    float lat[64];
-                    scar_sci2d_decode_raw_lattice64(view, cur_blk, lat);
-                    for (uint32_t i = 0u; i < 64u; ++i) {
-                        tile_buf[tb * 64u + i] = scar_clamp_f64_to_f32(scar_apply_bscale_f64(lat[i], cur_sc));
-                    }
+            if (pre_fwht_tile_opt != NULL) {
+                for (uint32_t i = 0u; i < 64u; ++i) {
+                    uint32_t idx = local_cb * 64u + i;
+                    lat_d[i] = (double)pre_fwht_tile_opt[idx] * (double)scar_core_rademacher0_sign(idx);
                 }
-            }
-            if (scar_fwht_wide_inplace_f32(tile_buf, fw) != 0) return -1;
-            for (uint32_t i = 0u; i < 64u; ++i) {
-                uint32_t idx = local_cb * 64u + i;
-                lat_d[i] = (double)tile_buf[idx] * (double)scar_core_rademacher0_sign(idx);
+            } else {
+                float tile_buf[1024];
+                if (scar_sci2d_decode_fwht_wide_tile_f32(view, row_idx, tile_cb0, fw, tile_buf) != 0) return -1;
+                for (uint32_t i = 0u; i < 64u; ++i) {
+                    uint32_t idx = local_cb * 64u + i;
+                    lat_d[i] = (double)tile_buf[idx] * (double)scar_core_rademacher0_sign(idx);
+                }
             }
         } else if (bscale == 0.0f) {
             memset(lat_d, 0, sizeof(lat_d));
@@ -3493,6 +3698,15 @@ int scar_v6_read_2d_block_o1(
     return 0;
 }
 
+int scar_v6_read_2d_block_o1(
+    const ScarBlockViewV6* view,
+    uint32_t row_idx,
+    uint32_t col_block_idx,
+    float out_block64[64]
+) {
+    return scar_v6_read_2d_block_with_tile_o1(view, row_idx, col_block_idx, NULL, out_block64);
+}
+
 int scar_v6_gather_2d_blocks_o1(
     const ScarBlockViewV6* view,
     const uint32_t* row_indices,
@@ -3520,14 +3734,39 @@ typedef struct {
 static void scar_decode_row_worker(size_t r_sz, size_t total_rows, void* user_ctx) {
     (void)total_rows;
     ScarDecodeRowCtx* ctx = (ScarDecodeRowCtx*)user_ctx;
+    const ScarBlockViewV6* view = ctx->view;
     uint32_t r = (uint32_t)r_sz;
     float blk64[64];
-    float* drow = ctx->dst + (size_t)r * (size_t)ctx->view->cols;
-    for (uint32_t cb = 0u; cb < ctx->view->blocks_per_row; ++cb) {
+    float* drow = ctx->dst + (size_t)r * (size_t)view->cols;
+    if ((view->subflags2d & SCAR_SCI2D_SUBFLAG_FWHT_WIDE) != 0u) {
+        uint32_t fw = scar_sci2d_fwht_wide_width_for_view(view);
+        if (fw != 0u) {
+            uint32_t bpt = fw >> 6;
+            float tile_buf[1024];
+            for (uint32_t tile_cb0 = 0u; tile_cb0 < view->blocks_per_row; tile_cb0 += bpt) {
+                int tile_ok = (scar_sci2d_decode_fwht_wide_tile_f32(view, r, tile_cb0, fw, tile_buf) == 0) ? 1 : 0;
+                for (uint32_t tb = 0u; tb < bpt; ++tb) {
+                    uint32_t cb = tile_cb0 + tb;
+                    uint32_t c0 = cb << 6;
+                    uint32_t valid = (c0 + 64u <= view->cols) ? 64u : (view->cols - c0);
+                    if (tile_ok && scar_v6_read_2d_block_with_tile_o1(view, r, cb, tile_buf, blk64) == 0) {
+                        memcpy(drow + c0, blk64, (size_t)valid * sizeof(float));
+                    } else {
+                        memset(drow + c0, 0, (size_t)valid * sizeof(float));
+                    }
+                }
+            }
+            return;
+        }
+    }
+    for (uint32_t cb = 0u; cb < view->blocks_per_row; ++cb) {
         uint32_t c0 = cb << 6;
-        uint32_t valid = (c0 + 64u <= ctx->view->cols) ? 64u : (ctx->view->cols - c0);
-        scar_v6_read_2d_block_o1(ctx->view, r, cb, blk64);
-        memcpy(drow + c0, blk64, (size_t)valid * sizeof(float));
+        uint32_t valid = (c0 + 64u <= view->cols) ? 64u : (view->cols - c0);
+        if (scar_v6_read_2d_block_with_tile_o1(view, r, cb, NULL, blk64) == 0) {
+            memcpy(drow + c0, blk64, (size_t)valid * sizeof(float));
+        } else {
+            memset(drow + c0, 0, (size_t)valid * sizeof(float));
+        }
     }
 }
 

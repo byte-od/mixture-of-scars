@@ -490,10 +490,7 @@ static inline int scar_test_write_npy_file(
     if (ver_major == 1u) {
         scar_st_le16(buf + 8u, (uint16_t)dict_len);
     } else {
-        buf[8]  = (uint8_t)(dict_len & 0xFFu);
-        buf[9]  = (uint8_t)((dict_len >> 8) & 0xFFu);
-        buf[10] = (uint8_t)((dict_len >> 16) & 0xFFu);
-        buf[11] = (uint8_t)((dict_len >> 24) & 0xFFu);
+        scar_st_le32(buf + 8u, (uint32_t)dict_len);
     }
     memcpy(buf + prefix, hdr_dict, dict_len);
     if (payload_len > 0u && payload != NULL) {
@@ -522,10 +519,7 @@ static inline int scar_test_write_npy_f32(
     if (!pay) return -1;
     for (size_t i = 0u; i < n; ++i) {
         uint32_t u = scar_ld_u32(&vals[i]);
-        pay[i * 4u + 0u] = (uint8_t)(u & 0xFFu);
-        pay[i * 4u + 1u] = (uint8_t)((u >> 8) & 0xFFu);
-        pay[i * 4u + 2u] = (uint8_t)((u >> 16) & 0xFFu);
-        pay[i * 4u + 3u] = (uint8_t)((u >> 24) & 0xFFu);
+        scar_st_le32(pay + i * 4u, u);
     }
     int rc = scar_test_write_npy_file(path, 1u, 0u, hdr, pay, pay_len);
     free(pay);

@@ -286,9 +286,34 @@ static inline void scar_st_le16(uint8_t* p, uint16_t v) {
     p[1] = (uint8_t)((v >> 8) & 0xFFu);
 }
 
+static inline void scar_st_le32(uint8_t* p, uint32_t v) {
+    p[0] = (uint8_t)(v & 0xFFu);
+    p[1] = (uint8_t)((v >> 8)  & 0xFFu);
+    p[2] = (uint8_t)((v >> 16) & 0xFFu);
+    p[3] = (uint8_t)((v >> 24) & 0xFFu);
+}
+
 static inline void scar_st_le64(uint8_t* p, uint64_t v) {
     for (unsigned i = 0u; i < 8u; ++i) {
         p[i] = (uint8_t)((v >> (i * 8u)) & 0xFFULL);
+    }
+}
+
+static inline void scar_pack_f32_to_le16_finite_bytes(const float* src, size_t count, uint8_t* dst) {
+    for (size_t i = 0u; i < count; ++i) {
+        scar_st_le16(dst + i * 2u, (uint16_t)scar_core_f32_to_f16_finite_bits(src[i]));
+    }
+}
+
+static inline void scar_unpack_le16_to_f32(const uint8_t* src, size_t count, float* dst) {
+    for (size_t i = 0u; i < count; ++i) {
+        dst[i] = scar_f16_bits_to_f32(scar_ld_le16(src + i * 2u));
+    }
+}
+
+static inline void scar_pack_f32_to_le32_sanitized_bytes(const float* src, size_t count, uint8_t* dst) {
+    for (size_t i = 0u; i < count; ++i) {
+        scar_st_le32(dst + i * 4u, scar_f32_to_bits(scar_core_sanitize_f32(src[i])));
     }
 }
 
@@ -449,6 +474,11 @@ static inline double scar_monotonic_ms(void) {
     return scar_monotonic_seconds() * 1000.0;
 }
 const char* scar_grow_trigger_str(uint32_t reason, int verbose);
+int scar_cli_check_output_regular_or_enoent(
+    const char* prog_tag,
+    const char* flag_name,
+    const char* out_path
+);
 int scar_cli_check_path_aliasing(
     const char* prog_tag,
     const char* const* out_names,

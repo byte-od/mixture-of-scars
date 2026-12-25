@@ -325,7 +325,11 @@ static inline int scar_qw4_tool_open_engine(
         return -1;
     }
 
-    /* Centralized Law-10 pairwise anti-aliasing across writable (--uscar, --save-state) and read-only inputs */
+    /* Centralized Law-10 pre-work output regular/ENOENT check & pairwise anti-aliasing */
+    if (o->save_state_path != NULL &&
+        scar_cli_check_output_regular_or_enoent(prog_tag, "--save-state", o->save_state_path) != 0) {
+        return -1;
+    }
     {
         const char* out_names[2] = { "--uscar", "--save-state" };
         const char* out_paths[2] = { o->uscar_path, o->save_state_path };
@@ -381,7 +385,7 @@ static inline int scar_qw4_tool_open_engine(
         int hrc = scar_read_exact_fd(mfd, &mhdr, sizeof(mhdr));
         close(mfd);
         if (hrc != 0 || memcmp(mhdr.magic, SCAR_QW4_MAGIC, 8u) != 0 || mhdr.version != SCAR_QW4_VERSION ||
-            mhdr.d_model < 64u || (mhdr.d_model & 63u) != 0u || mhdr.d_model > 65536u ||
+            mhdr.d_model < 64u || (mhdr.d_model & 63u) != 0u || mhdr.d_model > SCAR_QW4_MAX_DIM ||
             scar_crc32_compute(&mhdr, offsetof(ScarQw4HeaderV1, hdr_crc32), 0u) != mhdr.hdr_crc32) {
             fprintf(stderr, "%s --uscar-create: invalid SCARQW41 header in '%s'\n", prog_tag, o->model_path);
             return -1;

@@ -132,6 +132,11 @@ SCAR_HD uint64_t scar_popcnt_u64(uint64_t x) {
 #define SCAR_SCI2D_RUIZ_COL_SPREAD_THRESH_F64 1.0e35
 #define SCAR_SCI2D_RUIZ_ID_LO_F64             0.25
 #define SCAR_SCI2D_RUIZ_ID_HI_F64             4.0
+#define SCAR_SCI2D_IMP_DAMP_MIN_F64           0.125
+#define SCAR_SCI2D_IMP_DAMP_MAX_F64           8.0
+#define SCAR_SCI2D_IMP_NORM_MIN_F64           1.0e-6
+#define SCAR_SCI2D_IMP_NORM_MAX_F64           1.0e6
+#define SCAR_SCI2D_IMP_MAX_POS_F64            1.0e12
 #define SCAR_CAYLEY_GJ_PIV_F64                1e-15
 #define SCAR_BLOCK_CAYLEY_DET_EPS_F64         1e-15
 #define SCAR_TERNARY_THRESH_RMS_COEFF         0.68f

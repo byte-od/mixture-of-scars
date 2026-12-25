@@ -808,9 +808,7 @@ int scar_safetensors_read_slice_f32(
             }
             return 0;
         case SCAR_ST_DT_F16:
-            for (size_t i = 0u; i < n; ++i) {
-                out_f32[i] = scar_f16_bits_to_f32(scar_ld_le16(p + i * 2u));
-            }
+            scar_unpack_le16_to_f32(p, n, out_f32);
             return 0;
         case SCAR_ST_DT_F32:
             for (size_t i = 0u; i < n; ++i) {

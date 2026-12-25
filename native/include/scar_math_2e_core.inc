@@ -102,6 +102,11 @@
 #define SCAR_E8_MS_GATE_KURT_MAX_F32          3.2f
 #define SCAR_E8_MS_GATE_PLOW_MAX_F32          0.02f
 #define SCAR_E8_MS_GATE_LOW_RMS_FRAC_F32      0.30f
+#define SCAR_D4_CANON_INV_SQRT2_F32           0.7071067811865475f
+#define SCAR_D4_CANON_SQRT2_F32               1.4142135623730951f
+#define SCAR_SCI2D_IMP_DEFAULT_ALPHA_F32      0.75f
+#define SCAR_SCI2D_IMP_ALPHA_MAX_F32          2.0f
+#define SCAR_SCI2D_IMP_MIN_POS_F32            1.0e-12f
 #endif
 /* Single-source SCARNDv1 & SZR6 v2 constants shared by C11, C++20, CUDA & Metal MSL */
 #ifndef SCAR_ND_MAX_DIMS
@@ -1178,6 +1183,18 @@ SCAR_M2E_FN float scar_core_noble8_qmc_u01_f32(SCAR_M2E_U64 step, int row, int c
     SCAR_M2E_U32 top23  = (SCAR_M2E_U32)(frac64 >> 41);
     float u = ((float)top23 + 0.5f) * (1.0f / 8388608.0f);
     return scar_core_clamp_qmc_u01_f32(u);
+}
+
+/* Full-rank isotropic unit-RMS Zero-Gaussian 23-bit midpoint coordinate in [-sqrt(3), +sqrt(3)]
+ * via deterministic SplitMix64 over (probe_idx, layer_idx, col_idx) (E[z]=0, E[z^2]=1, E[z_c z_c']=0 for c!=c'). */
+SCAR_M2E_FN float scar_core_qmc_iso_unit_rms_f32(SCAR_M2E_U32 probe_idx, SCAR_M2E_U32 layer_idx, SCAR_M2E_U32 col_idx) {
+    SCAR_M2E_U64 key = ((SCAR_M2E_U64)layer_idx * (SCAR_M2E_U64)0xD1B54A32D192ED03ULL) ^
+                       ((SCAR_M2E_U64)probe_idx * (SCAR_M2E_U64)0x94D049BB133111EBULL) ^
+                       (SCAR_M2E_U64)col_idx;
+    SCAR_M2E_U64 h     = scar_core_splitmix64(key);
+    SCAR_M2E_U32 top23 = (SCAR_M2E_U32)(h >> 41);
+    float u = ((float)top23 + 0.5f) * (1.0f / 8388608.0f);
+    return 1.7320508075688772f * (2.0f * u - 1.0f);
 }
 
 /* Safe 2x2 BlockCayley determinant inverse: returns 1.0f fallback on singular/non-finite det (never 1e12f!) */
@@ -2939,16 +2956,34 @@ SCAR_M2E_FN SCAR_M2E_U32 scar_core_ple_conv_ring_len(SCAR_M2E_U32 conv_k, SCAR_M
 #define SCAR_QW4_GEMM_TM                 8u
 #define SCAR_QW4_RAW_GEMM_TM             8u
 #define SCAR_QW4_GEMV_ROWS_PER_TG        8u
+#define SCAR_QW4_RAW_GEMV_ROWS_PER_TG   16u
 #define SCAR_QW4_GEMM_ROWS_PER_TG        4u
-/* Stage 2F-2 / Wave 2J-2: Apple7+ simdgroup_matrix<half,8,8> SRAM-tiled prefill GEMM constants.
- * i4_sgm: 64x64 (4 SGs x 32x32 when t_cnt>32, 4x1 16x32 half-skip when t_cnt<=32, ~18.8 KiB <= 32 KiB).
+
+/* Adaptive RAW_FP16 B=1 GEMV rows/SIMDgroup (4 SGs/TG = 128 threads):
+ *   - rows >= 512 (hc_up 8192 -> 512 TGs): 4 rows/SG (16 rows/TG), 4x x_in4 reuse
+ *   - rows >= 64  (moe_gate/hc_down/qsa_kv 256 -> 32 TGs): 2 rows/SG (8 rows/TG), multi-core occupancy
+ *   - rows <  64  (dn_in_a/b 32 -> 8 TGs, hc_inject 4 -> 1 TG): 1 row/SG (4 rows/TG), all 4 SGs active. */
+SCAR_M2E_FN SCAR_M2E_U32 scar_core_qw4_raw_gemv_rows_per_sg(SCAR_M2E_U32 rows) {
+    if (rows >= (SCAR_M2E_U32)512u) return (SCAR_M2E_U32)(SCAR_QW4_RAW_GEMV_ROWS_PER_TG >> 2);
+    if (rows >= (SCAR_M2E_U32)64u)  return (SCAR_M2E_U32)(SCAR_QW4_GEMV_ROWS_PER_TG >> 2);
+    return (SCAR_M2E_U32)1u;
+}
+
+SCAR_M2E_FN SCAR_M2E_U32 scar_core_qw4_raw_gemv_rows_per_tg(SCAR_M2E_U32 rows) {
+    return scar_core_qw4_raw_gemv_rows_per_sg(rows) << 2;
+}
+/* Stage 2F-2 / Wave 2J-2 / Wave 2J-4: Apple7+ simdgroup_matrix<half,8,8> SRAM-tiled prefill GEMM constants.
+ * i4_sgm: 64x64 unified INT4_BLK64/GOSSET_E8/D4_VQ4 + low-rank scar (4 SGs x 32x32 when t_cnt>32, 4x1 16x32 half-skip when t_cnt<=32, 21,360 B <= 21,840 B -> 3 TGs/core).
  * raw_f16_sgm: 32x32 x K_STEP=64 (4 SGs x 16x16, ~9.5 KiB <= 16 KiB, preserving 32 TGs on hc_down [256x8192]). */
 #define SCAR_QW4_SGM_TM                  64u
 #define SCAR_QW4_SGM_ROWS_PER_TG         64u
 #define SCAR_QW4_SGM_RAW_TM              32u
 #define SCAR_QW4_SGM_RAW_ROWS_PER_TG     32u
 #define SCAR_QW4_SGM_RAW_MIN_ROWS        8u
+#define SCAR_QW4_SGM_BLOCK_MIN_ROWS      16u
+#define SCAR_QW4_SGM_BLOCK_MIN_BPR       4u
 #define SCAR_QW4_SGM_MIN_BATCH           4u
+#define SCAR_QW4_SGM_MOE_MIN_BATCH       16u
 /* Wave 2J-3: Sovereign Speculative Decode bounded O(1) constants (C11 / C++20 / CUDA / Metal MSL). */
 #define SCAR_QW4_SPEC_MAX_DRAFT          8u
 #define SCAR_QW4_SPEC_MAX_BATCH          (1u + SCAR_QW4_SPEC_MAX_DRAFT)
@@ -2959,9 +2994,11 @@ SCAR_M2E_FN SCAR_M2E_U32 scar_core_ple_conv_ring_len(SCAR_M2E_U32 conv_k, SCAR_M
 #define SCAR_QW4_SPEC_MAX_MATCH_EXT      16u
 #define SCAR_QW4_SGM_MAX_EXP_SPAN        8
 #define SCAR_QW4_SGM_F16_SCALE_EXP_MIN   1u /* 2^-14: since |q|>=1, |q*bs|>=2^-14 (strictly normal FP16) */
+#define SCAR_QW4_SGM_LAT_F16_SCALE_EXP_MIN 3u /* 2^-12: non-zero |E8*smul|>=2^-1 & |D4|>2^-2 => |w*bs|>2^-14 (strictly normal FP16) */
 #define SCAR_QW4_SGM_F16_SCALE_EXP_MAX  26u /* 2^+11 (<2^12): guarantees |8*bs| < 32768 < 65504 (zero FP16 overflow) */
 #define SCAR_QW4_SGM_HOLDER_REL_TOL_F32  5.0e-4f    /* ~2^-11 FP16 half-ULP: < 1e-3 Gate 27x bound, catches [2^-10, 260.5*2^-33] */
 #define SCAR_QW4_SGM_HOLDER_MIN_ABS_BITS 0x08800000u /* 2^-110: tol * 2^-110 > 2^-121 >> 2^-126 (100% AGX FTZ-immune) */
+#define SCAR_QW4_SGM_POST_SCAR_CANCEL_RATIO_F32 0.00390625f /* 2^-8: >=8-bit scar/spike cancellation delegates cell to exact 2^E Step C (~0.06% zero-crossings; 2^-8*2^-110=2^-118 >> 2^-126 FTZ-immune) */
 /* Stage 2F-3 / Wave 2I-3: Cross-microbatch MoE grouping & double-buffered LayerMoESlab streaming thresholds. */
 #define SCAR_QW4_MOE_GROUP_MAX_BATCH   2048u
 #define SCAR_QW4_MOE_GROUP_MAX_ASSIGN  (SCAR_QW4_MOE_GROUP_MAX_BATCH * SCAR_MOE_MAX_TOPK)
@@ -4233,6 +4270,7 @@ SCAR_M2E_FN SCAR_M2E_U32 scar_core_qw4_uscar_cap_row_floats(SCAR_M2E_U32 d_model
 #define SCAR_QW4_ELEM_MODE_USCAR_CAP_OBS    8u
 #define SCAR_QW4_ELEM_MODE_DN_PREP_QK       9u
 #define SCAR_QW4_ELEM_MODE_SCACHE_PREP_Q_SO2 10u
+#define SCAR_QW4_ELEM_MODE_CALIB_ACCUM      11u
 
 /* Wave 2G-1 DRY: Backward-compatible ScarGpuQw4ElemParams.aux0 pack/unpack for SCAR_QW4_ELEM_MODE_RMS_2E
  * (bit 0 = has_w, bit 1 = skip_rms, bit 2 = apply_z_gate, bits [3..31] = explicit row_stride; 0/1 match legacy has_w!). */
@@ -4523,4 +4561,71 @@ SCAR_M2E_FN int scar_core_qw4_sgm_holder_fail_f32(float raw_v, float row_max_w, 
     float lhs = row_max_w * sub_a;
     float rhs = SCAR_QW4_SGM_HOLDER_REL_TOL_F32 * scar_core_abs_f32(raw_v);
     return (!scar_core_isfinite_f32(lhs) || lhs > rhs) ? 1 : 0;
+}
+
+/* Wave 2J-4 R2/R4: Post-(scar + spike) Law-7 bilinear cancellation guard for unified SGM GEMMs.
+ * Enforces both scar_core_qw4_sgm_holder_fail_f32(post_raw_v, row_max_w, sub_a) AND >=8-bit (2^-8) cancellation
+ * against pre_raw_v so non-dyadic normal FP16 operand truncation (D4 1/sqrt(2), E8-MS, non-dyadic X with sub_a==0)
+ * always delegates cancelled cells to 24-bit 2^E Step C (100% AGX-FTZ-immune: |pre_raw_v|>=2^-110 => 2^-8*|pre|>=2^-118). */
+SCAR_M2E_FN int scar_core_qw4_sgm_post_scar_fail_f32(
+    float pre_raw_v,
+    float post_raw_v,
+    float row_max_w,
+    float sub_a
+) {
+    SCAR_M2E_U32 pre_u   = SCAR_M2E_F32_BITS(pre_raw_v);
+    SCAR_M2E_U32 pre_ax  = pre_u & (SCAR_M2E_U32)0x7FFFFFFFu;
+    SCAR_M2E_U32 post_u  = SCAR_M2E_F32_BITS(post_raw_v);
+    SCAR_M2E_U32 post_ax = post_u & (SCAR_M2E_U32)0x7FFFFFFFu;
+    SCAR_M2E_U32 w_u     = SCAR_M2E_F32_BITS(row_max_w);
+    SCAR_M2E_U32 w_ax    = w_u & (SCAR_M2E_U32)0x7FFFFFFFu;
+    SCAR_M2E_U32 s_u     = SCAR_M2E_F32_BITS(sub_a);
+    SCAR_M2E_U32 s_ax    = s_u & (SCAR_M2E_U32)0x7FFFFFFFu;
+    if (pre_ax  >= (SCAR_M2E_U32)0x7F800000u ||
+        post_ax >= (SCAR_M2E_U32)0x7F800000u ||
+        w_ax    >= (SCAR_M2E_U32)0x7F800000u ||
+        s_ax    >= (SCAR_M2E_U32)0x7F800000u ||
+        w_u     >  (SCAR_M2E_U32)0x80000000u ||
+        s_u     >  (SCAR_M2E_U32)0x80000000u) {
+        return 1;
+    }
+    if (w_ax == (SCAR_M2E_U32)0u) return (pre_ax == (SCAR_M2E_U32)0u) ? 0 : 1;
+    if (scar_core_qw4_sgm_holder_fail_f32(post_raw_v, row_max_w, sub_a) != 0) return 1;
+    if (pre_ax != (SCAR_M2E_U32)0u) {
+        if (pre_ax < (SCAR_M2E_U32)SCAR_QW4_SGM_HOLDER_MIN_ABS_BITS) return 1;
+        if (post_ax == (SCAR_M2E_U32)0u ||
+            scar_core_abs_f32(post_raw_v) < SCAR_QW4_SGM_POST_SCAR_CANCEL_RATIO_F32 * scar_core_abs_f32(pre_raw_v)) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/* Wave 2J-4 DRY: 0.0-ULP canonical D4 VQ4 shell multipliers factoring g_sci_d4_lut[256][4] into char4[-5..+5] * shell_mul
+ * (bit-locked to scar_sci_build_default_d4_lut across C11 / C++20 / CUDA / Metal MSL). */
+SCAR_M2E_FN float scar_core_d4_canon_shell_mul_f32(SCAR_M2E_U32 code) {
+    if (code == (SCAR_M2E_U32)0u || code > (SCAR_M2E_U32)248u) return 0.0f;
+    if (code <= (SCAR_M2E_U32)8u || code >= (SCAR_M2E_U32)241u) return 0.5f;
+    if (code <= (SCAR_M2E_U32)24u) return 0.5f * SCAR_D4_CANON_INV_SQRT2_F32;
+    return SCAR_D4_CANON_INV_SQRT2_F32;
+}
+
+SCAR_M2E_FN float scar_core_d4_canon_inv_shell_mul_f32(SCAR_M2E_U32 code) {
+    if (code == (SCAR_M2E_U32)0u || code > (SCAR_M2E_U32)248u) return 0.0f;
+    if (code <= (SCAR_M2E_U32)8u || code >= (SCAR_M2E_U32)241u) return 2.0f;
+    if (code <= (SCAR_M2E_U32)24u) return 2.0f * SCAR_D4_CANON_SQRT2_F32;
+    return SCAR_D4_CANON_SQRT2_F32;
+}
+
+/* Wave 2J-4 DRY: Exact per-codec Law-7 L_inf lattice upper-bound multiplier for SGM Holder sub-half guard:
+ *   - INT4_BLK64 : max |q| = 8.0f
+ *   - D4_VQ4     : max |d4| = 5 * 0.5f = 2.5f
+ *   - GOSSET_E8  : D_8 roots (codes 1..112) have |u_k| = 2.0f => 2.0f * 1.625f = 3.25f under E8_MULTISHELL, else 2.0f. */
+SCAR_M2E_FN float scar_core_qw4_sgm_row_mw_mul_f32(SCAR_M2E_U32 codec_mode, SCAR_M2E_U32 subflags2d) {
+    if (codec_mode == (SCAR_M2E_U32)SCAR_SCI2D_CODEC_INT4_BLK64) return 8.0f;
+    if (codec_mode == (SCAR_M2E_U32)SCAR_SCI2D_CODEC_D4_VQ4)     return 2.5f;
+    if ((subflags2d & (SCAR_M2E_U32)SCAR_SCI2D_SUBFLAG_E8_MULTISHELL) != (SCAR_M2E_U32)0u) {
+        return 2.0f * SCAR_E8_MS_SHELL3_F32;
+    }
+    return 2.0f;
 }

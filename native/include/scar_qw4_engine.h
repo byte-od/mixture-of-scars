@@ -971,6 +971,15 @@ int  scar_qw4_cpu_spec_verify_tokens(
     ScarQw4StepMetrics* out_metrics,
     uint32_t* out_n_accepted
 );
+/* Wave 2J-4: Empirical MoE channel RMS [num_layers * d_model] & Tsallis-1.5 router mass [num_layers * num_experts]
+ * collector (resets persistent recurrent state on entry & exit; delta_bytes == 0). */
+int  scar_qw4_cpu_collect_calib_stats(
+    ScarQw4CpuEngine* eng,
+    const uint32_t* token_ids,
+    uint32_t count,
+    float* out_gu_col_rms,
+    float* out_exp_mass
+);
 
 /* Wave D1: Single-source causal fact target synthesis (salience-weighted backward suffix-mean, zero Softmax/exp)
  * and exact GQA-adjoint KV-to-D lift shared by C99 and Apple Metal Online RRR minting. */
@@ -1153,6 +1162,13 @@ int  scar_qw4_metal_spec_verify_tokens(
     ScarQw4StepMetrics* out_metrics,
     uint32_t* out_n_accepted
 );
+int  scar_qw4_metal_collect_calib_stats(
+    ScarQw4MetalEngine* eng,
+    const uint32_t* token_ids,
+    uint32_t count,
+    float* out_gu_col_rms,
+    float* out_exp_mass
+);
 
 int  scar_qw4_metal_gdpr_wipe_0x00(ScarQw4MetalEngine* eng, uint64_t cartridge_hash);
 int  scar_qw4_metal_uscar_remember_tokens(
@@ -1322,6 +1338,14 @@ int    scar_qw4_cuda_load_state_mem(
 );
 int    scar_qw4_cuda_save_state_file(const ScarQw4CudaEngine* eng, const char* path);
 int    scar_qw4_cuda_load_state_file(ScarQw4CudaEngine* eng, const char* path, int verify_crc);
+
+int    scar_qw4_cuda_collect_calib_stats(
+    ScarQw4CudaEngine* eng,
+    const uint32_t* token_ids,
+    uint32_t count,
+    float* out_gu_col_rms,
+    float* out_exp_mass
+);
 
 #ifdef __cplusplus
 }

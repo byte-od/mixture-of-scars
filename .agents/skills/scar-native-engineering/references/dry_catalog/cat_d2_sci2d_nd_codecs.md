@@ -1,6 +1,6 @@
 # Categoria D2 — Codecs Científicos (`SC2DSCAR v2/v3`, `SCARNDv1`, `SZR6 v2`, Ruiz Bilateral & GPU Encode/Decode/Gather)
 
-> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `D2`** · **`87` Estado 1 + `11` Estado 2 = `98` símbolos (`0` Estado 3)**
+> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `D2`** · **`100` Estado 1 + `15` Estado 2 = `115` símbolos (`0` Estado 3)**
 
 ## Categoria D2 — Codecs Científicos (`SC2DSCAR v2/v3`, `SCARNDv1`, `SZR6 v2`, Ruiz Bilateral & GPU Encode/Decode/Gather)
 
@@ -94,6 +94,19 @@
 | `scar_core_align64_u64` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Alinhamento 64B em 64-bit unsigned imune a truncamento 32-bit (`scar_math_2e_core.inc` + `MSL`, Stage B-2) |
 | `scar_core_int4_blk64_scales_off` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Offset relativo 64B-alinhado de escalas FP16 em slab `INT4-B64` (`C99` + `MSL` + `CUDA` + Gate 37, Stage B-2) |
 | `scar_core_col_spike_vals_rel_off` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Offset relativo 64B-alinhado de valores FP16 em `COL_SPIKE_FP16` (`C99` + `MSL` + `CUDA` + Gate 37, Stage B-2) |
+| `SCAR_SCI2D_IMP_DAMP_MIN_F64` | `native/include/scar_math_2e.h` | C11 / C++20 / CUDA | Piso `0.125` de amortecimento Ruiz ponderado por ativação (`scar_scientific_2d.c` + Gate 39, Wave 2J-4) |
+| `SCAR_SCI2D_IMP_DAMP_MAX_F64` | `native/include/scar_math_2e.h` | C11 / C++20 / CUDA | Teto `8.0` de amortecimento Ruiz ponderado por ativação (`scar_scientific_2d.c` + Gate 39, Wave 2J-4) |
+| `SCAR_SCI2D_IMP_MAX_POS_F64` | `native/include/scar_math_2e.h` | C11 / C++20 / CUDA | Teto `1.0e12` anti-overflow `log()` em importância de canal (`scar_scientific_2d.c` + `scar-qw4-convert` + Gate 39, Wave 2J-4) |
+| `SCAR_SCI2D_IMP_NORM_MIN_F64` | `native/include/scar_math_2e.h` | C11 / C++20 / CUDA | Piso `1.0e-6` de importância normalizada por coluna `s_c / exp(mean_log)` (`scar_scientific_2d.c`, Wave 2J-4) |
+| `SCAR_SCI2D_IMP_NORM_MAX_F64` | `native/include/scar_math_2e.h` | C11 / C++20 / CUDA | Teto `1.0e6` de importância normalizada por coluna `s_c / exp(mean_log)` (`scar_scientific_2d.c`, Wave 2J-4) |
+| `SCAR_SCI2D_IMP_DEFAULT_ALPHA_F32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Expoente padrão `0.75f` de importância de canal em `ScarSci2DExtConfig` (`scar_scientific_2d.c` + `scar-qw4-convert` + Gate 39, Wave 2J-4) |
+| `SCAR_SCI2D_IMP_ALPHA_MAX_F32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Teto `2.0f` fail-closed de `col_imp_alpha` em `ScarSci2DExtConfig` (`scar_scientific_2d.c` + Gate 39, Wave 2J-4) |
+| `SCAR_SCI2D_IMP_MIN_POS_F32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Piso positivo `1.0e-12f` de canal ativo em Ruiz ponderado (`scar_scientific_2d.c` + `scar-qw4-convert` + Gate 39, Wave 2J-4) |
+| `SCAR_D4_CANON_INV_SQRT2_F32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Fator canônico `1/sqrt(2)` `0.0-ULP` das cascas `D4 VQ4` (`scar_math_2e_core.inc` + Gate 39, Wave 2J-4) |
+| `SCAR_D4_CANON_SQRT2_F32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Fator inverso canônico `sqrt(2)` `0.0-ULP` das cascas `D4 VQ4` (`scar_math_2e_core.inc` + Gate 39, Wave 2J-4) |
+| `scar_core_d4_canon_shell_mul_f32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Multiplicador `0.0-ULP` de casca canônica `D4 VQ4` para LUT `char4` em SRAM (`MSL` + Gate 39, Wave 2J-4) |
+| `scar_core_d4_canon_inv_shell_mul_f32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Multiplicador inverso `0.0-ULP` de quantização inteira `[-5..+5]` da LUT `D4 VQ4` em SRAM (`MSL` + Gate 39, Wave 2J-4) |
+| `scar_core_qw4_sgm_row_mw_mul_f32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Limitante superior por modo (`8.0`/`3.25`/`2.0`/`2.5` para `INT4_BLK64`/`E8-MS`/`E8`/`D4`) de `|w_lat|` na guarda de Hölder SGM (`MSL` + Gate 39, Wave 2J-4) |
 
 ### Estado 2 — Uso Único (`<= 1` uso direto ou `1` TU local, Alvo de Promoção Definido)
 | Símbolo (`<= 1` / Local) | Local Atual | Alvo de Promoção no 2º Consumidor |
@@ -109,6 +122,10 @@
 | `scar_core_int4_byte_sym_valid` | `native/include/scar_math_2e_core.inc` | Já em `scar_math_2e_core.inc` (validador Law-1 de rejeição do nibble `-8`/`0x8`; promover no 2º consumidor direto) |
 | `scar_core_int4_blk64_row_code_bytes` | `native/include/scar_math_2e_core.inc` | Já em `scar_math_2e_core.inc` (bytes de códigos `INT4-B64` por linha; promover no 2º consumidor direto) |
 | `SCAR_SCI2D_SUBFLAG_GEMV_SUPPORTED_MASK` | `native/include/scar_math_2e_core.inc` | Já em `scar_math_2e_core.inc` (máscara `0x7C86u` de subflags suportados por Block-GEMV, `1×` em `scar_sci2d_build_block_gemv_params`) |
+| `scar_v6_read_2d_block_with_tile_o1` | `native/src/c99/scar_scientific_2d.c` | `native/include/scar_codec_internal.h` (leitor Block-64 reutilizando `tile_buf[1024]` pré-transformado `16×` mais rápido em `scar_decode_row_worker`, Wave 2J-4) |
+| `scar_ext_eval_phys_err_f64` | `native/src/c99/scar_scientific_2d.c` | `native/include/scar_codec_internal.h` (avaliador de erro físico ponderado por `col_imp_norm` no encoder estendido `SC2DSCAR v2`, `2×` local em `scar_scientific_2d.c`, Wave 2J-4) |
+| `scar_sci2d_fwht_wide_width_for_view` | `native/src/c99/scar_scientific_2d.c` | `native/include/scar_codec_internal.h` (resolvedor único de largura `FWHT_WIDE` `{512, 1024, 0}` para `ScarBlockViewV6`, `2×` local em `scar_scientific_2d.c`, Wave 2J-4) |
+| `scar_sci2d_decode_fwht_wide_tile_f32` | `native/src/c99/scar_scientific_2d.c` | `native/include/scar_codec_internal.h` (decodificador único de tile `FWHT_WIDE` compartilhado por gather O(1) e `scar_decode_row_worker`, `2×` local em `scar_scientific_2d.c`, Wave 2J-4) |
 
 ### Estado 3 — Dívida DRY Aberta
 - **0 itens.**

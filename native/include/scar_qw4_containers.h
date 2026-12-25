@@ -35,6 +35,9 @@ extern "C" {
 #define SCAR_QW4_FLAG_HAS_ENGRAM_EXT 0x0002u /* External SCARENG1 file paired */
 #define SCAR_QW4_FLAG_TOP64_PRUNED   0x0004u /* Pruned expert subset (< 256) */
 #define SCAR_QW4_FLAG_KNOWN_MASK     0x0007u
+#define SCAR_QW4_MAX_LAYERS          1024u
+#define SCAR_QW4_MAX_DIM             65536u
+#define SCAR_QW4_MAX_EXPERTS         4096u
 #define SCAR_QW4_MAX_TENSORS         65536u
 #define SCAR_QW4_PAGE_ALIGN          16384u  /* Apple Silicon 16 KiB Zero-Copy page alignment */
 
@@ -743,6 +746,70 @@ int    scar_qw4_disk_prefix_validate_buf(
     int verify_crc,
     ScarQw4DiskPrefixHeaderV1* out_hdr_opt,
     ScarQw4StateHeaderV1* out_state_hdr_opt
+);
+
+/* ============================================================================
+ * 7. SCARQW4C — 64B-Aligned Empirical MoE Channel RMS & Router Mass Container (Law 1)
+ *    Stores per-layer upstream channel RMS [num_layers * d_model] and Tsallis-1.5
+ *    Top-K router probability mass [num_layers * num_experts] for calibrated
+ *    Zero-SSD SC2DSCAR v2 conversion & --from-qw4 transcoding.
+ * ============================================================================ */
+
+#define SCAR_QW4_CALIB_MAGIC       "SCARQW4C"
+#define SCAR_QW4_CALIB_VERSION     1u
+#define SCAR_QW4_CALIB_MAX_TOKENS  8192u
+#define SCAR_QW4_CALIB_MAX_LAYERS  SCAR_QW4_MAX_LAYERS
+#define SCAR_QW4_CALIB_MAX_DIM     SCAR_QW4_MAX_DIM
+#define SCAR_QW4_CALIB_MAX_EXPERTS SCAR_QW4_MAX_EXPERTS
+
+typedef struct {
+    char     magic[8];        /* "SCARQW4C" (off 0) */
+    uint32_t version;         /* 1 (off 8) */
+    uint32_t flags;           /* Must be 0 (off 12 — explicit zero-checked, zero implicit padding) */
+    uint32_t num_layers;      /* 1..SCAR_QW4_CALIB_MAX_LAYERS (off 16) */
+    uint32_t d_model;         /* Multiple of 64 in 64..SCAR_QW4_CALIB_MAX_DIM (off 20) */
+    uint32_t num_experts;     /* 0..SCAR_QW4_CALIB_MAX_EXPERTS (off 24) */
+    uint32_t num_tokens;      /* 1..SCAR_QW4_CALIB_MAX_TOKENS (off 28) */
+    uint64_t gu_rms_offset;   /* 64B-aligned offset to float[num_layers * d_model] (off 32) */
+    uint64_t exp_mass_offset; /* 64B-aligned offset to float[num_layers * num_experts] (0 if num_experts==0) (off 40) */
+    uint64_t total_bytes;     /* 64B-aligned total file size (off 48) */
+    uint32_t payload_crc32;   /* CRC32 over bytes [64 .. total_bytes) (off 56) */
+    uint32_t hdr_crc32;       /* CRC32 over bytes [0 .. 60) (off 60) */
+} ScarQw4CalibHeaderV1;
+typedef char scar_assert_qw4_calib_hdr_64b[(sizeof(ScarQw4CalibHeaderV1) == 64) ? 1 : -1];
+
+typedef struct {
+    const uint8_t*       base_ptr;
+    size_t               byte_len;
+    ScarQw4CalibHeaderV1 hdr;
+    const float*         gu_col_rms; /* [num_layers * d_model] */
+    const float*         exp_mass;   /* [num_layers * num_experts] or NULL when num_experts == 0 */
+} ScarQw4CalibView;
+
+size_t scar_qw4_calib_pack_to_buf(
+    uint32_t num_layers,
+    uint32_t d_model,
+    uint32_t num_experts,
+    uint32_t num_tokens,
+    const float* gu_col_rms,
+    const float* exp_mass_opt,
+    uint8_t* dst,
+    size_t dst_cap
+);
+int scar_qw4_calib_write_file_atomic(
+    const char* dst_path,
+    uint32_t num_layers,
+    uint32_t d_model,
+    uint32_t num_experts,
+    uint32_t num_tokens,
+    const float* gu_col_rms,
+    const float* exp_mass_opt
+);
+int scar_qw4_calib_view_bind(
+    const uint8_t* base,
+    size_t byte_len,
+    int verify_crc,
+    ScarQw4CalibView* out_view
 );
 
 #ifdef __cplusplus

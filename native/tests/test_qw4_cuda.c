@@ -322,6 +322,54 @@ static void test_gate_c2_to_c7_e2e(void) {
                         r2.cached_prefix_tokens == 4u, "C7: second cached_prefill HIT(4)");
                 scar_qw4_prefix_cache_destroy(pc);
             }
+
+            /* C7b (Wave 2J-4): Multi-chunk (B = 133 > 128) GPU calibration parity vs CPU + SCARQW4C round-trip */
+            {
+                const uint32_t Lc = 2u, Dc = 128u, Ec = 4u, Bc = 133u;
+                uint32_t cal_toks[133];
+                for (uint32_t i = 0u; i < Bc; ++i) cal_toks[i] = 2u + ((i * 7u + 3u) % 120u);
+                float c_gu[2u * 128u], c_em[2u * 4u];
+                float g_gu[2u * 128u], g_em[2u * 4u];
+                uint64_t sb_before = scar_qw4_cuda_state_bytes(gpu);
+
+                /* Fail-closed guards: 0 count, > MAX_TOKENS, aliased buffers, OOB token */
+                C_CHECK(scar_qw4_cuda_collect_calib_stats(gpu, cal_toks, 0u, g_gu, g_em) != 0 &&
+                        scar_qw4_cuda_collect_calib_stats(gpu, cal_toks, SCAR_QW4_CALIB_MAX_TOKENS + 1u, g_gu, g_em) != 0 &&
+                        scar_qw4_cuda_collect_calib_stats(gpu, cal_toks, 8u, g_gu, g_gu) != 0,
+                        "C7b: CUDA collect_calib_stats fail-closed argument guards");
+                uint32_t bad_tok[2] = { 3u, 999999u };
+                C_CHECK(scar_qw4_cuda_collect_calib_stats(gpu, bad_tok, 2u, g_gu, g_em) != 0,
+                        "C7b: CUDA collect_calib_stats rejects OOB token_id");
+
+                C_CHECK(scar_qw4_cpu_collect_calib_stats(cpu, cal_toks, Bc, c_gu, c_em) == 0,
+                        "C7b: CPU collect_calib_stats B=133");
+                C_CHECK(ops.collect_calib_stats != NULL &&
+                        ops.collect_calib_stats(ops.ctx, cal_toks, Bc, g_gu, g_em) == 0 &&
+                        scar_qw4_cuda_state_bytes(gpu) == sb_before,
+                        "C7b: CUDA ops.collect_calib_stats B=133 & delta_bytes==0");
+                C_CHECK(scar_test_cos_strict_f64(c_gu, g_gu, Lc * Dc) > 0.99999 &&
+                        scar_test_cos_strict_f64(c_em, g_em, Lc * Ec) > 0.99999,
+                        "C7b: CUDA vs CPU gu_col_rms & exp_mass cosine > 0.99999");
+                for (uint32_t l = 0u; l < Lc; ++l) {
+                    double msum = 0.0;
+                    for (uint32_t e = 0u; e < Ec; ++e) msum += (double)g_em[l * Ec + e];
+                    C_CHECK(fabs(msum - (double)Bc) < 1.0e-3, "C7b: CUDA Tsallis-1.5 expert mass sum == 133.0");
+                }
+                size_t cneed = scar_qw4_calib_pack_to_buf(Lc, Dc, Ec, Bc, g_gu, g_em, NULL, 0u);
+                uint8_t* cbuf = (cneed > 0u) ? (uint8_t*)malloc(cneed) : NULL;
+                ScarQw4CalibView cv;
+                C_CHECK(cbuf != NULL &&
+                        scar_qw4_calib_pack_to_buf(Lc, Dc, Ec, Bc, g_gu, g_em, cbuf, cneed) == cneed &&
+                        scar_qw4_calib_view_bind(cbuf, cneed, 1, &cv) == 0 &&
+                        cv.hdr.num_tokens == Bc,
+                        "C7b: CUDA SCARQW4C pack/bind Law-1 round-trip");
+                free(cbuf);
+
+                ScarQw4StepMetrics mg_post;
+                C_CHECK(scar_qw4_cuda_step_token(gpu, 5u, NULL, &mg_post) == 0 &&
+                        mg_post.step_idx == 0ULL && mg_post.delta_bytes == 0,
+                        "C7b: CUDA state cleanly reset to step_idx==0 after collect_calib_stats");
+            }
         }
     }
 
@@ -412,6 +460,7 @@ int main(void) {
     C_CHECK(scar_qw4_cuda_bank_clear_mask(NULL, 1u) != 0, "API: bank_clear_mask rejects NULL");
     C_CHECK(scar_qw4_cuda_step_token(NULL, 0u, NULL, NULL) != 0, "API: step_token rejects NULL");
     C_CHECK(scar_qw4_cuda_get_stats(NULL, NULL) != 0, "API: get_stats rejects NULL");
+    C_CHECK(scar_qw4_cuda_collect_calib_stats(NULL, NULL, 0u, NULL, NULL) != 0, "API: collect_calib_stats rejects NULL");
 
     if (!scar_qw4_cuda_is_available()) {
         printf("[test_qw4_cuda] SKIP: no CUDA GPU available (API fail-closed checks: %d passed, %d failed)\n",

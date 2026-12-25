@@ -68,7 +68,7 @@ size_t scar_qw4_pack_moe_slab_to_buf(
     uint8_t* dst,
     size_t dst_cap
 ) {
-    if (num_experts == 0u || num_experts > 4096u || has_shared > 1u) return 0u;
+    if (num_experts == 0u || num_experts > SCAR_QW4_MAX_EXPERTS || has_shared > 1u) return 0u;
     if (top_k == 0u || top_k > SCAR_MOE_MAX_TOPK || top_k > num_experts) return 0u;
     uint32_t expected_entries = num_experts * 2u + (has_shared ? 3u : 0u);
     if (entries == NULL || num_entries != expected_entries || num_entries > 16384u) return 0u;
@@ -124,7 +124,7 @@ int scar_qw4_validate_moe_slab(const uint8_t* slab_ptr, size_t slab_len, ScarMoe
     if (memcmp(sh.magic, "MOESLAB1", 8u) != 0) return -1;
     if (sh.entries_offset != 64u) return -1;
     if ((uint64_t)sh.slab_bytes != (uint64_t)slab_len) return -1;
-    if (sh.num_experts == 0u || sh.num_experts > 4096u) return -1;
+    if (sh.num_experts == 0u || sh.num_experts > SCAR_QW4_MAX_EXPERTS) return -1;
     if (sh.has_shared > 1u) return -1;
     if (sh.top_k == 0u || sh.top_k > SCAR_MOE_MAX_TOPK || sh.top_k > sh.num_experts) return -1;
     uint32_t expected_entries = sh.num_experts * 2u + (sh.has_shared ? 3u : 0u);
@@ -205,10 +205,10 @@ int scar_qw4_view_bind(const uint8_t* base, size_t byte_len, int verify_crc, Sca
     if (memcmp(hdr.magic, SCAR_QW4_MAGIC, 8u) != 0) return -1;
     if (hdr.version != SCAR_QW4_VERSION) return -1;
     if ((hdr.flags & ~SCAR_QW4_FLAG_KNOWN_MASK) != 0u) return -1;
-    if (hdr.d_model < 64u || (hdr.d_model & 63u) != 0u || hdr.d_model > 65536u) return -1;
-    if (hdr.num_layers == 0u || hdr.num_layers > 1024u) return -1;
+    if (hdr.d_model < 64u || (hdr.d_model & 63u) != 0u || hdr.d_model > SCAR_QW4_MAX_DIM) return -1;
+    if (hdr.num_layers == 0u || hdr.num_layers > SCAR_QW4_MAX_LAYERS) return -1;
     if (hdr.vocab_size == 0u || hdr.vocab_size > 2000000u) return -1;
-    if (hdr.num_experts > 4096u) return -1;
+    if (hdr.num_experts > SCAR_QW4_MAX_EXPERTS) return -1;
     if (hdr.num_experts == 0u) {
         if (hdr.moe_top_k != 0u) return -1;
     } else {
@@ -365,10 +365,10 @@ int scar_qw4_writer_begin(
     w->fd = -1;
 
     if ((flags & ~SCAR_QW4_FLAG_KNOWN_MASK) != 0u) return -1;
-    if (d_model < 64u || (d_model & 63u) != 0u || d_model > 65536u) return -1;
-    if (num_layers == 0u || num_layers > 1024u) return -1;
+    if (d_model < 64u || (d_model & 63u) != 0u || d_model > SCAR_QW4_MAX_DIM) return -1;
+    if (num_layers == 0u || num_layers > SCAR_QW4_MAX_LAYERS) return -1;
     if (vocab_size == 0u || vocab_size > 2000000u) return -1;
-    if (num_experts > 4096u) return -1;
+    if (num_experts > SCAR_QW4_MAX_EXPERTS) return -1;
     if (num_experts == 0u) {
         if (moe_top_k != 0u) return -1;
     } else {
@@ -2717,7 +2717,12 @@ uint64_t scar_qw4_state_compute_geom_hash(const ScarQw4StateEngineBind* eb) {
 }
 
 size_t scar_qw4_state_calc_total_bytes(const ScarQw4StateEngineBind* eb) {
-    if (eb == NULL || eb->layers == NULL || eb->num_layers == 0u || eb->num_layers > SCAR_QW4_MAX_TENSORS) return 0u;
+    if (eb == NULL || eb->layers == NULL ||
+        eb->d_model < 64u || (eb->d_model & 63u) != 0u || eb->d_model > SCAR_QW4_MAX_DIM ||
+        eb->num_layers == 0u || eb->num_layers > SCAR_QW4_MAX_LAYERS ||
+        eb->num_experts > SCAR_QW4_MAX_EXPERTS) {
+        return 0u;
+    }
     uint32_t nb = 1u, kb = 1u, persisted_slots = 0u;
     uint64_t cur = 0ULL;
     if (qw4_state_resolve_bind_v2(eb, &nb, &kb, &persisted_slots, &cur) != 0) return 0u;
@@ -3137,8 +3142,8 @@ int scar_qw4_state_validate_buf(
         return -1;
     }
 
-    if (hdr.d_model < 64u || (hdr.d_model & 63u) != 0u ||
-        hdr.num_layers == 0u || hdr.num_layers > SCAR_QW4_MAX_TENSORS ||
+    if (hdr.d_model < 64u || (hdr.d_model & 63u) != 0u || hdr.d_model > SCAR_QW4_MAX_DIM ||
+        hdr.num_layers == 0u || hdr.num_layers > SCAR_QW4_MAX_LAYERS ||
         hdr.vocab_size == 0u || (hdr.hc_count != 1u && hdr.hc_count != 4u)) {
         return -1;
     }
@@ -4391,7 +4396,7 @@ int scar_qw4_build_causal_fact_targets_f32(
 ) {
     (void)q_obs;
     if (y_obs == NULL || out_y_tgt == NULL || n_obs == 0u ||
-        d_model < 64u || (d_model & 63u) != 0u || d_model > 65536u) {
+        d_model < 64u || (d_model & 63u) != 0u || d_model > SCAR_QW4_MAX_DIM) {
         return -1;
     }
     if (!scar_isfinite_f32(gain) || !(gain > 0.0f) || gain > 1.0f) return -1;
@@ -4469,7 +4474,7 @@ int scar_qw4_gqa_lift_kv_to_d_f32(
 ) {
     if (k_ev == NULL || v_ev == NULL || out_q_d == NULL || out_y_d == NULL) return -1;
     if (n_kv == 0u || n_q < n_kv || (n_q % n_kv) != 0u || hkv >= n_kv || hd == 0u ||
-        d_model < 64u || (d_model & 63u) != 0u || d_model > 65536u) {
+        d_model < 64u || (d_model & 63u) != 0u || d_model > SCAR_QW4_MAX_DIM) {
         return -1;
     }
     if (!scar_isfinite_f32(gain) || !(gain > 0.0f) || gain > 1.0f) return -1;
@@ -4562,7 +4567,7 @@ int scar_qw4_drain_biorth_ring_to_uscar(
     if (uscar_mm == NULL || drain_buf == NULL || drain_meta == NULL || io_rr_idx == NULL ||
         out_should_clear_ring == NULL || n_kv == 0u || n_q < n_kv || (n_q % n_kv) != 0u ||
         hd == 0u || hd > SCAR_QW4_MAX_HEAD_DIM ||
-        d_model < 64u || (d_model & 63u) != 0u || d_model > 65536u) {
+        d_model < 64u || (d_model & 63u) != 0u || d_model > SCAR_QW4_MAX_DIM) {
         return -1;
     }
     uint64_t o_in64 = (uint64_t)n_q * (uint64_t)hd;
@@ -4985,5 +4990,225 @@ int scar_qw4_validate_raw_tensor_bytes(
             if ((h & 0x7C00u) == 0x7C00u) return -1;
         }
     }
+    return 0;
+}
+
+/* ============================================================================
+ * 7. SCARQW4C — Empirical MoE Channel RMS & Router Mass Container (Law 1 & Law 8)
+ * ============================================================================ */
+
+static inline int scar_qw4_calib_bits_is_nonneg_finite_u32(uint32_t u) {
+    return (u == 0u || scar_core_f32_bits_is_pos_finite(u)) ? 1 : 0;
+}
+
+static int scar_qw4_calib_validate_raw_f32_nonneg(const void* src, size_t count) {
+    const uint8_t* p = (const uint8_t*)src;
+    for (size_t i = 0u; i < count; ++i) {
+        if (!scar_qw4_calib_bits_is_nonneg_finite_u32(scar_ld_u32(p + i * 4u))) return -1;
+    }
+    return 0;
+}
+
+static int scar_qw4_calib_validate_le32_nonneg_padded(
+    const uint8_t* ptr,
+    uint64_t count64,
+    uint64_t raw_bytes64,
+    uint64_t aligned_bytes64
+) {
+    for (uint64_t i = 0ULL; i < count64; ++i) {
+        if (!scar_qw4_calib_bits_is_nonneg_finite_u32(scar_ld_le32(ptr + (size_t)(i * 4ULL)))) return -1;
+    }
+    for (uint64_t b = raw_bytes64; b < aligned_bytes64; ++b) {
+        if (ptr[(size_t)b] != 0u) return -1;
+    }
+    return 0;
+}
+
+size_t scar_qw4_calib_pack_to_buf(
+    uint32_t num_layers,
+    uint32_t d_model,
+    uint32_t num_experts,
+    uint32_t num_tokens,
+    const float* gu_col_rms,
+    const float* exp_mass_opt,
+    uint8_t* dst,
+    size_t dst_cap
+) {
+    if (num_layers == 0u || num_layers > SCAR_QW4_CALIB_MAX_LAYERS ||
+        d_model < 64u || (d_model & 63u) != 0u || d_model > SCAR_QW4_CALIB_MAX_DIM ||
+        num_experts > SCAR_QW4_CALIB_MAX_EXPERTS ||
+        num_tokens == 0u || num_tokens > SCAR_QW4_CALIB_MAX_TOKENS ||
+        gu_col_rms == NULL || (num_experts > 0u && exp_mass_opt == NULL)) {
+        return 0u;
+    }
+    size_t gu_cnt = 0u, gu_bytes = 0u, exp_cnt = 0u, exp_bytes = 0u;
+    if (scar_checked_mul_sz((size_t)num_layers, (size_t)d_model, &gu_cnt) != 0 ||
+        scar_checked_mul_sz(gu_cnt, sizeof(float), &gu_bytes) != 0 ||
+        scar_checked_mul_sz((size_t)num_layers, (size_t)num_experts, &exp_cnt) != 0 ||
+        scar_checked_mul_sz(exp_cnt, sizeof(float), &exp_bytes) != 0) {
+        return 0u;
+    }
+    if (scar_qw4_calib_validate_raw_f32_nonneg(gu_col_rms, gu_cnt) != 0) return 0u;
+    if (exp_cnt > 0u && scar_qw4_calib_validate_raw_f32_nonneg(exp_mass_opt, exp_cnt) != 0) return 0u;
+
+    uint64_t gu_aligned  = SCAR_ALIGN64_U64((uint64_t)gu_bytes);
+    uint64_t exp_aligned = SCAR_ALIGN64_U64((uint64_t)exp_bytes);
+    uint64_t total64     = 64ULL;
+    if (scar_checked_add_u64(&total64, gu_aligned) != 0 ||
+        scar_checked_add_u64(&total64, exp_aligned) != 0 ||
+        !scar_u64_fits_size_t(total64)) {
+        return 0u;
+    }
+    size_t total = (size_t)total64;
+    if (dst == NULL) return total;
+    if (dst_cap < total || ((uintptr_t)dst & 3u) != 0u) return 0u;
+    if (scar_byte_ranges_overlap(dst, total, gu_col_rms, gu_bytes)) return 0u;
+    if (exp_bytes > 0u && scar_byte_ranges_overlap(dst, total, exp_mass_opt, exp_bytes)) return 0u;
+
+    memset(dst, 0, total);
+    const uint8_t* gu_src = (const uint8_t*)gu_col_rms;
+    for (size_t i = 0u; i < gu_cnt; ++i) {
+        scar_st_le32(dst + 64u + i * 4u, scar_ld_u32(gu_src + i * 4u));
+    }
+    uint64_t exp_off = 0ULL;
+    if (exp_cnt > 0u) {
+        exp_off = 64ULL + gu_aligned;
+        const uint8_t* exp_src = (const uint8_t*)exp_mass_opt;
+        for (size_t i = 0u; i < exp_cnt; ++i) {
+            scar_st_le32(dst + (size_t)exp_off + i * 4u, scar_ld_u32(exp_src + i * 4u));
+        }
+    }
+
+    ScarQw4CalibHeaderV1 hdr;
+    memset(&hdr, 0, sizeof(hdr));
+    memcpy(hdr.magic, SCAR_QW4_CALIB_MAGIC, 8u);
+    hdr.version         = SCAR_QW4_CALIB_VERSION;
+    hdr.flags           = 0u;
+    hdr.num_layers      = num_layers;
+    hdr.d_model         = d_model;
+    hdr.num_experts     = num_experts;
+    hdr.num_tokens      = num_tokens;
+    hdr.gu_rms_offset   = 64ULL;
+    hdr.exp_mass_offset = exp_off;
+    hdr.total_bytes     = total64;
+    hdr.payload_crc32   = scar_crc32_compute(dst + 64u, total - 64u, 0u);
+    hdr.hdr_crc32       = scar_crc32_compute(&hdr, offsetof(ScarQw4CalibHeaderV1, hdr_crc32), 0u);
+    memcpy(dst, &hdr, sizeof(hdr));
+
+    ScarQw4CalibView vchk;
+    if (scar_qw4_calib_view_bind(dst, total, 1, &vchk) != 0) return 0u;
+    return total;
+}
+
+int scar_qw4_calib_write_file_atomic(
+    const char* dst_path,
+    uint32_t num_layers,
+    uint32_t d_model,
+    uint32_t num_experts,
+    uint32_t num_tokens,
+    const float* gu_col_rms,
+    const float* exp_mass_opt
+) {
+    if (scar_dst_path_reject_nonreg(dst_path) != 0) return -1;
+    size_t need = scar_qw4_calib_pack_to_buf(
+        num_layers, d_model, num_experts, num_tokens, gu_col_rms, exp_mass_opt, NULL, 0u);
+    if (need == 0u) return -1;
+    uint8_t* buf = (uint8_t*)scar_aligned_alloc64(need);
+    if (buf == NULL) return -1;
+    size_t written = scar_qw4_calib_pack_to_buf(
+        num_layers, d_model, num_experts, num_tokens, gu_col_rms, exp_mass_opt, buf, need);
+    int rc = (written == need) ? scar_write_buffer_atomic(dst_path, buf, need) : -1;
+    free(buf);
+    return rc;
+}
+
+int scar_qw4_calib_view_bind(
+    const uint8_t* base,
+    size_t byte_len,
+    int verify_crc,
+    ScarQw4CalibView* out_view
+) {
+    if (out_view != NULL) memset(out_view, 0, sizeof(*out_view));
+    if (base == NULL || out_view == NULL ||
+        byte_len < sizeof(ScarQw4CalibHeaderV1) || ((uintptr_t)base & 3u) != 0u) {
+        return -1;
+    }
+
+    /* Law 1 Step 1-2: magic/version/flags -> hdr_crc32 strictly before touching dimensions or payload */
+    ScarQw4CalibHeaderV1 hdr;
+    memcpy(&hdr, base, sizeof(hdr));
+    if (memcmp(hdr.magic, SCAR_QW4_CALIB_MAGIC, 8u) != 0 ||
+        hdr.version != SCAR_QW4_CALIB_VERSION ||
+        hdr.flags != 0u) {
+        return -1;
+    }
+    uint32_t exp_hcrc = scar_crc32_compute(&hdr, offsetof(ScarQw4CalibHeaderV1, hdr_crc32), 0u);
+    if (exp_hcrc != hdr.hdr_crc32) return -1;
+
+    /* Law 1 Step 3: alignment, dimension bounds & exact file length */
+    if (hdr.num_layers == 0u || hdr.num_layers > SCAR_QW4_CALIB_MAX_LAYERS ||
+        hdr.d_model < 64u || (hdr.d_model & 63u) != 0u || hdr.d_model > SCAR_QW4_CALIB_MAX_DIM ||
+        hdr.num_experts > SCAR_QW4_CALIB_MAX_EXPERTS ||
+        hdr.num_tokens == 0u || hdr.num_tokens > SCAR_QW4_CALIB_MAX_TOKENS ||
+        hdr.total_bytes != (uint64_t)byte_len ||
+        (hdr.total_bytes & 63ULL) != 0ULL ||
+        hdr.gu_rms_offset < 64ULL || (hdr.gu_rms_offset & 63ULL) != 0ULL) {
+        return -1;
+    }
+
+    uint64_t gu_cnt64    = (uint64_t)hdr.num_layers * (uint64_t)hdr.d_model;
+    uint64_t gu_bytes64  = gu_cnt64 * 4ULL;
+    uint64_t gu_aligned  = SCAR_ALIGN64_U64(gu_bytes64);
+    uint64_t exp_cnt64   = (uint64_t)hdr.num_layers * (uint64_t)hdr.num_experts;
+    uint64_t exp_bytes64 = exp_cnt64 * 4ULL;
+    uint64_t exp_aligned = SCAR_ALIGN64_U64(exp_bytes64);
+    uint64_t exp_total   = 64ULL;
+    if (scar_checked_add_u64(&exp_total, gu_aligned) != 0 ||
+        scar_checked_add_u64(&exp_total, exp_aligned) != 0 ||
+        hdr.total_bytes != exp_total) {
+        return -1;
+    }
+
+    /* Law 1 Step 4: global span bounds & disjointness */
+    uint64_t gu_end = hdr.gu_rms_offset;
+    if (scar_checked_add_u64(&gu_end, gu_aligned) != 0 || gu_end > hdr.total_bytes) return -1;
+    ScarSpan64 spans[3];
+    size_t n_spans = 0u;
+    spans[n_spans++] = (ScarSpan64){ 0ULL, 64ULL };
+    spans[n_spans++] = (ScarSpan64){ hdr.gu_rms_offset, gu_end };
+    if (hdr.num_experts == 0u) {
+        if (hdr.exp_mass_offset != 0ULL) return -1;
+    } else {
+        if (hdr.exp_mass_offset < 64ULL || (hdr.exp_mass_offset & 63ULL) != 0ULL) return -1;
+        uint64_t exp_end = hdr.exp_mass_offset;
+        if (scar_checked_add_u64(&exp_end, exp_aligned) != 0 || exp_end > hdr.total_bytes) return -1;
+        spans[n_spans++] = (ScarSpan64){ hdr.exp_mass_offset, exp_end };
+    }
+    if (!scar_spans64_verify_disjoint(spans, n_spans)) return -1;
+
+    /* Law 1 Step 5: raw LE32 IEEE-754 non-negative finite check (zero sNaN float loads!) */
+    if (scar_qw4_calib_validate_le32_nonneg_padded(
+            base + (size_t)hdr.gu_rms_offset, gu_cnt64, gu_bytes64, gu_aligned) != 0) {
+        return -1;
+    }
+    if (hdr.num_experts > 0u &&
+        scar_qw4_calib_validate_le32_nonneg_padded(
+            base + (size_t)hdr.exp_mass_offset, exp_cnt64, exp_bytes64, exp_aligned) != 0) {
+        return -1;
+    }
+
+    /* Law 1 Step 6: optional payload_crc32 strictly after full layout/payload validation */
+    if (verify_crc != 0) {
+        uint32_t pcrc = scar_crc32_compute(base + 64u, byte_len - 64u, 0u);
+        if (pcrc != hdr.payload_crc32) return -1;
+    }
+
+    out_view->base_ptr   = base;
+    out_view->byte_len   = byte_len;
+    out_view->hdr        = hdr;
+    out_view->gu_col_rms = (const float*)(const void*)(base + (size_t)hdr.gu_rms_offset);
+    out_view->exp_mass   = (hdr.num_experts > 0u)
+        ? (const float*)(const void*)(base + (size_t)hdr.exp_mass_offset)
+        : NULL;
     return 0;
 }

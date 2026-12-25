@@ -1,6 +1,6 @@
 # Categoria G — I/O Atômico (`O_EXCL`), Alinhamento, Overflow-Safe, CLI, `Auto-Grow` & Testes
 
-> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `G`** · **`138` Estado 1 + `30` Estado 2 = `168` símbolos (`0` Estado 3)**
+> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `G`** · **`143` Estado 1 + `30` Estado 2 = `173` símbolos (`0` Estado 3)**
 
 ## Categoria G — I/O Atômico (`O_EXCL`), Alinhamento, Overflow-Safe, CLI, `Auto-Grow` & Testes
 
@@ -57,6 +57,10 @@
 | `scar_ld_le_i64` | `native/include/scar_codec_internal.h` | C11 / C++20 | Leitura explicitamente little-endian `int64_t` via `memcpy` (Zarr v3/NPY) |
 | `scar_st_be32` | `native/include/scar_codec_internal.h` | C11 / C++20 | Escrita big-endian `uint32_t` (PNG/SHA-256/NetCDF-3/FITS) |
 | `scar_st_le16` | `native/include/scar_codec_internal.h` | C11 / C++20 | Escrita explicitamente little-endian `uint16_t` (DEFLATE/NPY/ZIP) |
+| `scar_st_le32` | `native/include/scar_codec_internal.h` | C11 / C++20 | Escrita explicitamente little-endian `uint32_t` (`SCARQW4C` + `scar-qw4-convert`, Wave 2J-4) |
+| `scar_pack_f32_to_le16_finite_bytes` | `native/include/scar_codec_internal.h` | C11 / C++20 | Conversão `float[] -> uint16_t[]` IEEE-754 FP16 finito little-endian (`NaN -> +0.0`, `±Inf -> ±65504`; `scar-qw4-convert`, Wave 2J-4) |
+| `scar_pack_f32_to_le32_sanitized_bytes` | `native/include/scar_codec_internal.h` | C11 / C++20 | Conversão `float[] -> uint32_t[]` IEEE-754 FP32 sanitizado little-endian (`NaN -> +0.0`, `±Inf -> ±FLT_MAX`; `scar-qw4-convert`, Wave 2J-4) |
+| `scar_cli_check_output_regular_or_enoent` | `native/include/scar_codec_internal.h` | C11 / C++20 | Guarda Law-10 pré-trabalho exigindo destino `S_ISREG` existente ou `lstat + errno == ENOENT` (`scar-qw4-convert` + `scar-qw4-infer`, Wave 2J-4) |
 | `scar_byte_ranges_overlap` | `native/include/scar_containers.h` | C11 / C++20 / CUDA | Verificador *overflow-safe* de sobreposição de faixas de memória para guardas de aliasing |
 | `scar_write_all_fd` | `native/include/scar_codec_internal.h` | C11 / C++20 / CUDA | Escrita completa `EINTR`-safe sobre descritor POSIX |
 | `scar_open_regular_fd` | `native/include/scar_codec_internal.h` | C11 / C++20 / CUDA | Abertura segura de arquivo regular (`S_ISREG` + rejeição de FIFO/dir) |
@@ -74,6 +78,7 @@
 | `scar_monotonic_ms` | `native/include/scar_codec_internal.h` | C11 / C++20 / CUDA | Relógio monotônico único (milissegundos) |
 | `scar_grow_trigger_str` | `native/include/scar_codec_internal.h` | C11 / C++20 / CUDA | Rótulo curto/detalhado de `SCAR_GROW_TRIGGER_*` |
 | `scar_cli_check_path_aliasing` | `native/include/scar_codec_internal.h` | C11 / C++20 / CUDA | Matriz fail-closed de anti-aliasing outputs × inputs em CLIs |
+| `scar_unpack_le16_to_f32` | `native/include/scar_codec_internal.h` | C11 / C++20 / CUDA | Desempacotador LE16 FP16 -> FP32 simétrico a `scar_pack_f32_to_le16_finite_bytes` (`scar_safetensors.c` + `scar_qw4_convert.c` + Gate `39`, Wave 2J-4 R2) |
 | `scar_canonical_eval_run_backend` | `native/include/scar_model_layout.h` | C11 / C++20 / CUDA | Executor unificado de avaliação canônica `L_FY` + `SCache` $\mathcal{O}(1)$ (`AGENTS.md §4.3`) |
 | `scar_cli_parse_f32_nonneg` | `native/include/scar_cli_args.h` | C11 / C++20 / CUDA | Parser fail-closed de `float >= 0` (rejeita `NaN`/`Inf`/`0x`/`-0.0`) |
 | `scar_cli_parse_f32_bounded` | `native/include/scar_cli_args.h` | C11 / C++20 / CUDA | Parser fail-closed de `float` em `[min_v, max_v]` (inclusive `min_v < 0`) |
@@ -138,7 +143,7 @@
 | `SCAR_TEST_QW4_FIX_BAD_RAW_F16_QKV` | `native/tests/scar_qw4_test_fixture.h` | C11 / C++20 | Bitmask flag `4` adversarial: força `RAW_FP16` em `DN_IN_QKV` fora da allowlist (deve ser rejeitado fail-closed) |
 | `SCAR_TEST_QW4_FIX_BAD_NAN_F16` | `native/tests/scar_qw4_test_fixture.h` | C11 / C++20 | Bitmask flag `8` adversarial: injeta `0x7E00` (`qNaN`) em `DN_IN_A` `RAW_FP16` (deve ser rejeitado fail-closed) |
 | `scar_test_qw4_build_full_fixture_custom` | `native/tests/scar_qw4_test_fixture.h` | C11 / C++20 | Construtor parametrizado (`SCAR_TEST_QW4_FIX_*` bitmask, `moe_inter`, `top_k`, `include_moe`) compartilhado por `scar_qw4_test_fixture.h`, Gate 29 (`test_c99_phase0.c`) e Gate 27 (`test_metal_phase1.mm`) |
-| `scar_dst_path_reject_nonreg` | `native/include/scar_codec_internal.h` | C11 / C++20 | Guarda Law-10 `lstat(!S_ISREG)` contra symlinks/diretórios/FIFOs antes de escrita atômica (`scar_container.c` + `scar_qw4_containers.c` 3×) |
+| `scar_dst_path_reject_nonreg` | `native/include/scar_codec_internal.h` | C11 / C++20 | Guarda Law-10 `lstat(!S_ISREG \|\| errno != ENOENT)` fail-closed contra symlinks/diretórios/FIFOs/`ELOOP`/`EACCES` antes de escrita atômica (`scar_container.c` + `scar_operator_core.c` + `scar_qw4_containers.c` 4×) |
 | `scar_open_regular_nofollow_at_fd` | `native/include/scar_codec_internal.h` | C11 / C++20 | Abertura segura `fstatat(S_ISREG)` + `openat(O_NOFOLLOW|O_NONBLOCK|O_CLOEXEC)` + `fstat(dev/ino)` + `st_nlink==1` opcional (`scar_container.c` + `scar_qw4_agent.c`) |
 | `scar_open_regular_nofollow_fd` | `native/include/scar_codec_internal.h` | C11 / C++20 | Wrapper `AT_FDCWD` sobre `scar_open_regular_nofollow_at_fd` (`scar_container.c`) |
 | `scar_read_exact_fd` | `native/include/scar_codec_internal.h` | C11 / C++20 | Leitor exato EINTR-safe em descritor POSIX compartilhado por `scar_container.c` e `scar_qw4_agent.c` (`SCARQW4P v1`) |
