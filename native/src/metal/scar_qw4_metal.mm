@@ -867,7 +867,8 @@ struct ScarQw4MetalEngine {
     id<MTLBuffer>         d_work_c    = nil; /* [B_max * max_work_dim] */
     id<MTLBuffer>         d_work_d    = nil; /* [B_max * max_work_dim] */
     id<MTLBuffer>         d_work_e    = nil; /* [B_max * max_work_dim] */
-    id<MTLBuffer>         d_work_sc       = nil; /* [D + 3*max_sc_kv_out + 2*max_sc_n_kv + max_sc_n_kv * b_sub^2] */
+    id<MTLBuffer>         d_work_sc       = nil; /* [D + 3*max_sc_kv_out + 2*max_sc_n_kv + max_sc_n_kv*kb*b_sub^2 + chunk_stash] */
+    id<MTLBuffer>         d_sc_intra_q15  = nil; /* Wave 2M-2 dedicated [max_sc_n_kv * SCAR_QW4_SC_PRE_BLK] uint32_t intra-chunk Q15 */
     id<MTLBuffer>         d_sc_pre_scores = nil; /* Wave 2H-1 [(SCAR_QW4_SC_PRE_BLK + 1) * max_sc_n_q * (rl + bmax + sink_len)] (fail-soft 1-slice when scache_layers > 0) */
     id<MTLBuffer>         d_sc_dirty_log  = nil; /* Wave 2G-1 [ring_words + max_sc_n_kv * biorth_words] uint32_t */
     id<MTLBuffer>         d_uscar_tmp     = nil; /* [B_max * D] */
@@ -4309,8 +4310,9 @@ int scar_qw4_metal_open(
         }
         const uint32_t sc_kb   = (cfg.biorth_buckets > 0u) ? cfg.biorth_buckets : 1u;
         const uint32_t sc_bsub = (cfg.biorth_slots > 0u) ? (cfg.biorth_slots / sc_kb) : 0u;
-        size_t sc_work_bytes = 0u;
-        if (scar_qw4_calc_work_sc_bytes(D, max_sc_kv_out, max_sc_n_kv, sc_kb, sc_bsub, 1, 1, &sc_work_bytes) != 0) {
+        size_t sc_work_bytes = 0u, sc_iq15_bytes = 0u;
+        if (scar_qw4_calc_work_sc_bytes(D, max_sc_kv_out, max_sc_n_kv, sc_kb, sc_bsub, 1, 1, &sc_work_bytes) != 0 ||
+            scar_checked_mul3_sz((size_t)std::max(max_sc_n_kv, 1u), (size_t)SCAR_QW4_SC_PRE_BLK, sizeof(uint32_t), &sc_iq15_bytes) != 0) {
             goto fail;
         }
 
@@ -4323,6 +4325,10 @@ int scar_qw4_metal_open(
         eng->d_work_d          = alloc_scratch(sz_wk);
         eng->d_work_e          = alloc_scratch(sz_wk);
         eng->d_work_sc         = alloc_scratch(sc_work_bytes);
+        eng->d_sc_intra_q15    = alloc_scratch(sc_iq15_bytes);
+        if (eng->d_sc_intra_q15 != nil) {
+            memset([eng->d_sc_intra_q15 contents], 0, [eng->d_sc_intra_q15 length]);
+        }
         eng->d_uscar_tmp       = alloc_scratch(sz_d);
         eng->d_uscar_hits      = alloc_scratch(SCAR_QW4_HIT_BUF_WORDS * sizeof(uint32_t));
         eng->d_logits          = alloc_scratch((size_t)h->vocab_size * sizeof(float));
@@ -4372,7 +4378,7 @@ int scar_qw4_metal_open(
         }
 
         if (!eng->d_x_in || !eng->d_h_tmp ||
-            !eng->d_work_a || !eng->d_work_b || !eng->d_work_c || !eng->d_work_d || !eng->d_work_e || !eng->d_work_sc ||
+            !eng->d_work_a || !eng->d_work_b || !eng->d_work_c || !eng->d_work_d || !eng->d_work_e || !eng->d_work_sc || !eng->d_sc_intra_q15 ||
             !eng->d_uscar_tmp || !eng->d_uscar_hits ||
             !eng->d_logits || !eng->d_logits_work || !eng->d_probs_work || !eng->d_sample_meta ||
             !eng->d_samp_tg_fin || !eng->d_samp_tg_zmax || !eng->d_samp_cand_cnt ||
@@ -4939,7 +4945,7 @@ void scar_qw4_metal_close(ScarQw4MetalEngine* eng) {
         eng->d_tile_e = nil; eng->d_z_scar = nil; eng->d_z_e = nil;
         eng->d_x_in = nil; eng->d_x_norm = nil; eng->d_sub_out = nil; eng->d_h_tmp = nil; eng->d_hc_inj = nil;
         eng->d_work_a = nil; eng->d_work_b = nil; eng->d_work_c = nil;
-        eng->d_work_d = nil; eng->d_work_e = nil; eng->d_work_sc = nil;
+        eng->d_work_d = nil; eng->d_work_e = nil; eng->d_work_sc = nil; eng->d_sc_intra_q15 = nil;
         eng->d_sc_pre_scores = nil; eng->d_sc_dirty_log = nil;
         eng->d_uscar_tmp = nil; eng->d_uscar_hits = nil; eng->d_engram_cat = nil;
         eng->d_cal_gu_me = nil; eng->d_cal_exp_me = nil;
@@ -5013,6 +5019,7 @@ void scar_qw4_metal_close(ScarQw4MetalEngine* eng) {
 int scar_qw4_metal_reset_state(ScarQw4MetalEngine* eng) {
     if (eng == nullptr) return -1;
     @autoreleasepool {
+        if (eng->d_sc_intra_q15) memset([eng->d_sc_intra_q15 contents], 0, [eng->d_sc_intra_q15 length]);
         for (Qw4MtlLayer& ly : eng->layers) {
             if (ly.dn_conv_ring) memset([ly.dn_conv_ring contents], 0, [ly.dn_conv_ring length]);
             if (ly.dn_state_s)   memset([ly.dn_state_s contents], 0, [ly.dn_state_s length]);
@@ -5557,6 +5564,9 @@ static void qw4_metal_post_load_state_cleanup(ScarQw4MetalEngine* eng) {
     if (eng->d_h_state != nil) {
         memset([eng->d_h_state contents], 0, [eng->d_h_state length]);
     }
+    if (eng->d_sc_intra_q15 != nil) {
+        memset([eng->d_sc_intra_q15 contents], 0, [eng->d_sc_intra_q15 length]);
+    }
     /* Zero non-persisted sc_biorth_ginv and lazily rebuild Stage 2D-4 sc_hier_balls on load_state. */
     const uint32_t nb = (eng->cfg.num_ring_banks > 0u) ? eng->cfg.num_ring_banks : 1u;
     const uint32_t kb = (eng->cfg.biorth_buckets > 0u) ? eng->cfg.biorth_buckets : 1u;
@@ -5832,6 +5842,7 @@ static void qw4_encode_scache_mh_step(
     [enc setBuffer:sink_v_buf offset:0 atIndex:13];
     [enc setBuffer:hier_buf offset:0 atIndex:14];
     [enc setBuffer:dirty_buf offset:0 atIndex:15];
+    [enc setBuffer:eng->d_sc_intra_q15 offset:0 atIndex:16];
     [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1)
         threadsPerThreadgroup:MTLSizeMake(scar_metal_clamped_tg_256(eng->pso_scache_update), 1, 1)];
 
@@ -6247,6 +6258,7 @@ static void qw4_encode_scache_chunk_commit(
     [enc setBuffer:sink_v_buf offset:0 atIndex:13];
     [enc setBuffer:hier_buf offset:0 atIndex:14];
     [enc setBuffer:eng->d_dummy offset:0 atIndex:15];
+    [enc setBuffer:eng->d_sc_intra_q15 offset:0 atIndex:16];
     [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1)
         threadsPerThreadgroup:MTLSizeMake(scar_metal_clamped_tg_256(eng->pso_scache_update), 1, 1)];
 
@@ -6978,7 +6990,7 @@ static void qw4_metal_encode_layer_attn_batch(
                         id<MTLBuffer> sink_k_buf = (ly.sc_sink_k != nil) ? ly.sc_sink_k : eng->d_dummy;
                         id<MTLBuffer> sink_v_buf = (ly.sc_sink_v != nil) ? ly.sc_sink_v : eng->d_dummy;
 
-                        /* 1. 100% Zero-Write Chunked Parallel Recall: Grid = (n_q, t_cnt, 1), 15 bindings */
+                        /* 1. 100% Zero-Write Chunked Parallel Recall: Grid = (n_q, t_cnt, 1), 16 bindings */
                         const NSUInteger raw_chk_tg = scar_metal_clamped_tg_256(eng->pso_scache_recall_chunk);
                         const NSUInteger chk_tg     = (raw_chk_tg >= 32u) ? (raw_chk_tg & ~(NSUInteger)31u) : raw_chk_tg;
                         [enc setComputePipelineState:eng->pso_scache_recall_chunk];
@@ -6997,6 +7009,7 @@ static void qw4_metal_encode_layer_attn_batch(
                         [enc setBuffer:ly.sc_biorth_attn_q15 offset:0 atIndex:12];
                         [enc setBuffer:eng->d_sc_pre_scores offset:0 atIndex:13];
                         [enc setBuffer:ly.sc_biorth_knorm offset:0 atIndex:14];
+                        [enc setBuffer:eng->d_sc_intra_q15 offset:0 atIndex:15];
                         [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)std::max(ly.qsa_n_q, 1u), (NSUInteger)t_cnt, 1)
                             threadsPerThreadgroup:MTLSizeMake(chk_tg, 1, 1)];
 
@@ -7845,6 +7858,11 @@ static bool qw4_metal_spec_verify_eligible(
     if (qw4_scache_precomp_tg(eng) < 32u) return false;
 
     const uint32_t nb = (eng->cfg.num_ring_banks > 0u) ? eng->cfg.num_ring_banks : 1u;
+    if (scar_qw4_banks_have_flag(eng->cfg.ring_banks, nb, SCAR_QW4_BANK_ELASTIC) != 0) {
+        /* Q15_ONLY_SB0 suppresses draft Q15 updates (pre-eviction & across readable elastic banks), which would diverge
+         * future elastic victim selection from sequential (sd0 == sd8). Fall back cleanly to sequential verify! */
+        return false;
+    }
     const uint32_t wb = (nb >= 2u) ? scar_qw4_step_flags_route_bank(step_flags) : 0u;
     if (wb >= nb) return false;
     const uint32_t kb = (eng->cfg.biorth_buckets > 0u) ? eng->cfg.biorth_buckets : 1u;
@@ -8164,7 +8182,7 @@ int scar_qw4_metal_spec_verify_tokens(
             ScarGpuQw4ScacheParams psp = qw4_init_scache_chunk_params(
                 eng, ly, base_step, wb,
                 want_drain ? (uint32_t)SCAR_QW4_SC_USCAR_BIT_DRAIN : 0u,
-                (uint32_t)SCAR_QW4_SC_CTRL_CHUNK_BIT, n_acc);
+                (uint32_t)(SCAR_QW4_SC_CTRL_CHUNK_BIT | SCAR_QW4_SC_CTRL_Q15_ONLY_SB0), n_acc);
             qw4_encode_scache_chunk_commit(
                 eng, cenc, ly, psp,
                 eng->d_dummy, 0u,

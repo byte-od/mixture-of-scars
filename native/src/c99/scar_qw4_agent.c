@@ -1230,10 +1230,10 @@ static int qw4_validate_snap_route_pairing(
         return -1;
     }
     const int hdr_el      = ((sh.flags & SCAR_QW4_STATE_FLAG_RING_ELASTIC) != 0u) ? 1 : 0;
-    const int b0_el       = ((banks[0].policy_flags & SCAR_QW4_BANK_ELASTIC) != 0u) ? 1 : 0;
+    const int any_el      = scar_qw4_banks_have_flag(banks, nb, SCAR_QW4_BANK_ELASTIC);
     const int hdr_has_tag = ((sh.flags & SCAR_QW4_STATE_FLAG_HAS_RING_TAG) != 0u) ? 1 : 0;
     const int has_sup     = scar_qw4_banks_have_supersede(banks, nb);
-    if (hdr_el != b0_el || hdr_has_tag != has_sup) return -1;
+    if (hdr_el != any_el || hdr_has_tag != has_sup) return -1;
     if ((route_tags_opt != NULL ? 1 : 0) != hdr_has_tag) return -1;
     return scar_qw4_validate_route_ids_ex(route_ids_opt, route_tags_opt, n_tokens, nb, (nb >= 2u) ? banks : NULL);
 }
@@ -5274,17 +5274,17 @@ int scar_qw4_build_sse_usage_chunk_json(
 }
 
 /* ============================================================================
- * 8. Wave 2J-3: Sovereign Bounded O(1) Dual-Hash Token Drafter & Router-Safe
- *    Speculative Decode Helper (768 KiB fixed arena, zero rebuilds)
+ * 8. Wave 2J-3/2M-2: Sovereign Bounded O(1) Dual-Hash Token Drafter & Router-Safe
+ *    Speculative Decode Helper (896 KiB fixed arena, zero rebuilds)
  * ============================================================================ */
 
 struct ScarQw4TokenDrafter {
     uint32_t ring[SCAR_QW4_SPEC_RING_CAP];
     uint32_t prev2[SCAR_QW4_SPEC_RING_CAP];
+    uint32_t prev4[SCAR_QW4_SPEC_RING_CAP]; /* Wave 2M-2: 4-hop 4-gram collision chain (+128 KiB, O(1) reset) */
     uint32_t head2[SCAR_QW4_SPEC_H2_SIZE];
     uint32_t head4[SCAR_QW4_SPEC_H4_SIZE];
     uint64_t total_pushed;
-    uint32_t last_prev4;   /* 1-based strictly-earlier 4-gram match saved right before latest head4 update */
     uint16_t ewma_acc_q10; /* Wave 2K-2: Rolling acceptance EWMA in [0..1024] (init = SCAR_QW4_SPEC_EWMA_INIT_Q10) */
     uint8_t  ssd_stream_mode; /* 1 iff MoE S3-FIFO SSD streaming is active (preserved across reset!) */
     uint8_t  ssd_mode_probed; /* 1 iff auto-probed or explicitly set via scar_qw4_token_drafter_set_ssd_mode */
@@ -5339,7 +5339,6 @@ void scar_qw4_token_drafter_push(ScarQw4TokenDrafter* d, uint32_t tok) {
     d->ring[idx] = tok;
     d->total_pushed++;
     const uint32_t abs_pos = (uint32_t)d->total_pushed; /* 1-based */
-    d->last_prev4 = 0u;
     if (abs_pos >= 2u) {
         const uint32_t t_prev = d->ring[(abs_pos - 2u) & mask];
         const uint32_t h2     = qw4_spec_hash2(t_prev, tok);
@@ -5353,8 +5352,10 @@ void scar_qw4_token_drafter_push(ScarQw4TokenDrafter* d, uint32_t tok) {
         const uint32_t t1 = d->ring[(abs_pos - 3u) & mask];
         const uint32_t t2 = d->ring[(abs_pos - 2u) & mask];
         const uint32_t h4 = qw4_spec_hash4(t0, t1, t2, tok);
-        d->last_prev4 = d->head4[h4];
+        d->prev4[idx] = d->head4[h4];
         d->head4[h4]  = abs_pos;
+    } else {
+        d->prev4[idx] = 0u;
     }
 }
 
@@ -5410,16 +5411,26 @@ uint32_t scar_qw4_token_drafter_propose(
     uint32_t best_len = 0u;
     uint32_t best_pos = 0u;
 
-    /* 1. Fast O(1) direct 4-gram candidate (catches long matches even when trailing bigram is ultra-common) */
-    if (cur_abs >= 4u && d->last_prev4 > 0u && d->last_prev4 < cur_abs &&
-        d->last_prev4 >= min_valid_abs + 3u) {
-        const uint32_t c4 = d->last_prev4;
-        if (d->ring[(c4 - 1u) & mask] == t_cur &&
-            d->ring[(c4 - 2u) & mask] == t_prev &&
-            d->ring[(c4 - 3u) & mask] == d->ring[(cur_abs - 3u) & mask] &&
-            d->ring[(c4 - 4u) & mask] == d->ring[(cur_abs - 4u) & mask]) {
-            best_len = qw4_spec_match_backward(d, c4, cur_abs, min_valid_abs, 4u);
-            best_pos = c4;
+    /* 1. Fast O(1) bounded <= 4-hop 4-gram collision chain (catches long matches even under 32K hash collisions) */
+    if (cur_abs >= 4u) {
+        const uint32_t t_m2 = d->ring[(cur_abs - 3u) & mask];
+        const uint32_t t_m3 = d->ring[(cur_abs - 4u) & mask];
+        uint32_t c4 = d->prev4[cur_idx];
+        for (uint32_t hop = 0u; hop < SCAR_QW4_SPEC_MAX_4G_HOPS && c4 > 0u; ++hop) {
+            if (c4 >= cur_abs || c4 < min_valid_abs + 3u) break;
+            if (d->ring[(c4 - 1u) & mask] == t_cur &&
+                d->ring[(c4 - 2u) & mask] == t_prev &&
+                d->ring[(c4 - 3u) & mask] == t_m2 &&
+                d->ring[(c4 - 4u) & mask] == t_m3) {
+                uint32_t mlen = qw4_spec_match_backward(d, c4, cur_abs, min_valid_abs, 4u);
+                if (mlen > best_len || (mlen == best_len && c4 > best_pos)) {
+                    best_len = mlen;
+                    best_pos = c4;
+                }
+            }
+            uint32_t next_c4 = d->prev4[(c4 - 1u) & mask];
+            if (next_c4 >= c4) break;
+            c4 = next_c4;
         }
     }
 

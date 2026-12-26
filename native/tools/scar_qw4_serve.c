@@ -63,7 +63,7 @@ static void serve_print_usage(void) {
         "  --cache-entries <0..16>   In-RAM SCARQW4S prefix snapshot LRU slots (default: 3)\n"
         "  --cache-mb <0..4096>      In-RAM prefix snapshot cache byte budget in MiB (default: 512)\n"
         "  --allow-remote-admin      Allow non-loopback clients on /v1/scar/* admin endpoints\n"
-        "  --max-tokens <1..16384>   Default max_tokens if omitted by client (default: 512)\n"
+        "  --max-tokens <1..16384>   Default max_tokens if omitted by client (default: 2048)\n"
         "  --max-body-bytes <N>      Max HTTP request body bytes (default: 4194304)\n"
     );
     scar_qw4_tool_print_common_opts(stdout);

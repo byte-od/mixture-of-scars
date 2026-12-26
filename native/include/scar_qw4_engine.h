@@ -45,7 +45,7 @@ typedef struct {
     ScarQw4RingBankSpec ring_banks[SCAR_QW4_MAX_RING_BANKS];
     int      ring_fp16;      /* Wave 2D-2: 0 = FP32 Ring K/V (default 0.0-ULP); 1 = 2^E-equilibrated FP16 Ring K/V (-50% RAM/BW) */
     uint32_t biorth_buckets; /* Wave 2D-3..2H-2: Multi-Bucket Biorth count in {1,2,4,8,16,32,64,128} (0->1; biorth_slots<=8192, b_sub<=256) */
-    int      ring_elastic;   /* Wave 2D-3: 0 = FIFO Bank 0 (default 0.0-ULP); 1 = 2-Zone Elastic Bank 0 (cap_0 >= 16) */
+    int      ring_elastic;   /* Wave 2D-3/2M-2: 0 = FIFO (default 0.0-ULP); 1 = 2-Zone Elastic Bank 0 + EPHEMERAL ThinkRing (cap >= 16) */
     float    auto_cap_gain;  /* Wave 2D-3: Component-7 m_8 adaptive inv_temp gain in [0.0f, 4.0f] (0 = off, 0.0-ULP) */
     int      reactive_anti_loop; /* Wave 2D-3: 0 = off; 1 = reactive exact suffix-cycle repulsion on recent_tokens */
     int      hier_prune;     /* Wave 2D-4: 0 = off (default 0.0-ULP); 1 = 2-Level MasterCtrlRing Cauchy-Schwarz exact pruning */
@@ -68,7 +68,7 @@ typedef struct {
     ScarQw4RingBankSpec ring_banks[SCAR_QW4_MAX_RING_BANKS];
     uint32_t ring_fp16;        /* 1 iff 2^E-equilibrated FP16 Ring K/V is active */
     uint32_t biorth_buckets;   /* Active Multi-Bucket Biorth count in {1,2,4,8,16,32,64,128} */
-    uint32_t ring_elastic;     /* 1 iff 2-Zone Elastic Bank-0 eviction is active */
+    uint32_t ring_elastic;     /* 1 iff 2-Zone Elastic Bank-0 + EPHEMERAL ThinkRing (cap >= 16) eviction is active */
     uint32_t hier_prune;       /* 1 iff 2-Level MasterCtrlRing Cauchy-Schwarz exact pruning is active */
     uint32_t biorth_fp16;      /* 1 iff 2^E-equilibrated FP16 Biorth K/V is active */
     uint32_t moe_lru_active;   /* Wave 2K-2: 1 iff SSD-streamed MoE S3-FIFO LRU is active (0 on Full-ZC / CPU / CUDA) */
@@ -159,7 +159,7 @@ static inline int scar_qw4_validate_ring_banks(
             return -1;
         }
         if (b == 0u && (is_eph || is_sup || is_frz || sink_len > bs->cap)) return -1;
-        if (is_el && (b != 0u || !is_prom || bs->cap < SCAR_QW4_ELASTIC_MIN_CAP)) return -1;
+        if (is_el && !(((b == 0u && is_prom) || (b > 0u && is_eph)) && bs->cap >= SCAR_QW4_ELASTIC_MIN_CAP)) return -1;
         if (is_eph && (is_prom || is_sup || is_frz)) return -1;
         if (is_frz && (is_prom || is_sup)) return -1;
         if (is_eph) {
@@ -345,9 +345,14 @@ static inline int scar_qw4_apply_ring_profile(ScarQw4EngineConfig* cfg, ScarQw4R
     memset(tmp_banks, 0, sizeof(tmp_banks));
     uint32_t off = 0u;
     for (uint32_t b = 0u; b < k; ++b) {
+        uint32_t bpol = pol[b];
+        if (cfg->ring_elastic != 0 && (bpol & SCAR_QW4_BANK_EPHEMERAL) != 0u &&
+            cap[b] >= SCAR_QW4_ELASTIC_MIN_CAP) {
+            bpol |= SCAR_QW4_BANK_ELASTIC;
+        }
         tmp_banks[b].offset       = off;
         tmp_banks[b].cap          = cap[b];
-        tmp_banks[b].policy_flags = pol[b];
+        tmp_banks[b].policy_flags = bpol;
         tmp_banks[b].pad0         = 0u;
         off += cap[b];
     }
@@ -458,13 +463,13 @@ static inline const char* scar_qw4_ring_profile_name_from_banks(
     const uint32_t p0 = banks[0].policy_flags & ~SCAR_QW4_BANK_ELASTIC;
     if (num_banks == 2u &&
         p0 == SCAR_QW4_BANK_PROMOTE &&
-        banks[1].policy_flags == SCAR_QW4_BANK_EPHEMERAL) {
+        (banks[1].policy_flags & ~SCAR_QW4_BANK_ELASTIC) == SCAR_QW4_BANK_EPHEMERAL) {
         return "think";
     }
     if (num_banks == 3u &&
         p0 == SCAR_QW4_BANK_PROMOTE &&
         banks[1].policy_flags == SCAR_QW4_BANK_PROMOTE &&
-        banks[2].policy_flags == SCAR_QW4_BANK_EPHEMERAL) {
+        (banks[2].policy_flags & ~SCAR_QW4_BANK_ELASTIC) == SCAR_QW4_BANK_EPHEMERAL) {
         return "agent";
     }
     if (num_banks == 5u &&
@@ -472,7 +477,7 @@ static inline const char* scar_qw4_ring_profile_name_from_banks(
         banks[1].policy_flags == (SCAR_QW4_BANK_PROMOTE | SCAR_QW4_BANK_SUPERSEDE) &&
         banks[2].policy_flags == 0u &&
         banks[3].policy_flags == SCAR_QW4_BANK_FREEZE_ONCE &&
-        banks[4].policy_flags == SCAR_QW4_BANK_EPHEMERAL) {
+        (banks[4].policy_flags & ~SCAR_QW4_BANK_ELASTIC) == SCAR_QW4_BANK_EPHEMERAL) {
         return "agent-pro";
     }
     return "custom";
@@ -629,10 +634,17 @@ static inline int scar_qw4_validate_engine_config(
                                                (out_cfg->ring_elastic ? SCAR_QW4_BANK_ELASTIC : 0u);
         out_cfg->ring_banks[0].pad0          = 0u;
     } else {
-        if ((out_cfg->ring_banks[0].policy_flags & SCAR_QW4_BANK_ELASTIC) != 0u) {
+        if (out_cfg->num_ring_banks > SCAR_QW4_MAX_RING_BANKS) return -1;
+        if (scar_qw4_banks_have_flag(out_cfg->ring_banks, out_cfg->num_ring_banks, SCAR_QW4_BANK_ELASTIC) != 0) {
             out_cfg->ring_elastic = 1;
         } else if (out_cfg->ring_elastic != 0) {
             out_cfg->ring_banks[0].policy_flags |= SCAR_QW4_BANK_ELASTIC;
+            for (uint32_t b = 1u; b < out_cfg->num_ring_banks; ++b) {
+                if ((out_cfg->ring_banks[b].policy_flags & SCAR_QW4_BANK_EPHEMERAL) != 0u &&
+                    out_cfg->ring_banks[b].cap >= SCAR_QW4_ELASTIC_MIN_CAP) {
+                    out_cfg->ring_banks[b].policy_flags |= SCAR_QW4_BANK_ELASTIC;
+                }
+            }
         }
         for (uint32_t b = out_cfg->num_ring_banks; b < SCAR_QW4_MAX_RING_BANKS; ++b) {
             memset(&out_cfg->ring_banks[b], 0, sizeof(out_cfg->ring_banks[b]));

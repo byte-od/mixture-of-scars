@@ -2901,6 +2901,7 @@ SCAR_M2E_FN SCAR_M2E_U32 scar_core_ple_conv_ring_len(SCAR_M2E_U32 conv_k, SCAR_M
 #define SCAR_QW4_MIN_RING_LEN              4u
 #define SCAR_QW4_ELASTIC_MIN_CAP          16u
 #define SCAR_QW4_DEFAULT_CLI_RING_LEN    512u
+#define SCAR_QW4_DEFAULT_CLI_MULTI_BANK_RING_LEN 1280u
 #define SCAR_QW4_MAX_RING_LEN           2048u
 #define SCAR_QW4_MIN_BIORTH_SLOTS          4u
 #define SCAR_QW4_DEFAULT_CLI_BIORTH_SLOTS 256u
@@ -3017,7 +3018,9 @@ SCAR_M2E_FN SCAR_M2E_U32 scar_core_qw4_row_tgs_u32(
 #define SCAR_QW4_SPEC_H2_SIZE            65536u
 #define SCAR_QW4_SPEC_H4_SIZE            65536u
 #define SCAR_QW4_SPEC_MAX_HOPS           16u
+#define SCAR_QW4_SPEC_MAX_4G_HOPS        4u
 #define SCAR_QW4_SPEC_MAX_MATCH_EXT      16u
+#define SCAR_QW4_SPEC_LOW_M8_THRESH_F32  1.50f
 #define SCAR_QW4_SGM_MAX_EXP_SPAN        8
 #define SCAR_QW4_SGM_F16_SCALE_EXP_MIN   1u /* 2^-14: since |q|>=1, |q*bs|>=2^-14 (strictly normal FP16) */
 #define SCAR_QW4_SGM_LAT_F16_SCALE_EXP_MIN 3u /* 2^-12: non-zero |E8*smul|>=2^-1 & |D4|>2^-2 => |w*bs|>2^-14 (strictly normal FP16) */
@@ -3057,16 +3060,19 @@ SCAR_M2E_FN SCAR_M2E_U32 scar_core_qw4_row_tgs_u32(
 #define SCAR_QW4_BIORTH_AGE_SPAN_F32     (1.0f - SCAR_QW4_BIORTH_AGE_FLOOR_F32) /* 0.15f decay span */
 #define SCAR_QW4_BIORTH_SPAN_MOM_F32     0.65f
 #define SCAR_QW4_BIORTH_RECALL_BOOST_F32 0.01f
+#define SCAR_QW4_RING_ATTN_RAMP_MIN_AGE  4u
 #define SCAR_QW4_RING_ATTN_MIN_AGE       16u
+#define SCAR_QW4_RING_NB_RADIUS          8u
+#define SCAR_QW4_RING_NB_MAX_BIRTH_DIFF  12u
 #define SCAR_QW4_Q15_BASE_SCALE_U32      32768u
 #define SCAR_QW4_WFAST_DISP_GAIN_F32     0.25f
 #define SCAR_TSALLIS15_VAC_SUM_CEIL_F32  (1.0f - 1.0e-5f)
 #define SCAR_QW4_BIORTH_BUCKET_MASK_WORDS ((SCAR_QW4_MAX_BIORTH_BUCKET_SLOTS + 31u) >> 5u)
 #define SCAR_QW4_BIORTH_MUT_MIN_NOPE_DIM 32u
 #define SCAR_QW4_BIORTH_MUT_NOPE_MIN_N2_F32 0.05f
-#define SCAR_QW4_BIORTH_MUT_NOPE_COS_F32 0.94f
+#define SCAR_QW4_BIORTH_MUT_NOPE_COS_F32 0.975f
 #define SCAR_QW4_BIORTH_MUT_VCOS_MAX_F32 0.80f
-#define SCAR_QW4_BIORTH_MUT_ATTEN_F32    0.25f
+#define SCAR_QW4_BIORTH_MUT_ATTEN_F32    0.50f
 #define SCAR_QW4_SC_META_HDR_LEN         8u
 #define SCAR_QW4_SC_META_PER_KV          4u
 #define SCAR_QW4_SC_META_INNOV_IDX       3u
@@ -3283,8 +3289,101 @@ SCAR_M2E_FN int scar_core_qw4_biorth_nope_enabled(SCAR_M2E_U32 hd, SCAR_M2E_U32 
     return (hd > rot_dim && (hd - rot_dim) >= (SCAR_M2E_U32)SCAR_QW4_BIORTH_MUT_MIN_NOPE_DIM) ? 1 : 0;
 }
 
-/* Wave 2J-1b DRY: AGX-FTZ-immune & overflow-free (up to FLT_MAX) NoPE semantic override test (zero div; 0/0 -> 0, never 1.0!).
- * Since ku_nope_n2, km_nope_n2 in [0.05, FLT_MAX], sqrtf() in [0.2236, 1.84467e19], and 0.94*sqrt(FLT_MAX)*sqrt(FLT_MAX) = 3.198e38 < FLT_MAX. */
+/* Wave 2M-2 DRY: Pure-integer distance-ramped Q15 ring attention scaler (0-ULP C99/Metal/CUDA, zero FP drift).
+ * age < 4 -> 0u; age in [4..15] -> (qv * (age - 3)) / 13; age >= 16 -> qv. */
+SCAR_M2E_FN SCAR_M2E_U32 scar_core_qw4_ring_age_scale_q15_u32(
+    SCAR_M2E_U32 qv,
+    SCAR_M2E_U32 ring_age
+) {
+    if (qv == (SCAR_M2E_U32)0u || ring_age < (SCAR_M2E_U32)SCAR_QW4_RING_ATTN_RAMP_MIN_AGE) {
+        return (SCAR_M2E_U32)0u;
+    }
+    if (ring_age >= (SCAR_M2E_U32)SCAR_QW4_RING_ATTN_MIN_AGE) return qv;
+    SCAR_M2E_U64 num = (SCAR_M2E_U64)qv * (SCAR_M2E_U64)(ring_age - (SCAR_M2E_U32)(SCAR_QW4_RING_ATTN_RAMP_MIN_AGE - 1u));
+    SCAR_M2E_U64 den = (SCAR_M2E_U64)(SCAR_QW4_RING_ATTN_MIN_AGE - (SCAR_QW4_RING_ATTN_RAMP_MIN_AGE - 1u));
+    return (SCAR_M2E_U32)(num / den);
+}
+
+/* Wave 2M-2 DRY: Raw Q15 forward ring-neighbor salience merge applied BEFORE attn_sat_sal (exact 2^-1 shift). */
+SCAR_M2E_FN SCAR_M2E_U32 scar_core_qw4_ring_nb_merge_q15_u32(
+    SCAR_M2E_U32 q_self,
+    SCAR_M2E_U32 max_nb_q15
+) {
+    SCAR_M2E_U32 half_nb = max_nb_q15 >> (SCAR_M2E_U32)1u;
+    return (half_nb > q_self) ? half_nb : q_self;
+}
+
+/* Wave 2M-2 DRY: Unsigned overflow-free strict future birth-step predicate (1 <= b_cand - b_evict <= max_diff). */
+SCAR_M2E_FN int scar_core_qw4_ring_future_within_u32(
+    SCAR_M2E_U32 b_cand,
+    SCAR_M2E_U32 b_evict,
+    SCAR_M2E_U32 max_diff
+) {
+    return (b_cand > b_evict && (b_cand - b_evict) <= max_diff) ? 1 : 0;
+}
+
+/* Wave 2M-2 DRY: Single-source ring-neighbor Q15 max scanner shared by C99, Apple Metal (!chunk_en & chunk_en), and NVIDIA CUDA.
+ * When birth_opt == NULL (FIFO single bank), scans strictly forward +1..+8 chronological slots;
+ * when birth_opt != NULL (multi-bank / elastic), scans physical +-1..+-8 within [b_off, b_off + b_cap) filtered to future birth in [1..12]. */
+SCAR_M2E_FN SCAR_M2E_U32 scar_core_qw4_ring_nb_max_q15_u32(
+#ifdef __METAL_VERSION__
+    device const SCAR_M2E_U32* attn_h,
+    device const SCAR_M2E_U32* birth_opt,
+#else
+    const SCAR_M2E_U32* attn_h,
+    const SCAR_M2E_U32* birth_opt,
+#endif
+    SCAR_M2E_U32 b_off,
+    SCAR_M2E_U32 b_cap,
+    SCAR_M2E_U32 vslot,
+    SCAR_M2E_U32 evict_step
+) {
+#ifndef __METAL_VERSION__
+    if (!attn_h) return (SCAR_M2E_U32)0u;
+#endif
+    if (b_cap <= (SCAR_M2E_U32)1u) return (SCAR_M2E_U32)0u;
+    if (vslot >= b_cap) vslot %= b_cap;
+    SCAR_M2E_U32 lim = birth_opt ? (b_cap >> (SCAR_M2E_U32)1u) : (b_cap - (SCAR_M2E_U32)1u);
+    SCAR_M2E_U32 max_d = (lim < (SCAR_M2E_U32)SCAR_QW4_RING_NB_RADIUS)
+        ? lim : (SCAR_M2E_U32)SCAR_QW4_RING_NB_RADIUS;
+    SCAR_M2E_U32 max_nb = (SCAR_M2E_U32)0u;
+    for (SCAR_M2E_U32 d = (SCAR_M2E_U32)1u; d <= max_d; ++d) {
+        SCAR_M2E_U32 sf = (vslot < b_cap - d) ? (vslot + d) : (vslot - (b_cap - d));
+        SCAR_M2E_U32 nf = b_off + sf;
+        if (!birth_opt ||
+            scar_core_qw4_ring_future_within_u32(birth_opt[nf], evict_step, (SCAR_M2E_U32)SCAR_QW4_RING_NB_MAX_BIRTH_DIFF) != 0) {
+            SCAR_M2E_U32 qf = attn_h[nf];
+            if (qf > max_nb) max_nb = qf;
+        }
+        if (birth_opt && (d + d < b_cap)) {
+            SCAR_M2E_U32 sb_s = (vslot >= d) ? (vslot - d) : (b_cap - (d - vslot));
+            SCAR_M2E_U32 nb_s = b_off + sb_s;
+            if (scar_core_qw4_ring_future_within_u32(birth_opt[nb_s], evict_step, (SCAR_M2E_U32)SCAR_QW4_RING_NB_MAX_BIRTH_DIFF) != 0) {
+                SCAR_M2E_U32 qb = attn_h[nb_s];
+                if (qb > max_nb) max_nb = qb;
+            }
+        }
+    }
+    return max_nb;
+}
+
+/* Wave 2M-2 DRY: Single-source per-bank elastic eviction predicate (Bank 0 waits for sink_cnt >= sink_len;
+ * EPHEMERAL ThinkRing banks b > 0 elastically evict immediately once full). */
+SCAR_M2E_FN int scar_core_qw4_bank_should_elastic_evict(
+    int evicting_now,
+    SCAR_M2E_U32 wb,
+    SCAR_M2E_U32 b_pol,
+    SCAR_M2E_U32 sink_cnt,
+    SCAR_M2E_U32 sink_len
+) {
+    if (evicting_now == 0 || (b_pol & (SCAR_M2E_U32)SCAR_QW4_BANK_ELASTIC) == (SCAR_M2E_U32)0u) {
+        return 0;
+    }
+    return (wb != (SCAR_M2E_U32)0u || sink_cnt >= sink_len) ? 1 : 0;
+}
+
+/* Wave 2J-1b / 2M-2 DRY: AGX-FTZ-immune & overflow-free (up to FLT_MAX) NoPE semantic override test (zero div; 0/0 -> 0, never 1.0!).
+ * Since ku_nope_n2, km_nope_n2 in [0.05, FLT_MAX], sqrtf() in [0.2236, 1.84467e19], and 0.975*sqrt(FLT_MAX)*sqrt(FLT_MAX) = 3.318e38 < FLT_MAX. */
 SCAR_M2E_FN int scar_core_qw4_biorth_nope_cos_hit(float nope_dot, float ku_nope_n2, float km_nope_n2) {
     if (!scar_core_isfinite_f32(nope_dot) || !scar_core_isfinite_f32(ku_nope_n2) ||
         !scar_core_isfinite_f32(km_nope_n2)) return 0;
@@ -3294,7 +3393,21 @@ SCAR_M2E_FN int scar_core_qw4_biorth_nope_cos_hit(float nope_dot, float ku_nope_
     return (nope_dot >= rhs) ? 1 : 0;
 }
 
-/* Wave 2J-1b DRY: Sanitized temporal-override salience attenuation (exact 2^-2 = 0.25x, clamped to SAL_CAP). */
+/* Wave 2M-2 DRY: Overflow-free (up to FLT_MAX) NoPE cosine score in {0.0f} U [0.975f, 1.0f] for Top-1 supersede selection. */
+SCAR_M2E_FN float scar_core_qw4_biorth_nope_cos_score_f32(float nope_dot, float ku_nope_n2, float km_nope_n2) {
+    if (scar_core_qw4_biorth_nope_cos_hit(nope_dot, ku_nope_n2, km_nope_n2) == 0) return 0.0f;
+    float sa  = SCAR_M2E_SQRTF(ku_nope_n2);
+    float sb  = SCAR_M2E_SQRTF(km_nope_n2);
+    float shi = (sa >= sb) ? sa : sb;
+    float slo = (sa >= sb) ? sb : sa;
+    float q1  = nope_dot / shi;
+    if (!scar_core_isfinite_f32(q1)) return 1.0f;
+    float s   = q1 / slo;
+    if (!scar_core_isfinite_f32(s) || s > 1.0f) return 1.0f;
+    return (s > 0.0f) ? s : 0.0f;
+}
+
+/* Wave 2J-1b / 2M-2 DRY: Sanitized temporal-override salience attenuation (exact 2^-1 = 0.50x, clamped to SAL_CAP). */
 SCAR_M2E_FN float scar_core_qw4_biorth_supersede_sal_f32(float bsal_old) {
     float s = scar_core_sanitize_f32(bsal_old);
     if (!(s > 0.0f)) return 0.0f;
@@ -3526,7 +3639,7 @@ SCAR_M2E_FN SCAR_M2E_U32 scar_core_qw4_spec_draft_horizon_ex(
     }
     float m8 = scar_core_sanitize_f32(last_cap_margin_m8);
     float mp = scar_core_sanitize_f32(last_max_prob);
-    if ((m8 > 0.0f && m8 < 0.05f) ||
+    if ((m8 > 0.0f && m8 < SCAR_QW4_SPEC_LOW_M8_THRESH_F32) ||
         (m8 <= 0.0f && last_support_size > (SCAR_M2E_U32)8u && mp > 0.0f && mp < 0.35f)) {
         if (h > (SCAR_M2E_U32)4u) h = (SCAR_M2E_U32)4u;
     }

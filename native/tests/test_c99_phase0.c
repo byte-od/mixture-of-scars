@@ -12234,19 +12234,19 @@ static int test_gate29_marco3_qw4_c99_engine_and_cli(void) {
                        scar_core_tsallis15_vac_allows_cap_gain_f32(1.0f) == 0 &&
                        scar_core_tsallis15_vac_allows_cap_gain_f32((float)NAN) == 0 &&
                        scar_core_tsallis15_vac_allows_cap_gain_f32((float)INFINITY) == 0 &&
-                       /* Wave 2J-1b: Phase-0 NoPE temporal override helpers (0/0 -> 0, FLT_MAX safe, exact 0.25x atten) */
+                       /* Wave 2J-1b / 2M-2: Phase-0 NoPE temporal override helpers (0/0 -> 0, FLT_MAX safe, 0.975f cos, exact 0.50x atten) */
                        scar_core_qw4_biorth_nope_enabled(64u, 64u) == 0 &&
                        scar_core_qw4_biorth_nope_enabled(32u, 64u) == 0 &&
                        scar_core_qw4_biorth_nope_enabled(64u, 32u) == 1 &&
                        scar_core_qw4_biorth_nope_cos_hit(0.0f, 0.0f, 0.0f) == 0 &&
                        scar_core_qw4_biorth_nope_cos_hit(0.04f, 0.04f, 0.04f) == 0 &&
                        scar_core_qw4_biorth_nope_cos_hit(0.50f, 0.50f, 0.50f) == 1 &&
-                       scar_core_qw4_biorth_nope_cos_hit(0.46f, 0.50f, 0.50f) == 0 &&
+                       scar_core_qw4_biorth_nope_cos_hit(0.48f, 0.50f, 0.50f) == 0 &&
                        scar_core_qw4_biorth_nope_cos_hit(1.0e20f, 1.0e25f, 1.0e25f) == 0 &&
                        scar_core_qw4_biorth_nope_cos_hit(FLT_MAX, FLT_MAX, FLT_MAX) == 1 &&
                        scar_core_qw4_biorth_nope_cos_hit((float)NAN, 0.5f, 0.5f) == 0 &&
-                       scar_core_qw4_biorth_supersede_sal_f32(1.2f) == 0.30f &&
-                       scar_core_qw4_biorth_supersede_sal_f32(5.0f) == (SCAR_QW4_BIORTH_SAL_CAP_F32 * 0.25f) &&
+                       scar_core_qw4_biorth_supersede_sal_f32(1.2f) == 0.60f &&
+                       scar_core_qw4_biorth_supersede_sal_f32(5.0f) == (SCAR_QW4_BIORTH_SAL_CAP_F32 * 0.50f) &&
                        scar_core_qw4_biorth_supersede_sal_f32((float)NAN) == 0.0f &&
                        scar_core_qw4_biorth_supersede_sal_f32(-1.0f) == 0.0f &&
                        scar_core_qw4_sgm_holder_fail_f32(1.0f, 2.0f, 0.0f) == 0 &&
@@ -15808,7 +15808,7 @@ static int test_gate34_wave2d3_elastic_biorth_m8_reactive_brake(void) {
         CHECK_TRUE(scar_qw4_validate_engine_config(&c_bad, &c_bad) != 0, "Gate 34: NaN auto_cap_gain must fail");
         c_bad = c_ok; c_bad.reactive_anti_loop = 2;
         CHECK_TRUE(scar_qw4_validate_engine_config(&c_bad, &c_bad) != 0, "Gate 34: reactive_anti_loop==2 must fail");
-        /* Bank > 0 with ELASTIC must fail */
+        /* Persisted bank > 0 with ELASTIC must fail */
         ScarQw4EngineConfig c_ap;
         scar_qw4_default_engine_config(&c_ap);
         c_ap.ring_len = 64u; c_ap.sink_len = 2u; c_ap.ring_elastic = 1;
@@ -15818,7 +15818,7 @@ static int test_gate34_wave2d3_elastic_biorth_m8_reactive_brake(void) {
                    strcmp(scar_qw4_ring_profile_name_from_banks(c_ap.num_ring_banks, c_ap.ring_banks), "agent-pro") == 0,
                    "Gate 34: agent-pro + ring_elastic sets ELASTIC on Bank 0 and preserves profile name");
         c_bad = c_ap; c_bad.ring_banks[1].policy_flags |= SCAR_QW4_BANK_ELASTIC;
-        CHECK_TRUE(scar_qw4_validate_engine_config(&c_bad, &c_bad) != 0, "Gate 34: ELASTIC on bank > 0 must fail");
+        CHECK_TRUE(scar_qw4_validate_engine_config(&c_bad, &c_bad) != 0, "Gate 34: ELASTIC on persisted bank > 0 must fail");
     }
 
     const unsigned long pid = (unsigned long)getpid();
@@ -17353,14 +17353,14 @@ static int test_gate37_wave2e2_biorth_kb8_squared_energy_and_coherent_drain(void
  * ============================================================================ */
 static int test_gate38_wave2j3_speculative_decode_c99(void) {
     /* 38a: scar_core_qw4_spec_draft_horizon & scar_core_qw4_spec_accept_match edge cases */
-    CHECK_TRUE(scar_core_qw4_spec_draft_horizon(0u, 8u, 0.9f, 2u, 0.5f, 0u) == 0u, "Gate 38a: match<2 -> 0");
-    CHECK_TRUE(scar_core_qw4_spec_draft_horizon(1u, 8u, 0.9f, 2u, 0.5f, 0u) == 0u, "Gate 38a: match==1 -> 0");
-    CHECK_TRUE(scar_core_qw4_spec_draft_horizon(2u, 8u, 0.9f, 2u, 0.5f, 0u) == 4u, "Gate 38a: match==2 -> 4");
-    CHECK_TRUE(scar_core_qw4_spec_draft_horizon(3u, 8u, 0.9f, 2u, 0.5f, 0u) == 6u, "Gate 38a: match==3 -> 6");
-    CHECK_TRUE(scar_core_qw4_spec_draft_horizon(4u, 8u, 0.9f, 2u, 0.5f, 0u) == 8u, "Gate 38a: match>=4 -> 8");
-    CHECK_TRUE(scar_core_qw4_spec_draft_horizon(8u, 99u, 0.9f, 2u, 0.5f, 0u) == SCAR_QW4_SPEC_MAX_DRAFT, "Gate 38a: cap max_draft");
-    CHECK_TRUE(scar_core_qw4_spec_draft_horizon(8u, 8u, 0.9f, 2u, 0.5f, 1u) == 0u, "Gate 38a: vacuum -> 0");
-    CHECK_TRUE(scar_core_qw4_spec_draft_horizon(8u, 8u, 0.9f, 2u, 0.02f, 0u) == 4u, "Gate 38a: low m8 throttles <= 4");
+    CHECK_TRUE(scar_core_qw4_spec_draft_horizon(0u, 8u, 0.9f, 2u, 2.0f, 0u) == 0u, "Gate 38a: match<2 -> 0");
+    CHECK_TRUE(scar_core_qw4_spec_draft_horizon(1u, 8u, 0.9f, 2u, 2.0f, 0u) == 0u, "Gate 38a: match==1 -> 0");
+    CHECK_TRUE(scar_core_qw4_spec_draft_horizon(2u, 8u, 0.9f, 2u, 2.0f, 0u) == 4u, "Gate 38a: match==2 -> 4");
+    CHECK_TRUE(scar_core_qw4_spec_draft_horizon(3u, 8u, 0.9f, 2u, 2.0f, 0u) == 6u, "Gate 38a: match==3 -> 6");
+    CHECK_TRUE(scar_core_qw4_spec_draft_horizon(4u, 8u, 0.9f, 2u, 2.0f, 0u) == 8u, "Gate 38a: match>=4 -> 8");
+    CHECK_TRUE(scar_core_qw4_spec_draft_horizon(8u, 99u, 0.9f, 2u, 2.0f, 0u) == SCAR_QW4_SPEC_MAX_DRAFT, "Gate 38a: cap max_draft");
+    CHECK_TRUE(scar_core_qw4_spec_draft_horizon(8u, 8u, 0.9f, 2u, 2.0f, 1u) == 0u, "Gate 38a: vacuum -> 0");
+    CHECK_TRUE(scar_core_qw4_spec_draft_horizon(8u, 8u, 0.9f, 2u, 1.49f, 0u) == 4u, "Gate 38a: low m8 throttles <= 4");
     CHECK_TRUE(scar_core_qw4_spec_draft_horizon(8u, 8u, 0.25f, 12u, 0.0f, 0u) == 4u, "Gate 38a: m8==0 uncertain throttles <= 4");
     CHECK_TRUE(scar_core_qw4_spec_draft_horizon(8u, 8u, (float)NAN, 2u, (float)NAN, 0u) == 8u, "Gate 38a: NaN sanitize safe");
     CHECK_TRUE(scar_core_qw4_spec_accept_match(0u, 42u, 42u) == 1 &&
@@ -18804,7 +18804,7 @@ static int gate41_mock_step_ex(
     out_m->chosen_token  = (token_id + 1u) & 63u;
     out_m->support_size  = 1u;
     out_m->max_prob      = 0.95f;
-    out_m->cap_margin_m8 = 0.50f;
+    out_m->cap_margin_m8 = 2.0f;
     out_m->delta_bytes   = 0;
     return 0;
 }
@@ -18830,7 +18830,7 @@ static int gate41_mock_spec_verify(
             : ((token_ids[i] + 7u) & 63u);
         out_metrics[i].support_size  = 1u;
         out_metrics[i].max_prob      = 0.95f;
-        out_metrics[i].cap_margin_m8 = 0.50f;
+        out_metrics[i].cap_margin_m8 = 2.0f;
         out_metrics[i].delta_bytes   = 0;
     }
     *out_n_accepted = n_acc;
@@ -19130,18 +19130,18 @@ static int test_gate41_wave2k2_gemv_hc4_engram_batch_and_spec_consensus(void) {
     {
         CHECK_TRUE(SCAR_QW4_SPEC_EWMA_INIT_Q10 == 768u &&
                    /* SSD mode: unrepeated 2-gram (same=0) or conflicting 2-gram (diff=1) or max_prob<0.85 -> 0! */
-                   scar_core_qw4_spec_draft_horizon_ex(2u, 8u, 0.95f, 1u, 0.50f, 0u, 0u, 0u, 1u, 75u) == 0u &&
-                   scar_core_qw4_spec_draft_horizon_ex(2u, 8u, 0.95f, 1u, 0.50f, 0u, 2u, 1u, 1u, 75u) == 0u &&
-                   scar_core_qw4_spec_draft_horizon_ex(2u, 8u, 0.80f, 1u, 0.50f, 0u, 2u, 0u, 1u, 75u) == 0u &&
+                   scar_core_qw4_spec_draft_horizon_ex(2u, 8u, 0.95f, 1u, 2.0f, 0u, 0u, 0u, 1u, 75u) == 0u &&
+                   scar_core_qw4_spec_draft_horizon_ex(2u, 8u, 0.95f, 1u, 2.0f, 0u, 2u, 1u, 1u, 75u) == 0u &&
+                   scar_core_qw4_spec_draft_horizon_ex(2u, 8u, 0.80f, 1u, 2.0f, 0u, 2u, 0u, 1u, 75u) == 0u &&
                    /* SSD mode: repeated consistent 2-gram (same>=1, diff==0, max_prob>=0.85, acc>=50%) -> capped at 2! */
-                   scar_core_qw4_spec_draft_horizon_ex(2u, 8u, 0.95f, 1u, 0.50f, 0u, 1u, 0u, 1u, 75u) == 2u &&
+                   scar_core_qw4_spec_draft_horizon_ex(2u, 8u, 0.95f, 1u, 2.0f, 0u, 1u, 0u, 1u, 75u) == 2u &&
                    /* SSD mode: low rolling acceptance (<35%) throttles 3-gram to 0 and 4-gram to 4, EXCEPT match_len>=6 (<think>->code) stays 8! */
-                   scar_core_qw4_spec_draft_horizon_ex(3u, 8u, 0.95f, 1u, 0.50f, 0u, 0u, 0u, 1u, 20u) == 0u &&
-                   scar_core_qw4_spec_draft_horizon_ex(4u, 8u, 0.95f, 1u, 0.50f, 0u, 0u, 0u, 1u, 20u) == 4u &&
-                   scar_core_qw4_spec_draft_horizon_ex(6u, 8u, 0.95f, 1u, 0.50f, 0u, 0u, 0u, 1u, 20u) == 8u &&
+                   scar_core_qw4_spec_draft_horizon_ex(3u, 8u, 0.95f, 1u, 2.0f, 0u, 0u, 0u, 1u, 20u) == 0u &&
+                   scar_core_qw4_spec_draft_horizon_ex(4u, 8u, 0.95f, 1u, 2.0f, 0u, 0u, 0u, 1u, 20u) == 4u &&
+                   scar_core_qw4_spec_draft_horizon_ex(6u, 8u, 0.95f, 1u, 2.0f, 0u, 0u, 0u, 1u, 20u) == 8u &&
                    /* Full-ZC mode: unrepeated 2-gram still allowed at healthy acc, rejected only on diff>same && acc<30% */
-                   scar_core_qw4_spec_draft_horizon_ex(2u, 8u, 0.95f, 1u, 0.50f, 0u, 0u, 0u, 0u, 75u) == 4u &&
-                   scar_core_qw4_spec_draft_horizon_ex(2u, 8u, 0.95f, 1u, 0.50f, 0u, 0u, 1u, 0u, 25u) == 0u,
+                   scar_core_qw4_spec_draft_horizon_ex(2u, 8u, 0.95f, 1u, 2.0f, 0u, 0u, 0u, 0u, 75u) == 4u &&
+                   scar_core_qw4_spec_draft_horizon_ex(2u, 8u, 0.95f, 1u, 2.0f, 0u, 0u, 1u, 0u, 25u) == 0u,
                    "Gate 41d: scar_core_qw4_spec_draft_horizon_ex positive 2-gram consensus, SSD cap & match_len>=6 exemption");
 
         ScarQw4TokenDrafter* d = scar_qw4_token_drafter_create();
@@ -19153,7 +19153,7 @@ static int test_gate41_wave2k2_gemv_hc4_engram_batch_and_spec_consensus(void) {
         memset(&hi_m, 0, sizeof(hi_m));
         hi_m.max_prob      = 0.96f;
         hi_m.support_size  = 1u;
-        hi_m.cap_margin_m8 = 0.60f;
+        hi_m.cap_margin_m8 = 2.0f;
         uint32_t drafts[SCAR_QW4_SPEC_MAX_DRAFT];
         uint32_t mlen = 0u;
 
@@ -19601,6 +19601,242 @@ static int test_gate44_wave2m1_row_tgs_scache_params_and_slab_alias(void) {
     return 0;
 }
 
+/* ============================================================================
+ * Gate 45: Wave 2M-2 High-Horizon Reasoning Quality & Agentic Polish
+ *   45a: Precision-guarded Top-1 NoPE supersede (0.975f, 0.50x, overflow-free cos_score)
+ *   45b: Pure-integer 4..16 Q15 ramp + forward +1..+8 ring-neighbor Q15 lookahead + future_within
+ *   45c: Elastic EPHEMERAL ThinkRing (cap>=16, profile name, SCARQW4S v2 round-trip, 1280/2048/2560)
+ *   45d: Calibrated raw-scale m_8 spec horizon (1.50f) + 4-hop prev4 collision chain in Drafter
+ * ============================================================================ */
+static int test_gate45_wave2m2_top1_nope_ramp_nb_elastic_think_and_prev4(void) {
+    /* 45a: Overflow-free scar_core_qw4_biorth_nope_cos_score_f32 & strict 0.975f / 0.50x supersede */
+    {
+        const float s_hit = scar_core_qw4_biorth_nope_cos_score_f32(0.985f, 1.0f, 1.0f);
+        const float s_max = scar_core_qw4_biorth_nope_cos_score_f32(FLT_MAX, FLT_MAX, FLT_MAX);
+        const float s_cs  = scar_core_qw4_biorth_nope_cos_score_f32(FLT_MAX, 0.05f, 0.05f); /* unphysical >1 -> clamped 1.0f */
+        const float s_mix = scar_core_qw4_biorth_nope_cos_score_f32(
+            0.99f * sqrtf(0.05f) * sqrtf(FLT_MAX), 0.05f, FLT_MAX);
+        CHECK_TRUE(scar_core_qw4_biorth_nope_cos_score_f32(0.950f, 1.0f, 1.0f) == 0.0f &&
+                   scar_core_qw4_biorth_nope_cos_score_f32(0.974f, 1.0f, 1.0f) == 0.0f &&
+                   scar_core_qw4_biorth_nope_cos_score_f32(0.04f, 0.04f, 0.04f) == 0.0f &&
+                   scar_core_qw4_biorth_nope_cos_score_f32((float)NAN, 1.0f, 1.0f) == 0.0f &&
+                   scar_core_qw4_biorth_nope_cos_score_f32(-1.0f, 1.0f, 1.0f) == 0.0f &&
+                   fabsf(s_hit - 0.985f) < 1.0e-5f &&
+                   fabsf(s_max - 1.0f) < 1.0e-5f &&
+                   s_cs == 1.0f &&
+                   fabsf(s_mix - 0.99f) < 1.0e-4f &&
+                   scar_core_qw4_biorth_supersede_sal_f32(1.0f) == 0.50f,
+                   "Gate 45a: Top-1 NoPE cos_score (0.975f, FLT_MAX/Cauchy-Schwarz safe) & 0.50x atten");
+    }
+
+    /* 45b: Pure-integer 4..16 Q15 ramp, raw Q15 forward neighbor merge & unsigned future_within */
+    {
+        CHECK_TRUE(SCAR_QW4_RING_ATTN_RAMP_MIN_AGE == 4u &&
+                   SCAR_QW4_RING_ATTN_MIN_AGE == 16u &&
+                   SCAR_QW4_RING_NB_RADIUS == 8u &&
+                   SCAR_QW4_RING_NB_MAX_BIRTH_DIFF == 12u &&
+                   scar_core_qw4_ring_age_scale_q15_u32(1300u, 0u) == 0u &&
+                   scar_core_qw4_ring_age_scale_q15_u32(1300u, 3u) == 0u &&
+                   scar_core_qw4_ring_age_scale_q15_u32(1300u, 4u) == 100u &&
+                   scar_core_qw4_ring_age_scale_q15_u32(1300u, 10u) == 700u &&
+                   scar_core_qw4_ring_age_scale_q15_u32(1300u, 15u) == 1200u &&
+                   scar_core_qw4_ring_age_scale_q15_u32(1300u, 16u) == 1300u &&
+                   scar_core_qw4_ring_age_scale_q15_u32(SCAR_QW4_STATE_MAX_ATTN_Q15, 10u) ==
+                       (uint32_t)(((uint64_t)SCAR_QW4_STATE_MAX_ATTN_Q15 * 7ULL) / 13ULL),
+                   "Gate 45b: pure-integer 4..16 Q15 ramp exact & overflow-free");
+
+        /* Neighbor merge applied in raw Q15 BEFORE attn_sat_sal must strictly lift s_attn above 0.80f! */
+        uint32_t q_merged = scar_core_qw4_ring_nb_merge_q15_u32(0u, 32768u);
+        float sa_self   = scar_core_qw4_attn_sat_sal_f32(0u, 1u);
+        float sa_merged = scar_core_qw4_attn_sat_sal_f32(q_merged, 1u);
+        const uint32_t nb_attn[16]  = { 10u, 900u, 200u, 5000u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 7000u, 8000u };
+        const uint32_t nb_birth[16] = { 100u, 101u, 113u, 105u, 50u, 50u, 50u, 50u, 50u, 50u, 50u, 50u, 50u, 50u, 102u, 99u };
+        CHECK_TRUE(q_merged == 16384u &&
+                   scar_core_qw4_ring_nb_merge_q15_u32(20000u, 32768u) == 20000u &&
+                   sa_self == 0.80f && sa_merged > 0.98f &&
+                   scar_core_qw4_ring_future_within_u32(100u, 100u, 12u) == 0 &&
+                   scar_core_qw4_ring_future_within_u32(99u,  100u, 12u) == 0 &&
+                   scar_core_qw4_ring_future_within_u32(101u, 100u, 12u) == 1 &&
+                   scar_core_qw4_ring_future_within_u32(112u, 100u, 12u) == 1 &&
+                   scar_core_qw4_ring_future_within_u32(113u, 100u, 12u) == 0 &&
+                   scar_core_qw4_ring_future_within_u32(0u, UINT32_MAX, 12u) == 0 &&
+                   /* FIFO (birth_opt == NULL): strictly forward +1..+8 -> picks 5000u at slot 3 (ignores backward slot 14/15!) */
+                   scar_core_qw4_ring_nb_max_q15_u32(nb_attn, NULL, 0u, 16u, 0u, 100u) == 5000u &&
+                   /* Birth-tracked (birth_opt != NULL): scans +-1..+-8 filtered to future birth in [1..12] -> picks 7000u at slot 14 (birth=102), ignores slot 15 (past 99) & slot 2 (diff=13) */
+                   scar_core_qw4_ring_nb_max_q15_u32(nb_attn, nb_birth, 0u, 16u, 0u, 100u) == 7000u &&
+                   scar_core_qw4_ring_nb_max_q15_u32(nb_attn, NULL, 0u, 1u, 0u, 100u) == 0u &&
+                   scar_core_qw4_ring_nb_max_q15_u32(NULL, NULL, 0u, 16u, 0u, 100u) == 0u,
+                   "Gate 45b: raw Q15 neighbor merge lifts s_attn, future_within & scar_core_qw4_ring_nb_max_q15_u32");
+    }
+
+    /* 45c: Elastic EPHEMERAL ThinkRing (cap>=16), profile names, SCARQW4S v2 round-trip & defaults 1280/2048/2560 */
+    {
+        CHECK_TRUE(SCAR_QW4_DEFAULT_CLI_MULTI_BANK_RING_LEN == 1280u &&
+                   SCAR_QW4_AGENT_DEFAULT_MAX_TOKENS == 2048u &&
+                   SCAR_QW4_POST_TURN_RECONCILE_MAX_TOKENS == 2560u &&
+                   scar_core_qw4_bank_should_elastic_evict(0, 0u, SCAR_QW4_BANK_PROMOTE | SCAR_QW4_BANK_ELASTIC, 4u, 4u) == 0 &&
+                   scar_core_qw4_bank_should_elastic_evict(1, 0u, SCAR_QW4_BANK_PROMOTE | SCAR_QW4_BANK_ELASTIC, 3u, 4u) == 0 &&
+                   scar_core_qw4_bank_should_elastic_evict(1, 0u, SCAR_QW4_BANK_PROMOTE | SCAR_QW4_BANK_ELASTIC, 4u, 4u) == 1 &&
+                   scar_core_qw4_bank_should_elastic_evict(1, 1u, SCAR_QW4_BANK_EPHEMERAL | SCAR_QW4_BANK_ELASTIC, 0u, 4u) == 1 &&
+                   scar_core_qw4_bank_should_elastic_evict(1, 1u, SCAR_QW4_BANK_EPHEMERAL, 4u, 4u) == 0,
+                   "Gate 45c: scar_core_qw4_bank_should_elastic_evict & 1280/2048/2560 constants");
+
+        /* Multi-bank ring_len=1280 + ring_elastic=1 sets ELASTIC on Bank 0 AND ThinkRing (preserving profile name!) */
+        const ScarQw4RingProfile profs[3] = {
+            SCAR_QW4_RING_PROFILE_THINK, SCAR_QW4_RING_PROFILE_AGENT, SCAR_QW4_RING_PROFILE_AGENT_PRO
+        };
+        const char* pnames[3] = { "think", "agent", "agent-pro" };
+        for (int pi = 0; pi < 3; ++pi) {
+            ScarQw4EngineConfig cp;
+            scar_qw4_default_engine_config(&cp);
+            cp.ring_len     = SCAR_QW4_DEFAULT_CLI_MULTI_BANK_RING_LEN;
+            cp.sink_len     = 4u;
+            cp.ring_elastic = 1;
+            CHECK_TRUE(scar_qw4_apply_ring_profile(&cp, profs[pi]) == 0 &&
+                       scar_qw4_validate_engine_config(&cp, &cp) == 0 &&
+                       (cp.ring_banks[0].policy_flags & SCAR_QW4_BANK_ELASTIC) != 0u &&
+                       (cp.ring_banks[cp.num_ring_banks - 1u].policy_flags & (SCAR_QW4_BANK_EPHEMERAL | SCAR_QW4_BANK_ELASTIC)) ==
+                           (SCAR_QW4_BANK_EPHEMERAL | SCAR_QW4_BANK_ELASTIC) &&
+                       strcmp(scar_qw4_ring_profile_name_from_banks(cp.num_ring_banks, cp.ring_banks), pnames[pi]) == 0,
+                       "Gate 45c: 1280 + ring_elastic sets ELASTIC on Bank 0 & ThinkRing and preserves profile name");
+        }
+        /* Reject EPHEMERAL|ELASTIC when cap < 16 AND reject ELASTIC on persisted b > 0! */
+        ScarQw4EngineConfig c_small;
+        scar_qw4_default_engine_config(&c_small);
+        c_small.ring_len = 48u; c_small.sink_len = 2u; c_small.ring_elastic = 1;
+        CHECK_TRUE(scar_qw4_apply_ring_profile(&c_small, SCAR_QW4_RING_PROFILE_THINK) == 0 &&
+                   c_small.ring_banks[1].cap == 12u &&
+                   (c_small.ring_banks[1].policy_flags & SCAR_QW4_BANK_ELASTIC) == 0u,
+                   "Gate 45c: small ThinkRing cap=12<16 skips ELASTIC cleanly");
+        ScarQw4EngineConfig c_bad = c_small;
+        c_bad.ring_banks[1].policy_flags |= SCAR_QW4_BANK_ELASTIC;
+        CHECK_TRUE(scar_qw4_validate_engine_config(&c_bad, &c_bad) != 0,
+                   "Gate 45c: EPHEMERAL|ELASTIC with cap=12<16 must fail validation");
+        c_bad = c_small;
+        c_bad.num_ring_banks = SCAR_QW4_MAX_RING_BANKS + 1u;
+        CHECK_TRUE(scar_qw4_validate_engine_config(&c_bad, &c_bad) != 0,
+                   "Gate 45c: num_ring_banks > MAX fails closed without OOB");
+
+        /* Custom 2-bank FIFO Bank 0 (cap=8) + EPHEMERAL|ELASTIC Bank 1 (cap=16) with ring_elastic=0
+         * MUST canonicalize out.ring_elastic == 1 and pass SCARQW4S v2 save/load round-trip! */
+        ScarQw4EngineConfig c_cust;
+        scar_qw4_default_engine_config(&c_cust);
+        c_cust.ring_len = 24u; c_cust.sink_len = 2u; c_cust.biorth_slots = 8u; c_cust.ring_elastic = 0;
+        c_cust.num_ring_banks = 2u;
+        c_cust.ring_banks[0].offset = 0u; c_cust.ring_banks[0].cap = 8u;  c_cust.ring_banks[0].policy_flags = SCAR_QW4_BANK_PROMOTE;
+        c_cust.ring_banks[1].offset = 8u; c_cust.ring_banks[1].cap = 16u; c_cust.ring_banks[1].policy_flags = SCAR_QW4_BANK_EPHEMERAL | SCAR_QW4_BANK_ELASTIC;
+        CHECK_TRUE(scar_qw4_validate_engine_config(&c_cust, &c_cust) == 0 &&
+                   c_cust.ring_elastic == 1 &&
+                   (c_cust.ring_banks[0].policy_flags & SCAR_QW4_BANK_ELASTIC) == 0u,
+                   "Gate 45c: custom Bank-0 FIFO(cap=8) + Bank-1 EPHEMERAL|ELASTIC(cap=16) canonicalizes ring_elastic==1");
+
+        /* Live CPU E2E + SCARQW4S v2 save/load round-trip exercising elastic eviction inside EPHEMERAL Bank 1! */
+        const unsigned long pid = (unsigned long)getpid();
+        char p_m[512], p_e[512], p_b[512], p_u[512], p_st[512], p_st2[512];
+        CHECK_TRUE(scar_fmt_tmp_path(p_m,   sizeof(p_m),   "scar_g45_%lu.qw4.scar", pid) == 0 &&
+                   scar_fmt_tmp_path(p_e,   sizeof(p_e),   "scar_g45_%lu.eng.scar", pid) == 0 &&
+                   scar_fmt_tmp_path(p_b,   sizeof(p_b),   "scar_g45_%lu.bpe.scar", pid) == 0 &&
+                   scar_fmt_tmp_path(p_u,   sizeof(p_u),   "scar_g45_%lu.uscar",    pid) == 0 &&
+                   scar_fmt_tmp_path(p_st,  sizeof(p_st),  "scar_g45_%lu.state",    pid) == 0 &&
+                   scar_fmt_tmp_path(p_st2, sizeof(p_st2), "scar_g45c_%lu.state",   pid) == 0,
+                   "Gate 45c: tmp paths");
+        (void)unlink(p_m); (void)unlink(p_e); (void)unlink(p_b); (void)unlink(p_u); (void)unlink(p_st); (void)unlink(p_st2);
+        uint64_t ch45 = 0ULL;
+        CHECK_TRUE(scar_test_qw4_build_full_fixture(p_m, p_e, p_b, p_u, &ch45) == 0, "Gate 45c: build fixture");
+        ScarQw4EngineConfig ct;
+        scar_qw4_default_engine_config(&ct);
+        ct.ring_len = 80u; ct.sink_len = 2u; ct.biorth_slots = 8u; ct.ring_elastic = 1;
+        CHECK_TRUE(scar_qw4_apply_ring_profile(&ct, SCAR_QW4_RING_PROFILE_THINK) == 0 &&
+                   ct.ring_banks[1].cap == 20u &&
+                   (ct.ring_banks[1].policy_flags & SCAR_QW4_BANK_ELASTIC) != 0u,
+                   "Gate 45c: think ring_len=80 gives elastic ThinkRing cap=20");
+        ScarQw4CpuEngine* ec1 = NULL;
+        ScarQw4CpuEngine* ec2 = NULL;
+        CHECK_TRUE(scar_qw4_cpu_open(p_m, p_e, p_b, NULL, &ct, &ec1) == 0 &&
+                   scar_qw4_cpu_open(p_m, p_e, p_b, NULL, &ct, &ec2) == 0,
+                   "Gate 45c: open CPU engines");
+        for (uint32_t i = 0u; i < 64u; ++i) {
+            uint32_t wb = (i >= 24u && i < 56u) ? 1u : 0u; /* 32 tokens into cap=20 elastic ThinkRing -> 12 elastic evictions! */
+            ScarQw4StepMetrics m = { 0 };
+            CHECK_TRUE(scar_qw4_cpu_step_token_ex(ec1, (i * 5u + 3u) & 63u,
+                           scar_qw4_step_flags_pack_route_bank(wb) | SCAR_QW4_STEP_SKIP_READOUT, NULL, &m) == 0 &&
+                       m.delta_bytes == 0,
+                       "Gate 45c: step through elastic ThinkRing");
+        }
+        /* Clear ThinkRing, save SCARQW4S v2, load into ec2, verify 0.0-ULP parity on next token! */
+        CHECK_TRUE(scar_qw4_cpu_bank_clear_mask(ec1, 1u << 1u) == 0 &&
+                   scar_qw4_cpu_save_state_file(ec1, p_st) == 0 &&
+                   scar_qw4_cpu_load_state_file(ec2, p_st, 1) == 0,
+                   "Gate 45c: SCARQW4S v2 save/load with EPHEMERAL|ELASTIC");
+        float l1[128], l2[128];
+        ScarQw4StepMetrics m1 = { 0 }, m2 = { 0 };
+        CHECK_TRUE(scar_qw4_cpu_step_token_ex(ec1, 11u, 0u, l1, &m1) == 0 &&
+                   scar_qw4_cpu_step_token_ex(ec2, 11u, 0u, l2, &m2) == 0 &&
+                   memcmp(l1, l2, sizeof(l1)) == 0,
+                   "Gate 45c: 0.0-ULP post-load parity");
+        scar_qw4_cpu_close(ec2);
+        scar_qw4_cpu_close(ec1);
+        /* Custom FIFO Bank 0 (cap=8) + EPHEMERAL|ELASTIC Bank 1 (cap=16) SCARQW4S v2 round-trip */
+        ScarQw4CpuEngine* ec3 = NULL;
+        ScarQw4CpuEngine* ec4 = NULL;
+        CHECK_TRUE(scar_qw4_cpu_open(p_m, p_e, p_b, NULL, &c_cust, &ec3) == 0 &&
+                   scar_qw4_cpu_open(p_m, p_e, p_b, NULL, &c_cust, &ec4) == 0,
+                   "Gate 45c: open custom FIFO-B0 + Elastic-B1 engines");
+        for (uint32_t i = 0u; i < 36u; ++i) {
+            uint32_t wb = (i >= 14u && i < 34u) ? 1u : 0u; /* 16 into FIFO B0 (cap=8), 20 into Elastic B1 (cap=16) */
+            ScarQw4StepMetrics m = { 0 };
+            CHECK_TRUE(scar_qw4_cpu_step_token_ex(ec3, (i * 7u + 1u) & 63u,
+                           scar_qw4_step_flags_pack_route_bank(wb) | SCAR_QW4_STEP_SKIP_READOUT, NULL, &m) == 0 &&
+                       m.delta_bytes == 0,
+                       "Gate 45c: step custom FIFO-B0 + Elastic-B1");
+        }
+        CHECK_TRUE(scar_qw4_cpu_bank_clear_mask(ec3, 1u << 1u) == 0 &&
+                   scar_qw4_cpu_save_state_file(ec3, p_st2) == 0 &&
+                   scar_qw4_cpu_load_state_file(ec4, p_st2, 1) == 0 &&
+                   scar_qw4_cpu_step_token_ex(ec3, 13u, 0u, l1, &m1) == 0 &&
+                   scar_qw4_cpu_step_token_ex(ec4, 13u, 0u, l2, &m2) == 0 &&
+                   memcmp(l1, l2, sizeof(l1)) == 0,
+                   "Gate 45c: custom FIFO-B0 + Elastic-B1 SCARQW4S v2 save/load 0.0-ULP parity");
+        scar_qw4_cpu_close(ec4);
+        scar_qw4_cpu_close(ec3);
+        (void)unlink(p_st2); (void)unlink(p_st); (void)unlink(p_u); (void)unlink(p_b); (void)unlink(p_e); (void)unlink(p_m);
+    }
+
+    /* 45d: Calibrated raw-scale m_8 spec horizon (1.50f) & 4-hop prev4 collision chain in ScarQw4TokenDrafter */
+    {
+        CHECK_TRUE(SCAR_QW4_SPEC_LOW_M8_THRESH_F32 == 1.50f &&
+                   SCAR_QW4_SPEC_MAX_4G_HOPS == 4u &&
+                   scar_core_qw4_spec_draft_horizon(6u, 8u, 0.95f, 1u, 1.49f, 0u) == 4u &&
+                   scar_core_qw4_spec_draft_horizon(6u, 8u, 0.95f, 1u, 1.51f, 0u) == 8u,
+                   "Gate 45d: m_8=1.49f throttles <= 4 while m_8=1.51f stays 8");
+
+        ScarQw4TokenDrafter* d = scar_qw4_token_drafter_create();
+        CHECK_TRUE(d != NULL, "Gate 45d: create drafter");
+        /* Push an earlier 8-token match [100..107] -> 201,202,203,204, then a later shorter 4-gram match
+         * [999, 104, 105, 106, 107] -> 301,302 (so hop 0 = shorter 4-gram, hop 1 = longer 8-gram!), then query [100..107]. */
+        const uint32_t seq[24] = {
+            100u, 101u, 102u, 103u, 104u, 105u, 106u, 107u, 201u, 202u, 203u, 204u,
+            999u, 104u, 105u, 106u, 107u, 301u, 302u,
+            100u, 101u, 102u, 103u, 104u
+        };
+        scar_qw4_token_drafter_push_batch(d, seq, 24u);
+        scar_qw4_token_drafter_push(d, 105u);
+        scar_qw4_token_drafter_push(d, 106u);
+        scar_qw4_token_drafter_push(d, 107u);
+        ScarQw4StepMetrics hm = { 0 };
+        hm.max_prob = 0.98f; hm.support_size = 1u; hm.cap_margin_m8 = 2.0f;
+        uint32_t drafts[SCAR_QW4_SPEC_MAX_DRAFT];
+        uint32_t mlen = 0u;
+        uint32_t np = scar_qw4_token_drafter_propose(d, 8u, &hm, drafts, &mlen);
+        CHECK_TRUE(mlen == 8u && np >= 4u && drafts[0] == 201u && drafts[1] == 202u,
+                   "Gate 45d: 4-hop prev4 chain finds longer 8-gram at hop 1 over shorter 4-gram at hop 0");
+        scar_qw4_token_drafter_destroy(d);
+    }
+
+    printf("[PASS] Gate 45: Wave 2M-2 Top-1 NoPE Supersede, 4..16 Q15 Ramp+Neighbor, Elastic ThinkRing & 4-Hop prev4\n");
+    return 0;
+}
+
 int main(void) {
     printf("=== Sovereign Native C99/C11 Phase 0 & Phase 4 Verification Suite ===\n");
     if (test_gate1_math_2e_and_tsallis() != 0) return 1;
@@ -19647,6 +19883,7 @@ int main(void) {
     if (test_gate42_wave2l1_moe_lru_budget_s3fifo_and_4k_dma_dry() != 0) return 1;
     if (test_gate43_wave2l2_mdl_grace_m8_repulsion_and_supersede() != 0) return 1;
     if (test_gate44_wave2m1_row_tgs_scache_params_and_slab_alias() != 0) return 1;
-    printf("=== ALL 44 SOVEREIGN C99 PHASE 0 & PHASE 4 GATES PASSED 100%% ===\n");
+    if (test_gate45_wave2m2_top1_nope_ramp_nb_elastic_think_and_prev4() != 0) return 1;
+    printf("=== ALL 45 SOVEREIGN C99 PHASE 0 & PHASE 4 GATES PASSED 100%% ===\n");
     return 0;
 }

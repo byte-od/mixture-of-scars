@@ -38,7 +38,7 @@ extern "C" {
 #define SCAR_QW4_AGENT_MAX_MESSAGES            512u
 #define SCAR_QW4_AGENT_MAX_TOOL_CALLS          32u
 #define SCAR_QW4_AGENT_MAX_STOP_STRINGS        8u
-#define SCAR_QW4_AGENT_DEFAULT_MAX_TOKENS      512u
+#define SCAR_QW4_AGENT_DEFAULT_MAX_TOKENS      2048u
 #define SCAR_QW4_AGENT_HARD_MAX_TOKENS         16384u
 #define SCAR_QW4_AGENT_MAX_STRBUF              (16u * 1024u * 1024u)
 #define SCAR_QW4_USCAR_REMEMBER_MAX_BODY_BYTES 65536u
@@ -475,7 +475,7 @@ void scar_qw4_chat_request_free(ScarQw4ChatRequest* req);
 void scar_qw4_parsed_output_free(ScarQw4ParsedOutput* out);
 
 /* Wave 1A: Max single-turn canonical reconciliation tokens in Regime B post-turn PrefixCache capture. */
-#define SCAR_QW4_POST_TURN_RECONCILE_MAX_TOKENS 2048u
+#define SCAR_QW4_POST_TURN_RECONCILE_MAX_TOKENS 2560u
 
 /* Wave 1A: Exact 0.0-ULP post-turn PrefixCache capture matching Turn k+1 ChatML wire history verbatim.
  *   - Regime A (Live-State Fast Path): if canonical turn tokens share the entire stepped prefix, steps only the
@@ -974,8 +974,8 @@ static inline void scar_qw4_live_think_router_wipe_ephemeral(
 }
 
 /* ============================================================================
- * 6b. Wave 2J-3: Sovereign Bounded O(1) Dual-Hash Token Drafter & Speculative
- *     Decode Helper (768 KiB fixed arena, zero rebuilds, zero external draft model)
+ * 6b. Wave 2J-3/2M-2: Sovereign Bounded O(1) Dual-Hash Token Drafter & Speculative
+ *     Decode Helper (896 KiB fixed arena, zero rebuilds, zero external draft model)
  * ============================================================================ */
 
 typedef struct ScarQw4TokenDrafter ScarQw4TokenDrafter;
@@ -994,7 +994,7 @@ void scar_qw4_token_drafter_set_ssd_mode(ScarQw4TokenDrafter* d, int ssd_stream_
 void scar_qw4_token_drafter_push(ScarQw4TokenDrafter* d, uint32_t tok);
 void scar_qw4_token_drafter_push_batch(ScarQw4TokenDrafter* d, const uint32_t* toks, size_t count);
 /* Proposes up to min(max_draft, SCAR_QW4_SPEC_MAX_DRAFT) continuation tokens matching the most recent
- * strictly earlier suffix (4-gram direct + bounded 16-hop 2-gram chain extended up to 16 tokens).
+ * strictly earlier suffix (<= 4-hop 4-gram chain + bounded 16-hop 2-gram chain extended up to 16 tokens).
  * Returns count of drafted tokens written to out_drafts, and optionally writes *out_match_len_opt. */
 uint32_t scar_qw4_token_drafter_propose(
     const ScarQw4TokenDrafter* d,

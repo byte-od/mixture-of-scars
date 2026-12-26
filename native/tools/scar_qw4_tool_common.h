@@ -47,7 +47,21 @@ typedef struct {
     int                 uscar_create;
     int                 auto_rrr_drain;
     int                 biorth_buckets_set;
+    int                 ring_len_set;
 } ScarQw4ToolOpts;
+
+/* Wave 2M-2 DRY: Single-source effective CLI ring_len. Preserves exact 512 default for single-bank & explicit
+ * programmatic overrides (e.g. scar-qw4-serve --self-test ring_len=64), while scaling multi-bank CLI profiles
+ * (think/agent/agent-pro) to 1280 so Bank 0 never shrinks below single-bank context when --ring-len is omitted. */
+static inline uint32_t scar_qw4_tool_effective_ring_len(const ScarQw4ToolOpts* o) {
+    if (o == NULL) return SCAR_QW4_DEFAULT_CLI_RING_LEN;
+    if (!o->ring_len_set &&
+        o->cfg.ring_len == SCAR_QW4_DEFAULT_CLI_RING_LEN &&
+        o->ring_profile != SCAR_QW4_RING_PROFILE_SINGLE) {
+        return SCAR_QW4_DEFAULT_CLI_MULTI_BANK_RING_LEN;
+    }
+    return o->cfg.ring_len;
+}
 
 static inline void scar_qw4_tool_opts_init(ScarQw4ToolOpts* o) {
     memset(o, 0, sizeof(*o));
@@ -143,6 +157,7 @@ static inline int scar_qw4_tool_parse_common_opt(
                                        SCAR_QW4_MIN_RING_LEN, SCAR_QW4_MAX_RING_LEN, &o->cfg.ring_len) != 0) {
             return -1;
         }
+        o->ring_len_set = 1;
     } else if (strcmp(a, "--biorth-slots") == 0) {
         if (++(*io_idx) >= argc ||
             scar_cli_parse_u32_bounded(prog_tag, "--biorth-slots", argv[*io_idx],
@@ -289,6 +304,7 @@ static inline int scar_qw4_tool_open_engine(
 ) {
     memset(out_te, 0, sizeof(*out_te));
     ScarQw4EngineConfig cfg = o->cfg;
+    cfg.ring_len = scar_qw4_tool_effective_ring_len(o);
     if (!o->biorth_buckets_set && cfg.biorth_buckets <= 1u) {
         cfg.biorth_buckets = scar_core_qw4_auto_biorth_buckets(cfg.biorth_slots);
     }
@@ -799,11 +815,11 @@ static inline void scar_qw4_tool_print_common_opts(FILE* fp) {
         "  --disk-cache-entries <N>  Max persisted disk prefix entries in [0..64] (default: 16)\n"
         "  --disk-cache-mb <N>       Max persisted disk prefix bytes in MiB [0..16384] (default: 4096)\n"
         "  --prefix-stride <N>       Disk-only intermediate prefix checkpoint stride (0=off, default: 4096)\n"
-        "  --ring-len <4..2048>      SCache SlidingRing capacity (default: 512)\n"
+        "  --ring-len <4..2048>      SCache SlidingRing capacity (default: 512 single, 1280 multi-bank)\n"
         "  --ring-profile <mode>     ScarRingBank profile: single|think|agent|agent-pro (default: single)\n"
         "  --ring-fp16               Store SCache Ring K/V in 2^E-equilibrated FP16 (-50%% ring RAM/BW)\n"
         "  --biorth-fp16             Store SCache Biorth K/V in 2^E-equilibrated FP16 (-50%% Biorth RAM/BW)\n"
-        "  --ring-elastic            Enable 2-Zone Elastic Bank-0 retention (protected 25%% tail + attn head)\n"
+        "  --ring-elastic            Enable 2-Zone Elastic Bank-0 + EPHEMERAL ThinkRing (cap>=16) retention\n"
         "  --hier-prune              Enable 2-Level MasterCtrlRing exact 0.0-ULP Cauchy-Schwarz block pruning\n"
         "  --biorth-slots <4..8192>  Per-KV-head BiorthogonalDualWheel total slots (default: 256)\n"
         "  --biorth-buckets <1..128> Power-of-2 Walsh-Rademacher Biorth buckets (auto-derived when >64 slots)\n"

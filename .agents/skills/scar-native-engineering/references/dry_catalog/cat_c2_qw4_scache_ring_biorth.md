@@ -1,6 +1,6 @@
 # Categoria C2 — `SCache MH` BiorthogonalDualWheel, `knorm`, `ScarRingBank` & `MasterCtrlRing`
 
-> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `C2`** · **`227` Estado 1 + `24` Estado 2 = `251` símbolos (`0` Estado 3)**
+> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `C2`** · **`239` Estado 1 + `24` Estado 2 = `263` símbolos (`0` Estado 3)**
 
 ## Categoria C2 — `SCache MH` BiorthogonalDualWheel, `knorm`, `ScarRingBank` & `MasterCtrlRing`
 
@@ -25,7 +25,7 @@
 | `SCAR_QW4_BIORTH_RECALL_CAP_F32` | `native/include/scar_math_2e_core.inc` | All | Teto anti-freeze `1.40f` de reforço por recall |
 | `SCAR_QW4_BIORTH_AGE_FLOOR_F32` | `native/include/scar_math_2e_core.inc` | All | Piso não-apodrecente `0.85f` do fator racional de idade |
 | `scar_core_qw4_biorth_recall_boost_f32` | `native/include/scar_math_2e_core.inc` | All | Reforço Law-7 fail-closed de saliência em hit de recall `Biorth` |
-| `SCAR_QW4_RING_ATTN_MIN_AGE` | `native/include/scar_math_2e_core.inc` | All | Idade mínima `16u` no `SlidingRing` para acumular atenção `Q15` não-local |
+| `SCAR_QW4_RING_ATTN_MIN_AGE` | `native/include/scar_math_2e_core.inc` | All | Idade de peso pleno `16u` da rampa inteira `[4..16]` de atenção `Q15` não-local no `SlidingRing` |
 | `SCAR_QW4_Q15_BASE_SCALE_U32` | `native/include/scar_math_2e_core.inc` | All | Escala inteira base `32768u` (`Q15`) para acumulação determinística de atenção |
 | `SCAR_QW4_STATE_MAX_ATTN_Q15` | `native/include/scar_math_2e_core.inc` | All | Teto saturante `1u << 30` de atenção Q15 anti-wrap |
 | `scar_core_qw4_q15_unit_u32` | `native/include/scar_math_2e_core.inc` | All | Quantum inteiro `Q15` overflow-safe por razão `gqa_rep` |
@@ -47,8 +47,8 @@
 | `scar_core_qw4_biorth_nope_enabled` | `native/include/scar_math_2e_core.inc` | All | Predicado canônico de ativação NoPE `hd > rot_dim && hd - rot_dim >= 32` sem underflow |
 | `SCAR_QW4_BIORTH_MUT_NOPE_MIN_N2_F32` | `native/include/scar_math_2e_core.inc` | All | Piso `0.05f` de energia NoPE `||k_nope||_2^2` prevenindo falsos positivos `0/0` |
 | `SCAR_QW4_BIORTH_MUT_VCOS_MAX_F32` | `native/include/scar_math_2e_core.inc` | All | Teto `0.80f` de cosseno de valor para confirmar mutação factual real antes de atenuar slot antigo |
-| `scar_core_qw4_biorth_nope_cos_hit` | `native/include/scar_math_2e_core.inc` | All | Predicado de colisão NoPE (`cos_nope >= 0.94`, imune a AGX-FTZ e `FLT_MAX`, `0/0 -> 0`) |
-| `scar_core_qw4_biorth_supersede_sal_f32` | `native/include/scar_math_2e_core.inc` | All | Atenuação exata $2^{-2}$ (`0.25x`) de saliência de slot Biorth substituído temporalmente |
+| `scar_core_qw4_biorth_nope_cos_hit` | `native/include/scar_math_2e_core.inc` | All | Predicado de colisão NoPE (`cos_nope >= 0.975`, imune a AGX-FTZ e `FLT_MAX`, `0/0 -> 0`) |
+| `scar_core_qw4_biorth_supersede_sal_f32` | `native/include/scar_math_2e_core.inc` | All | Atenuação exata $2^{-1}$ (`0.50x`) de saliência de slot Biorth substituído temporalmente |
 | `SCAR_QW4_WFAST_LR_F32` | `native/include/scar_math_2e_core.inc` | All | Taxa fixa `0.25f` de atualização `W_fast` em `SCache MH` |
 | `scar_core_qw4_biorth_ridge_f32` | `native/include/scar_math_2e_core.inc` | All | Ridge adaptativo de Gram Cholesky (`5e-3f` quando `bcnt > hd`, else `1e-3f`) |
 | `SCAR_QW4_BIORTH_WOODBURY_REFRESH_PERIOD` | `native/include/scar_math_2e_core.inc` | All | Período `64u` de refresh Cholesky anti-drift de `G_inv` |
@@ -157,9 +157,9 @@
 | `SCAR_QW4_BANK_EPHEMERAL` | `native/include/scar_math_2e_core.inc` | All | Flag `0x01u` de banco efêmero (`0 B` em `SCARQW4S v2`, proíbe `PROMOTE`) |
 | `SCAR_QW4_BANK_PROMOTE` | `native/include/scar_math_2e_core.inc` | All | Flag `0x02u` habilitando promoção de evicção do banco para `W_fast`/`Biorth`/`.uscar` |
 | `SCAR_QW4_BANK_ACTIVE_MASK` | `native/include/scar_math_2e_core.inc` | All | Máscara `EPHEMERAL \| PROMOTE \| ELASTIC \| SUPERSEDE \| FREEZE_ONCE` de políticas ativas fail-closed |
-| `SCAR_QW4_BANK_ELASTIC` | `native/include/scar_math_2e_core.inc` | All | Flag `0x04u` de evicção elástica 2-Zonas em Bank 0 |
-| `SCAR_QW4_ELASTIC_MIN_CAP` | `native/include/scar_math_2e_core.inc` | All | Capacidade mínima `16u` de Bank 0 para modo elástico 2-Zonas |
-| `SCAR_QW4_SC_CTRL_RING_ELASTIC` | `native/include/scar_math_2e_core.inc` | All | Bit `0x04u` de `bank_ctrl_flags` sinalizando 2-Zonas elástico Bank 0 |
+| `SCAR_QW4_BANK_ELASTIC` | `native/include/scar_math_2e_core.inc` | All | Flag `0x04u` de evicção elástica 2-Zonas em Bank 0 e `EPHEMERAL` ThinkRing (`cap >= 16`) |
+| `SCAR_QW4_ELASTIC_MIN_CAP` | `native/include/scar_math_2e_core.inc` | All | Capacidade mínima `16u` de Bank 0 e `EPHEMERAL` ThinkRing para modo elástico 2-Zonas |
+| `SCAR_QW4_SC_CTRL_RING_ELASTIC` | `native/include/scar_math_2e_core.inc` | All | Bit `0x04u` de `bank_ctrl_flags` sinalizando 2-Zonas elástico (Bank 0 / `EPHEMERAL` ThinkRing) |
 | `scar_core_qw4_bank_ctrl_elastic` | `native/include/scar_math_2e_core.inc` | All | Extrator `ring_elastic` de `bank_ctrl_flags` |
 | `scar_core_qw4_ring_aux_has_birth` | `native/include/scar_math_2e_core.inc` | All | Predicado único `(nb >= 2 \|\| is_elastic)` de alocação/leitura de `ring_birth` |
 | `scar_core_qw4_elastic_tail_len` | `native/include/scar_math_2e_core.inc` | All | Cauda FIFO protegida exata `(cap >= 16) ? (cap >> 2) : 0u` do modo elástico 2-Zonas |
@@ -234,6 +234,18 @@
 | `scar_core_qw4_fold_mean_2e_f32` | `native/include/scar_math_2e_core.inc` | All | Média dobrada `2^E` FTZ-imune em `q_fold` tiles de passo `D` para consulta/captura `.uscar v2` |
 | `scar_core_cs_ball_upper_bound_f32` | `native/include/scar_math_2e_core.inc` | All | Cota superior fail-closed Cauchy-Schwarz com guarda `c_norm` anti-cancelamento (`Qw4 C99/MSL/CUDA` + `ScarPhysicalSCacheO1`) |
 | `scar_core_tsallis15_can_prune_f32` | `native/include/scar_math_2e_core.inc` | All | Predicado exato fail-closed de poda `Tsallis-1.5` `0.0-ULP` (`Qw4 C99/MSL/CUDA` + `ScarPhysicalSCacheO1`) |
+| `SCAR_QW4_DEFAULT_CLI_MULTI_BANK_RING_LEN` | `native/include/scar_math_2e_core.inc` | All | Comprimento aditivo CLI `1280u` para perfis multi-banco (`think`/`agent`/`agent-pro`) preservando `512u` no modo `single` |
+| `SCAR_QW4_SPEC_MAX_4G_HOPS` | `native/include/scar_math_2e_core.inc` | All | Limite `4u` de saltos na cadeia reversa `prev4[32768]` de colisões 4-grama em `ScarQw4TokenDrafter` |
+| `SCAR_QW4_SPEC_LOW_M8_THRESH_F32` | `native/include/scar_math_2e_core.inc` | All | Limiar calibrado `1.50f` na escala bruta de `cap_margin_m8` para estrangulamento especulativo `<= 4` |
+| `SCAR_QW4_RING_ATTN_RAMP_MIN_AGE` | `native/include/scar_math_2e_core.inc` | All | Idade mínima `4u` da rampa inteira pura `[4..16]` de acumulação Q15 no anel `SCache` |
+| `SCAR_QW4_RING_NB_RADIUS` | `native/include/scar_math_2e_core.inc` | All | Raio `8u` de lookahead de vizinhos do anel em Q15 (`+1..+8` FIFO; `+-1..+-8` filtrado por birth futuro) |
+| `SCAR_QW4_RING_NB_MAX_BIRTH_DIFF` | `native/include/scar_math_2e_core.inc` | All | Delta máximo `12u` de `birth_step` futuro no lookahead de vizinhos do anel (`birth_opt != NULL`) |
+| `scar_core_qw4_ring_age_scale_q15_u32` | `native/include/scar_math_2e_core.inc` | All | Escalador inteiro puro `0-ULP` da rampa Q15 de idade `[4..16]` (`C99 == Metal == CUDA`) |
+| `scar_core_qw4_ring_nb_merge_q15_u32` | `native/include/scar_math_2e_core.inc` | All | Fusão `max(q_self, max_nb >> 1)` em Q15 bruto antes de `attn_sat_sal` (`C99 == Metal == CUDA`) |
+| `scar_core_qw4_ring_future_within_u32` | `native/include/scar_math_2e_core.inc` | All | Predicado unsigned sem overflow `1 <= b_cand - b_evict <= max_diff` para vizinhos futuros do anel |
+| `scar_core_qw4_ring_nb_max_q15_u32` | `native/include/scar_math_2e_core.inc` | All | Varredor único de vizinhos do anel em Q15 (`+1..+8` FIFO; `+-1..+-8` filtrado por birth futuro `1..12`; `C99 == Metal == CUDA`) |
+| `scar_core_qw4_bank_should_elastic_evict` | `native/include/scar_math_2e_core.inc` | All | Predicado único de despejo elástico por banco (`Bank 0` após `sink_cnt >= sink_len`; `EPHEMERAL` `b > 0` imediato) |
+| `scar_core_qw4_biorth_nope_cos_score_f32` | `native/include/scar_math_2e_core.inc` | All | Cosseno NoPE exato sem overflow até `FLT_MAX` em `{0} U [0.975, 1.0]` para seleção Top-1 de supersede (`C99 == Metal == CUDA`) |
 
 ### Estado 2 — Uso Único (`<= 1` uso direto ou `1` TU local, Alvo de Promoção Definido)
 | Símbolo (`<= 1` / Local) | Local Atual | Alvo de Promoção no 2º Consumidor |
@@ -245,8 +257,8 @@
 | `SCAR_QW4_BIORTH_AGE_SPAN_F32` | `native/include/scar_math_2e_core.inc` | `1.0f - SCAR_QW4_BIORTH_AGE_FLOOR_F32 = 0.15f`, `1×` em `scar_core_qw4_biorth_age_factor_f32` |
 | `SCAR_TSALLIS15_VAC_SUM_CEIL_F32` | `native/include/scar_math_2e_core.inc` | `1.0f - 1.0e-5f`, `1×` em `scar_core_tsallis15_vac_allows_cap_gain_f32` |
 | `SCAR_QW4_BIORTH_MUT_MIN_NOPE_DIM` | `native/include/scar_math_2e_core.inc` | `32u`, `1×` em `scar_core_qw4_biorth_nope_enabled` |
-| `SCAR_QW4_BIORTH_MUT_NOPE_COS_F32` | `native/include/scar_math_2e_core.inc` | `0.94f`, `1×` em `scar_core_qw4_biorth_nope_cos_hit` |
-| `SCAR_QW4_BIORTH_MUT_ATTEN_F32` | `native/include/scar_math_2e_core.inc` | `0.25f`, `1×` em `scar_core_qw4_biorth_supersede_sal_f32` |
+| `SCAR_QW4_BIORTH_MUT_NOPE_COS_F32` | `native/include/scar_math_2e_core.inc` | `0.975f`, `1×` em `scar_core_qw4_biorth_nope_cos_hit` |
+| `SCAR_QW4_BIORTH_MUT_ATTEN_F32` | `native/include/scar_math_2e_core.inc` | `0.50f` (`2^-1`), `1×` em `scar_core_qw4_biorth_supersede_sal_f32` |
 | `SCAR_QW4_BIORTH_WOODBURY_ALPHA_MIN_RATIO_F32` | `native/include/scar_math_2e_core.inc` | `0.25f`, `1×` em `scar_core_qw4_biorth_woodbury_alpha_ok_f32` |
 | `SCAR_QW4_BIORTH_DD_ABS_MAX_BITS` | `native/include/scar_math_2e_core.inc` | `0x49742400u` = `1e6f`, `1×` em `scar_core_qw4_biorth_dd_is_normal_f32` |
 | `SCAR_QW4_BIORTH_KNORM_EB_MIN` | `native/include/scar_math_2e_core.inc` | `108u` = `e=-148`, `1×` em `scar_core_qw4_knorm_valid_u32` |

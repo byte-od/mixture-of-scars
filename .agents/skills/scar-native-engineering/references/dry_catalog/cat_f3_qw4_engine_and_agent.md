@@ -1,6 +1,6 @@
 # Categoria F3 — `scar_qw4_engine.h`, `scar_qw4_internal.h`, `scar_qw4_agent.h` & `PrefixCache`/ChatML
 
-> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `F3`** · **`223` Estado 1 + `7` Estado 2 = `230` símbolos (`0` Estado 3)**
+> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `F3`** · **`225` Estado 1 + `7` Estado 2 = `232` símbolos (`0` Estado 3)**
 
 ## Categoria F3 — `scar_qw4_engine.h`, `scar_qw4_internal.h`, `scar_qw4_agent.h` & `PrefixCache`/ChatML
 
@@ -102,7 +102,7 @@
 | `scar_qw4_hier_seal_block_host` | `native/include/scar_qw4_internal.h` | C/C++ | Selador exato FP64 de bloco 32-slots `MasterCtrlRing` com guarda `ring_fp16` |
 | `scar_qw4_hier_rebuild_all_host` | `native/include/scar_qw4_internal.h` | C/C++/CUDA | Reconstrutor lazy pós-`load_state` zerando resíduos `EPHEMERAL` e selando blocos cheios |
 | `scar_qw4_calc_drain_ring_sizes` | `native/include/scar_qw4_internal.h` | C/C++/CUDA | Calculadora overflow-safe única de tamanho do anel drain `Biorth -> .uscar v2` |
-| `scar_qw4_calc_work_sc_bytes` | `native/include/scar_qw4_internal.h` | C/C++/CUDA | Calculadora overflow-safe única de `d_work_sc` (incl. `s_attn_stash` + `surp_stash` + `d_L_h`) |
+| `scar_qw4_calc_work_sc_bytes` | `native/include/scar_qw4_internal.h` | C/C++/CUDA | Calculadora overflow-safe única de `d_work_sc` (incl. `s_attn_stash` + `surp_stash` + `d_L_h` + `chunk_stash`) |
 | `scar_qw4_populate_gpu_step_metrics` | `native/include/scar_qw4_internal.h` | C/C++/CUDA | Preenchedor único de `ScarQw4StepMetrics` a partir dos buffers de telemetria GPU |
 | `scar_qw4_cpu_uscar_remember_tokens` | `native/include/scar_qw4_engine.h` | C/C++ | Captura e gravação de cartucho `.uscar v2` C99 com zeroização `scar_secure_zero_mem` |
 | `scar_qw4_cpu_uscar_drain_biorth` | `native/include/scar_qw4_engine.h` | C/C++ | Drenagem Online RRR `Biorth -> .uscar v2` C99 |
@@ -174,7 +174,8 @@
 | `scar_qw4_resolve_prefix_token_len` | `native/include/scar_qw4_agent.h` | C/C++ | Resolvedor $\mathcal{O}(n)$ sem reconstrução de HT BPE com verificação de barreira especial + fallback exato `memcmp` |
 | `scar_qw4_cached_prefill_ex` | `native/include/scar_qw4_agent.h` | C/C++ | Prefill cacheado com checkpoint BPE-invariante `save_prefix_len_opt` e tag `is_root` em `sys_prefix` |
 | `SCAR_QW4_AGENT_MAX_STRBUF` | `native/include/scar_qw4_agent.h` | C/C++ | Teto `16 MiB` de buffer de string ChatML/SSE |
-| `SCAR_QW4_POST_TURN_RECONCILE_MAX_TOKENS` | `native/include/scar_qw4_agent.h` | C/C++ | Teto `2048u` de reconciliação pós-turno Regime B |
+| `SCAR_QW4_AGENT_DEFAULT_MAX_TOKENS` | `native/include/scar_qw4_agent.h` | C/C++ | Teto padrão `2048u` de tokens gerados por turno agêntico quando `max_tokens` é omitido |
+| `SCAR_QW4_POST_TURN_RECONCILE_MAX_TOKENS` | `native/include/scar_qw4_agent.h` | C/C++ | Teto `2560u` de reconciliação pós-turno Regime B (cobrindo turno completo `2048` + `<\|im_end\|>\n`) |
 | `scar_qw4_cache_capture_post_turn_ex` | `native/include/scar_qw4_agent.h` | C/C++ | Captura exata Regime A/B (`0.0-ULP` + `tool_calls` + `enable_thinking` + sem poluir hits) |
 | `ScarQw4UscarRememberRequest` | `native/include/scar_qw4_agent.h` | C/C++ | Struct de `POST /v1/scar/uscar/remember` |
 | `scar_qw4_uscar_remember_request_free` | `native/include/scar_qw4_agent.h` | C/C++ | Liberação com zeroização segura de `ScarQw4UscarRememberRequest` |
@@ -217,11 +218,12 @@
 | `SCAR_QW4_DEFAULT_PREFIX_STRIDE` | `native/include/scar_qw4_agent.h` | C/C++ | Stride padrão `4096u` de checkpoints intermediários `SCARQW4P` em disco |
 | `scar_qw4_prefix_cache_set_stride` | `native/include/scar_qw4_agent.h` | C/C++ | Configurador fail-closed de stride disk-only em `ScarQw4PrefixCache` |
 | `scar_qw4_tool_open_prefix_cache` | `native/tools/scar_qw4_tool_common.h` | C/C++ | Abertura/anexação única de `ScarQw4PrefixCache` (RAM + disco `--state-dir` + stride) |
+| `scar_qw4_tool_effective_ring_len` | `native/tools/scar_qw4_tool_common.h` | C/C++ | Resolvedor único de `ring_len` efetivo CLI (`512u` single / `1280u` multi-banco aditivo / preservação de override explícito) |
 | `scar_qw4_tool_sync_prefix_after_uscar` | `native/tools/scar_qw4_tool_common.h` | C/C++ | Sincronização única pós-mutação `.uscar v2` (`purge` + `uscar_epoch` + `reset_engine_state` opcional) |
 | `scar_qw4_prefix_cache_put` | `native/include/scar_qw4_agent.h` | C/C++ | Inserção LRU RAM+disco `is_root=0` em `ScarQw4PrefixCache` |
-| `ScarQw4TokenDrafter` | `native/include/scar_qw4_agent.h` | C/C++ | Índice rolling dual-hash `O(1)` (`768 KiB`) sem modelo draft |
+| `ScarQw4TokenDrafter` | `native/include/scar_qw4_agent.h` | C/C++ | Índice rolling dual-hash `O(1)` (`896 KiB`, `prev2` + cadeia 4-hop `prev4`) sem modelo draft |
 | `ScarQw4SpecStats` | `native/include/scar_qw4_agent.h` | C/C++ | Telemetria especulativa |
-| `scar_qw4_token_drafter_create` | `native/include/scar_qw4_agent.h` | C/C++ | Alocador `768 KiB` `ScarQw4TokenDrafter` |
+| `scar_qw4_token_drafter_create` | `native/include/scar_qw4_agent.h` | C/C++ | Alocador `896 KiB` `ScarQw4TokenDrafter` |
 | `scar_qw4_token_drafter_destroy` | `native/include/scar_qw4_agent.h` | C/C++ | Liberador `ScarQw4TokenDrafter` |
 | `scar_qw4_token_drafter_reset` | `native/include/scar_qw4_agent.h` | C/C++ | Reset `O(1)` de `ScarQw4TokenDrafter` (preservando `ssd_stream_mode`) |
 | `scar_qw4_token_drafter_set_ssd_mode` | `native/include/scar_qw4_agent.h` | C/C++ | Configurador explícito de modo `MoE-LRU` SSD (`ssd_stream_mode`) em `ScarQw4TokenDrafter` |

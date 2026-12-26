@@ -631,7 +631,7 @@ int  scar_safetensors_read_i64(
 #define SCAR_QW4_STATE_VERSION_V2          2u
 #define SCAR_QW4_STATE_FLAG_HAS_ENGRAM     0x0001u
 #define SCAR_QW4_STATE_FLAG_RING_FP16      0x0002u /* v2 only (Stage 2D-2): 2^E-equilibrated FP16 Ring K/V */
-#define SCAR_QW4_STATE_FLAG_RING_ELASTIC   0x0004u /* v2 only (Stage 2D-3): 2-Zone elastic Bank-0 eviction (order via ring_birth) */
+#define SCAR_QW4_STATE_FLAG_RING_ELASTIC   0x0004u /* v2 only (Stage 2D-3/2M-2): 2-Zone elastic Bank-0 / EPHEMERAL ThinkRing eviction (order via ring_birth) */
 #define SCAR_QW4_STATE_FLAG_HAS_RING_TAG   0x0008u /* v2 only (Stage 2D-2): ArtifactRing ring_tag[persisted] */
 #define SCAR_QW4_STATE_FLAG_BIORTH_SLIM    0x0010u /* v2 only (Wave 2H-1): packed uint32 sc_biorth_knorm, zero sc_bkr/sc_bp */
 #define SCAR_QW4_STATE_FLAG_BIORTH_FP16    0x0020u /* v2 only (Wave 2H-2): 2^E-equilibrated FP16 Biorth K/V + sc_bkvexp */

@@ -2144,7 +2144,8 @@ __global__ void k_qw4_scache_mh_update(
     if (rval > b_cap)  rval = b_cap;
 
     int evicting_now  = (rval >= b_cap) ? 1 : 0;
-    int elastic_evict = (evicting_now && wb == 0u && is_el && sink_cnt >= sink_len) ? 1 : 0;
+    int elastic_evict = scar_core_qw4_bank_should_elastic_evict(
+        evicting_now, wb, b_pol, sink_cnt, sink_len);
     uint32_t vslot = rpos;
     if (elastic_evict) {
         if (tid == 0u) {
@@ -2361,9 +2362,12 @@ __global__ void k_qw4_scache_mh_update(
                 pred[c]  = qw4_cu_ring_load_f32(
                     ring_v, ring_attn_q15, kvexp_off, rl, gslot, kv_dim, hd, c, is_fp16, 1);
             }
+            const uint32_t* birth_ptr = (has_birth != 0) ? (ring_attn_q15 + (size_t)birth_off) : nullptr;
             for (uint32_t hkv = tid; hkv < n_kv; hkv += 256u) {
+                const uint32_t* attn_h = ring_attn_q15 + (size_t)hkv * (size_t)rl;
+                uint32_t max_nb = scar_core_qw4_ring_nb_max_q15_u32(attn_h, birth_ptr, b_off, b_cap, vslot, evict_step);
                 s_attn_stash[hkv] = scar_core_qw4_attn_sat_sal_f32(
-                    ring_attn_q15[(size_t)hkv * (size_t)rl + (size_t)gslot], gqa_rep);
+                    scar_core_qw4_ring_nb_merge_q15_u32(attn_h[gslot], max_nb), gqa_rep);
             }
             biorth_evict_flag = 1u;
             evict_step_out = evict_step;
@@ -2942,8 +2946,8 @@ __global__ void k_qw4_scache_mh_biorth_update(
 
     /* 3. Warp-parallel FP64 admission dot products s_dk[m] = <s_ku, bk_h[m]> + fused NoPE semantic override mask (0 extra reads!) */
     const bool nope_en = (scar_core_qw4_biorth_nope_enabled(hd, rot_dim) != 0);
+    float ku_nope_n2 = 0.0f;
     if (bc > 0u) {
-        float ku_nope_n2 = 0.0f;
         if (nope_en) {
             if (tid < SCAR_QW4_BIORTH_BUCKET_MASK_WORDS) s_mut_mask[tid] = 0u;
             float ln2 = 0.0f;
@@ -3068,11 +3072,12 @@ __global__ void k_qw4_scache_mh_biorth_update(
         } else {
             float cand_score = scar_core_qw4_biorth_cand_score_f32(r_perp_sq, s_eff);
             if (r_perp_sq > 0.0f && cand_score >= sp.surp_thresh) {
-                bool any_sup = false;
+                /* Wave 2J-1b / 2M-2: Precision-guarded Top-1 NoPE temporal override (0.975f, 0.50x, 0 extra SMEM!) */
+                uint32_t best_sup_slot = 0xFFFFFFFFu;
+                float    best_sup_cos  = 0.0f;
                 if (nope_en && bc > 0u) {
                     for (uint32_t w = 0u; w < SCAR_QW4_BIORTH_BUCKET_MASK_WORDS; ++w) {
                         uint32_t wm = s_mut_mask[w];
-                        uint32_t sm = 0u;
                         while (wm != 0u) {
                             uint32_t bbit = (uint32_t)__ffs((int)wm) - 1u;
                             wm &= (wm - 1u);
@@ -3082,12 +3087,31 @@ __global__ void k_qw4_scache_mh_biorth_update(
                                     ? scar_core_qw4_vec_cos_2e_f32_f16(vr_src, ((const uint16_t*)bv_h) + (size_t)m * (size_t)hd, hd)
                                     : scar_core_qw4_vec_cos_2e_f32(vr_src, ((const float*)bv_h) + (size_t)m * (size_t)hd, hd);
                                 if (cv < SCAR_QW4_BIORTH_MUT_VCOS_MAX_F32) {
-                                    sm |= (1u << bbit);
-                                    any_sup = true;
+                                    float ndot = 0.0f, mn2 = 0.0f;
+                                    if (is_bfp16 != 0) {
+                                        const uint16_t* km16 = ((const uint16_t*)bk_h) + (size_t)m * (size_t)hd;
+                                        int ke_m = scar_core_qw4_ring_fp16_unpack_k_exp(bke_h[m]);
+                                        for (uint32_t c = rot_dim; c < hd; ++c) {
+                                            float km_c = scar_core_qw4_ring_fp16_decode_elem_f32((uint32_t)km16[c], ke_m);
+                                            ndot += s_ku[c] * km_c;
+                                            mn2  += km_c * km_c;
+                                        }
+                                    } else {
+                                        const float* km = ((const float*)bk_h) + (size_t)m * (size_t)hd;
+                                        for (uint32_t c = rot_dim; c < hd; ++c) {
+                                            float km_c = km[c];
+                                            ndot += s_ku[c] * km_c;
+                                            mn2  += km_c * km_c;
+                                        }
+                                    }
+                                    float ncos = scar_core_qw4_biorth_nope_cos_score_f32(ndot, ku_nope_n2, mn2);
+                                    if (ncos > best_sup_cos) {
+                                        best_sup_cos  = ncos;
+                                        best_sup_slot = m;
+                                    }
                                 }
                             }
                         }
-                        s_mut_mask[w] = sm;
                     }
                 }
                 if (bc < b_sub) {
@@ -3098,31 +3122,20 @@ __global__ void k_qw4_scache_mh_biorth_update(
                     uint32_t cur_step = sp.step_idx;
                     for (uint32_t m = 0u; m < bc; ++m) {
                         float age_f = scar_core_qw4_biorth_age_factor_f32(cur_step, bb_h[m], sp.sal_decay);
-                        float bsm = (any_sup && (((s_mut_mask[m >> 5u] >> (m & 31u)) & 1u) != 0u))
+                        float bsm = (m == best_sup_slot)
                             ? scar_core_qw4_biorth_supersede_sal_f32(bsal_h[m]) : bsal_h[m];
                         float sc_m  = scar_core_qw4_biorth_slot_score_f32(uloo_h[m], bsm, age_f);
                         if (sc_m < worst_score) { worst_score = sc_m; worst = m; }
                     }
                     if (cand_score > worst_score) {
                         slot = worst; dw = 1u;
-                        bool worst_sup = any_sup && (((s_mut_mask[worst >> 5u] >> (worst & 31u)) & 1u) != 0u);
-                        drain_slot = worst_sup ? 0xFFFFFFFFu : worst;
+                        drain_slot = (worst == best_sup_slot) ? 0xFFFFFFFFu : worst;
                         ev_birth   = bb_h[worst];
                         ev_score   = worst_score;
                     }
                 }
-                if (dw != 0u && any_sup) {
-                    for (uint32_t w = 0u; w < SCAR_QW4_BIORTH_BUCKET_MASK_WORDS; ++w) {
-                        uint32_t wm = s_mut_mask[w];
-                        while (wm != 0u) {
-                            uint32_t bbit = (uint32_t)__ffs((int)wm) - 1u;
-                            wm &= (wm - 1u);
-                            uint32_t m = (w << 5u) + bbit;
-                            if (m < bc && m != slot) {
-                                bsal_h[m] = scar_core_qw4_biorth_supersede_sal_f32(bsal_h[m]);
-                            }
-                        }
-                    }
+                if (dw != 0u && best_sup_slot < bc && best_sup_slot != slot) {
+                    bsal_h[best_sup_slot] = scar_core_qw4_biorth_supersede_sal_f32(bsal_h[best_sup_slot]);
                 }
             }
         }
@@ -3892,8 +3905,9 @@ __global__ void k_qw4_scache_mh_recall(
                 uint32_t ring_age = (has_birth != 0)
                     ? scar_core_qw4_ring_birth_age_u32(sp.step_idx, ring_attn_q15[(size_t)birth_off + (size_t)gs])
                     : scar_core_qw4_ring_age_u32(cur_slot, gs, rl);
-                if (ring_age >= SCAR_QW4_RING_ATTN_MIN_AGE) {
-                    qw4_cu_atomic_sat_add_q15(&ring_attn_q15[(size_t)hkv * (size_t)rl + (size_t)gs], qv);
+                uint32_t q_scaled = scar_core_qw4_ring_age_scale_q15_u32(qv, ring_age);
+                if (q_scaled > 0u) {
+                    qw4_cu_atomic_sat_add_q15(&ring_attn_q15[(size_t)hkv * (size_t)rl + (size_t)gs], q_scaled);
                 }
             } else if (j >= rval_now + sink_cnt) {
                 uint32_t m_phys = qw4_cu_map_biorth_slot_pref(j - (rval_now + sink_cnt), bcnt, kb, b_sub, s_bpref);

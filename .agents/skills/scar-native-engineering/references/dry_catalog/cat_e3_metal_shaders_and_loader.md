@@ -130,7 +130,7 @@
 | `msl_qw4_sgm_subhalf_err4` | `native/src/metal/scar_infer_shaders.metal` | MSL | Acumulador vetorial 4-lanes de erro sub-half hoisted acima de `SCAR_MSL_ENABLE_SGM` (`k_qw4_block_gemm_i4_sgm` + `k_qw4_raw_f16_gemm_sgm` `use_vec4`) |
 | `msl_qw4_sgm_store` | `native/src/metal/scar_infer_shaders.metal` | MSL | Template único `<MR, MT, MR_CAP, MT_CAP>` store SRAM `simdgroup_float8x8` (`<2,2>` em `raw_f16_gemm_sgm` + `6p`, `<2,4,4,4>`/`<4,4,4,4>` em `i4_sgm`) |
 | `msl_qw4_engram_fuse_stream` | `native/src/metal/scar_infer_shaders.metal` | MSL | Helper único por stream PLE/Engram (RMS + dot `2^E` + porta $C^1$ + `norm_conv`) |
-| `msl_qw4_scache_add_q15_slot` | `native/src/metal/scar_infer_shaders.metal` | MSL | Helper único de reforço Q15 não-local (`Ring` + `Biorth`) |
+| `msl_qw4_scache_add_q15_slot` | `native/src/metal/scar_infer_shaders.metal` | MSL | Helper único de reforço Q15 não-local com rampa `[4..16]` (`Ring` + `Biorth` + intra-chunk `d_intra_q15`) |
 | `msl_qw4_scache_accum_cand_tile` | `native/src/metal/scar_infer_shaders.metal` | MSL | Helper único de acumulação V em tiles de 64 com máscara Law-7 `2^E` compartilhado em `k_qw4_scache_mh_recall` |
 | `msl_qw4_scache_accum_slow_v_2e` | `native/src/metal/scar_infer_shaders.metal` | MSL | Helper único de fallback frio Law-7 `2^E` sobre `d_work` para canais marcados em `s_v_slow_mask` (`r_sc[17]` + denso em `k_qw4_scache_mh_recall`) |
 | `msl_qw4_scale_dot_2e_f32` | `native/src/metal/scar_infer_shaders.metal` | MSL | Escalador `2^E` `0.0-ULP` de produto interno |

@@ -3141,10 +3141,10 @@ static int qw4_state_resolve_bind_v2(
         return -1;
     }
     const int is_el   = ((eb->state_v2_flags & SCAR_QW4_STATE_FLAG_RING_ELASTIC) != 0u) ? 1 : 0;
-    const int b0_el   = ((eb->ring_banks[0].policy_flags & SCAR_QW4_BANK_ELASTIC) != 0u) ? 1 : 0;
+    const int any_el  = scar_qw4_banks_have_flag(eb->ring_banks, nb, SCAR_QW4_BANK_ELASTIC);
     const int has_tag = ((eb->state_v2_flags & SCAR_QW4_STATE_FLAG_HAS_RING_TAG) != 0u) ? 1 : 0;
     const int has_sup = scar_qw4_banks_have_supersede(eb->ring_banks, nb);
-    if (is_el != b0_el || has_tag != has_sup) return -1;
+    if (is_el != any_el || has_tag != has_sup) return -1;
     uint64_t bspec_b = qw4_state_v2_bank_specs_aligned_bytes(nb);
     if (bspec_b == 0ULL || scar_checked_add_u64(&descs_off, bspec_b) != 0) return -1;
     *out_nb        = nb;
@@ -3352,7 +3352,7 @@ int scar_qw4_state_calc_layer_layout(
         if (has_tag && min_pers_banks < 2u) min_pers_banks = 2u;
         if (eph > 0u && min_pers_banks + 1u > nb) return -1;
         uint32_t min_b0 = (hdr->sink_len > SCAR_QW4_MIN_RING_LEN) ? hdr->sink_len : SCAR_QW4_MIN_RING_LEN;
-        if (is_el && min_b0 < SCAR_QW4_ELASTIC_MIN_CAP) min_b0 = SCAR_QW4_ELASTIC_MIN_CAP;
+        if (is_el && eph < SCAR_QW4_ELASTIC_MIN_CAP && min_b0 < SCAR_QW4_ELASTIC_MIN_CAP) min_b0 = SCAR_QW4_ELASTIC_MIN_CAP;
         if (pers < min_b0 + (min_pers_banks - 1u) * SCAR_QW4_MIN_RING_LEN) return -1;
     }
     if (ld->reserved0 != 0u || ld->reserved[0] != 0ULL || ld->reserved[1] != 0ULL ||
@@ -3952,9 +3952,9 @@ int scar_qw4_state_validate_buf(
         return -1;
     }
     if (persisted_slots != hdr_persisted) return -1;
-    const int b0_el   = ((banks[0].policy_flags & SCAR_QW4_BANK_ELASTIC) != 0u) ? 1 : 0;
+    const int any_el  = scar_qw4_banks_have_flag(banks, num_ring_banks, SCAR_QW4_BANK_ELASTIC);
     const int has_sup = scar_qw4_banks_have_supersede(banks, num_ring_banks);
-    if (is_el != b0_el || has_tag != has_sup) return -1;
+    if (is_el != any_el || has_tag != has_sup) return -1;
 
     if (hdr.layer_descs_offset != exp_descs_off) return -1;
     uint64_t descs_bytes = 0ULL;
@@ -4806,7 +4806,7 @@ static int qw4_disk_prefix_verify_v2_routes(
     ScarQw4RingBankSpec banks[SCAR_QW4_MAX_RING_BANKS];
     memcpy(banks, snap_ptr + (size_t)SCAR_QW4_STATE_DESCS_OFFSET, (size_t)nb * sizeof(ScarQw4RingBankSpec));
     const int has_sup = scar_qw4_banks_have_supersede(banks, nb);
-    const int is_el   = ((shdr->flags & SCAR_QW4_STATE_FLAG_RING_ELASTIC) != 0u) ? 1 : 0;
+    const int b0_el   = ((banks[0].policy_flags & SCAR_QW4_BANK_ELASTIC) != 0u) ? 1 : 0;
     if (has_sup != has_tags) return -1;
 
     uint32_t exp_wc[SCAR_QW4_MAX_RING_BANKS];
@@ -4913,7 +4913,7 @@ static int qw4_disk_prefix_verify_v2_routes(
         }
         const uint8_t* rbi_p = snap_ptr + (size_t)ld.payload_offset + (size_t)lay.sc_rbirth_off;
         const uint32_t b0_cap = banks[0].cap;
-        if (!is_el || (uint64_t)exp_wc[0] <= (uint64_t)b0_cap + (uint64_t)shdr->sink_len) {
+        if (!b0_el || (uint64_t)exp_wc[0] <= (uint64_t)b0_cap + (uint64_t)shdr->sink_len) {
             for (uint32_t s = 0u; s < persisted_slots; ++s) {
                 if (scar_ld_le32(rbi_p + (size_t)s * 4u) != exp_rbirth[s]) return -1;
             }

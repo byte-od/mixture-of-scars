@@ -518,6 +518,7 @@ int main(int argc, char** argv) {
     memset(&info, 0, sizeof(info));
     (void)te.ops.get_info(te.ops.ctx, &info);
     const ScarBpeView* bpe = te.ops.get_bpe(te.ops.ctx);
+    const uint32_t eff_ring_len = scar_qw4_tool_effective_ring_len(&opts);
 
     int banner_printed = 0;
 #ifdef SCAR_HAS_METAL
@@ -533,7 +534,7 @@ int main(int argc, char** argv) {
                    (double)lru_st.pool_bytes / (1024.0 * 1024.0),
                    lru_st.pool_slots, lru_st.num_pools,
                    info.d_model, info.num_layers, info.deltanet_layers, info.scache_layers,
-                   info.moe_layers, info.hc_count, info.vocab_size, opts.cfg.ring_len, opts.cfg.biorth_slots, info.biorth_buckets, opts.cfg.sink_len,
+                   info.moe_layers, info.hc_count, info.vocab_size, eff_ring_len, opts.cfg.biorth_slots, info.biorth_buckets, opts.cfg.sink_len,
                    (unsigned long long)te.ops.state_bytes(te.ops.ctx));
         } else {
             printf("[scar-qw4-infer] backend=metal-zc windows=%zu zc=%d wired_mb=%.1f/%.1f d_model=%u layers=%u (dn=%u scache=%u moe=%u hc=%u) vocab=%u ring_len=%u biorth=%u kb=%u sink=%u state_bytes=%llu\n",
@@ -541,7 +542,7 @@ int main(int argc, char** argv) {
                    (double)lru_st.wired_zc_bytes / (1024.0 * 1024.0),
                    (double)lru_st.file_bytes / (1024.0 * 1024.0),
                    info.d_model, info.num_layers, info.deltanet_layers, info.scache_layers,
-                   info.moe_layers, info.hc_count, info.vocab_size, opts.cfg.ring_len, opts.cfg.biorth_slots, info.biorth_buckets, opts.cfg.sink_len,
+                   info.moe_layers, info.hc_count, info.vocab_size, eff_ring_len, opts.cfg.biorth_slots, info.biorth_buckets, opts.cfg.sink_len,
                    (unsigned long long)te.ops.state_bytes(te.ops.ctx));
         }
         (void)fflush(stdout);
@@ -559,7 +560,7 @@ int main(int argc, char** argv) {
                (double)cu_st.vram_free_bytes / (1024.0 * 1024.0),
                (double)cu_st.vram_total_bytes / (1024.0 * 1024.0),
                info.d_model, info.num_layers, info.deltanet_layers, info.scache_layers,
-               info.moe_layers, info.hc_count, info.vocab_size, opts.cfg.ring_len, opts.cfg.biorth_slots, info.biorth_buckets, opts.cfg.sink_len,
+               info.moe_layers, info.hc_count, info.vocab_size, eff_ring_len, opts.cfg.biorth_slots, info.biorth_buckets, opts.cfg.sink_len,
                (unsigned long long)te.ops.state_bytes(te.ops.ctx));
         (void)fflush(stdout);
         banner_printed = 1;
@@ -568,7 +569,7 @@ int main(int argc, char** argv) {
     if (!banner_printed) {
         printf("[scar-qw4-infer] backend=c99 d_model=%u layers=%u (dn=%u scache=%u moe=%u hc=%u) vocab=%u ring_len=%u biorth=%u kb=%u sink=%u state_bytes=%llu\n",
                info.d_model, info.num_layers, info.deltanet_layers, info.scache_layers,
-               info.moe_layers, info.hc_count, info.vocab_size, opts.cfg.ring_len, opts.cfg.biorth_slots, info.biorth_buckets, opts.cfg.sink_len,
+               info.moe_layers, info.hc_count, info.vocab_size, eff_ring_len, opts.cfg.biorth_slots, info.biorth_buckets, opts.cfg.sink_len,
                (unsigned long long)te.ops.state_bytes(te.ops.ctx));
     }
     if (opts.ring_profile == SCAR_QW4_RING_PROFILE_AGENT || opts.ring_profile == SCAR_QW4_RING_PROFILE_AGENT_PRO) {

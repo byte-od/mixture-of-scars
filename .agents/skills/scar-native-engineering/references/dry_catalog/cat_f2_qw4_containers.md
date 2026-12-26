@@ -138,7 +138,7 @@
 | `scar_qw4_disk_prefix_calc_total_bytes_ex` | `native/include/scar_qw4_containers.h` | C/C++ | Calculadora 64B-alinhada overflow-safe `SCARQW4P v1/v2/v3` |
 | `scar_qw4_disk_prefix_pack_buf_ex` | `native/include/scar_qw4_containers.h` | C/C++ | Empacotador auto-validado `SCARQW4P v1/v2/v3` com `route_ids_opt` + `route_tags_opt` e simulador causal |
 | `SCAR_QW4_STATE_FLAG_RING_FP16` | `native/include/scar_qw4_containers.h` | C/C++ | Flag `0x02u` de `SCARQW4S v2` ativando `Ring K/V FP16` + `sc_rkvexp` |
-| `SCAR_QW4_STATE_FLAG_RING_ELASTIC` | `native/include/scar_qw4_containers.h` | C/C++ | Flag `0x04u` de `SCARQW4S v2` ativando `Bank 0` elástico 2-Zonas + `sc_rbirth` mesmo em `nb==1` |
+| `SCAR_QW4_STATE_FLAG_RING_ELASTIC` | `native/include/scar_qw4_containers.h` | C/C++ | Flag `0x04u` de `SCARQW4S v2` ativando 2-Zonas elástico (Bank 0 / `EPHEMERAL` ThinkRing) + `sc_rbirth` mesmo em `nb==1` |
 | `SCAR_QW4_STATE_FLAG_HAS_RING_TAG` | `native/include/scar_qw4_containers.h` | C/C++ | Flag `0x08u` de `SCARQW4S v2` ativando `sc_rtag` (`ArtifactRing` `SUPERSEDE`) |
 | `SCAR_QW4_STATE_FLAG_BIORTH_SLIM` | `native/include/scar_qw4_containers.h` | C/C++ | Flag `0x10u` de `SCARQW4S v2` slim zero-poles com `sc_biorth_knorm` empacotado 32-bit |
 | `SCAR_QW4_STATE_FLAG_V2_ACTIVE_MASK` | `native/include/scar_qw4_containers.h` | C/C++ | Máscara ativa `0x003Fu` (`HAS_ENGRAM \| RING_FP16 \| RING_ELASTIC \| HAS_RING_TAG \| BIORTH_SLIM \| BIORTH_FP16`) |
