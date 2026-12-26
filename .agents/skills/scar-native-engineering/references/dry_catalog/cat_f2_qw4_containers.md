@@ -80,7 +80,7 @@
 | `scar_bpe_token_bytes` | `native/include/scar_qw4_containers.h` | C/C++ | Consulta O(1) de bytes por `token_id` em `ScarBpeView` |
 | `scar_safetensors_dtype_bytes` | `native/include/scar_qw4_containers.h` | C/C++ | Largura em bytes dos dtypes `safetensors` |
 | `scar_qw4_make_tensor_id` | `native/include/scar_qw4_containers.h` | C/C++ | Mapeamento bijetivo não-nulo `(layer_idx, sub_id) -> uint32_t tensor_id` |
-| `scar_qw4_sub_allows_raw_f16_mat` | `native/include/scar_qw4_containers.h` | C/C++ | Allowlist canônica fail-closed dos 4 `sub_id` (`DN_IN_{A,B}`, `QSA_{K,V}_PROJ`) elegíveis a `RAW_FP16` dual (`scar-qw4-convert` + C99 + Metal + testes) |
+| `scar_qw4_sub_allows_raw_f16_mat` | `native/include/scar_qw4_containers.h` | C/C++ | Allowlist canônica fail-closed dos 6 `sub_id` (`DN_IN_{A,B}`, `QSA_{K,V}_PROJ`, `EMBED_TOKENS`, `LM_HEAD`) elegíveis a `RAW_FP16` dual (`scar-qw4-convert` + C99 + Metal + CUDA + testes) |
 | `ScarMoeSlabEntryInput` | `native/include/scar_qw4_containers.h` | C/C++ | Entrada de blob `SC2DSCAR v2` para empacotamento em `LayerMoESlab` contíguo |
 | `scar_qw4_pack_moe_slab_to_buf` | `native/include/scar_qw4_containers.h` | C/C++ | Empacotador `< 2 GiB` 64B-alinhado + auto-validador de `LayerMoESlab` |
 | `ScarEngramStreamWriter` | `native/include/scar_qw4_containers.h` | C/C++ | Escritor streaming atômico 64-bit `SCARENG1` (`O_EXCL`/`O_NOFOLLOW` + CRC32 incremental + `fsync` + `rename`) |

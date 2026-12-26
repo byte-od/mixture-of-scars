@@ -142,6 +142,7 @@ typedef struct {
     const ScarBlockViewV6* view;
     ScarGpuBlockGemvParams p;
     const float*           x_rot;         /* [padded_cols] */
+    const float*           x_rot_twist;   /* [extra_planes * padded_cols] or NULL */
     const int*             tile_e;        /* [n_tiles] */
     uint32_t               blks_per_tile;
     const double*          z_scar;        /* [scar_rank] or NULL */
@@ -204,7 +205,37 @@ static void qw4_block_gemv_row_worker(size_t chunk_idx, size_t total_chunks, voi
                 for (uint32_t k = 0u; k < 8u; ++k) gdot += (double)e8v[k] * (double)xg[k];
                 bdot += gdot * (double)smul;
             }
-        } else {
+        } else if (scar_core_sci2d_is_twisted_e8(p->codec_mode) != 0 && ctx->x_rot_twist != NULL) {
+            const int is_race4  = (p->codec_mode == SCAR_SCI2D_CODEC_RACE4_TWISTED_E8) ? 1 : 0;
+            const int is_triple = (p->codec_mode == SCAR_SCI2D_CODEC_TWISTED_TRIPLE_E8) ? 1 : 0;
+            const uint16_t rot16 = is_race4 ? scar_ld_u16(view->e8_shells_u16 + (size_t)blk * 2u) : 0u;
+            const size_t p_stride = (size_t)(bpr << 6);
+            const size_t cb_off   = (size_t)cb * 64u;
+            for (uint32_t g = 0u; g < 8u; ++g) {
+                const size_t g_off = cb_off + (size_t)g * 8u;
+                uint8_t c1 = cptr[g];
+                if (c1 != 0u) {
+                    const float* e8v = ctx->e8_lut[c1];
+                    const float* xg  = xblk + (size_t)g * 8u;
+                    for (uint32_t k = 0u; k < 8u; ++k) bdot += (double)e8v[k] * (double)xg[k];
+                }
+                uint8_t c2 = cptr[8u + g];
+                if (c2 != 0u) {
+                    uint32_t m2 = is_race4 ? scar_core_e8_ms_unpack_octad((uint32_t)rot16, g) : 0u;
+                    const float* e8v = ctx->e8_lut[c2];
+                    const float* xt2 = ctx->x_rot_twist + (size_t)m2 * p_stride + g_off;
+                    for (uint32_t k = 0u; k < 8u; ++k) bdot += (double)e8v[k] * (double)xt2[k];
+                }
+                if (is_triple) {
+                    uint8_t c3 = cptr[16u + g];
+                    if (c3 != 0u) {
+                        const float* e8v = ctx->e8_lut[c3];
+                        const float* xt3 = ctx->x_rot_twist + p_stride + g_off;
+                        for (uint32_t k = 0u; k < 8u; ++k) bdot += (double)e8v[k] * (double)xt3[k];
+                    }
+                }
+            }
+        } else if (p->codec_mode == SCAR_SCI2D_CODEC_D4_VQ4) {
             /* SCAR_SCI2D_CODEC_D4_VQ4 */
             for (uint32_t g = 0u; g < 16u; ++g) {
                 uint8_t code = cptr[g];
@@ -266,11 +297,13 @@ typedef struct {
     double*  x_mant;
     int*     x_exp;
     float*   x_rot;
+    float*   x_rot_twist; /* [cap_twist_planes * cap_padded_cols] for Twisted-E8 orthogonal duality (NULL when 0) */
     int*     tile_e;
     double*  z_scar;
     double*  sp_m;
     int*     sp_e;
     uint32_t cap_padded_cols;
+    uint32_t cap_twist_planes;
     uint32_t cap_tiles;
     uint32_t cap_scar_rank;
     uint32_t cap_col_spikes;
@@ -278,7 +311,7 @@ typedef struct {
 
 static void qw4_cpu_gemv_scratch_free(Qw4CpuGemvScratch* sc) {
     if (sc == NULL) return;
-    free(sc->x_mant); free(sc->x_exp); free(sc->x_rot); free(sc->tile_e);
+    free(sc->x_mant); free(sc->x_exp); free(sc->x_rot); free(sc->x_rot_twist); free(sc->tile_e);
     free(sc->z_scar); free(sc->sp_m); free(sc->sp_e);
     memset(sc, 0, sizeof(*sc));
 }
@@ -303,54 +336,68 @@ static int qw4_cpu_block_gemv_with_scratch_f32(
 
     const int use_fwht_w  = ((p.subflags2d & SCAR_SCI2D_SUBFLAG_FWHT_WIDE) != 0u) ? 1 : 0;
     const int use_i4_scar = ((p.subflags2d & SCAR_SCI2D_SUBFLAG_INT4_SCAR) != 0u) ? 1 : 0;
+    const uint32_t extra_planes = scar_core_sci2d_twisted_extra_planes(p.codec_mode);
     const uint32_t tile_w = scar_core_qw4_gemv_tile_w(p.subflags2d, p.fwht_width);
     if (tile_w == 0u || (padded_cols % tile_w) != 0u) return -1;
     const uint32_t n_tiles = padded_cols / tile_w;
     const uint32_t blks_per_tile = tile_w >> 6;
 
-    double* x_mant = NULL;
-    int*    x_exp  = NULL;
-    float*  x_rot  = NULL;
-    int*    tile_e = NULL;
-    double* z_scar = NULL;
-    double* sp_m   = NULL;
-    int*    sp_e   = NULL;
+    double* x_mant      = NULL;
+    int*    x_exp       = NULL;
+    float*  x_rot       = NULL;
+    float*  x_rot_twist = NULL;
+    int*    tile_e      = NULL;
+    double* z_scar      = NULL;
+    double* sp_m        = NULL;
+    int*    sp_e        = NULL;
     int owned = 0;
+
+    size_t twist_bytes = 0u;
+    if (extra_planes > 0u &&
+        scar_checked_mul3_sz((size_t)extra_planes, (size_t)padded_cols, sizeof(float), &twist_bytes) != 0) {
+        return -1;
+    }
 
     if (scratch_opt != NULL) {
         if (padded_cols > scratch_opt->cap_padded_cols ||
             n_tiles > scratch_opt->cap_tiles ||
             p.scar_rank > scratch_opt->cap_scar_rank ||
-            p.num_col_spikes > scratch_opt->cap_col_spikes) {
+            p.num_col_spikes > scratch_opt->cap_col_spikes ||
+            (extra_planes > 0u && (extra_planes > scratch_opt->cap_twist_planes || scratch_opt->x_rot_twist == NULL))) {
             return -1;
         }
-        x_mant = scratch_opt->x_mant;
-        x_exp  = scratch_opt->x_exp;
-        x_rot  = scratch_opt->x_rot;
-        tile_e = scratch_opt->tile_e;
-        z_scar = (p.scar_rank > 0u) ? scratch_opt->z_scar : NULL;
-        sp_m   = (p.num_col_spikes > 0u) ? scratch_opt->sp_m : NULL;
-        sp_e   = (p.num_col_spikes > 0u) ? scratch_opt->sp_e : NULL;
+        x_mant      = scratch_opt->x_mant;
+        x_exp       = scratch_opt->x_exp;
+        x_rot       = scratch_opt->x_rot;
+        x_rot_twist = (extra_planes > 0u) ? scratch_opt->x_rot_twist : NULL;
+        tile_e      = scratch_opt->tile_e;
+        z_scar      = (p.scar_rank > 0u) ? scratch_opt->z_scar : NULL;
+        sp_m        = (p.num_col_spikes > 0u) ? scratch_opt->sp_m : NULL;
+        sp_e        = (p.num_col_spikes > 0u) ? scratch_opt->sp_e : NULL;
         memset(x_mant, 0, (size_t)padded_cols * sizeof(double));
         memset(x_exp,  0, (size_t)padded_cols * sizeof(int));
         memset(x_rot,  0, (size_t)padded_cols * sizeof(float));
+        if (x_rot_twist != NULL) {
+            memset(x_rot_twist, 0, twist_bytes);
+        }
         memset(tile_e, 0, (size_t)n_tiles * sizeof(int));
         if (z_scar != NULL) memset(z_scar, 0, (size_t)p.scar_rank * sizeof(double));
         if (sp_m != NULL)   memset(sp_m,   0, (size_t)p.num_col_spikes * sizeof(double));
         if (sp_e != NULL)   memset(sp_e,   0, (size_t)p.num_col_spikes * sizeof(int));
     } else {
-        owned  = 1;
-        x_mant = (double*)calloc(padded_cols, sizeof(double));
-        x_exp  = (int*)calloc(padded_cols, sizeof(int));
-        x_rot  = (float*)calloc(padded_cols, sizeof(float));
-        tile_e = (int*)calloc(n_tiles, sizeof(int));
-        z_scar = (p.scar_rank > 0u) ? (double*)calloc(p.scar_rank, sizeof(double)) : NULL;
-        sp_m   = (p.num_col_spikes > 0u) ? (double*)calloc(p.num_col_spikes, sizeof(double)) : NULL;
-        sp_e   = (p.num_col_spikes > 0u) ? (int*)calloc(p.num_col_spikes, sizeof(int)) : NULL;
-        if (!x_mant || !x_exp || !x_rot || !tile_e ||
+        owned       = 1;
+        x_mant      = (double*)calloc(padded_cols, sizeof(double));
+        x_exp       = (int*)calloc(padded_cols, sizeof(int));
+        x_rot       = (float*)calloc(padded_cols, sizeof(float));
+        x_rot_twist = (extra_planes > 0u) ? (float*)calloc(1u, twist_bytes) : NULL;
+        tile_e      = (int*)calloc(n_tiles, sizeof(int));
+        z_scar      = (p.scar_rank > 0u) ? (double*)calloc(p.scar_rank, sizeof(double)) : NULL;
+        sp_m        = (p.num_col_spikes > 0u) ? (double*)calloc(p.num_col_spikes, sizeof(double)) : NULL;
+        sp_e        = (p.num_col_spikes > 0u) ? (int*)calloc(p.num_col_spikes, sizeof(int)) : NULL;
+        if (!x_mant || !x_exp || !x_rot || (extra_planes > 0u && !x_rot_twist) || !tile_e ||
             (p.scar_rank > 0u && !z_scar) ||
             (p.num_col_spikes > 0u && (!sp_m || !sp_e))) {
-            free(x_mant); free(x_exp); free(x_rot); free(tile_e);
+            free(x_mant); free(x_exp); free(x_rot); free(x_rot_twist); free(tile_e);
             free(z_scar); free(sp_m); free(sp_e);
             return -1;
         }
@@ -399,8 +446,22 @@ static int qw4_cpu_block_gemv_with_scratch_f32(
             }
             if (scar_fwht_wide_inplace_f32(xtile, tile_w) != 0) goto cleanup;
         } else if (p.codec_mode != SCAR_SCI2D_CODEC_INT4_BLK64) {
-            /* E8 / E8-MS / D4: exact adjoint (H_64/8) * (D_sci64 * x_tile) */
+            /* E8 / E8-MS / Twisted-E8 / D4: exact adjoint (H_64/8) * (D_sci64 * x_tile) */
             scar_simd_fwht64_batch_f32(xtile, 1u, sci_signs64);
+        }
+        if (extra_planes > 0u && x_rot_twist != NULL) {
+            const uint32_t n_octs = tile_w >> 3;
+            for (uint32_t pl = 0u; pl < extra_planes; ++pl) {
+                const float rho = scar_core_twisted_e8_plane_rho_f32(p.codec_mode, pl);
+                float* dst_tile = x_rot_twist + (size_t)pl * (size_t)padded_cols + (size_t)c0;
+                for (uint32_t oct = 0u; oct < n_octs; ++oct) {
+                    float v[8];
+                    memcpy(v, xtile + (size_t)oct * 8u, sizeof(v));
+                    scar_core_twisted_e8_butterfly_inplace_f32(pl, 1, v);
+                    float* dst8 = dst_tile + (size_t)oct * 8u;
+                    for (int k = 0; k < 8; ++k) dst8[k] = v[k] * rho;
+                }
+            }
         }
     }
 
@@ -467,6 +528,7 @@ static int qw4_cpu_block_gemv_with_scratch_f32(
     ctx.view          = view;
     ctx.p             = p;
     ctx.x_rot         = x_rot;
+    ctx.x_rot_twist   = x_rot_twist;
     ctx.tile_e        = tile_e;
     ctx.blks_per_tile = blks_per_tile;
     ctx.z_scar        = z_scar;
@@ -481,7 +543,7 @@ static int qw4_cpu_block_gemv_with_scratch_f32(
 
 cleanup:
     if (owned) {
-        free(x_mant); free(x_exp); free(x_rot); free(tile_e);
+        free(x_mant); free(x_exp); free(x_rot); free(x_rot_twist); free(tile_e);
         free(z_scar); free(sp_m); free(sp_e);
     }
     return rc;
@@ -707,7 +769,8 @@ static void qw4_track_gemv_caps(
     uint32_t* io_padded_cols,
     uint32_t* io_tiles,
     uint32_t* io_scar_rank,
-    uint32_t* io_col_spikes
+    uint32_t* io_col_spikes,
+    uint32_t* io_twist_planes
 ) {
     if (slot == NULL || !slot->present || slot->is_raw_f16) return;
     ScarGpuBlockGemvParams gp;
@@ -719,6 +782,8 @@ static void qw4_track_gemv_caps(
     if (nt > *io_tiles) *io_tiles = nt;
     if (gp.scar_rank > *io_scar_rank) *io_scar_rank = gp.scar_rank;
     if (gp.num_col_spikes > *io_col_spikes) *io_col_spikes = gp.num_col_spikes;
+    uint32_t tp = scar_core_sci2d_twisted_extra_planes(gp.codec_mode);
+    if (tp > *io_twist_planes) *io_twist_planes = tp;
 }
 
 static int qw4_bind_mat_blob(const uint8_t* blob, size_t len, uint32_t exp_rows, uint32_t exp_cols, int verify_crc, Qw4MatSlot* dst) {
@@ -1011,8 +1076,7 @@ int scar_qw4_cpu_open(
 
         if (td.layer_idx == 0xFFFFFFFFu) {
             if (td.sub_id == SCAR_QW4_SUB_EMBED_TOKENS) {
-                if (td.kind != SCAR_QW4_TKIND_SC2D_BLOB || td.rows != h->vocab_size || td.cols != h->d_model ||
-                    qw4_bind_mat_blob(p, blen, h->vocab_size, h->d_model, vc, &eng->embed_tokens) != 0) goto fail;
+                if (qw4_bind_mat_or_raw_f16(&eng->qw4_view, &td, h->vocab_size, h->d_model, vc, &eng->embed_tokens) != 0) goto fail;
             } else if (td.sub_id == SCAR_QW4_SUB_FINAL_NORM) {
                 if (td.kind != SCAR_QW4_TKIND_RAW_FP32 || td.rows != h->d_model || td.cols != 1u ||
                     qw4_validate_raw_bytes(&eng->qw4_view, &td, 4u, &eng->final_norm) != 0) goto fail;
@@ -1026,8 +1090,7 @@ int scar_qw4_cpu_open(
                 if (td.kind != SCAR_QW4_TKIND_RAW_FP16 ||
                     qw4_validate_raw_bytes(&eng->qw4_view, &td, 2u, &eng->final_hc_up) != 0) goto fail;
             } else if (td.sub_id == SCAR_QW4_SUB_LM_HEAD) {
-                if (td.kind != SCAR_QW4_TKIND_SC2D_BLOB || td.rows != h->vocab_size || td.cols != h->d_model ||
-                    qw4_bind_mat_blob(p, blen, h->vocab_size, h->d_model, vc, &eng->lm_head) != 0) goto fail;
+                if (qw4_bind_mat_or_raw_f16(&eng->qw4_view, &td, h->vocab_size, h->d_model, vc, &eng->lm_head) != 0) goto fail;
             } else {
                 goto fail;
             }
@@ -1462,53 +1525,63 @@ int scar_qw4_cpu_open(
     }
 
     /* Compute max Block-GEMV scratch capacities across all SC2D tensors (ZERO per-token malloc!) */
-    uint32_t max_pad_cols = (uint32_t)SCAR_ALIGN64_U64(D);
-    uint32_t max_tiles    = max_pad_cols >> 6;
-    uint32_t max_sr       = 0u;
-    uint32_t max_sp       = 0u;
-    qw4_track_gemv_caps(&eng->embed_tokens, &max_pad_cols, &max_tiles, &max_sr, &max_sp);
-    qw4_track_gemv_caps(&eng->lm_head,      &max_pad_cols, &max_tiles, &max_sr, &max_sp);
+    uint32_t max_pad_cols     = (uint32_t)SCAR_ALIGN64_U64(D);
+    uint32_t max_tiles        = max_pad_cols >> 6;
+    uint32_t max_sr           = 0u;
+    uint32_t max_sp           = 0u;
+    uint32_t max_twist_planes = 0u;
+    qw4_track_gemv_caps(&eng->embed_tokens, &max_pad_cols, &max_tiles, &max_sr, &max_sp, &max_twist_planes);
+    qw4_track_gemv_caps(&eng->lm_head,      &max_pad_cols, &max_tiles, &max_sr, &max_sp, &max_twist_planes);
     for (uint32_t l = 0u; l < h->num_layers; ++l) {
         const Qw4CpuLayer* ly = &eng->layers[l];
-        qw4_track_gemv_caps(&ly->dn_in_qkv,      &max_pad_cols, &max_tiles, &max_sr, &max_sp);
-        qw4_track_gemv_caps(&ly->dn_in_z,        &max_pad_cols, &max_tiles, &max_sr, &max_sp);
-        qw4_track_gemv_caps(&ly->dn_in_a,        &max_pad_cols, &max_tiles, &max_sr, &max_sp);
-        qw4_track_gemv_caps(&ly->dn_in_b,        &max_pad_cols, &max_tiles, &max_sr, &max_sp);
-        qw4_track_gemv_caps(&ly->dn_out_proj,    &max_pad_cols, &max_tiles, &max_sr, &max_sp);
-        qw4_track_gemv_caps(&ly->qsa_q,          &max_pad_cols, &max_tiles, &max_sr, &max_sp);
-        qw4_track_gemv_caps(&ly->qsa_k,          &max_pad_cols, &max_tiles, &max_sr, &max_sp);
-        qw4_track_gemv_caps(&ly->qsa_v,          &max_pad_cols, &max_tiles, &max_sr, &max_sp);
-        qw4_track_gemv_caps(&ly->qsa_o,          &max_pad_cols, &max_tiles, &max_sr, &max_sp);
-        qw4_track_gemv_caps(&ly->ple_key_proj,   &max_pad_cols, &max_tiles, &max_sr, &max_sp);
-        qw4_track_gemv_caps(&ly->ple_value_proj, &max_pad_cols, &max_tiles, &max_sr, &max_sp);
+        qw4_track_gemv_caps(&ly->dn_in_qkv,      &max_pad_cols, &max_tiles, &max_sr, &max_sp, &max_twist_planes);
+        qw4_track_gemv_caps(&ly->dn_in_z,        &max_pad_cols, &max_tiles, &max_sr, &max_sp, &max_twist_planes);
+        qw4_track_gemv_caps(&ly->dn_in_a,        &max_pad_cols, &max_tiles, &max_sr, &max_sp, &max_twist_planes);
+        qw4_track_gemv_caps(&ly->dn_in_b,        &max_pad_cols, &max_tiles, &max_sr, &max_sp, &max_twist_planes);
+        qw4_track_gemv_caps(&ly->dn_out_proj,    &max_pad_cols, &max_tiles, &max_sr, &max_sp, &max_twist_planes);
+        qw4_track_gemv_caps(&ly->qsa_q,          &max_pad_cols, &max_tiles, &max_sr, &max_sp, &max_twist_planes);
+        qw4_track_gemv_caps(&ly->qsa_k,          &max_pad_cols, &max_tiles, &max_sr, &max_sp, &max_twist_planes);
+        qw4_track_gemv_caps(&ly->qsa_v,          &max_pad_cols, &max_tiles, &max_sr, &max_sp, &max_twist_planes);
+        qw4_track_gemv_caps(&ly->qsa_o,          &max_pad_cols, &max_tiles, &max_sr, &max_sp, &max_twist_planes);
+        qw4_track_gemv_caps(&ly->ple_key_proj,   &max_pad_cols, &max_tiles, &max_sr, &max_sp, &max_twist_planes);
+        qw4_track_gemv_caps(&ly->ple_value_proj, &max_pad_cols, &max_tiles, &max_sr, &max_sp, &max_twist_planes);
         if (ly->moe_slab.present) {
             for (uint32_t e = 0u; e < ly->moe_slab.num_experts; ++e) {
-                qw4_track_gemv_caps(&ly->moe_slab.routed_gate_up[e], &max_pad_cols, &max_tiles, &max_sr, &max_sp);
-                qw4_track_gemv_caps(&ly->moe_slab.routed_down[e],    &max_pad_cols, &max_tiles, &max_sr, &max_sp);
+                qw4_track_gemv_caps(&ly->moe_slab.routed_gate_up[e], &max_pad_cols, &max_tiles, &max_sr, &max_sp, &max_twist_planes);
+                qw4_track_gemv_caps(&ly->moe_slab.routed_down[e],    &max_pad_cols, &max_tiles, &max_sr, &max_sp, &max_twist_planes);
             }
             if (ly->moe_slab.has_shared) {
                 for (uint32_t s = 0u; s < 3u; ++s) {
-                    qw4_track_gemv_caps(&ly->moe_slab.shared[s], &max_pad_cols, &max_tiles, &max_sr, &max_sp);
+                    qw4_track_gemv_caps(&ly->moe_slab.shared[s], &max_pad_cols, &max_tiles, &max_sr, &max_sp, &max_twist_planes);
                 }
             }
         }
     }
 
-    eng->gemv_scratch.cap_padded_cols = max_pad_cols;
-    eng->gemv_scratch.cap_tiles       = max_tiles;
-    eng->gemv_scratch.cap_scar_rank   = max_sr;
-    eng->gemv_scratch.cap_col_spikes  = max_sp;
-    eng->gemv_scratch.x_mant = (double*)calloc(max_pad_cols, sizeof(double));
-    eng->gemv_scratch.x_exp  = (int*)calloc(max_pad_cols, sizeof(int));
-    eng->gemv_scratch.x_rot  = (float*)calloc(max_pad_cols, sizeof(float));
-    eng->gemv_scratch.tile_e = (int*)calloc(max_tiles, sizeof(int));
+    size_t twist_scr_bytes = 0u;
+    if (max_twist_planes > 0u &&
+        scar_checked_mul3_sz((size_t)max_twist_planes, (size_t)max_pad_cols, sizeof(float), &twist_scr_bytes) != 0) {
+        goto fail;
+    }
+
+    eng->gemv_scratch.cap_padded_cols  = max_pad_cols;
+    eng->gemv_scratch.cap_twist_planes = max_twist_planes;
+    eng->gemv_scratch.cap_tiles        = max_tiles;
+    eng->gemv_scratch.cap_scar_rank    = max_sr;
+    eng->gemv_scratch.cap_col_spikes   = max_sp;
+    eng->gemv_scratch.x_mant      = (double*)calloc(max_pad_cols, sizeof(double));
+    eng->gemv_scratch.x_exp       = (int*)calloc(max_pad_cols, sizeof(int));
+    eng->gemv_scratch.x_rot       = (float*)calloc(max_pad_cols, sizeof(float));
+    eng->gemv_scratch.x_rot_twist = (max_twist_planes > 0u) ? (float*)calloc(1u, twist_scr_bytes) : NULL;
+    eng->gemv_scratch.tile_e      = (int*)calloc(max_tiles, sizeof(int));
     if (max_sr > 0u) eng->gemv_scratch.z_scar = (double*)calloc(max_sr, sizeof(double));
     if (max_sp > 0u) {
         eng->gemv_scratch.sp_m = (double*)calloc(max_sp, sizeof(double));
         eng->gemv_scratch.sp_e = (int*)calloc(max_sp, sizeof(int));
     }
     if (!eng->gemv_scratch.x_mant || !eng->gemv_scratch.x_exp ||
-        !eng->gemv_scratch.x_rot  || !eng->gemv_scratch.tile_e ||
+        !eng->gemv_scratch.x_rot  || (max_twist_planes > 0u && !eng->gemv_scratch.x_rot_twist) ||
+        !eng->gemv_scratch.tile_e ||
         (max_sr > 0u && !eng->gemv_scratch.z_scar) ||
         (max_sp > 0u && (!eng->gemv_scratch.sp_m || !eng->gemv_scratch.sp_e))) {
         goto fail;
@@ -3395,14 +3468,19 @@ int scar_qw4_cpu_step_token_ex(
         eng->has_bpe, eng->has_bpe ? eng->bpe_view.hdr.eos_id : 0u, V,
         step_ple_hist, commit_ple_hist);
 
-    /* 1. O(1) embed_tokens single-row decode (zero full-vocab materialization!) */
-    const uint32_t ebpr = eng->embed_tokens.view.blocks_per_row;
-    for (uint32_t cb = 0u; cb < ebpr; ++cb) {
-        float blk64[64];
-        if (scar_v6_read_2d_block_o1(&eng->embed_tokens.view, token_id, cb, blk64) != 0) return -1;
-        uint32_t c0 = cb << 6;
-        uint32_t valid = (c0 + 64u <= D) ? 64u : (D - c0);
-        memcpy(eng->h_state + c0, blk64, (size_t)valid * sizeof(float));
+    /* 1. O(1) embed_tokens single-row decode (zero full-vocab materialization; supports RAW_FP16 & SC2D_BLOB!) */
+    if (eng->embed_tokens.is_raw_f16) {
+        const uint8_t* erow = eng->embed_tokens.raw_ptr + ((size_t)token_id * (size_t)D) * 2u;
+        scar_unpack_le16_to_f32_sanitized(erow, D, eng->h_state);
+    } else {
+        const uint32_t ebpr = eng->embed_tokens.view.blocks_per_row;
+        for (uint32_t cb = 0u; cb < ebpr; ++cb) {
+            float blk64[64];
+            if (scar_v6_read_2d_block_o1(&eng->embed_tokens.view, token_id, cb, blk64) != 0) return -1;
+            uint32_t c0 = cb << 6;
+            uint32_t valid = (c0 + 64u <= D) ? 64u : (D - c0);
+            memcpy(eng->h_state + c0, blk64, (size_t)valid * sizeof(float));
+        }
     }
     for (uint32_t s = 1u; s < eng->info.hc_count; ++s) {
         memcpy(eng->h_state + (size_t)s * (size_t)D, eng->h_state, (size_t)D * sizeof(float));

@@ -186,8 +186,8 @@ typedef struct {
     const uint8_t*             col_exp2;           /* int16_t[cols] */
     const uint8_t*             ta_2bit;            /* [scar_rank, (cols+3)>>2] */
     const uint8_t*             tb_2bit;            /* [rows, (scar_rank+3)>>2] */
-    const uint8_t*             codes_u8;           /* E8 [num_blocks*8], D4 [num_blocks*16], or INT4_BLK64 [num_blocks*32] */
-    const uint8_t*             e8_shells_u16;      /* Optional uint16_t[num_blocks] co-located after codes_u8 (E8_MULTISHELL) */
+    const uint8_t*             codes_u8;           /* E8 [8B], D4/TwistedDual/Race4 [16B], TwistedTriple [24B], INT4_BLK64 [32B] per blk64 */
+    const uint8_t*             e8_shells_u16;      /* Optional uint16_t[num_blocks] co-located after codes_u8 (E8_MULTISHELL or RACE4 rot_sel) */
     const uint8_t*             block_scales;       /* float[num_blocks] or uint16_t[num_blocks] when FP16_SCALES */
     const uint8_t*             d4_lut256;          /* Optional adaptive float[256][4] or NULL */
     const uint8_t*             block_means_f16;    /* Optional uint16_t[num_blocks] inside scales_offset or NULL */
@@ -356,9 +356,8 @@ static inline int scar_sci2d_build_block_gemv_params(
         view->codes_u8 == NULL || view->block_scales == NULL) {
         return -1;
     }
-    if (view->hdr.codec_mode != SCAR_SCI2D_CODEC_D4_VQ4 &&
-        view->hdr.codec_mode != SCAR_SCI2D_CODEC_GOSSET_E8 &&
-        view->hdr.codec_mode != SCAR_SCI2D_CODEC_INT4_BLK64) {
+    const uint64_t c_stride = (uint64_t)scar_core_sci2d_code_stride(view->hdr.codec_mode);
+    if (c_stride == 0ULL) {
         return -1;
     }
     if ((view->subflags2d & SCAR_SCI2D_SUBFLAG_BILATERAL_DEQ) == 0u) {
@@ -385,7 +384,6 @@ static inline int scar_sci2d_build_block_gemv_params(
     }
     const uint64_t vlen64     = (uint64_t)view->byte_len;
     const uint64_t deq_bytes  = ((uint64_t)view->rows + (uint64_t)view->cols) * 4ULL;
-    const uint64_t c_stride   = (uint64_t)scar_core_sci2d_code_stride(view->hdr.codec_mode);
     const uint64_t code_bytes = (uint64_t)view->hdr.num_blocks * c_stride;
     const uint64_t sc_elem    = ((view->subflags2d & SCAR_SCI2D_SUBFLAG_FP16_SCALES) != 0u) ? 2ULL : 4ULL;
     const uint64_t sc_bytes   = (uint64_t)view->hdr.num_blocks * sc_elem;
@@ -400,10 +398,12 @@ static inline int scar_sci2d_build_block_gemv_params(
         return -1;
     }
     uint32_t shells_off = 0u;
-    if ((view->subflags2d & SCAR_SCI2D_SUBFLAG_E8_MULTISHELL) != 0u) {
+    if (scar_core_sci2d_has_aux_u16(view->hdr.codec_mode, view->subflags2d) != 0) {
         shells_off = scar_bv6_u8_offset_or(view, view->e8_shells_u16, 0u);
         const uint64_t sh_bytes = (uint64_t)view->hdr.num_blocks * 2ULL;
+        const uint64_t exp_sh_off = (uint64_t)codes_off + scar_core_align64_u64(code_bytes);
         if (shells_off < 128u || (shells_off & 63u) != 0u ||
+            (uint64_t)shells_off != exp_sh_off ||
             (uint64_t)shells_off > vlen64 || sh_bytes > vlen64 - (uint64_t)shells_off) {
             return -1;
         }
@@ -697,7 +697,7 @@ static inline int scar_sci2d_validate_gather_args(
 typedef struct {
     uint32_t        rows;
     uint32_t        cols;
-    uint32_t        codec_mode;          /* D4_VQ4 (0), GOSSET_E8 (1), or INT4_BLK64 (2) */
+    uint32_t        codec_mode;          /* D4_VQ4(0), GOSSET_E8(1), INT4_BLK64(2), TWISTED_DUAL_E8(3), RACE4_TWISTED_E8(4), TWISTED_TRIPLE_E8(5) */
     uint32_t        subflags2d;          /* BILATERAL_DEQ + optional FP16_SCALES/E8_MULTISHELL/INT4_SCAR/FWHT_WIDE/COL_SPIKE_FP16 */
     uint32_t        scar_rank;           /* 0..64 */
     const uint16_t* row_m_f16;           /* [rows] */
@@ -705,7 +705,7 @@ typedef struct {
     const uint16_t* col_m_f16;           /* [cols] */
     const int16_t*  col_exp2;            /* [cols] */
     const uint8_t*  codes_u8;            /* [num_blocks * code_stride] */
-    const uint16_t* e8_shells_u16;       /* [num_blocks] iff E8_MULTISHELL */
+    const uint16_t* e8_shells_u16;       /* [num_blocks] iff E8_MULTISHELL or RACE4_TWISTED_E8 */
     const void*     block_scales;        /* uint16_t[num_blocks] if FP16_SCALES, else float[num_blocks] */
     const float*    gamma_ranks;         /* [scar_rank] iff scar_rank > 0 */
     const uint8_t*  ta_slab;             /* 2-bit [r, (cols+3)>>2] or INT4-B64 slab [r, cols] iff scar_rank > 0 */
@@ -725,7 +725,7 @@ size_t scar_sci2d_pack_precomputed_to_buf(
 
 /* Extended SC2DSCAR v2 encoder configuration (E8-MultiShell / INT4-B64 / FWHT-Wide / INT4_SCAR / COL_SPIKE_FP16 / Calibrated Ruiz & 2-Pass Coupled Scar). */
 typedef struct {
-    uint32_t     codec_mode;          /* D4_VQ4 (0), GOSSET_E8 (1), or INT4_BLK64 (2) */
+    uint32_t     codec_mode;          /* D4_VQ4 (0), GOSSET_E8 (1), INT4_BLK64 (2), TWISTED_DUAL_E8 (3), RACE4_TWISTED_E8 (4), TWISTED_TRIPLE_E8 (5) */
     uint32_t     use_fp16_scales;     /* 1 = FP16 block scales, 0 = FP32 */
     uint32_t     use_e8_multishell;   /* 1 = E8-MultiShell (requires GOSSET_E8) */
     uint32_t     use_fwht_wide;       /* 1 = FWHT-512/1024 pre-rotation (auto-disabled if cols % 512 != 0 when auto) */
@@ -734,7 +734,7 @@ typedef struct {
     uint32_t     num_col_spikes;      /* 0..cols top outlier columns preserved exact in FP16 */
     const float* col_importance_opt;  /* Optional [cols] upstream channel RMS s_c (NULL = standard unweighted Ruiz) */
     float        col_imp_alpha;       /* Importance exponent in [0.0f, SCAR_SCI2D_IMP_ALPHA_MAX_F32] (0.0f = off) */
-    uint32_t     coupled_scar_passes; /* 0 or 1 = 1-pass; 2 = monotonic 2-pass coupled Lattice <-> 2-bit Scar refinement */
+    uint32_t     coupled_scar_passes; /* 0 or 1 = 1-pass; 2 = monotonic 2-pass coupled Lattice <-> (2-bit or INT4-B64) Scar refinement */
 } ScarSci2DExtConfig;
 
 void scar_sci2d_default_ext_config(ScarSci2DExtConfig* cfg, uint32_t codec_mode);

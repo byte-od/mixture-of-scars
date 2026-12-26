@@ -1,6 +1,6 @@
 # Categoria E3 — `scar_metal_loader.h` & Helpers `Apple Metal MSL` (`scar_infer_shaders.metal`)
 
-> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `E3`** · **`160` Estado 1 + `17` Estado 2 = `177` símbolos (`0` Estado 3)**
+> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `E3`** · **`164` Estado 1 + `17` Estado 2 = `181` símbolos (`0` Estado 3)**
 
 ## Categoria E3 — `scar_metal_loader.h` & Helpers `Apple Metal MSL` (`scar_infer_shaders.metal`)
 
@@ -160,13 +160,17 @@
 | `msl_qw4_round_clamp_lat_i4` | `native/src/metal/scar_infer_shaders.metal` | MSL | Arredondador inteiro UB-safe `[-8..+8]` para carga da LUT `E8`/`D4` em SRAM (`msl_qw4_init_lat_lut_smem`) |
 | `msl_qw4_init_lat_lut_smem` | `native/src/metal/scar_infer_shaders.metal` | MSL | Inicializador cooperativo de `Qw4LatLutSmem` (`0` leituras/`0` barreiras em `INT4_BLK64`; `block_gemv` + `block_gemm` + `i4_sgm`) |
 | `msl_qw4_d4_unpack_quad_f32x4` | `native/src/metal/scar_infer_shaders.metal` | MSL | Desempacotador `0.0-ULP` de quadra `D4 VQ4` via `Qw4LatLutSmem` (`d4_quad_dot` + `block_gemm` + `i4_sgm`) |
-| `msl_qw4_e8_octad_dot_f32` | `native/src/metal/scar_infer_shaders.metal` | MSL | Produto interno FMA-fundido `0.0-ULP` de octeto `Gosset E8`/`E8-MS` via `Qw4LatLutSmem` (`code0` + `code1` em `msl_qw4_block_sub4_dot`) |
+| `msl_qw4_e8_octad_dot_f32` | `native/src/metal/scar_infer_shaders.metal` | MSL | Produto interno FMA-fundido `0.0-ULP` de octeto `Gosset E8`/`E8-MS`/`Twisted-E8` via `Qw4LatLutSmem` (`msl_qw4_block_sub4_dot` + `msl_qw4_block_sub4_dot_twisted_gemv`) |
 | `msl_qw4_block_sub4_dot` | `native/src/metal/scar_infer_shaders.metal` | MSL | Dot unificado 16-colunas `INT4_BLK64`/`GOSSET_E8` (`ushort` fast-skip)/`D4_VQ4` (`uint` fast-skip) compartilhado por `k_qw4_block_gemv` (`{1,2,4}`-row/SG fast+slow) e `k_qw4_block_gemm_i4_sgm` |
 | `msl_qw4_scar_tb_val_f32` | `native/src/metal/scar_infer_shaders.metal` | MSL | Extrator único de peso `TB[r,k]` (`2-bit` ou `INT4_SCAR`) |
 | `msl_qw4_scar_add_term_2e` | `native/src/metal/scar_infer_shaders.metal` | MSL | Acumulador `2^E` de termo de cicatriz (`2-bit`/`INT4_SCAR`) |
 | `msl_qw4_col_spike_accum_xm_2e` | `native/src/metal/scar_infer_shaders.metal` | MSL | Acumulador `2^E` `COL_SPIKE_FP16` sobre `(xm, xe)` pré-carregado (`msl_qw4_col_spike_term_2e` + `sub = 0..rps-1` em `k_qw4_block_gemv`) |
 | `msl_qw4_col_spikes_accum_row_2e` | `native/src/metal/scar_infer_shaders.metal` | MSL | Loop `2^E` unificado `COL_SPIKE_FP16` |
 | `msl_qw4_seal_hier_block` | `native/src/metal/scar_infer_shaders.metal` | MSL | Selador cooperativo exato `2^E` de bounding-ball `MasterCtrlRing` (Lei 3/7, compartilhado por `3b` single-token e `3b` chunk-end em `k_qw4_scache_mh_update`) |
+| `msl_qw4_e8_unpack_octad_f32` | `native/src/metal/scar_infer_shaders.metal` | MSL | Desempacotador sobrecarregado de octeto `Gosset E8` para `float[8]` (`Qw4LatLutSmem*` SRAM e `device const float4*` vetorizado) |
+| `msl_qw4_twisted_decode_octad_f32` | `native/src/metal/scar_infer_shaders.metal` | MSL | Template único decodificador de octeto `Twisted-E8` (`Dual`/`Race4`/`Triple`) compartilhado por `k_qw4_embed_lookup` e `k_qw4_block_gemm` |
+| `msl_qw4_twisted_load_sub4_codes` | `native/src/metal/scar_infer_shaders.metal` | MSL | Carregador de códigos `p1`/`p2`/`p3`/`rot16` `Twisted-E8` com fast-skip compartilhado por `block_gemv` e `block_gemm` (fast+slow) |
+| `msl_qw4_block_sub4_dot_twisted_gemv` | `native/src/metal/scar_infer_shaders.metal` | MSL | Dot `Twisted-E8` 16-colunas por dualidade ortogonal sobre planos pré-rotacionados `Q_m^T x` em `k_qw4_block_gemv` |
 
 ### Estado 2 — Uso Único (`<= 1` uso direto ou `1` TU local, Alvo de Promoção Definido)
 | Símbolo (`<= 1` / Local) | Local Atual | Alvo de Promoção no 2º Consumidor |

@@ -66,10 +66,13 @@ static void test_gate_c1_block_gemv(void) {
         uint32_t rows, cols, codec, scar_rank, spikes;
         int fp16_sc, e8_ms, i4_scar, fwht_w;
     } cases[] = {
-        { 128u, 128u, SCAR_SCI2D_CODEC_GOSSET_E8,   0u, 0u, 1, 1, 0, 0 },
-        {  96u, 512u, SCAR_SCI2D_CODEC_GOSSET_E8,   4u, 2u, 1, 1, 0, 1 },
-        {  64u, 128u, SCAR_SCI2D_CODEC_D4_VQ4,      2u, 0u, 0, 0, 0, 0 },
-        { 128u, 256u, SCAR_SCI2D_CODEC_INT4_BLK64,  4u, 3u, 1, 0, 1, 0 },
+        { 128u, 128u, SCAR_SCI2D_CODEC_GOSSET_E8,         0u, 0u, 1, 1, 0, 0 },
+        {  96u, 512u, SCAR_SCI2D_CODEC_GOSSET_E8,         4u, 2u, 1, 1, 0, 1 },
+        {  64u, 128u, SCAR_SCI2D_CODEC_D4_VQ4,            2u, 0u, 0, 0, 0, 0 },
+        { 128u, 256u, SCAR_SCI2D_CODEC_INT4_BLK64,        4u, 3u, 1, 0, 1, 0 },
+        {  96u, 128u, SCAR_SCI2D_CODEC_TWISTED_DUAL_E8,   0u, 0u, 1, 0, 0, 0 },
+        {  96u, 512u, SCAR_SCI2D_CODEC_RACE4_TWISTED_E8,  0u, 0u, 1, 0, 0, 1 },
+        { 128u, 128u, SCAR_SCI2D_CODEC_TWISTED_TRIPLE_E8, 4u, 2u, 1, 0, 1, 0 },
     };
     const size_t n_cases = sizeof(cases) / sizeof(cases[0]);
     for (size_t ci = 0u; ci < n_cases; ++ci) {
@@ -116,13 +119,17 @@ static void test_gate_c1_block_gemv(void) {
 }
 
 static void test_gate_c2_to_c7_e2e(void) {
-    char p_m1[256], p_m2[256], p_bad1[256], p_bad2[256];
+    char p_m1[256], p_m2[256], p_m3[256], p_m3t[256], p_m3e[256], p_bad1[256], p_bad2[256], p_bad3[256];
     char p_eng[256], p_bpe[256], p_usc[256], p_snap[256];
     unsigned pid = (unsigned)getpid();
     snprintf(p_m1,   sizeof(p_m1),   "/tmp/scar_tqw4cu_%u_m1.qw4.scar", pid);
     snprintf(p_m2,   sizeof(p_m2),   "/tmp/scar_tqw4cu_%u_m2.qw4.scar", pid);
+    snprintf(p_m3,   sizeof(p_m3),   "/tmp/scar_tqw4cu_%u_m3.qw4.scar", pid);
+    snprintf(p_m3t,  sizeof(p_m3t),  "/tmp/scar_tqw4cu_%u_m3t.qw4.scar", pid);
+    snprintf(p_m3e,  sizeof(p_m3e),  "/tmp/scar_tqw4cu_%u_m3e.qw4.scar", pid);
     snprintf(p_bad1, sizeof(p_bad1), "/tmp/scar_tqw4cu_%u_bad1.qw4.scar", pid);
     snprintf(p_bad2, sizeof(p_bad2), "/tmp/scar_tqw4cu_%u_bad2.qw4.scar", pid);
+    snprintf(p_bad3, sizeof(p_bad3), "/tmp/scar_tqw4cu_%u_bad3.qw4.scar", pid);
     snprintf(p_eng,  sizeof(p_eng),  "/tmp/scar_tqw4cu_%u.eng.scar", pid);
     snprintf(p_bpe,  sizeof(p_bpe),  "/tmp/scar_tqw4cu_%u.bpe.scar", pid);
     snprintf(p_usc,  sizeof(p_usc),  "/tmp/scar_tqw4cu_%u.uscar", pid);
@@ -134,12 +141,25 @@ static void test_gate_c2_to_c7_e2e(void) {
     C_CHECK(scar_test_qw4_build_full_fixture_ex(p_m2, NULL, NULL, NULL, NULL,
                                                 SCAR_TEST_QW4_FIX_FINAL_HC | SCAR_TEST_QW4_FIX_RAW_F16_T2) == 0,
             "C2: build FINAL_HC + RAW_F16_T2 fixture");
+    C_CHECK(scar_test_qw4_build_full_fixture_ex(p_m3, NULL, NULL, NULL, NULL,
+                                                SCAR_TEST_QW4_FIX_FINAL_HC | SCAR_TEST_QW4_FIX_RAW_F16_T2 |
+                                                SCAR_TEST_QW4_FIX_APEX_HEADS_F16 | SCAR_TEST_QW4_FIX_TWISTED_E8_MOE) == 0,
+            "C2: build Apex RAW_FP16 + Twisted-E8 separate fixture");
+    C_CHECK(scar_test_qw4_build_full_fixture_ex(p_m3t, NULL, NULL, NULL, NULL,
+                                                SCAR_TEST_QW4_FIX_APEX_TIED_HEAD | SCAR_TEST_QW4_FIX_TWISTED_E8_MOE) == 0,
+            "C2: build Apex RAW_FP16 + Twisted-E8 tied fixture");
+    C_CHECK(scar_test_qw4_build_full_fixture_ex(p_m3e, NULL, NULL, NULL, NULL,
+                                                SCAR_TEST_QW4_FIX_TWISTED_E8_MOE) == 0,
+            "C2: build Twisted-E8 embed_tokens + MoE fixture");
     C_CHECK(scar_test_qw4_build_full_fixture_ex(p_bad1, NULL, NULL, NULL, NULL,
                                                 SCAR_TEST_QW4_FIX_BAD_RAW_F16_QKV) == 0,
             "C2: build adversarial BAD_RAW_F16_QKV fixture");
     C_CHECK(scar_test_qw4_build_full_fixture_ex(p_bad2, NULL, NULL, NULL, NULL,
                                                 SCAR_TEST_QW4_FIX_BAD_NAN_F16) == 0,
             "C2: build adversarial BAD_NAN_F16 fixture");
+    C_CHECK(scar_test_qw4_build_full_fixture_ex(p_bad3, NULL, NULL, NULL, NULL,
+                                                SCAR_TEST_QW4_FIX_BAD_NAN_EMBED) == 0,
+            "C2: build adversarial BAD_NAN_EMBED fixture");
 
     ScarQw4EngineConfig cfg;
     scar_qw4_default_engine_config(&cfg);
@@ -155,6 +175,36 @@ static void test_gate_c2_to_c7_e2e(void) {
                 "C2: reject non-allowlisted RAW_FP16 DN_IN_QKV");
         C_CHECK(scar_qw4_cuda_open(p_bad2, NULL, NULL, NULL, &cfg, &bad_eng) != 0 && bad_eng == NULL,
                 "C2: reject FP16 qNaN weight");
+        C_CHECK(scar_qw4_cuda_open(p_bad3, NULL, NULL, NULL, &cfg, &bad_eng) != 0 && bad_eng == NULL,
+                "C2: reject FP16 qNaN RAW_FP16 embed_tokens");
+    }
+
+    /* Apex RAW_FP16 heads (separate & tied) + Twisted-E8 embed_tokens & MoE step/prefill parity */
+    {
+        const char* apex_paths[3] = { p_m3, p_m3t, p_m3e };
+        for (int ai = 0; ai < 3; ++ai) {
+            ScarQw4CpuEngine*  ca = NULL;
+            ScarQw4CudaEngine* ga = NULL;
+            C_CHECK(scar_qw4_cpu_open(apex_paths[ai], p_eng, p_bpe, NULL, &cfg, &ca) == 0, "C2: open CPU Apex Twisted-E8");
+            C_CHECK(scar_qw4_cuda_open(apex_paths[ai], p_eng, p_bpe, NULL, &cfg, &ga) == 0, "C2: open CUDA Apex Twisted-E8");
+            if (ca && ga) {
+                uint32_t atoks[15];
+                for (uint32_t i = 0u; i < 15u; ++i) atoks[i] = (i * 11u + 3u) % 128u;
+                float lc[128], lg[128];
+                ScarQw4StepMetrics mc, mg;
+                C_CHECK(scar_qw4_cpu_prefill_tokens(ca, atoks, 15u, 0u, lc, &mc) == 0 &&
+                        scar_qw4_cuda_prefill_tokens(ga, atoks, 15u, 0u, lg, &mg) == 0,
+                        "C2: Apex Twisted-E8 batched prefill");
+                C_CHECK(max_abs_diff_f32(lc, lg, 128u) < 2.0e-3f && mg.delta_bytes == 0,
+                        "C2: Apex Twisted-E8 prefill parity < 2e-3 & O(1)");
+                C_CHECK(scar_qw4_cpu_step_token(ca, 29u, lc, &mc) == 0 &&
+                        scar_qw4_cuda_step_token(ga, 29u, lg, &mg) == 0 &&
+                        max_abs_diff_f32(lc, lg, 128u) < 2.0e-3f && mg.delta_bytes == 0,
+                        "C2: Apex Twisted-E8 decode step parity < 2e-3 & O(1)");
+            }
+            scar_qw4_cpu_close(ca);
+            scar_qw4_cuda_close(ga);
+        }
     }
 
     /* FINAL_HC + RAW_F16_T2 parity */
@@ -425,7 +475,8 @@ static void test_gate_c2_to_c7_e2e(void) {
         if (c3_cpu) scar_qw4_cpu_close(c3_cpu);
     }
 
-    unlink(p_m1); unlink(p_m2); unlink(p_bad1); unlink(p_bad2);
+    unlink(p_m1); unlink(p_m2); unlink(p_m3); unlink(p_m3t); unlink(p_m3e);
+    unlink(p_bad1); unlink(p_bad2); unlink(p_bad3);
     unlink(p_eng); unlink(p_bpe); unlink(p_usc); unlink(p_snap);
 }
 

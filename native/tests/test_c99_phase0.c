@@ -19971,6 +19971,369 @@ static int test_gate46_wave2m3_always_on_m8_uscar_and_topo_validators(void) {
     return 0;
 }
 
+/* ============================================================================
+ * Gate 47: Apex Backbone + Twisted-E8 Family (Dual / Race4 / Triple) & Coupled-2 INT4_SCAR
+ *   47a: Uniform3+SignMask exact orthogonality (||Q_m^T Q_m - I|| < 1e-6), 0-ULP M-B2.7 vacuum nesting,
+ *        SNR monotonicity (Triple > Race4 > Dual > E8) across FWHT-64 & FWHT_WIDE, Block-GEMV == decode parity,
+ *        IEEE-754 extremes, and Law-1 forged Twisted-E8 blob rejections.
+ *   47b: INT4_SCAR coupled 2-pass monotonic refinement (coupled_scar_passes=2 vs 1, IEEE-754 extremes).
+ *   47c: Apex RAW_FP16 embed_tokens + lm_head (separate & tied) + Twisted-E8 MoE CPU E2E & prefill parity,
+ *        plus fail-closed rejection of poisoned qNaN RAW_FP16 embed_tokens.
+ * ============================================================================ */
+static int test_gate47_apex_twisted_e8_and_coupled2_int4_scar(void) {
+    /* 47a-1: Uniform3+SignMask exact orthogonality & duality <Q_m u, x> == <u, Q_m^T x> via production butterfly */
+    for (uint32_t m = 0u; m < 4u; ++m) {
+        double frob2 = 0.0;
+        for (uint32_t j = 0u; j < 8u; ++j) {
+            float v[8] = {0};
+            v[j] = 1.0f;
+            scar_core_twisted_e8_butterfly_inplace_f32(m, 0, v);
+            scar_core_twisted_e8_butterfly_inplace_f32(m, 1, v);
+            for (uint32_t i = 0u; i < 8u; ++i) {
+                double err = (double)v[i] - ((i == j) ? 1.0 : 0.0);
+                frob2 += err * err;
+            }
+        }
+        CHECK_TRUE(sqrt(frob2) < 1.0e-6, "Gate 47a: Uniform3+SignMask Q_m^T Q_m == I (< 1e-6)");
+        float u[8], x[8], qu[8], qtx[8];
+        for (uint32_t i = 0u; i < 8u; ++i) {
+            u[i] = 0.35f * sinf(0.71f * (float)(i + 1u) + (float)m);
+            x[i] = 0.45f * cosf(0.53f * (float)(i + 2u) - (float)m);
+            qu[i] = u[i];
+            qtx[i] = x[i];
+        }
+        scar_core_twisted_e8_butterfly_inplace_f32(m, 0, qu);
+        scar_core_twisted_e8_butterfly_inplace_f32(m, 1, qtx);
+        double d1 = 0.0, d2 = 0.0;
+        for (uint32_t i = 0u; i < 8u; ++i) {
+            d1 += (double)qu[i] * (double)x[i];
+            d2 += (double)u[i]  * (double)qtx[i];
+        }
+        CHECK_TRUE(fabs(d1 - d2) < 1.0e-6, "Gate 47a: <Q_m u, x> == <u, Q_m^T x> orthogonal duality");
+    }
+
+    /* 47a-2: Encode -> decode SNR ordering (Triple > Race4 > Dual > E8) + Block-GEMV == decode parity (FWHT-64 & FWHT_WIDE) */
+    const uint32_t dims[2][2] = { { 96u, 128u }, { 64u, 512u } };
+    for (int di = 0; di < 2; ++di) {
+        const uint32_t R = dims[di][0], C = dims[di][1];
+        const int wide = (C >= 512u) ? 1 : 0;
+        float* W = (float*)malloc((size_t)R * (size_t)C * sizeof(float));
+        float* dec = (float*)malloc((size_t)R * (size_t)C * sizeof(float));
+        float* x = (float*)malloc((size_t)C * sizeof(float));
+        float* y_gemv = (float*)malloc((size_t)R * sizeof(float));
+        CHECK_TRUE(W != NULL && dec != NULL && x != NULL && y_gemv != NULL, "Gate 47a: alloc test mats");
+        scar_test_qw4_fill_harmonic(W, R, C, 4700u + (uint32_t)di, 0.35f);
+        scar_test_qw4_fill_harmonic(x, 1u, C, 4750u + (uint32_t)di, 0.75f);
+
+        const uint32_t modes[4] = {
+            SCAR_SCI2D_CODEC_GOSSET_E8,
+            SCAR_SCI2D_CODEC_TWISTED_DUAL_E8,
+            SCAR_SCI2D_CODEC_RACE4_TWISTED_E8,
+            SCAR_SCI2D_CODEC_TWISTED_TRIPLE_E8
+        };
+        double cos_vals[4] = {0};
+        for (int mi = 0; mi < 4; ++mi) {
+            ScarSci2DExtConfig ec;
+            scar_sci2d_default_ext_config(&ec, modes[mi]);
+            ec.use_fp16_scales   = 1u;
+            ec.use_e8_multishell = 0u; /* base 1.000 bpw E8 baseline for mi==0 */
+            ec.use_fwht_wide     = (uint32_t)wide;
+            size_t need = scar_sci2d_encode_extended_to_buf(W, R, C, &ec, NULL, 0u);
+            uint8_t* blob = (need > 0u) ? (uint8_t*)malloc(need) : NULL;
+            CHECK_TRUE(blob != NULL && scar_sci2d_encode_extended_to_buf(W, R, C, &ec, blob, need) == need,
+                       "Gate 47a: encode Twisted-E8 blob");
+            uint32_t dr = 0u, dc = 0u;
+            CHECK_TRUE(scar_sci2d_decode_from_buf(blob, need, NULL, dec, (size_t)R * C, &dr, &dc) == (size_t)R * C &&
+                       dr == R && dc == C, "Gate 47a: decode Twisted-E8 blob");
+            cos_vals[mi] = scar_test_cos_strict_f64(W, dec, (size_t)R * C);
+
+            ScarBlockViewV6 bv;
+            CHECK_TRUE(scar_block_view_v6_bind(blob, need, 1, &bv) == 0 &&
+                       scar_qw4_cpu_block_gemv_f32(&bv, x, y_gemv) == 0,
+                       "Gate 47a: bind & CPU block_gemv Twisted-E8");
+            double max_e = 0.0;
+            for (uint32_t r = 0u; r < R; ++r) {
+                double ref = 0.0;
+                for (uint32_t c = 0u; c < C; ++c) ref += (double)dec[(size_t)r * C + c] * (double)x[c];
+                double e = fabs((double)y_gemv[r] - ref);
+                if (e > max_e) max_e = e;
+            }
+            CHECK_TRUE(max_e < 1.0e-4, "Gate 47a: CPU Twisted-E8 block_gemv == materialized decode (< 1e-4)");
+
+            /* IEEE-754 extreme x input resilience */
+            float x_ext[512];
+            memcpy(x_ext, x, (size_t)C * sizeof(float));
+            x_ext[0] = FLT_MAX; x_ext[1] = -FLT_MAX; x_ext[2] = 1.0e-42f; x_ext[3] = -0.0f; x_ext[4] = NAN;
+            CHECK_TRUE(scar_qw4_cpu_block_gemv_f32(&bv, x_ext, y_gemv) == 0, "Gate 47a: extreme x block_gemv ok");
+            int fin_ok = 1;
+            for (uint32_t r = 0u; r < R; ++r) if (!scar_isfinite_f32(y_gemv[r])) fin_ok = 0;
+            CHECK_TRUE(fin_ok, "Gate 47a: extreme x Twisted-E8 block_gemv outputs all finite");
+
+            /* 47a-3: Law-1 adversarial forged Twisted-E8 blobs (on di==0, Triple & Race4) */
+            if (di == 0 && (modes[mi] == SCAR_SCI2D_CODEC_RACE4_TWISTED_E8 ||
+                            modes[mi] == SCAR_SCI2D_CODEC_TWISTED_TRIPLE_E8)) {
+                ScarBlockViewV6 fbv;
+                uint8_t* fblob = (uint8_t*)malloc(need);
+                CHECK_TRUE(fblob != NULL, "Gate 47a: alloc forge buf");
+                ScarContainerHeaderV6 fh;
+                uint32_t sf_off = (uint32_t)sizeof(ScarContainerHeaderV6) + (uint32_t)offsetof(ScarV6Scar2DHeader, reserved);
+
+                /* Case A: out-of-range E8 code 241 in plane 2 */
+                memcpy(fblob, blob, need);
+                fblob[bv.hdr.codes_offset + 8u] = 241u;
+                memcpy(&fh, fblob, sizeof(fh));
+                scar_seal_header64_crc32(fblob, need, &fh, &fh.payload_crc32, &fh.hdr_crc32);
+                CHECK_TRUE(scar_block_view_v6_bind(fblob, need, 1, &fbv) != 0,
+                           "Gate 47a: Law-1 rejects Twisted-E8 code=241 (> 240)");
+
+                /* Case B: forbidden E8_MULTISHELL subflag on Twisted-E8 (actual ScarV6Scar2DHeader.reserved[0]!) */
+                memcpy(fblob, blob, need);
+                scar_st_le32(fblob + sf_off, scar_ld_le32(fblob + sf_off) | SCAR_SCI2D_SUBFLAG_E8_MULTISHELL);
+                memcpy(&fh, fblob, sizeof(fh));
+                scar_seal_header64_crc32(fblob, need, &fh, &fh.payload_crc32, &fh.hdr_crc32);
+                CHECK_TRUE(scar_block_view_v6_bind(fblob, need, 1, &fbv) != 0,
+                           "Gate 47a: Law-1 rejects E8_MULTISHELL on Twisted-E8");
+
+                /* Case C: forbidden RAW_BYPASS subflag on codec_mode >= 2 */
+                memcpy(fblob, blob, need);
+                scar_st_le32(fblob + sf_off, scar_ld_le32(fblob + sf_off) | SCAR_SCI2D_SUBFLAG_RAW_BYPASS);
+                memcpy(&fh, fblob, sizeof(fh));
+                scar_seal_header64_crc32(fblob, need, &fh, &fh.payload_crc32, &fh.hdr_crc32);
+                CHECK_TRUE(scar_block_view_v6_bind(fblob, need, 1, &fbv) != 0,
+                           "Gate 47a: Law-1 rejects RAW_BYPASS on Twisted-E8");
+
+                /* Case C2: forbidden BLOCK_MEAN_F16 subflag on Twisted-E8 */
+                memcpy(fblob, blob, need);
+                scar_st_le32(fblob + sf_off, (scar_ld_le32(fblob + sf_off) & ~SCAR_SCI2D_SUBFLAG_FP16_SCALES) | SCAR_SCI2D_SUBFLAG_BLOCK_MEAN_F16);
+                memcpy(&fh, fblob, sizeof(fh));
+                scar_seal_header64_crc32(fblob, need, &fh, &fh.payload_crc32, &fh.hdr_crc32);
+                CHECK_TRUE(scar_block_view_v6_bind(fblob, need, 1, &fbv) != 0,
+                           "Gate 47a: Law-1 rejects BLOCK_MEAN_F16 on Twisted-E8");
+
+                /* Case D (RACE4): c2[0]==0 with rot[0]!=0 & truncated rot_sel_u16 must both be rejected */
+                if (modes[mi] == SCAR_SCI2D_CODEC_RACE4_TWISTED_E8) {
+                    memcpy(fblob, blob, need);
+                    fblob[bv.hdr.codes_offset + 8u] = 0u;
+                    CHECK_TRUE(bv.e8_shells_u16 != NULL && bv.e8_shells_u16 >= bv.base_ptr,
+                               "Gate 47a: RACE4 e8_shells_u16 bound");
+                    size_t sh_off = (size_t)(bv.e8_shells_u16 - bv.base_ptr);
+                    scar_st_le16(fblob + sh_off, (uint16_t)(scar_ld_le16(fblob + sh_off) | 0x0003u));
+                    memcpy(&fh, fblob, sizeof(fh));
+                    scar_seal_header64_crc32(fblob, need, &fh, &fh.payload_crc32, &fh.hdr_crc32);
+                    CHECK_TRUE(scar_block_view_v6_bind(fblob, need, 1, &fbv) != 0,
+                               "Gate 47a: Law-1 rejects RACE4 c2==0 && rot!=0");
+                    /* Truncated rot_sel_u16 (push codes_offset so shells sidecar overruns scales/EOF) */
+                    memcpy(fblob, blob, need);
+                    CHECK_TRUE(scar_block_view_v6_bind(fblob, need - 2u, 0, &fbv) != 0,
+                               "Gate 47a: Law-1 rejects truncated RACE4 blob");
+                }
+
+                /* Case E: is_g0 sentinel (-1.0f) with non-zero code must be rejected */
+                memcpy(fblob, blob, need);
+                if ((bv.subflags2d & SCAR_SCI2D_SUBFLAG_FP16_SCALES) != 0u) {
+                    scar_st_le16(fblob + bv.hdr.scales_offset, (uint16_t)SCAR_SCI2D_G0_SCALE_F16_SENTINEL);
+                } else {
+                    scar_st_le32(fblob + bv.hdr.scales_offset, scar_f32_to_bits(SCAR_SCI2D_G0_SCALE_SENTINEL));
+                }
+                fblob[bv.hdr.codes_offset + 0u] = 1u;
+                memcpy(&fh, fblob, sizeof(fh));
+                scar_seal_header64_crc32(fblob, need, &fh, &fh.payload_crc32, &fh.hdr_crc32);
+                CHECK_TRUE(scar_block_view_v6_bind(fblob, need, 1, &fbv) != 0,
+                           "Gate 47a: Law-1 rejects is_g0 with non-zero Twisted-E8 code");
+                free(fblob);
+            }
+            free(blob);
+        }
+        CHECK_TRUE(cos_vals[0] > 0.80 && cos_vals[1] > cos_vals[0] + 0.08 &&
+                   cos_vals[2] > cos_vals[1] + 0.005 && cos_vals[3] > cos_vals[2] + 0.015 &&
+                   cos_vals[3] > (wide ? 0.985 : 0.980),
+                   "Gate 47a: Twisted-E8 SNR strictly ordered Triple > Race4 > Dual > E8");
+
+        /* Also exercise FP32 block scales (use_fp16_scales == 0) on RACE4_TWISTED_E8 */
+        if (di == 0) {
+            ScarSci2DExtConfig ec32;
+            scar_sci2d_default_ext_config(&ec32, SCAR_SCI2D_CODEC_RACE4_TWISTED_E8);
+            ec32.use_fp16_scales = 0u;
+            size_t n32 = scar_sci2d_encode_extended_to_buf(W, R, C, &ec32, NULL, 0u);
+            uint8_t* b32 = (n32 > 0u) ? (uint8_t*)malloc(n32) : NULL;
+            ScarBlockViewV6 bv32;
+            uint32_t dr32 = 0u, dc32 = 0u;
+            CHECK_TRUE(b32 != NULL &&
+                       scar_sci2d_encode_extended_to_buf(W, R, C, &ec32, b32, n32) == n32 &&
+                       scar_sci2d_decode_from_buf(b32, n32, NULL, dec, (size_t)R * C, &dr32, &dc32) == (size_t)R * C &&
+                       scar_block_view_v6_bind(b32, n32, 1, &bv32) == 0 &&
+                       scar_qw4_cpu_block_gemv_f32(&bv32, x, y_gemv) == 0 &&
+                       scar_test_cos_strict_f64(W, dec, (size_t)R * C) > 0.94,
+                       "Gate 47a: RACE4_TWISTED_E8 FP32-scale encode/decode/GEMV");
+            free(b32);
+        }
+        free(W); free(dec); free(x); free(y_gemv);
+    }
+
+    /* 47a-4: 0.0-ULP M-B2.7 vacuum nesting via public scar_sci2d_pack_precomputed_to_buf (c2=c3=0 == exact Gosset E8) */
+    {
+        uint16_t rm[1] = { (uint16_t)SCAR_FP16_ONE_BITS };
+        int16_t  re[1] = { 0 };
+        uint16_t cm[64], sh0[1] = { 0u };
+        int16_t  ce[64];
+        for (uint32_t i = 0u; i < 64u; ++i) { cm[i] = (uint16_t)SCAR_FP16_ONE_BITS; ce[i] = 0; }
+        uint16_t sc16[1] = { 0x3D00u }; /* 1.25f in FP16 */
+        uint8_t c1[8] = { 1u, 17u, 42u, 0u, 99u, 128u, 200u, 240u };
+        uint8_t b_e8[8], b_dual[16], b_r4[16], b_tri[24];
+        memset(b_dual, 0, sizeof(b_dual));
+        memset(b_r4,   0, sizeof(b_r4));
+        memset(b_tri,  0, sizeof(b_tri));
+        memcpy(b_e8, c1, 8u); memcpy(b_dual, c1, 8u); memcpy(b_r4, c1, 8u); memcpy(b_tri, c1, 8u);
+
+        const uint32_t m_list[4] = {
+            SCAR_SCI2D_CODEC_GOSSET_E8,
+            SCAR_SCI2D_CODEC_TWISTED_DUAL_E8,
+            SCAR_SCI2D_CODEC_RACE4_TWISTED_E8,
+            SCAR_SCI2D_CODEC_TWISTED_TRIPLE_E8
+        };
+        const uint8_t* c_list[4] = { b_e8, b_dual, b_r4, b_tri };
+        float decs[4][64];
+        for (int mi = 0; mi < 4; ++mi) {
+            ScarSci2DPrecomputedSpec sp;
+            memset(&sp, 0, sizeof(sp));
+            sp.rows = 1u; sp.cols = 64u;
+            sp.codec_mode = m_list[mi];
+            sp.subflags2d = SCAR_SCI2D_SUBFLAG_BILATERAL_DEQ | SCAR_SCI2D_SUBFLAG_FP16_SCALES;
+            sp.row_m_f16 = rm; sp.row_exp2 = re; sp.col_m_f16 = cm; sp.col_exp2 = ce;
+            sp.codes_u8 = c_list[mi];
+            sp.e8_shells_u16 = (m_list[mi] == SCAR_SCI2D_CODEC_RACE4_TWISTED_E8) ? sh0 : NULL;
+            sp.block_scales = sc16;
+            size_t need = scar_sci2d_pack_precomputed_to_buf(&sp, NULL, 0u);
+            uint8_t* blob = (need > 0u) ? (uint8_t*)malloc(need) : NULL;
+            CHECK_TRUE(blob != NULL &&
+                       scar_sci2d_pack_precomputed_to_buf(&sp, blob, need) == need &&
+                       scar_sci2d_decode_from_buf(blob, need, NULL, decs[mi], 64u, NULL, NULL) == 64u,
+                       "Gate 47a: pack_precomputed & decode vacuum-nested Twisted-E8");
+            free(blob);
+        }
+        CHECK_TRUE(memcmp(decs[0], decs[1], sizeof(decs[0])) == 0 &&
+                   memcmp(decs[0], decs[2], sizeof(decs[0])) == 0 &&
+                   memcmp(decs[0], decs[3], sizeof(decs[0])) == 0,
+                   "Gate 47a: 0.0-ULP M-B2.7 vacuum nesting (c2=c3=0 == exact Gosset E8)");
+    }
+
+    /* 47b: INT4_SCAR coupled 2-pass monotonic refinement + IEEE-754 extremes */
+    {
+        const uint32_t R = 128u, C = 128u;
+        float* W = (float*)malloc((size_t)R * C * sizeof(float));
+        float* d1 = (float*)malloc((size_t)R * C * sizeof(float));
+        float* d2 = (float*)malloc((size_t)R * C * sizeof(float));
+        CHECK_TRUE(W && d1 && d2, "Gate 47b: alloc");
+        scar_test_qw4_fill_harmonic(W, R, C, 4799u, 0.20f);
+        /* Add structured rank-8 signal so INT4_SCAR + coupled pass-2 has real structure to absorb */
+        for (uint32_t r = 0u; r < R; ++r) {
+            for (uint32_t c = 0u; c < C; ++c) {
+                double s = 0.0;
+                for (uint32_t k = 0u; k < 8u; ++k) {
+                    s += 0.4 * sin((double)(k + 1u) * 0.13 * (double)(r + 1u)) *
+                               cos((double)(k + 1u) * 0.17 * (double)(c + 1u));
+                }
+                W[(size_t)r * C + c] += (float)s;
+            }
+        }
+        ScarSci2DExtConfig c1, c2;
+        scar_sci2d_default_ext_config(&c1, SCAR_SCI2D_CODEC_INT4_BLK64);
+        c1.use_fp16_scales = 1u; c1.use_int4_scar = 1u; c1.scar_rank = 8u; c1.num_col_spikes = 8u; c1.coupled_scar_passes = 1u;
+        c2 = c1; c2.coupled_scar_passes = 2u;
+        size_t n1 = scar_sci2d_encode_extended_to_buf(W, R, C, &c1, NULL, 0u);
+        size_t n2 = scar_sci2d_encode_extended_to_buf(W, R, C, &c2, NULL, 0u);
+        uint8_t* b1 = (n1 > 0u) ? (uint8_t*)malloc(n1) : NULL;
+        uint8_t* b2 = (n2 > 0u) ? (uint8_t*)malloc(n2) : NULL;
+        CHECK_TRUE(b1 && b2 &&
+                   scar_sci2d_encode_extended_to_buf(W, R, C, &c1, b1, n1) == n1 &&
+                   scar_sci2d_encode_extended_to_buf(W, R, C, &c2, b2, n2) == n2 &&
+                   scar_sci2d_decode_from_buf(b1, n1, NULL, d1, (size_t)R * C, NULL, NULL) == (size_t)R * C &&
+                   scar_sci2d_decode_from_buf(b2, n2, NULL, d2, (size_t)R * C, NULL, NULL) == (size_t)R * C,
+                   "Gate 47b: coupled2 INT4_SCAR encode/decode");
+        double e1 = 0.0, e2 = 0.0;
+        for (size_t i = 0u; i < (size_t)R * C; ++i) {
+            double r1 = (double)W[i] - (double)d1[i];
+            double r2 = (double)W[i] - (double)d2[i];
+            e1 += r1 * r1; e2 += r2 * r2;
+        }
+        CHECK_TRUE(e2 <= e1 * (1.0 + 1.0e-6), "Gate 47b: coupled2 INT4_SCAR strictly monotonic (MSE2 <= MSE1)");
+        free(b1); free(b2);
+
+        /* Extremes resilience in coupled2 INT4_SCAR */
+        W[0] = FLT_MAX; W[1] = -FLT_MAX; W[2] = 1.0e-42f; W[3] = -0.0f; W[4] = NAN;
+        size_t nx = scar_sci2d_encode_extended_to_buf(W, R, C, &c2, NULL, 0u);
+        uint8_t* bx = (nx > 0u) ? (uint8_t*)malloc(nx) : NULL;
+        CHECK_TRUE(bx && scar_sci2d_encode_extended_to_buf(W, R, C, &c2, bx, nx) == nx &&
+                   scar_sci2d_decode_from_buf(bx, nx, NULL, d2, (size_t)R * C, NULL, NULL) == (size_t)R * C,
+                   "Gate 47b: coupled2 INT4_SCAR IEEE-754 extremes encode/decode clean");
+        int fin_x = 1;
+        for (size_t i = 0u; i < (size_t)R * C; ++i) if (!scar_isfinite_f32(d2[i])) fin_x = 0;
+        CHECK_TRUE(fin_x, "Gate 47b: coupled2 INT4_SCAR extreme decode outputs finite");
+        free(bx); free(W); free(d1); free(d2);
+    }
+
+    /* 47c: Apex RAW_FP16 embed_tokens + lm_head (separate & tied) + Twisted-E8 MoE CPU E2E + qNaN rejection */
+    {
+        char p_sep[256], p_tied[256], p_bad[256], p_e[256], p_b[256];
+        unsigned pid = (unsigned)getpid();
+        snprintf(p_sep,  sizeof(p_sep),  "/tmp/scar_g47_%u_sep.qw4.scar", pid);
+        snprintf(p_tied, sizeof(p_tied), "/tmp/scar_g47_%u_tied.qw4.scar", pid);
+        snprintf(p_bad,  sizeof(p_bad),  "/tmp/scar_g47_%u_bad.qw4.scar", pid);
+        snprintf(p_e,    sizeof(p_e),    "/tmp/scar_g47_%u.eng.scar", pid);
+        snprintf(p_b,    sizeof(p_b),    "/tmp/scar_g47_%u.bpe.scar", pid);
+
+        CHECK_TRUE(scar_test_qw4_build_full_fixture_ex(
+                       p_sep, p_e, p_b, NULL, NULL,
+                       SCAR_TEST_QW4_FIX_FINAL_HC | SCAR_TEST_QW4_FIX_RAW_F16_T2 |
+                       SCAR_TEST_QW4_FIX_APEX_HEADS_F16 | SCAR_TEST_QW4_FIX_TWISTED_E8_MOE) == 0 &&
+                   scar_test_qw4_build_full_fixture_ex(
+                       p_tied, NULL, NULL, NULL, NULL,
+                       SCAR_TEST_QW4_FIX_APEX_TIED_HEAD | SCAR_TEST_QW4_FIX_TWISTED_E8_MOE) == 0 &&
+                   scar_test_qw4_build_full_fixture_ex(
+                       p_bad, NULL, NULL, NULL, NULL,
+                       SCAR_TEST_QW4_FIX_BAD_NAN_EMBED) == 0,
+                   "Gate 47c: build Apex separate, tied & poisoned qNaN embed fixtures");
+
+        ScarQw4EngineConfig cfg;
+        scar_qw4_default_engine_config(&cfg);
+        cfg.ring_len = 32u; cfg.sink_len = 2u; cfg.biorth_slots = 8u;
+        ScarQw4CpuEngine *e_sep = NULL, *e_sep2 = NULL, *e_tied = NULL, *e_bad = NULL;
+        CHECK_TRUE(scar_qw4_cpu_open(p_bad, NULL, NULL, NULL, &cfg, &e_bad) != 0 && e_bad == NULL,
+                   "Gate 47c: CPU rejects poisoned qNaN RAW_FP16 embed_tokens");
+        CHECK_TRUE(scar_qw4_cpu_open(p_sep, p_e, p_b, NULL, &cfg, &e_sep) == 0 &&
+                   scar_qw4_cpu_open(p_sep, p_e, p_b, NULL, &cfg, &e_sep2) == 0 &&
+                   scar_qw4_cpu_open(p_tied, p_e, p_b, NULL, &cfg, &e_tied) == 0,
+                   "Gate 47c: CPU opens Apex separate & tied RAW_FP16 + Twisted-E8 models");
+
+        uint32_t seq[17];
+        for (uint32_t i = 0u; i < 17u; ++i) seq[i] = (i * 13u + 5u) % 128u;
+        float l_pf[128], l_sq[128], l_td[128];
+        ScarQw4StepMetrics m_pf = {0}, m_sq = {0}, m_td = {0};
+        CHECK_TRUE(scar_qw4_cpu_prefill_tokens(e_sep, seq, 17u, 0u, l_pf, &m_pf) == 0 && m_pf.delta_bytes == 0,
+                   "Gate 47c: CPU Apex separate prefill B=17");
+        for (uint32_t i = 0u; i < 17u; ++i) {
+            CHECK_TRUE(scar_qw4_cpu_step_token_ex(e_sep2, seq[i], (i + 1u < 17u) ? SCAR_QW4_STEP_SKIP_READOUT : 0u,
+                                                  (i + 1u == 17u) ? l_sq : NULL, &m_sq) == 0,
+                       "Gate 47c: CPU Apex separate seq step");
+            CHECK_TRUE(scar_qw4_cpu_step_token_ex(e_tied, seq[i], (i + 1u < 17u) ? SCAR_QW4_STEP_SKIP_READOUT : 0u,
+                                                  (i + 1u == 17u) ? l_td : NULL, &m_td) == 0,
+                       "Gate 47c: CPU Apex tied seq step");
+        }
+        CHECK_TRUE(scar_test_cos_strict_f64(l_pf, l_sq, 128u) > 0.999999 &&
+                   m_pf.chosen_token == m_sq.chosen_token && m_td.delta_bytes == 0,
+                   "Gate 47c: CPU Apex prefill == sequential parity & tied RAW_FP16 clean");
+
+        scar_qw4_cpu_close(e_sep);
+        scar_qw4_cpu_close(e_sep2);
+        scar_qw4_cpu_close(e_tied);
+        (void)unlink(p_sep); (void)unlink(p_tied); (void)unlink(p_bad);
+        (void)unlink(p_e); (void)unlink(p_b);
+    }
+
+    printf("[PASS] Gate 47: Apex Backbone + Twisted-E8 (Dual/Race4/Triple) + Coupled-2 INT4_SCAR + RAW_FP16 Heads\n");
+    return 0;
+}
+
 int main(void) {
     printf("=== Sovereign Native C99/C11 Phase 0 & Phase 4 Verification Suite ===\n");
     if (test_gate1_math_2e_and_tsallis() != 0) return 1;
@@ -20019,6 +20382,7 @@ int main(void) {
     if (test_gate44_wave2m1_row_tgs_scache_params_and_slab_alias() != 0) return 1;
     if (test_gate45_wave2m2_top1_nope_ramp_nb_elastic_think_and_prev4() != 0) return 1;
     if (test_gate46_wave2m3_always_on_m8_uscar_and_topo_validators() != 0) return 1;
-    printf("=== ALL 46 SOVEREIGN C99 PHASE 0 & PHASE 4 GATES PASSED 100%% ===\n");
+    if (test_gate47_apex_twisted_e8_and_coupled2_int4_scar() != 0) return 1;
+    printf("=== ALL 47 SOVEREIGN C99 PHASE 0 & PHASE 4 GATES PASSED 100%% ===\n");
     return 0;
 }

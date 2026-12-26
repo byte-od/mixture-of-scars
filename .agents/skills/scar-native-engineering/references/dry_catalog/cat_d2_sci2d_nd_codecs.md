@@ -1,6 +1,6 @@
 # Categoria D2 — `SC2DSCAR v2/v3`, `SCARNDv1`, `SZR6 v2`, `Ruiz` Bilateral & Codecs Científicos
 
-> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `D2`** · **`100` Estado 1 + `10` Estado 2 = `110` símbolos (`0` Estado 3)**
+> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `D2`** · **`115` Estado 1 + `9` Estado 2 = `124` símbolos (`0` Estado 3)**
 
 ## Categoria D2 — `SC2DSCAR v2/v3`, `SCARNDv1`, `SZR6 v2`, `Ruiz` Bilateral & Codecs Científicos
 
@@ -76,7 +76,7 @@
 | `SCAR_SCI2D_SUBFLAG_INT4_SCAR` | `native/include/scar_math_2e_core.inc` | All | Subflag `0x1000u` de cicatrizes residuais `INT4-B64` (`TA` + `TB` transposto) em `SC2DSCAR v2` |
 | `SCAR_SCI2D_SUBFLAG_FWHT_WIDE` | `native/include/scar_math_2e_core.inc` | All | Subflag `0x2000u` de rotação `FWHT-512`/`FWHT-1024` pré-quantização em `SC2DSCAR v2` |
 | `SCAR_SCI2D_SUBFLAG_COL_SPIKE_FP16` | `native/include/scar_math_2e_core.inc` | All | Subflag `0x4000u` de correções esparsas por coluna em `FP16` (`ids` estritamente crescentes) |
-| `scar_core_sci2d_code_stride` | `native/include/scar_math_2e_core.inc` | All | Stride único de bytes de código por Block-64 (`D4=16`, `E8=8`, `INT4_BLK64=32`) |
+| `scar_core_sci2d_code_stride` | `native/include/scar_math_2e_core.inc` | All | Stride único de bytes de código por Block-64 (`D4=16`, `E8=8`, `INT4_BLK64=32`, `TWISTED_DUAL_E8=16`, `RACE4_TWISTED_E8=16`, `TWISTED_TRIPLE_E8=24`) |
 | `scar_core_int4_blk64_slab_bytes` | `native/include/scar_math_2e_core.inc` | All | Tamanho co-localizado de slab `INT4-B64` (`align64(blks*32) + blks*2` escalas `FP16`) |
 | `ScarSci2DPrecomputedSpec` | `native/include/scar_scientific_codec.h` | C/C++ | Especificação de empacotamento estendido `SC2DSCAR v2` (`E8-MS`/`INT4-B64`/`FWHT-Wide`/`COL_SPIKE`) |
 | `scar_fwht_wide_inplace_f32` | `native/include/scar_scientific_codec.h` | C/C++ | Transformada `FWHT-512`/`FWHT-1024` ortogonal com pré-escala `2^E` (`±FLT_MAX`/subnormais) |
@@ -106,7 +106,22 @@
 | `SCAR_D4_CANON_SQRT2_F32` | `native/include/scar_math_2e_core.inc` | All | Fator inverso canônico `sqrt(2)` `0.0-ULP` das cascas `D4 VQ4` |
 | `scar_core_d4_canon_shell_mul_f32` | `native/include/scar_math_2e_core.inc` | All | Multiplicador `0.0-ULP` de casca canônica `D4 VQ4` para LUT `char4` em SRAM |
 | `scar_core_d4_canon_inv_shell_mul_f32` | `native/include/scar_math_2e_core.inc` | All | Multiplicador inverso `0.0-ULP` de quantização inteira `[-5..+5]` da LUT `D4 VQ4` em SRAM |
-| `scar_core_qw4_sgm_row_mw_mul_f32` | `native/include/scar_math_2e_core.inc` | All | Limitante superior por modo (`8.0`/`3.25`/`2.0`/`2.5` para `INT4_BLK64`/`E8-MS`/`E8`/`D4`) de `|w_lat|` na guarda de Hölder SGM |
+| `scar_core_qw4_sgm_row_mw_mul_f32` | `native/include/scar_math_2e_core.inc` | All | Limitante superior por modo (`8.0`/`3.25`/`2.0`/`2.5`) de `|w_lat|` na guarda de Hölder SGM |
+| `SCAR_SCI2D_CODEC_TWISTED_DUAL_E8` | `native/include/scar_math_2e_core.inc` | All | Modo canônico `3u` `Twisted Dual-E8` (`16 B/blk64` códigos + escala `FP16`, `2.25 bpw`) |
+| `SCAR_SCI2D_CODEC_RACE4_TWISTED_E8` | `native/include/scar_math_2e_core.inc` | All | Modo canônico `4u` `Race-4×Rot Twisted-E8` (`16 B` códigos + `2 B` `rot_sel_u16` + escala `FP16`, `2.50 bpw`) |
+| `SCAR_SCI2D_CODEC_TWISTED_TRIPLE_E8` | `native/include/scar_math_2e_core.inc` | All | Modo canônico `5u` `Twisted Triple-E8` (`24 B/blk64` códigos + escala `FP16`, `3.25 bpw`) |
+| `SCAR_TWISTED_E8_RHO1_F32` | `native/include/scar_math_2e_core.inc` | All | Fator diádico exato `0.5625f` (`9/16`) do plano residual `Leaf-2` `Twisted-E8` |
+| `SCAR_TWISTED_E8_RHO2_F32` | `native/include/scar_math_2e_core.inc` | All | Fator diádico exato `0.3125f` (`5/16`) do plano residual `Leaf-3` `Twisted-E8` |
+| `SCAR_TWISTED_E8_MAX_EXTRA_PLANES` | `native/include/scar_math_2e_core.inc` | All | Teto canônico `4u` de planos ortogonais extras `Q_m^T x` (`Race-4×Rot`) |
+| `SCAR_TWISTED_E8_XROT_TOTAL_PLANES` | `native/include/scar_math_2e_core.inc` | All | Total canônico `5u` (`1 + 4`) de planos `x_rot` (base `FWHT` + até `4` planos `Twisted-E8`) |
+| `SCAR_SCI2D_SUBFLAG_GEMV_SUPPORTED_MASK` | `native/include/scar_math_2e_core.inc` | All | Máscara `0x7C86u` de subflags suportados por Block-GEMV (validada em `scar_sci2d_build_block_gemv_params` e `scar_scientific_2d.c`) |
+| `scar_core_sci2d_is_twisted_e8` | `native/include/scar_math_2e_core.inc` | All | Predicado único de pertencimento à família `Twisted-E8` (`codec_mode ∈ {3, 4, 5}`) |
+| `scar_core_sci2d_has_aux_u16` | `native/include/scar_math_2e_core.inc` | All | Predicado único de presença do plano auxiliar `uint16` por bloco (`E8-MS` `shells_u16` ou `RACE4` `rot_sel_u16`) |
+| `scar_core_sci2d_twisted_extra_planes` | `native/include/scar_math_2e_core.inc` | All | Contagem de planos ortogonais pré-rotacionados `Q_m^T x` exigidos por modo `Twisted-E8` (`1`, `4` ou `2`) |
+| `scar_core_twisted_e8_plane_rho_f32` | `native/include/scar_math_2e_core.inc` | All | Seletor canônico de ganho `rho` (`RHO1=0.5625` / `RHO2=0.3125`) por plano `Twisted-E8` |
+| `scar_core_twisted_e8_apply_stage_f32` | `native/include/scar_math_2e_core.inc` | All | Estágio ortogonal `Uniform3+SignMask` 2×2 por índice de estágio (`0..2`, mantém apenas 3 escalares vivos por estágio, `-6` GPRs de pico) |
+| `scar_core_twisted_e8_butterfly_inplace_f32` | `native/include/scar_math_2e_core.inc` | All | Borboleta ortogonal enxuta in-place de 3 estágios $Q_m$/$Q_m^\top$ para octetos finitos limitados (`E8` / `s_tile` / encoder / C99 / Metal / CUDA) |
+| `scar_core_twisted_e8_add_plane_f32` | `native/include/scar_math_2e_core.inc` | All | Acumulador único de plano residual `Twisted-E8` (`io_w8 += rho * Q_m u`) em C99, Metal MSL e CUDA |
 
 ### Estado 2 — Uso Único (`<= 1` uso direto ou `1` TU local, Alvo de Promoção Definido)
 | Símbolo (`<= 1` / Local) | Local Atual | Alvo de Promoção no 2º Consumidor |
@@ -120,7 +135,6 @@
 | `SCAR_SCI2D_SUBFLAG_LEGACY_MASK` | `native/include/scar_math_2e_core.inc` | Máscara `0x03FFu` de subflags legados para guarda fail-closed GPU; `scar_scientific_codec.h` |
 | `scar_core_sci2d_blkmean_eval_dc_f32` | `native/include/scar_math_2e_core.inc` | Avaliador FP32 de energia DC por bloco + Q8 `[0..256]`; `1×` em `scar_infer_shaders.metal` |
 | `scar_core_int4_byte_sym_valid` | `native/include/scar_math_2e_core.inc` | Validador Law-1 de rejeição do nibble `-8`/`0x8` |
-| `SCAR_SCI2D_SUBFLAG_GEMV_SUPPORTED_MASK` | `native/include/scar_math_2e_core.inc` | Máscara `0x7C86u` de subflags suportados por Block-GEMV, `1×` em `scar_sci2d_build_block_gemv_params` |
 
 ### Estado 3 — Dívida DRY Aberta
 - **0 itens.**

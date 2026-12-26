@@ -331,6 +331,12 @@ static inline void scar_unpack_le16_to_f32(const uint8_t* src, size_t count, flo
     }
 }
 
+static inline void scar_unpack_le16_to_f32_sanitized(const uint8_t* src, size_t count, float* dst) {
+    for (size_t i = 0u; i < count; ++i) {
+        dst[i] = scar_core_f16_bits_to_f32_finite((uint32_t)scar_ld_le16(src + i * 2u));
+    }
+}
+
 static inline void scar_pack_f32_to_le32_sanitized_bytes(const float* src, size_t count, uint8_t* dst) {
     for (size_t i = 0u; i < count; ++i) {
         scar_st_le32(dst + i * 4u, scar_f32_to_bits(scar_core_sanitize_f32(src[i])));

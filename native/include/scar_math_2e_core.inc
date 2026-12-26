@@ -53,6 +53,13 @@
 #define SCAR_SCI2D_CODEC_D4_VQ4               0u
 #define SCAR_SCI2D_CODEC_GOSSET_E8            1u
 #define SCAR_SCI2D_CODEC_INT4_BLK64           2u
+#define SCAR_SCI2D_CODEC_TWISTED_DUAL_E8      3u /* 16 B/blk64 codes [c1[8],c2[8]] + 2 B FP16 scale = 18 B (2.25 bpw) */
+#define SCAR_SCI2D_CODEC_RACE4_TWISTED_E8     4u /* 16 B/blk64 codes + 2 B shells_offset rot_sel_u16 + 2 B scale = 20 B (2.50 bpw, 16B/4B-aligned) */
+#define SCAR_SCI2D_CODEC_TWISTED_TRIPLE_E8    5u /* 24 B/blk64 codes [c1[8],c2[8],c3[8]] + 2 B FP16 scale = 26 B (3.25 bpw) */
+#define SCAR_TWISTED_E8_RHO1_F32              0.5625f /* Exact dyadic 9/16 (2^-1 + 2^-4) for Leaf-2 twisted residual */
+#define SCAR_TWISTED_E8_RHO2_F32              0.3125f /* Exact dyadic 5/16 (2^-2 + 2^-4) for Leaf-3 twisted residual */
+#define SCAR_TWISTED_E8_MAX_EXTRA_PLANES      4u      /* Max orthogonal Q_m^T x planes (RACE4_TWISTED_E8: m in 0..3) */
+#define SCAR_TWISTED_E8_XROT_TOTAL_PLANES     (1u + SCAR_TWISTED_E8_MAX_EXTRA_PLANES) /* 1 base + 4 rotated planes = 5 */
 #define SCAR_SCI2D_G0_SCALE_SENTINEL          (-1.0f)
 #define SCAR_SCI2D_G0_SCALE_F16_SENTINEL      0xBC00u /* -1.0 in IEEE-754 binary16 */
 #define SCAR_SCI2D_SUBFLAG_RAW_BYPASS         0x0001u
@@ -2685,12 +2692,48 @@ SCAR_M2E_FN SCAR_M2E_U32 scar_core_total_order_to_f32_bits(SCAR_M2E_U32 k) {
  * Helpers (C11, C++20, CUDA & Metal MSL)
  * ============================================================================ */
 
-/* Returns byte stride per Block-64 code block (0u on unknown codec_mode -> fail-closed). */
+/* Returns byte stride per Block-64 code block (0u on unknown codec_mode -> fail-closed).
+ * Note: RACE4_TWISTED_E8 stores 16 B/blk64 [c1[8],c2[8]] (16B/4B-aligned) in codes_offset and
+ * co-locates 2 B/blk64 rot_sel_u16 at shells_offset (align64(num_blocks * 16)) -> 20 B/blk64 with FP16 scale. */
 SCAR_M2E_FN SCAR_M2E_U32 scar_core_sci2d_code_stride(SCAR_M2E_U32 codec_mode) {
-    if (codec_mode == (SCAR_M2E_U32)SCAR_SCI2D_CODEC_D4_VQ4)      return (SCAR_M2E_U32)16u;
-    if (codec_mode == (SCAR_M2E_U32)SCAR_SCI2D_CODEC_GOSSET_E8)   return (SCAR_M2E_U32)8u;
-    if (codec_mode == (SCAR_M2E_U32)SCAR_SCI2D_CODEC_INT4_BLK64)  return (SCAR_M2E_U32)32u;
+    if (codec_mode == (SCAR_M2E_U32)SCAR_SCI2D_CODEC_D4_VQ4)           return (SCAR_M2E_U32)16u;
+    if (codec_mode == (SCAR_M2E_U32)SCAR_SCI2D_CODEC_GOSSET_E8)        return (SCAR_M2E_U32)8u;
+    if (codec_mode == (SCAR_M2E_U32)SCAR_SCI2D_CODEC_INT4_BLK64)       return (SCAR_M2E_U32)32u;
+    if (codec_mode == (SCAR_M2E_U32)SCAR_SCI2D_CODEC_TWISTED_DUAL_E8)  return (SCAR_M2E_U32)16u;
+    if (codec_mode == (SCAR_M2E_U32)SCAR_SCI2D_CODEC_RACE4_TWISTED_E8) return (SCAR_M2E_U32)16u;
+    if (codec_mode == (SCAR_M2E_U32)SCAR_SCI2D_CODEC_TWISTED_TRIPLE_E8)return (SCAR_M2E_U32)24u;
     return (SCAR_M2E_U32)0u;
+}
+
+SCAR_M2E_FN int scar_core_sci2d_is_twisted_e8(SCAR_M2E_U32 codec_mode) {
+    return (codec_mode == (SCAR_M2E_U32)SCAR_SCI2D_CODEC_TWISTED_DUAL_E8 ||
+            codec_mode == (SCAR_M2E_U32)SCAR_SCI2D_CODEC_RACE4_TWISTED_E8 ||
+            codec_mode == (SCAR_M2E_U32)SCAR_SCI2D_CODEC_TWISTED_TRIPLE_E8) ? 1 : 0;
+}
+
+/* Single-source predicate for co-located uint16_t[num_blocks] sidecar at codes_offset + align64(raw_codes_bytes):
+ *   - GOSSET_E8 + E8_MULTISHELL : 2-bit radial shell index per octad
+ *   - RACE4_TWISTED_E8          : 2-bit orthogonal twist orientation m in {0..3} per octad */
+SCAR_M2E_FN int scar_core_sci2d_has_aux_u16(SCAR_M2E_U32 codec_mode, SCAR_M2E_U32 subflags2d) {
+    if (codec_mode == (SCAR_M2E_U32)SCAR_SCI2D_CODEC_GOSSET_E8 &&
+        (subflags2d & (SCAR_M2E_U32)SCAR_SCI2D_SUBFLAG_E8_MULTISHELL) != (SCAR_M2E_U32)0u) {
+        return 1;
+    }
+    return (codec_mode == (SCAR_M2E_U32)SCAR_SCI2D_CODEC_RACE4_TWISTED_E8) ? 1 : 0;
+}
+
+/* Number of pre-rotated Q_m^T x planes needed in B=1 Block-GEMV orthogonal duality (Dual=1, Triple=2, Race4=4). */
+SCAR_M2E_FN SCAR_M2E_U32 scar_core_sci2d_twisted_extra_planes(SCAR_M2E_U32 codec_mode) {
+    if (codec_mode == (SCAR_M2E_U32)SCAR_SCI2D_CODEC_TWISTED_DUAL_E8)   return (SCAR_M2E_U32)1u;
+    if (codec_mode == (SCAR_M2E_U32)SCAR_SCI2D_CODEC_TWISTED_TRIPLE_E8) return (SCAR_M2E_U32)2u;
+    if (codec_mode == (SCAR_M2E_U32)SCAR_SCI2D_CODEC_RACE4_TWISTED_E8)  return (SCAR_M2E_U32)SCAR_TWISTED_E8_MAX_EXTRA_PLANES;
+    return (SCAR_M2E_U32)0u;
+}
+
+/* Single-source plane dyadic multiplier rho for Twisted-E8 pre-rotated Q_m^T x planes (Triple plane 1 -> RHO2, else RHO1). */
+SCAR_M2E_FN float scar_core_twisted_e8_plane_rho_f32(SCAR_M2E_U32 codec_mode, SCAR_M2E_U32 plane_idx) {
+    return (codec_mode == (SCAR_M2E_U32)SCAR_SCI2D_CODEC_TWISTED_TRIPLE_E8 && plane_idx == (SCAR_M2E_U32)1u)
+        ? SCAR_TWISTED_E8_RHO2_F32 : SCAR_TWISTED_E8_RHO1_F32;
 }
 
 /* Deterministic FWHT_WIDE transform width: 1024 if cols%1024==0, 512 if cols%512==0, else 0 (invalid). */
@@ -4933,7 +4976,8 @@ SCAR_M2E_FN float scar_core_d4_canon_inv_shell_mul_f32(SCAR_M2E_U32 code) {
     return SCAR_D4_CANON_SQRT2_F32;
 }
 
-/* Wave 2J-4 DRY: Exact per-codec Law-7 L_inf lattice upper-bound multiplier for SGM Holder sub-half guard:
+/* Wave 2J-4 DRY: Exact per-codec Law-7 L_inf lattice upper-bound multiplier for SGM Holder sub-half guard
+ * (precondition: SGM-eligible codec_mode in {INT4_BLK64, D4_VQ4, GOSSET_E8}):
  *   - INT4_BLK64 : max |q| = 8.0f
  *   - D4_VQ4     : max |d4| = 5 * 0.5f = 2.5f
  *   - GOSSET_E8  : D_8 roots (codes 1..112) have |u_k| = 2.0f => 2.0f * 1.625f = 3.25f under E8_MULTISHELL, else 2.0f. */
@@ -4985,4 +5029,79 @@ SCAR_M2E_FN int scar_core_qw4_biorth_supersede_eligible_f32(
     if (!scar_core_f32_bits_is_pos_finite(uc)) return 0;
     if ((us & (SCAR_M2E_U32)0x7F800000u) == (SCAR_M2E_U32)0x7F800000u) return 0;
     return (scar_core_f32_bits_to_total_order(uc) >= scar_core_f32_bits_to_total_order(us)) ? 1 : 0;
+}
+
+/* Single-source Uniform3+SignMask Weyl-breaking O(8) Givens stage (24 compile-time IEEE-754 float constants,
+ * 0 libm, 0 extra LUT, ||Q_m^T Q_m - I_8|| < 1e-6). Per-stage parameter selection folds compile-time stage/transpose
+ * and keeps only 3 scalars (c, s, neg_mask) live at once (-6 peak GPRs in hot GPU kernels). */
+SCAR_M2E_FN void scar_core_twisted_e8_apply_stage_f32(
+    SCAR_M2E_THR_PTR(float) v,
+    SCAR_M2E_U32 m,
+    int stage,
+    int transpose
+) {
+    if (stage < 0 || stage > 2) return;
+    SCAR_M2E_U32 idx = m & (SCAR_M2E_U32)3u;
+    float c = 1.0f, s = 0.0f;
+    SCAR_M2E_U32 neg_mask = (SCAR_M2E_U32)0u;
+    if (stage == 0) {
+        if      (idx == (SCAR_M2E_U32)0u) { c = 0.855906268f; s = 0.517130990f; neg_mask = (SCAR_M2E_U32)0x5u; }
+        else if (idx == (SCAR_M2E_U32)1u) { c = 0.543760483f; s = 0.839240453f; neg_mask = (SCAR_M2E_U32)0x3u; }
+        else if (idx == (SCAR_M2E_U32)2u) { c = 0.953926651f; s = 0.300039906f; neg_mask = (SCAR_M2E_U32)0x6u; }
+        else                              { c = 0.677646437f; s = 0.735387861f; neg_mask = (SCAR_M2E_U32)0x9u; }
+    } else if (stage == 1) {
+        if      (idx == (SCAR_M2E_U32)0u) { c = 0.610421688f; s = 0.792076614f; neg_mask = (SCAR_M2E_U32)0x3u; }
+        else if (idx == (SCAR_M2E_U32)1u) { c = 0.908799682f; s = 0.417232714f; neg_mask = (SCAR_M2E_U32)0x6u; }
+        else if (idx == (SCAR_M2E_U32)2u) { c = 0.422934597f; s = 0.906160210f; neg_mask = (SCAR_M2E_U32)0x9u; }
+        else                              { c = 0.821746409f; s = 0.569853349f; neg_mask = (SCAR_M2E_U32)0x5u; }
+    } else {
+        if      (idx == (SCAR_M2E_U32)0u) { c = 0.930928393f; s = 0.365201762f; neg_mask = (SCAR_M2E_U32)0x6u; }
+        else if (idx == (SCAR_M2E_U32)1u) { c = 0.743845130f; s = 0.668352020f; neg_mask = (SCAR_M2E_U32)0x9u; }
+        else if (idx == (SCAR_M2E_U32)2u) { c = 0.832341274f; s = 0.554263479f; neg_mask = (SCAR_M2E_U32)0x5u; }
+        else                              { c = 0.478998303f; s = 0.877815827f; neg_mask = (SCAR_M2E_U32)0x3u; }
+    }
+    if (transpose != 0) s = -s;
+    int stride = 1 << stage;
+    int p = 0;
+    for (int i = 0; i < 8; i += (stride << 1)) {
+        for (int j = 0; j < stride; ++j, ++p) {
+            float sp = (((neg_mask >> (SCAR_M2E_U32)p) & (SCAR_M2E_U32)1u) != (SCAR_M2E_U32)0u) ? (-s) : s;
+            float x = v[i + j];
+            float y = v[i + j + stride];
+            v[i + j]          = c * x - sp * y;
+            v[i + j + stride] = sp * x + c * y;
+        }
+    }
+}
+
+/* Lean in-place 3-stage O(8) butterfly v <- (transpose ? Q_m^T : Q_m) * v for guaranteed-bounded finite octads
+ * (canonical Gosset E8 roots |u|<=2.0f or tile-prescaled s_tile |v|<=32.0f; zero dead sanitize/prescale bloat). */
+SCAR_M2E_FN void scar_core_twisted_e8_butterfly_inplace_f32(
+    SCAR_M2E_U32 m,
+    int transpose,
+    SCAR_M2E_THR_PTR(float) v
+) {
+    if (transpose != 0) {
+        scar_core_twisted_e8_apply_stage_f32(v, m, 2, 1);
+        scar_core_twisted_e8_apply_stage_f32(v, m, 1, 1);
+        scar_core_twisted_e8_apply_stage_f32(v, m, 0, 1);
+    } else {
+        scar_core_twisted_e8_apply_stage_f32(v, m, 0, 0);
+        scar_core_twisted_e8_apply_stage_f32(v, m, 1, 0);
+        scar_core_twisted_e8_apply_stage_f32(v, m, 2, 0);
+    }
+}
+
+/* Lean accumulator of one canonical Gosset E8 residual plane into an octad: io_w8[k] += rho * (Q_m * u)[k].
+ * Precondition: u is a canonical E8 LUT root (|u[k]| <= 2.0f), rho is exact dyadic RHO1/RHO2, io_w8 is finite. */
+SCAR_M2E_FN void scar_core_twisted_e8_add_plane_f32(
+    SCAR_M2E_U32 m,
+    float rho,
+    SCAR_M2E_THR_PTR(const float) u,
+    SCAR_M2E_THR_PTR(float) io_w8
+) {
+    float v[8];
+    for (int k = 0; k < 8; ++k) v[k] = u[k];
+    scar_core_twisted_e8_butterfly_inplace_f32(m, 0, v);
+    for (int k = 0; k < 8; ++k) io_w8[k] += rho * v[k];
 }

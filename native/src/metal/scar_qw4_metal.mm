@@ -720,6 +720,7 @@ struct ScarQw4MetalEngine {
 
     /* Compute pipelines */
     id<MTLComputePipelineState> pso_embed            = nil;
+    id<MTLComputePipelineState> pso_raw_f16_embed    = nil;
     id<MTLComputePipelineState> pso_prep_tiles       = nil;
     id<MTLComputePipelineState> pso_prep_tiles_blk64 = nil;
     id<MTLComputePipelineState> pso_prep_scar        = nil;
@@ -785,6 +786,11 @@ struct ScarQw4MetalEngine {
 
     /* Global model tensors */
     Qw4MtlMatSlot         embed_tokens;
+    bool                  embed_host_pread    = false; /* Apex Backbone LRU: streamed RAW_FP16 embed via pread (0 B wired RAM) */
+    size_t                embed_file_off      = 0u;
+    uint8_t*              embed_pread_stage   = nullptr; /* 16 KiB page-aligned via SCAR_QW4_ENGRAM_IO_PAGE_BYTES */
+    size_t                embed_pread_cap     = 0u;
+    std::vector<uint32_t> embed_dedup_order;  /* Pre-allocated [prefill_super_batch] for LBA-sorted prefill pread dedup */
     Qw4MtlRawSlot         final_norm;
     Qw4MtlRawSlot         final_hc_norm;
     Qw4MtlRawSlot         final_hc_down;
@@ -852,7 +858,7 @@ struct ScarQw4MetalEngine {
     id<MTLBuffer>         d_batch_token_ids = nil; /* [prefill_super_batch] uint32_t */
     id<MTLBuffer>         d_x_col_m   = nil; /* [max(B_max*gemv_scr, assign_max*moe_scr)] */
     id<MTLBuffer>         d_x_col_e   = nil; /* [max(B_max*gemv_scr, assign_max*moe_scr)] */
-    id<MTLBuffer>         d_x_rot     = nil; /* [max(B_max*gemv_scr, assign_max*moe_scr)] */
+    id<MTLBuffer>         d_x_rot     = nil; /* [max(B_max*gemv_scr, assign_max*moe_scr)] (also holds 5*K*gemv_scr Twisted-E8 Q_m^T x planes since 5*8=40 <= B_max=128) */
     id<MTLBuffer>         d_tile_e    = nil; /* [max(B_max*gemv_tile, assign_max*moe_tile)] */
     id<MTLBuffer>         d_z_scar    = nil; /* [assign_max * 64] */
     id<MTLBuffer>         d_z_e       = nil; /* [assign_max * 64] */
@@ -972,6 +978,8 @@ static_assert((1u << SCAR_QW4_MOE_SORT_EID_SHIFT) == SCAR_QW4_MOE_MAX_ASSIGN,
               "SCAR_QW4_MOE_SORT_EID_SHIFT must equal log2(SCAR_QW4_MOE_MAX_ASSIGN)");
 static_assert(2u * SCAR_QW4_SC_PRE_BLK <= SCAR_QW4_PREFILL_MAX_BATCH,
               "d_work_d must hold both Q_rot and K_rot for chunked SCache (2 * SCAR_QW4_SC_PRE_BLK <= PREFILL_MAX_BATCH)");
+static_assert(SCAR_TWISTED_E8_XROT_TOTAL_PLANES * SCAR_MOE_MAX_TOPK <= SCAR_QW4_PREFILL_MAX_BATCH,
+              "d_x_rot (B_max * max_padded_cols) unconditionally fits all Twisted-E8 Q_m^T x GEMV planes (5 * K <= B_max)");
 
 static inline bool qw4_drain_cb(__strong id<MTLCommandBuffer>& cb_ref) {
     if (cb_ref == nil) return true;
@@ -1208,8 +1216,9 @@ static void qw4_encode_block_gemv(
     ep.dim       = eng->gemv_scratch_stride;
     ep.group_dim = eng->gemv_tile_stride;
     ep.mode      = 0u;
+    ep.beta      = 1.0f;
 
-    /* 1. Prep tiles (zero-SRAM blk64 for INT4_BLK64/GOSSET_E8/D4_VQ4 non-FWHT-wide; 64T/256T fallback for FWHT-wide) */
+    /* 1. Prep tiles (zero-SRAM blk64 for INT4_BLK64/GOSSET_E8/D4_VQ4 non-FWHT-wide; 64T/256T + Twisted-E8 Q_m^T x fallback) */
     uint32_t tile_w = scar_core_qw4_gemv_tile_w(mat.gp.subflags2d, mat.gp.fwht_width);
     qw4_encode_prep_tiles_dispatch(
         eng, enc, mat.gp, mat.buf, mat.rel_off,
@@ -1384,6 +1393,7 @@ static void qw4_encode_moe_slot_gemv(
     ep.mode      = mode;
     ep.aux0      = aux0;
     ep.aux1      = x_stride;
+    ep.beta      = 1.0f;
 
     qw4_encode_prep_tiles_dispatch(
         eng, enc, dummy_gp, blob_buf0, blob_off0,
@@ -3057,6 +3067,7 @@ struct Qw4MetalSharedCtx {
     id<MTLCommandQueue>         queue              = nil;
     id<MTLLibrary>              lib                  = nil;
     id<MTLComputePipelineState> pso_embed            = nil;
+    id<MTLComputePipelineState> pso_raw_f16_embed    = nil;
     id<MTLComputePipelineState> pso_prep_tiles       = nil;
     id<MTLComputePipelineState> pso_prep_tiles_blk64 = nil;
     id<MTLComputePipelineState> pso_prep_scar        = nil;
@@ -3100,6 +3111,7 @@ static const Qw4MetalSharedCtx* qw4_get_shared_metal_ctx(void) {
             const bool want_sgm = ([c->device supportsFamily:MTLGPUFamilyApple7] ? true : false);
             NSMutableArray<NSString*>* req = [NSMutableArray arrayWithObjects:
                 @"k_qw4_embed_lookup",
+                @"k_qw4_embed_lookup_raw_f16",
                 @"k_qw4_gemv_prep_tiles",
                 @"k_qw4_gemv_prep_tiles_blk64",
                 @"k_qw4_gemv_prep_scar",
@@ -3133,6 +3145,7 @@ static const Qw4MetalSharedCtx* qw4_get_shared_metal_ctx(void) {
             if (c->lib == nil) { delete c; return; }
 
             c->pso_embed            = scar_metal_make_pso_common(c->device, c->lib, "k_qw4_embed_lookup", "ScarQw4Metal");
+            c->pso_raw_f16_embed    = scar_metal_make_pso_common(c->device, c->lib, "k_qw4_embed_lookup_raw_f16", "ScarQw4Metal");
             c->pso_prep_tiles       = scar_metal_make_pso_common(c->device, c->lib, "k_qw4_gemv_prep_tiles", "ScarQw4Metal");
             c->pso_prep_tiles_blk64 = scar_metal_make_pso_common(c->device, c->lib, "k_qw4_gemv_prep_tiles_blk64", "ScarQw4Metal");
             c->pso_prep_scar        = scar_metal_make_pso_common(c->device, c->lib, "k_qw4_gemv_prep_scar", "ScarQw4Metal");
@@ -3168,7 +3181,7 @@ static const Qw4MetalSharedCtx* qw4_get_shared_metal_ctx(void) {
             c->pso_sample_s3      = scar_metal_make_pso_common(c->device, c->lib, "k_qw4_tsallis15_stage3", "ScarQw4Metal");
             c->pso_uscar_query    = scar_metal_make_pso_common(c->device, c->lib, "k_uscar_v2_query_o1", "ScarQw4Metal");
 
-            if (!c->pso_embed || !c->pso_prep_tiles || !c->pso_prep_tiles_blk64 || !c->pso_prep_scar || !c->pso_block_gemv ||
+            if (!c->pso_embed || !c->pso_raw_f16_embed || !c->pso_prep_tiles || !c->pso_prep_tiles_blk64 || !c->pso_prep_scar || !c->pso_block_gemv ||
                 !c->pso_block_gemm || !c->pso_raw_f16_gemv || !c->pso_raw_f16_gemm ||
                 !c->pso_moe_route || !c->pso_moe_group_sort || !c->pso_dn_conv || !c->pso_dn_recur ||
                 !c->pso_dn_recur_batch || !c->pso_scache_update || !c->pso_scache_biorth || !c->pso_scache_score_precomp || !c->pso_scache_recall || !c->pso_scache_recall_chunk ||
@@ -3191,6 +3204,7 @@ static int qw4_load_psos(ScarQw4MetalEngine* eng) {
     eng->queue              = c->queue;
     eng->lib                = c->lib;
     eng->pso_embed            = c->pso_embed;
+    eng->pso_raw_f16_embed    = c->pso_raw_f16_embed;
     eng->pso_prep_tiles       = c->pso_prep_tiles;
     eng->pso_prep_tiles_blk64 = c->pso_prep_tiles_blk64;
     eng->pso_prep_scar        = c->pso_prep_scar;
@@ -3262,9 +3276,12 @@ int scar_qw4_metal_block_gemv_f32(
         tmp.d_d4_lut  = [dev newBufferWithBytes:scar_sci_get_default_d4_lut() length:256u * 4u * sizeof(float) options:shr];
         tmp.d_signs64 = [dev newBufferWithBytes:scar_sci_get_default_signs64() length:64u * sizeof(float) options:shr];
         tmp.d_dummy   = [dev newBufferWithLength:64u options:shr];
+        size_t x_rot_bytes = 0u;
+        const size_t x_rot_planes = (size_t)(1u + scar_core_sci2d_twisted_extra_planes(gp.codec_mode));
+        if (scar_checked_mul3_sz(x_rot_planes, (size_t)padded_cols, sizeof(float), &x_rot_bytes) != 0) return -1;
         tmp.d_x_col_m = [dev newBufferWithLength:(NSUInteger)((size_t)padded_cols * sizeof(float)) options:shr];
         tmp.d_x_col_e = [dev newBufferWithLength:(NSUInteger)((size_t)padded_cols * sizeof(int32_t)) options:shr];
-        tmp.d_x_rot   = [dev newBufferWithLength:(NSUInteger)((size_t)padded_cols * sizeof(float)) options:shr];
+        tmp.d_x_rot   = [dev newBufferWithLength:(NSUInteger)x_rot_bytes options:shr];
         tmp.d_tile_e  = [dev newBufferWithLength:(NSUInteger)((size_t)n_tiles * sizeof(int32_t)) options:shr];
         tmp.d_z_scar  = [dev newBufferWithLength:64u * sizeof(float) options:shr];
         tmp.d_z_e     = [dev newBufferWithLength:64u * sizeof(int32_t) options:shr];
@@ -3312,6 +3329,38 @@ static void qw4_metal_release_slab_stream(ScarQw4MetalEngine* eng) {
 
 static bool qw4_metal_refresh_uscar_state(ScarQw4MetalEngine* eng);
 
+/* Single-source 16 KiB-aligned F_NOCACHE pread window helper shared by open-time FP16 validation & embed_host_pread. */
+static int qw4_metal_pread_aligned_window(
+    int fd,
+    uint64_t file_len,
+    uint64_t byte_off,
+    size_t req_len,
+    uint8_t* stage_buf,
+    size_t stage_cap,
+    size_t* out_lead,
+    size_t* out_avail
+) {
+    if (fd < 0 || stage_buf == nullptr || stage_cap == 0u || req_len == 0u ||
+        out_lead == nullptr || out_avail == nullptr || byte_off >= file_len) {
+        return -1;
+    }
+    const uint64_t k_io_align = (uint64_t)SCAR_QW4_ENGRAM_IO_PAGE_BYTES;
+    const uint64_t k_io_mask  = k_io_align - 1ULL;
+    const uint64_t off_al     = byte_off & ~k_io_mask;
+    const size_t   lead       = (size_t)(byte_off - off_al);
+    if (lead >= stage_cap) return -1;
+    const size_t   want_step  = std::min(req_len, stage_cap - lead);
+    uint64_t want_al = 0ULL;
+    if (scar_checked_align_pow2_u64((uint64_t)lead + (uint64_t)want_step, k_io_align, &want_al) != 0) return -1;
+    const uint64_t file_avail = file_len - off_al;
+    const size_t   rlen       = (size_t)std::min(want_al, std::min(file_avail, (uint64_t)stage_cap));
+    if (rlen <= lead) return -1;
+    if (scar_pread_exact_fd(fd, stage_buf, rlen, off_al, file_len) != 0) return -1;
+    *out_lead  = lead;
+    *out_avail = std::min(req_len, rlen - lead);
+    return 0;
+}
+
 int scar_qw4_metal_open(
     const char* qw4_path,
     const char* engram_path_opt,
@@ -3358,6 +3407,11 @@ int scar_qw4_metal_open(
         uint32_t moe_slab_count  = 0u;
         uint64_t max_slot_stride = 0ULL;
         uint64_t max_slab_bytes  = 0ULL;
+        bool     pass1_has_embed            = false;
+        bool     pass1_embed_is_raw_f16     = false;
+        bool     pass1_has_separate_lm_head = false;
+        size_t   pass1_embed_off            = 0u;
+        size_t   pass1_embed_len            = 0u;
 
         for (uint32_t i = 0u; i < h->num_descriptors; ++i) {
             ScarQw4TensorDescV1 td;
@@ -3366,6 +3420,17 @@ int scar_qw4_metal_open(
             const size_t off  = (size_t)td.byte_offset;
             const size_t blen = (size_t)td.byte_len;
             all_spans.push_back({off, blen});
+
+            if (td.layer_idx == 0xFFFFFFFFu && td.sub_id == SCAR_QW4_SUB_EMBED_TOKENS) {
+                pass1_has_embed        = true;
+                pass1_embed_is_raw_f16 = (td.kind == SCAR_QW4_TKIND_RAW_FP16);
+                pass1_embed_off        = off;
+                pass1_embed_len        = blen;
+                continue; /* Defer adding embed_tokens span until use_moe_lru & has_separate_lm_head are known! */
+            }
+            if (td.layer_idx == 0xFFFFFFFFu && td.sub_id == SCAR_QW4_SUB_LM_HEAD) {
+                pass1_has_separate_lm_head = true;
+            }
 
             if (td.layer_idx < h->num_layers &&
                 td.sub_id == SCAR_QW4_SUB_MOE_SLAB &&
@@ -3451,6 +3516,16 @@ int scar_qw4_metal_open(
                 use_moe_lru = (budget_mb > 0ULL);
             } else {
                 use_moe_lru = (rwss_bytes > 0ULL && (uint64_t)eng->qw4_zc.file_len > rwss_thresh);
+            }
+        }
+
+        const bool use_embed_host_pread =
+            use_moe_lru && pass1_has_separate_lm_head && pass1_has_embed && pass1_embed_is_raw_f16;
+        if (pass1_has_embed) {
+            if (!use_embed_host_pread) {
+                non_routed_spans.push_back({pass1_embed_off, pass1_embed_len});
+            } else {
+                routed_slab_spans.push_back({pass1_embed_off, pass1_embed_len});
             }
         }
 
@@ -3632,9 +3707,62 @@ int scar_qw4_metal_open(
 
             if (td.layer_idx == 0xFFFFFFFFu) {
                 if (td.sub_id == SCAR_QW4_SUB_EMBED_TOKENS) {
-                    if (td.kind != SCAR_QW4_TKIND_SC2D_BLOB ||
-                        qw4_bind_mtl_mat(&eng->qw4_zc, off, blen, td.rows, td.cols, h->vocab_size, h->d_model, vc, &eng->embed_tokens) != 0) goto fail;
-                    track_gemv_only(eng->embed_tokens);
+                    if (use_embed_host_pread) {
+                        size_t exp_ebytes = 0u;
+                        if (eng->embed_tokens.present || td.kind != SCAR_QW4_TKIND_RAW_FP16 ||
+                            td.rows != h->vocab_size || td.cols != h->d_model ||
+                            scar_checked_mul3_sz((size_t)td.rows, (size_t)td.cols, 2u, &exp_ebytes) != 0 ||
+                            blen != exp_ebytes ||
+                            off > eng->qw4_zc.file_len || blen > eng->qw4_zc.file_len - off) {
+                            goto fail;
+                        }
+                        /* 1 MiB streaming 16 KiB-aligned FP16 finiteness validation via pread (0 mmap page faults, 0 UBC bloat!) */
+                        const int e_fd = (eng->moe_io_fd >= 0) ? eng->moe_io_fd : eng->qw4_zc.fd;
+                        if (e_fd < 0) goto fail;
+                        const size_t   k_chk_cap  = 1024u * 1024u;
+                        const uint64_t k_io_align = (uint64_t)SCAR_QW4_ENGRAM_IO_PAGE_BYTES;
+                        const uint64_t k_io_mask  = k_io_align - 1ULL;
+                        uint8_t* chk_buf = static_cast<uint8_t*>(scar_aligned_alloc_page(k_chk_cap));
+                        if (chk_buf == nullptr) goto fail;
+                        size_t done = 0u;
+                        bool f16_ok = true;
+                        while (done < blen) {
+                            size_t lead = 0u, step = 0u;
+                            if (qw4_metal_pread_aligned_window(
+                                    e_fd, (uint64_t)eng->qw4_zc.file_len, (uint64_t)off + (uint64_t)done,
+                                    blen - done, chk_buf, k_chk_cap, &lead, &step) != 0 ||
+                                (step & 1u) != 0u ||
+                                scar_qw4_validate_raw_tensor_bytes(chk_buf + lead, step, 1u, (uint32_t)(step >> 1),
+                                                                   SCAR_QW4_TKIND_RAW_FP16) != 0) {
+                                f16_ok = false;
+                                break;
+                            }
+                            done += step;
+                        }
+                        free(chk_buf);
+                        if (!f16_ok) goto fail;
+
+                        uint64_t stage_cap64 = 0ULL;
+                        if (scar_checked_align_pow2_u64(k_io_mask + (uint64_t)h->d_model * 2ULL, k_io_align, &stage_cap64) != 0 ||
+                            !scar_u64_fits_size_t(stage_cap64)) {
+                            goto fail;
+                        }
+                        eng->embed_pread_stage = static_cast<uint8_t*>(scar_aligned_alloc_page((size_t)stage_cap64));
+                        if (eng->embed_pread_stage == nullptr) goto fail;
+                        eng->embed_pread_cap        = (size_t)stage_cap64;
+                        eng->embed_host_pread       = true;
+                        eng->embed_file_off         = off;
+                        eng->embed_tokens.present    = true;
+                        eng->embed_tokens.is_raw_f16 = true;
+                        eng->embed_tokens.buf        = nil;
+                        eng->embed_tokens.rel_off    = 0u;
+                        memset(&eng->embed_tokens.gp, 0, sizeof(eng->embed_tokens.gp));
+                        eng->embed_tokens.rows       = td.rows;
+                        eng->embed_tokens.cols       = td.cols;
+                    } else {
+                        if (qw4_bind_mtl_mat_or_raw_f16(&eng->qw4_zc, td, h->vocab_size, h->d_model, vc, &eng->embed_tokens) != 0) goto fail;
+                        track_gemv_only(eng->embed_tokens);
+                    }
                 } else if (td.sub_id == SCAR_QW4_SUB_FINAL_NORM) {
                     if (td.kind != SCAR_QW4_TKIND_RAW_FP32 || td.rows != h->d_model || td.cols != 1u ||
                         qw4_bind_mtl_raw(&eng->qw4_zc, off, blen, td.rows, td.cols, sizeof(float), &eng->final_norm) != 0) goto fail;
@@ -3648,8 +3776,7 @@ int scar_qw4_metal_open(
                     if (td.kind != SCAR_QW4_TKIND_RAW_FP16 ||
                         qw4_bind_mtl_raw(&eng->qw4_zc, off, blen, td.rows, td.cols, sizeof(uint16_t), &eng->final_hc_up) != 0) goto fail;
                 } else if (td.sub_id == SCAR_QW4_SUB_LM_HEAD) {
-                    if (td.kind != SCAR_QW4_TKIND_SC2D_BLOB ||
-                        qw4_bind_mtl_mat(&eng->qw4_zc, off, blen, td.rows, td.cols, h->vocab_size, h->d_model, vc, &eng->lm_head) != 0) goto fail;
+                    if (qw4_bind_mtl_mat_or_raw_f16(&eng->qw4_zc, td, h->vocab_size, h->d_model, vc, &eng->lm_head) != 0) goto fail;
                     track_gemv_only(eng->lm_head);
                 } else {
                     goto fail;
@@ -4401,9 +4528,11 @@ int scar_qw4_metal_open(
                               sz_bh <= max_buf_len && sz_btok <= max_buf_len && sz_eng <= max_buf_len);
                 if (sz_ok) {
                     eng->d_batch_h_state   = alloc_scratch(sz_bh);
-                    eng->d_batch_token_ids = alloc_scratch(sz_btok);
+                    eng->d_batch_token_ids = eng->embed_host_pread ? nil : alloc_scratch(sz_btok);
                     eng->d_engram_cat      = alloc_scratch(sz_eng);
-                    if (eng->d_batch_h_state != nil && eng->d_batch_token_ids != nil && eng->d_engram_cat != nil) {
+                    if (eng->d_batch_h_state != nil &&
+                        (eng->embed_host_pread || eng->d_batch_token_ids != nil) &&
+                        eng->d_engram_cat != nil) {
                         super_ok = true;
                         break;
                     }
@@ -4418,6 +4547,9 @@ int scar_qw4_metal_open(
             }
             if (!super_ok) goto fail;
             eng->prefill_super_batch = b_cand;
+            if (eng->embed_host_pread) {
+                eng->embed_dedup_order.assign((size_t)b_cand, 0u);
+            }
             if (eng->has_engram && eng->any_ple) {
                 size_t ple_hist_elems = 0u;
                 if (scar_checked_mul_sz((size_t)b_cand, 3u, &ple_hist_elems) != 0) goto fail;
@@ -4981,7 +5113,7 @@ void scar_qw4_metal_close(ScarQw4MetalEngine* eng) {
         eng->d_logits = nil; eng->d_logits_work = nil; eng->d_probs_work = nil; eng->d_sample_meta = nil;
         eng->d_samp_tg_fin = nil; eng->d_samp_tg_zmax = nil; eng->d_samp_tg_top8 = nil; eng->d_samp_tg_t8cnt = nil;
         eng->d_samp_cand_cnt = nil; eng->d_samp_cand_idx = nil; eng->d_samp_cand_val = nil;
-        eng->pso_embed = nil; eng->pso_prep_tiles = nil; eng->pso_prep_tiles_blk64 = nil; eng->pso_prep_scar = nil;
+        eng->pso_embed = nil; eng->pso_raw_f16_embed = nil; eng->pso_prep_tiles = nil; eng->pso_prep_tiles_blk64 = nil; eng->pso_prep_scar = nil;
         eng->pso_block_gemv = nil; eng->pso_block_gemm = nil; eng->pso_block_gemm_i4_sgm = nil;
         eng->pso_raw_f16_gemv = nil; eng->pso_raw_f16_gemm = nil; eng->pso_raw_f16_gemm_sgm = nil;
         eng->supports_sgm = false;
@@ -5009,6 +5141,11 @@ void scar_qw4_metal_close(ScarQw4MetalEngine* eng) {
         eng->moe_io_fd = -1;
     }
     eng->moe_direct_io_active = false;
+    free(eng->embed_pread_stage);
+    eng->embed_pread_stage = nullptr;
+    eng->embed_pread_cap   = 0u;
+    eng->embed_host_pread  = false;
+    eng->embed_dedup_order.clear();
     eng->ple_step_hist_buf.clear();
     eng->qw4_zc.release_all();
     scar_mmap_close(&eng->bpe_mm);
@@ -6119,15 +6256,99 @@ static void qw4_collect_scache_innov(
     *out_cnt = cnt;
 }
 
-/* Wave 2J-3 DRY: Single-source batched O(1) embed_tokens encoder (shared by prefill_super_chunk & spec_verify_tokens). */
-static void qw4_encode_embed_batch(
+/* Apex Backbone: pre-CB host pread for streamed RAW_FP16 embed_tokens (0 B wired RAM; LBA-sorted dedup for B > 1). */
+static int qw4_metal_fill_host_embed(
+    ScarQw4MetalEngine* eng,
+    const uint32_t* tok_ids,
+    uint32_t B,
+    id<MTLBuffer> dst_h_buf
+) {
+    if (eng == nullptr || !eng->embed_host_pread) return 0;
+    if (tok_ids == nullptr || B == 0u || dst_h_buf == nil || eng->embed_pread_stage == nullptr) return -1;
+    const int io_fd = (eng->moe_io_fd >= 0) ? eng->moe_io_fd : eng->qw4_zc.fd;
+    if (io_fd < 0) return -1;
+    const uint32_t D  = eng->info.d_model;
+    const uint32_t hc = std::max(eng->info.hc_count, 1u);
+    const uint32_t V  = eng->info.vocab_size;
+    const size_t row_bytes = (size_t)D * 2u;
+    float* h_dst = static_cast<float*>([dst_h_buf contents]);
+    if (h_dst == nullptr) return -1;
+
+    auto read_row_into = [&](uint32_t tok, float* out_d) -> int {
+        if (tok >= V) return -1;
+        size_t lead = 0u, got = 0u;
+        const uint64_t row_off = (uint64_t)eng->embed_file_off + (uint64_t)tok * (uint64_t)row_bytes;
+        if (qw4_metal_pread_aligned_window(
+                io_fd, (uint64_t)eng->qw4_zc.file_len, row_off, row_bytes,
+                eng->embed_pread_stage, eng->embed_pread_cap, &lead, &got) != 0 ||
+            got < row_bytes) {
+            return -1;
+        }
+        scar_unpack_le16_to_f32_sanitized(eng->embed_pread_stage + lead, D, out_d);
+        return 0;
+    };
+
+    if (B == 1u) {
+        if (read_row_into(tok_ids[0], h_dst) != 0) return -1;
+        for (uint32_t s = 1u; s < hc; ++s) {
+            memcpy(h_dst + (size_t)s * (size_t)D, h_dst, (size_t)D * sizeof(float));
+        }
+        return 0;
+    }
+
+    if (B > eng->embed_dedup_order.size()) return -1;
+    for (uint32_t b = 0u; b < B; ++b) eng->embed_dedup_order[b] = b;
+    std::sort(eng->embed_dedup_order.begin(), eng->embed_dedup_order.begin() + (ptrdiff_t)B,
+              [&](uint32_t a, uint32_t b) { return tok_ids[a] < tok_ids[b]; });
+    const size_t hc_stride = (size_t)hc * (size_t)D;
+    for (uint32_t i = 0u; i < B; ) {
+        const uint32_t b0  = eng->embed_dedup_order[i];
+        const uint32_t tok = tok_ids[b0];
+        float* dst0 = h_dst + (size_t)b0 * hc_stride;
+        if (read_row_into(tok, dst0) != 0) return -1;
+        for (uint32_t s = 1u; s < hc; ++s) {
+            memcpy(dst0 + (size_t)s * (size_t)D, dst0, (size_t)D * sizeof(float));
+        }
+        uint32_t j = i + 1u;
+        while (j < B && tok_ids[eng->embed_dedup_order[j]] == tok) {
+            const uint32_t bd = eng->embed_dedup_order[j];
+            memcpy(h_dst + (size_t)bd * hc_stride, dst0, hc_stride * sizeof(float));
+            ++j;
+        }
+        i = j;
+    }
+    return 0;
+}
+
+/* Wave 2J-3 / Apex DRY: Single-source O(1) embed_tokens encoder (host_pread no-op | RAW_FP16 GPU | SC2D_BLOB GPU). */
+static void qw4_encode_embed_lookup(
     const ScarQw4MetalEngine* eng,
     id<MTLComputeCommandEncoder> enc,
-    uint32_t batch_size
+    uint32_t mode,
+    uint32_t single_token_id,
+    uint32_t batch_size,
+    id<MTLBuffer> dst_h_buf
 ) {
+    if (eng->embed_host_pread) return; /* Pre-CB host pread already filled dst_h_buf in unified memory! */
     ScarGpuQw4ElemParams ep = {};
-    ep.mode = 1u;
-    ep.aux1 = eng->info.hc_count;
+    ep.mode       = mode;
+    ep.aux0       = single_token_id;
+    ep.aux1       = eng->info.hc_count;
+    ep.dim        = eng->info.d_model;
+    ep.num_groups = eng->info.vocab_size;
+    id<MTLBuffer> tok_buf = (mode == 1u) ? eng->d_batch_token_ids : eng->d_dummy;
+    if (eng->embed_tokens.is_raw_f16) {
+        const NSUInteger tg = scar_metal_clamped_tg_256(eng->pso_raw_f16_embed);
+        const NSUInteger gx = ((NSUInteger)eng->info.d_model + tg - 1u) / tg;
+        [enc setComputePipelineState:eng->pso_raw_f16_embed];
+        [enc setBuffer:eng->embed_tokens.buf offset:eng->embed_tokens.rel_off atIndex:0];
+        [enc setBuffer:dst_h_buf offset:0 atIndex:1];
+        [enc setBytes:&ep length:sizeof(ep) atIndex:2];
+        [enc setBuffer:tok_buf offset:0 atIndex:3];
+        [enc dispatchThreadgroups:MTLSizeMake(gx, (NSUInteger)batch_size, 1)
+            threadsPerThreadgroup:MTLSizeMake(tg, 1, 1)];
+        return;
+    }
     const uint32_t n_tiles = qw4_gemv_num_tiles(eng->embed_tokens.gp);
     [enc setComputePipelineState:eng->pso_embed];
     [enc setBytes:&eng->embed_tokens.gp length:sizeof(eng->embed_tokens.gp) atIndex:0];
@@ -6135,11 +6356,19 @@ static void qw4_encode_embed_batch(
     [enc setBuffer:eng->d_e8_lut offset:0 atIndex:2];
     [enc setBuffer:eng->d_d4_lut offset:0 atIndex:3];
     [enc setBuffer:eng->d_signs64 offset:0 atIndex:4];
-    [enc setBuffer:eng->d_batch_h_state offset:0 atIndex:5];
+    [enc setBuffer:dst_h_buf offset:0 atIndex:5];
     [enc setBytes:&ep length:sizeof(ep) atIndex:6];
-    [enc setBuffer:eng->d_batch_token_ids offset:0 atIndex:7];
+    [enc setBuffer:tok_buf offset:0 atIndex:7];
     [enc dispatchThreadgroups:MTLSizeMake(n_tiles, (NSUInteger)batch_size, 1)
         threadsPerThreadgroup:MTLSizeMake(scar_metal_clamped_tg_256(eng->pso_embed), 1, 1)];
+}
+
+static void qw4_encode_embed_batch(
+    const ScarQw4MetalEngine* eng,
+    id<MTLComputeCommandEncoder> enc,
+    uint32_t batch_size
+) {
+    qw4_encode_embed_lookup(eng, enc, 1u, 0u, batch_size, eng->d_batch_h_state);
 }
 
 /* Wave 2J-3 DRY: Single-source 3-kernel DeltaNet batched recurrence encoder (conv1d -> DN_PREP_QK -> recur_batch).
@@ -6345,6 +6574,11 @@ int scar_qw4_metal_step_token_ex(
     bool committed_any_cb = false;
 
     @autoreleasepool {
+        if (eng->embed_host_pread) {
+            if (qw4_metal_fill_host_embed(eng, &token_id, 1u, eng->d_h_state) != 0) {
+                return -1;
+            }
+        }
         if (eng->has_engram && eng->any_ple) {
             float* dst_cat = static_cast<float*>([eng->d_engram_cat contents]);
             if (scar_qw4_decode_engram_reader_step_f32(&eng->eng_reader, step_ple_hist, dst_cat) != 0) {
@@ -6374,24 +6608,7 @@ int scar_qw4_metal_step_token_ex(
         }
 
         /* 1. O(1) embed_tokens single-row decode into h_state[hc_count * D] */
-        {
-            ScarGpuQw4ElemParams ep = {};
-            ep.mode = 0u;
-            ep.aux0 = token_id;
-            ep.aux1 = eng->info.hc_count;
-            uint32_t n_tiles = qw4_gemv_num_tiles(eng->embed_tokens.gp);
-            [enc setComputePipelineState:eng->pso_embed];
-            [enc setBytes:&eng->embed_tokens.gp length:sizeof(eng->embed_tokens.gp) atIndex:0];
-            [enc setBuffer:eng->embed_tokens.buf offset:eng->embed_tokens.rel_off atIndex:1];
-            [enc setBuffer:eng->d_e8_lut offset:0 atIndex:2];
-            [enc setBuffer:eng->d_d4_lut offset:0 atIndex:3];
-            [enc setBuffer:eng->d_signs64 offset:0 atIndex:4];
-            [enc setBuffer:eng->d_h_state offset:0 atIndex:5];
-            [enc setBytes:&ep length:sizeof(ep) atIndex:6];
-            [enc setBuffer:eng->d_dummy offset:0 atIndex:7];
-            [enc dispatchThreadgroups:MTLSizeMake(n_tiles, 1, 1)
-                threadsPerThreadgroup:MTLSizeMake(scar_metal_clamped_tg_256(eng->pso_embed), 1, 1)];
-        }
+        qw4_encode_embed_lookup(eng, enc, 0u, token_id, 1u, eng->d_h_state);
 
         /* 2. All layers inside the SAME command buffer */
         for (uint32_t l = 0u; l < eng->info.num_layers; ++l) {
@@ -7441,7 +7658,9 @@ static int qw4_metal_prefill_super_chunk(
             if (eng->recent_len < SCAR_QW4_RECENT_RING_CAP) eng->recent_len++;
         }
 
-        memcpy([eng->d_batch_token_ids contents], chunk_tokens, (size_t)S * sizeof(uint32_t));
+        if (!eng->embed_host_pread) {
+            memcpy([eng->d_batch_token_ids contents], chunk_tokens, (size_t)S * sizeof(uint32_t));
+        }
 
         Qw4PrefillCbState cbs;
         enum { kQw4MaxZcPrefillCbs = 16u };
@@ -7453,6 +7672,10 @@ static int qw4_metal_prefill_super_chunk(
         uint32_t slab_owner[2]          = {UINT32_MAX, UINT32_MAX};
         uint32_t moe_ord                = 0u;
         eng->moe_prefetch_cancel.store(0, std::memory_order_relaxed);
+
+        if (eng->embed_host_pread && qw4_metal_fill_host_embed(eng, chunk_tokens, S, eng->d_batch_h_state) != 0) {
+            goto chunk_fail;
+        }
 
         cbs.cmd = [eng->queue commandBuffer];
         cbs.enc = (cbs.cmd != nil) ? [cbs.cmd computeCommandEncoder] : nil;
@@ -8003,7 +8226,12 @@ int scar_qw4_metal_spec_verify_tokens(
 
         uint32_t* uh = static_cast<uint32_t*>([eng->d_uscar_hits contents]);
         memset(uh, 0, SCAR_QW4_HIT_BUF_WORDS * sizeof(uint32_t));
-        memcpy([eng->d_batch_token_ids contents], token_ids, (size_t)B * sizeof(uint32_t));
+        if (!eng->embed_host_pread) {
+            memcpy([eng->d_batch_token_ids contents], token_ids, (size_t)B * sizeof(uint32_t));
+        }
+        if (eng->embed_host_pread && qw4_metal_fill_host_embed(eng, token_ids, B, eng->d_batch_h_state) != 0) {
+            return -1;
+        }
 
         /* Phase 1 & 2 & 3: Shadow Blit (DeltaNet + PLE ONLY; zero SCache Ring/Biorth/W_fast/Q15 clone!) -> Batched Forward -> Batched lm_head + B Causal Readouts */
         Qw4PrefillCbState cbs;

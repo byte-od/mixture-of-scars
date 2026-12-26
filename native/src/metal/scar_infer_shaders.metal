@@ -8388,6 +8388,70 @@ inline void msl_qw4_scar_add_term_2e(
     }
 }
 
+/* Wave 2J-4 DRY: Single-source 2 KiB 0.0-ULP on-chip SRAM lattice LUT union shared by
+ * k_qw4_block_gemv, k_qw4_block_gemm, and k_qw4_block_gemm_i4_sgm (eliminates 4.02 GiB/tok DRAM scatter-gathers). */
+union alignas(16) Qw4LatLutSmem {
+    char4 e8_2x[512]; /* 256 octads x 2 char4: 2 * e8_f32 in {-4,-3,-2,-1,0,+1,+2,+3,+4} (0.0-ULP exact!) */
+    char4 d4_q[256];  /* 256 quads  x 1 char4: d4_f32 * inv_shell_mul in {-5..+5} (0.0-ULP exact!) */
+};
+static_assert(sizeof(Qw4LatLutSmem) == 2048u, "Qw4LatLutSmem must be 2048 B");
+
+/* Twisted-E8 octad unpackers (overloaded for SRAM Qw4LatLutSmem* and vectorized device float4* e8_lut). */
+inline void msl_qw4_e8_unpack_octad_f32(
+    threadgroup const Qw4LatLutSmem* s_lut,
+    uchar                            code,
+    thread float                     out8[8]
+) {
+    uint loff = uint(code) * 2u;
+    float4 a = float4(s_lut->e8_2x[loff + 0u]) * 0.5f;
+    float4 b = float4(s_lut->e8_2x[loff + 1u]) * 0.5f;
+    out8[0] = a.x; out8[1] = a.y; out8[2] = a.z; out8[3] = a.w;
+    out8[4] = b.x; out8[5] = b.y; out8[6] = b.z; out8[7] = b.w;
+}
+
+inline void msl_qw4_e8_unpack_octad_f32(
+    device const float4* e8_lut4,
+    uchar                code,
+    thread float         out8[8]
+) {
+    uint loff = uint(code) * 2u;
+    float4 a = e8_lut4[loff + 0u];
+    float4 b = e8_lut4[loff + 1u];
+    out8[0] = a.x; out8[1] = a.y; out8[2] = a.z; out8[3] = a.w;
+    out8[4] = b.x; out8[5] = b.y; out8[6] = b.z; out8[7] = b.w;
+}
+
+template <typename LutPtr>
+inline void msl_qw4_twisted_decode_octad_f32(
+    LutPtr         lut,
+    uint           codec_mode,
+    uchar          c1,
+    uchar          c2,
+    uchar          c3,
+    uint           m2,
+    thread float4& out_lv0,
+    thread float4& out_lv1
+) {
+    float w8[8];
+    if (c1 != 0u) {
+        msl_qw4_e8_unpack_octad_f32(lut, c1, w8);
+    } else {
+        for (uint k = 0u; k < 8u; ++k) w8[k] = 0.0f;
+    }
+    if (c2 != 0u) {
+        float u2[8];
+        msl_qw4_e8_unpack_octad_f32(lut, c2, u2);
+        scar_core_twisted_e8_add_plane_f32(m2, SCAR_TWISTED_E8_RHO1_F32, u2, w8);
+    }
+    if (codec_mode == SCAR_SCI2D_CODEC_TWISTED_TRIPLE_E8 && c3 != 0u) {
+        float u3[8];
+        msl_qw4_e8_unpack_octad_f32(lut, c3, u3);
+        scar_core_twisted_e8_add_plane_f32(1u, SCAR_TWISTED_E8_RHO2_F32, u3, w8);
+    }
+    out_lv0 = float4(w8[0], w8[1], w8[2], w8[3]);
+    out_lv1 = float4(w8[4], w8[5], w8[6], w8[7]);
+}
+
 /* Kernel QW4-1: O(1) single- or batched-row SC2DSCAR v2 embed_tokens lookup replicated to h_state[B * hc_count * D].
  * ep.mode == 0u: single token row = ep.aux0; ep.mode == 1u: batched row = token_ids[tg_pos.y].
  * Grid = (n_tiles, B, 1), tg_size = 256 (<= 4.1 KiB SRAM, handles FWHT-64/512/1024 + all 4 codecs + scars + col spikes). */
@@ -8442,39 +8506,76 @@ kernel void k_qw4_embed_lookup(
     bool tile_has_base = (max_be > SCAR_QW4_EMPTY_EXP_FLOOR);
     if (!tile_has_base) max_be = 0;
 
-    for (uint i = tid; i < tile_w; i += tg_size) {
-        uint blk_loc = i >> 6;
-        uint lane = i & 63u;
-        uint blk = row * gp.blocks_per_row + cb0 + blk_loc;
-        uint bs_u = msl_qw4_block_scale_bits(blob, gp, blk);
-        float val = 0.0f;
-        if (msl_qw4_bits_is_pos_finite(bs_u)) {
-            int be = 0;
-            float bm = msl_frexp_ieee_bits(bs_u, be);
-            float bs_scaled = msl_ldexp_2e_ftz_safe(bm, be - max_be);
-            ulong coff = ulong(gp.codes_offset) + ulong(blk) * ulong(c_stride);
-            if (gp.codec_mode == SCAR_SCI2D_CODEC_INT4_BLK64) {
-                uchar pk = blob[coff + ulong(lane >> 1)];
-                int qv = scar_core_int4_unpack_nibble_i32((lane & 1u) != 0u ? uint(pk >> 4) : uint(pk & 0x0Fu));
-                val = float(qv) * bs_scaled;
-            } else if (gp.codec_mode == SCAR_SCI2D_CODEC_GOSSET_E8) {
-                uchar code = blob[coff + ulong(lane >> 3)];
-                if (code != 0u) {
-                    float smul = 1.0f;
-                    if (use_e8_ms) {
-                        ushort sh16 = msl_qw4_ld_u16(blob, ulong(gp.shells_offset) + ulong(blk) * 2UL);
-                        smul = scar_core_e8_ms_shell_mul_f32(scar_core_e8_ms_unpack_octad(uint(sh16), lane >> 3));
+    if (scar_core_sci2d_is_twisted_e8(gp.codec_mode) != 0) {
+        uint n_octs = tile_w >> 3;
+        bool is_race4  = (gp.codec_mode == SCAR_SCI2D_CODEC_RACE4_TWISTED_E8);
+        bool is_triple = (gp.codec_mode == SCAR_SCI2D_CODEC_TWISTED_TRIPLE_E8);
+        device const float4* e8_lut4 = reinterpret_cast<device const float4*>(e8_lut);
+        for (uint oct = tid; oct < n_octs; oct += tg_size) {
+            uint blk_loc = oct >> 3;
+            uint g       = oct & 7u;
+            uint blk     = row * gp.blocks_per_row + cb0 + blk_loc;
+            uint bs_u    = msl_qw4_block_scale_bits(blob, gp, blk);
+            float4 lv0 = float4(0.0f), lv1 = float4(0.0f);
+            if (msl_qw4_bits_is_pos_finite(bs_u)) {
+                int be = 0;
+                float bm = msl_frexp_ieee_bits(bs_u, be);
+                float bs_scaled = msl_ldexp_2e_ftz_safe(bm, be - max_be);
+                ulong coff = ulong(gp.codes_offset) + ulong(blk) * ulong(c_stride);
+                uchar c1 = blob[coff + ulong(g)];
+                uchar c2 = blob[coff + 8UL + ulong(g)];
+                uchar c3 = is_triple ? blob[coff + 16UL + ulong(g)] : uchar(0u);
+                if ((c1 | c2 | c3) != 0u) {
+                    uint m2 = 0u;
+                    if (is_race4 && c2 != 0u) {
+                        ushort rot16 = msl_qw4_ld_u16(blob, ulong(gp.shells_offset) + ulong(blk) * 2UL);
+                        m2 = scar_core_e8_ms_unpack_octad(uint(rot16), g);
                     }
-                    val = e8_lut[uint(code) * 8u + (lane & 7u)] * smul * bs_scaled;
-                }
-            } else {
-                uchar code = blob[coff + ulong(lane >> 2)];
-                if (code != 0u) {
-                    val = d4_lut[uint(code) * 4u + (lane & 3u)] * bs_scaled;
+                    msl_qw4_twisted_decode_octad_f32(e8_lut4, gp.codec_mode, c1, c2, c3, m2, lv0, lv1);
+                    lv0 *= bs_scaled;
+                    lv1 *= bs_scaled;
                 }
             }
+            s_tile[oct * 8u + 0u] = lv0.x; s_tile[oct * 8u + 1u] = lv0.y;
+            s_tile[oct * 8u + 2u] = lv0.z; s_tile[oct * 8u + 3u] = lv0.w;
+            s_tile[oct * 8u + 4u] = lv1.x; s_tile[oct * 8u + 5u] = lv1.y;
+            s_tile[oct * 8u + 6u] = lv1.z; s_tile[oct * 8u + 7u] = lv1.w;
         }
-        s_tile[i] = val;
+    } else {
+        for (uint i = tid; i < tile_w; i += tg_size) {
+            uint blk_loc = i >> 6;
+            uint lane = i & 63u;
+            uint blk = row * gp.blocks_per_row + cb0 + blk_loc;
+            uint bs_u = msl_qw4_block_scale_bits(blob, gp, blk);
+            float val = 0.0f;
+            if (msl_qw4_bits_is_pos_finite(bs_u)) {
+                int be = 0;
+                float bm = msl_frexp_ieee_bits(bs_u, be);
+                float bs_scaled = msl_ldexp_2e_ftz_safe(bm, be - max_be);
+                ulong coff = ulong(gp.codes_offset) + ulong(blk) * ulong(c_stride);
+                if (gp.codec_mode == SCAR_SCI2D_CODEC_INT4_BLK64) {
+                    uchar pk = blob[coff + ulong(lane >> 1)];
+                    int qv = scar_core_int4_unpack_nibble_i32((lane & 1u) != 0u ? uint(pk >> 4) : uint(pk & 0x0Fu));
+                    val = float(qv) * bs_scaled;
+                } else if (gp.codec_mode == SCAR_SCI2D_CODEC_GOSSET_E8) {
+                    uchar code = blob[coff + ulong(lane >> 3)];
+                    if (code != 0u) {
+                        float smul = 1.0f;
+                        if (use_e8_ms) {
+                            ushort sh16 = msl_qw4_ld_u16(blob, ulong(gp.shells_offset) + ulong(blk) * 2UL);
+                            smul = scar_core_e8_ms_shell_mul_f32(scar_core_e8_ms_unpack_octad(uint(sh16), lane >> 3));
+                        }
+                        val = e8_lut[uint(code) * 8u + (lane & 7u)] * smul * bs_scaled;
+                    }
+                } else if (gp.codec_mode == SCAR_SCI2D_CODEC_D4_VQ4) {
+                    uchar code = blob[coff + ulong(lane >> 2)];
+                    if (code != 0u) {
+                        val = d4_lut[uint(code) * 4u + (lane & 3u)] * bs_scaled;
+                    }
+                }
+            }
+            s_tile[i] = val;
+        }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -8580,6 +8681,30 @@ kernel void k_qw4_embed_lookup(
         for (uint s = 0u; s < hc_count; ++s) {
             h_state[h_base + ulong(s) * ulong(gp.cols) + ulong(c)] = out_v;
         }
+    }
+}
+
+/* Kernel QW4-1b: O(1) RAW_FP16 embed_tokens lookup replicated to h_state[B * hc_count * D] (Full-ZC / tied Apex Backbone).
+ * ep.mode == 0u: single token row = ep.aux0; ep.mode == 1u: batched row = token_ids[gid.y];
+ * ep.dim = D; ep.aux1 = hc_count; ep.num_groups = vocab_size. Grid = (D, B, 1). */
+kernel void k_qw4_embed_lookup_raw_f16(
+    device const ushort*           raw_f16   [[buffer(0)]],
+    device float*                  h_state   [[buffer(1)]],
+    constant ScarGpuQw4ElemParams& ep        [[buffer(2)]],
+    device const uint*             token_ids [[buffer(3)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    uint c = gid.x;
+    uint b = gid.y;
+    uint D = ep.dim;
+    if (c >= D) return;
+    uint row = (ep.mode == 1u) ? token_ids[b] : ep.aux0;
+    if (row >= ep.num_groups) return;
+    float v = msl_qw4_f16_to_f32_finite(raw_f16[ulong(row) * ulong(D) + ulong(c)]);
+    uint hc_count = max(ep.aux1, 1u);
+    ulong h_base = ulong(b) * ulong(hc_count) * ulong(D) + ulong(c);
+    for (uint s = 0u; s < hc_count; ++s) {
+        h_state[h_base + ulong(s) * ulong(D)] = v;
     }
 }
 
@@ -9383,14 +9508,6 @@ inline void msl_qw4_raw_f16_vec4_finalize(
     }
 }
 
-/* Wave 2J-4 DRY: Single-source 2 KiB 0.0-ULP on-chip SRAM lattice LUT union shared by
- * k_qw4_block_gemv, k_qw4_block_gemm, and k_qw4_block_gemm_i4_sgm (eliminates 4.02 GiB/tok DRAM scatter-gathers). */
-union alignas(16) Qw4LatLutSmem {
-    char4 e8_2x[512]; /* 256 octads x 2 char4: 2 * e8_f32 in {-4,-3,-2,-1,0,+1,+2,+3,+4} (0.0-ULP exact!) */
-    char4 d4_q[256];  /* 256 quads  x 1 char4: d4_f32 * inv_shell_mul in {-5..+5} (0.0-ULP exact!) */
-};
-static_assert(sizeof(Qw4LatLutSmem) == 2048u, "Qw4LatLutSmem must be 2048 B");
-
 inline int4 msl_qw4_round_clamp_lat_i4(float4 v) {
     int4 out = int4(0);
     if (scar_core_isfinite_f32(v.x)) out.x = int(clamp(rint(v.x), -8.0f, 8.0f));
@@ -9408,7 +9525,7 @@ inline void msl_qw4_init_lat_lut_smem(
     uint                       tid,
     uint                       tg_size
 ) {
-    if (codec_mode == SCAR_SCI2D_CODEC_GOSSET_E8) {
+    if (codec_mode == SCAR_SCI2D_CODEC_GOSSET_E8 || scar_core_sci2d_is_twisted_e8(codec_mode) != 0) {
         for (uint i = tid; i < 512u; i += tg_size) {
             s_lut.e8_2x[i] = char4(msl_qw4_round_clamp_lat_i4(e8_lut4[i] * 2.0f));
         }
@@ -9486,7 +9603,7 @@ inline float msl_qw4_block_sub4_dot(
                 pd = msl_qw4_e8_octad_dot_f32(s_lut, code1, smul1, xblk4[g1 * 2u + 0u], xblk4[g1 * 2u + 1u], pd);
             }
         }
-    } else {
+    } else if (gp.codec_mode == SCAR_SCI2D_CODEC_D4_VQ4) {
         uint c4 = *(reinterpret_cast<device const uint*>(blob + coff + ulong(sub4) * 4UL));
         if (c4 != 0u) {
             uint g_base = sub4 * 4u;
@@ -9496,6 +9613,75 @@ inline float msl_qw4_block_sub4_dot(
                 if (code != 0u) {
                     pd += msl_qw4_d4_quad_dot_f32(s_lut, code, xblk4[g_base + qg]);
                 }
+            }
+        }
+    }
+    return pd;
+}
+
+/* Shared register-only Twisted-E8 sub4 code/rot16 loader with fast zero-skip (GEMV + GEMM fast & slow). */
+inline bool msl_qw4_twisted_load_sub4_codes(
+    device const uchar*                  blob,
+    thread const ScarGpuBlockGemvParams& gp,
+    ulong                                coff,
+    uint                                 blk,
+    uint                                 sub4,
+    thread ushort&                       out_p1,
+    thread ushort&                       out_p2,
+    thread ushort&                       out_p3,
+    thread ushort&                       out_rot16
+) {
+    bool is_race4  = (gp.codec_mode == SCAR_SCI2D_CODEC_RACE4_TWISTED_E8);
+    bool is_triple = (gp.codec_mode == SCAR_SCI2D_CODEC_TWISTED_TRIPLE_E8);
+    ushort p1 = *(reinterpret_cast<device const ushort*>(blob + coff + ulong(sub4) * 2UL));
+    ushort p2 = *(reinterpret_cast<device const ushort*>(blob + coff + 8UL + ulong(sub4) * 2UL));
+    ushort p3 = is_triple ? *(reinterpret_cast<device const ushort*>(blob + coff + 16UL + ulong(sub4) * 2UL)) : ushort(0u);
+    if ((p1 | p2 | p3) == 0u) return false;
+    out_p1    = p1;
+    out_p2    = p2;
+    out_p3    = p3;
+    out_rot16 = (is_race4 && p2 != 0u)
+        ? *(reinterpret_cast<device const ushort*>(blob + ulong(gp.shells_offset) + ulong(blk) * 2UL))
+        : ushort(0u);
+    return true;
+}
+
+/* Twisted-E8 orthogonal-duality B=1 GEMV sub4 dot: 0 Q_m compute, reads pre-scaled Q_m^T x slices from x_rot tail
+ * via exact algebraic offset xblk4 + (m + 1) * twist_pstride_f4 + g2 (zero extra base/slot/cb GPRs!). */
+inline float msl_qw4_block_sub4_dot_twisted_gemv(
+    device const uchar*                  blob,
+    thread const ScarGpuBlockGemvParams& gp,
+    threadgroup const Qw4LatLutSmem&     s_lut,
+    uint                                 blk,
+    uint                                 c_stride,
+    uint                                 sub4,
+    device const float4*                 xblk4,
+    ulong                                twist_pstride_f4
+) {
+    ulong coff = ulong(gp.codes_offset) + ulong(blk) * ulong(c_stride);
+    ushort p1 = 0u, p2 = 0u, p3 = 0u, rot16 = 0u;
+    if (!msl_qw4_twisted_load_sub4_codes(blob, gp, coff, blk, sub4, p1, p2, p3, rot16)) return 0.0f;
+    bool is_race4  = (gp.codec_mode == SCAR_SCI2D_CODEC_RACE4_TWISTED_E8);
+    bool is_triple = (gp.codec_mode == SCAR_SCI2D_CODEC_TWISTED_TRIPLE_E8);
+    float pd = 0.0f;
+    for (uint og = 0u; og < 2u; ++og) {
+        uint g = sub4 * 2u + og;
+        uint g2 = g * 2u;
+        uchar c1 = uchar((p1 >> (og * 8u)) & 0xFFu);
+        if (c1 != 0u) {
+            pd = msl_qw4_e8_octad_dot_f32(s_lut, c1, 1.0f, xblk4[g2 + 0u], xblk4[g2 + 1u], pd);
+        }
+        uchar c2 = uchar((p2 >> (og * 8u)) & 0xFFu);
+        if (c2 != 0u) {
+            uint m2 = is_race4 ? scar_core_e8_ms_unpack_octad(uint(rot16), g) : 0u;
+            device const float4* xt2 = xblk4 + ulong(m2 + 1u) * twist_pstride_f4 + ulong(g2);
+            pd = msl_qw4_e8_octad_dot_f32(s_lut, c2, 1.0f, xt2[0], xt2[1], pd);
+        }
+        if (is_triple) {
+            uchar c3 = uchar((p3 >> (og * 8u)) & 0xFFu);
+            if (c3 != 0u) {
+                device const float4* xt3 = xblk4 + 2UL * twist_pstride_f4 + ulong(g2);
+                pd = msl_qw4_e8_octad_dot_f32(s_lut, c3, 1.0f, xt3[0], xt3[1], pd);
             }
         }
     }
@@ -9548,6 +9734,7 @@ kernel void k_qw4_gemv_prep_tiles(
     device const uchar*                blob_base2    [[buffer(15)]],
     device const uchar*                blob_base3    [[buffer(16)]],
     uint2 tg_pos   [[threadgroup_position_in_grid]],
+    uint2 num_tgs  [[threadgroups_per_grid]],
     uint  tid      [[thread_index_in_threadgroup]],
     uint2 tg_size2 [[threads_per_threadgroup]]
 ) {
@@ -9559,6 +9746,8 @@ kernel void k_qw4_gemv_prep_tiles(
         standalone_gp, blob_base, blob_base1, blob_base2, blob_base3,
         moe_slots, topk_ids, ep, slot_y, gp);
     bool use_fwht_w = ((gp.subflags2d & SCAR_SCI2D_SUBFLAG_FWHT_WIDE) != 0u);
+    uint extra_planes = scar_core_sci2d_twisted_extra_planes(gp.codec_mode);
+    bool emit_twist = (extra_planes > 0u) && (ep.beta != 0.0f);
     uint tile_w = scar_core_qw4_gemv_tile_w(gp.subflags2d, gp.fwht_width);
     uint padded_cols = gp.blocks_per_row << 6;
     uint n_tiles = padded_cols / tile_w;
@@ -9670,27 +9859,57 @@ kernel void k_qw4_gemv_prep_tiles(
         for (uint p = tid; p < half_n; p += tg_size) {
             float a = s_tile[p];
             float b = s_tile[p + half_n];
-            out_x_rot[s_off + ulong(c0 + p)]          = (a + b) * inv_sqrt;
-            out_x_rot[s_off + ulong(c0 + p + half_n)] = (a - b) * inv_sqrt;
+            float v0 = (a + b) * inv_sqrt;
+            float v1 = (a - b) * inv_sqrt;
+            out_x_rot[s_off + ulong(c0 + p)]          = v0;
+            out_x_rot[s_off + ulong(c0 + p + half_n)] = v1;
+            if (emit_twist) {
+                s_tile[p]          = v0;
+                s_tile[p + half_n] = v1;
+            }
         }
-        return;
+        if (emit_twist) {
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    } else {
+        /* Law-3 fallback for unusual non-multiple-of-32 tg_size */
+        uint sidx = 0u;
+        for (uint i = tid; i < tile_w; i += tg_size) {
+            uint c = c0 + i;
+            float xm = (sidx < 4u) ? r_xm[sidx] : out_x_col_m[s_off + ulong(c)];
+            int   xe = (sidx < 4u) ? r_xe[sidx] : out_x_col_e[s_off + ulong(c)];
+            float sv = (xm != 0.0f && xe > SCAR_QW4_EMPTY_EXP_FLOOR) ? msl_ldexp_2e_ftz_safe(xm, xe - te) : 0.0f;
+            s_tile[i] = sv * (use_fwht_w ? scar_core_rademacher0_sign(i) : signs64[i]);
+            sidx++;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        msl_qw4_fwht_pow2_tg(s_tile, fwht_n, tid, tg_size);
+
+        for (uint i = tid; i < tile_w; i += tg_size) {
+            out_x_rot[s_off + ulong(c0 + i)] = s_tile[i];
+        }
     }
 
-    /* Law-3 fallback for unusual non-multiple-of-32 tg_size */
-    uint sidx = 0u;
-    for (uint i = tid; i < tile_w; i += tg_size) {
-        uint c = c0 + i;
-        float xm = (sidx < 4u) ? r_xm[sidx] : out_x_col_m[s_off + ulong(c)];
-        int   xe = (sidx < 4u) ? r_xe[sidx] : out_x_col_e[s_off + ulong(c)];
-        float sv = (xm != 0.0f && xe > SCAR_QW4_EMPTY_EXP_FLOOR) ? msl_ldexp_2e_ftz_safe(xm, xe - te) : 0.0f;
-        s_tile[i] = sv * (use_fwht_w ? scar_core_rademacher0_sign(i) : signs64[i]);
-        sidx++;
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    msl_qw4_fwht_pow2_tg(s_tile, fwht_n, tid, tg_size);
-
-    for (uint i = tid; i < tile_w; i += tg_size) {
-        out_x_rot[s_off + ulong(c0 + i)] = s_tile[i];
+    /* Single unified Law-3 TG-uniform Twisted-E8 Q_m^T x emission (power-of-2 shift/mask + float4 stores, 0 udiv!). */
+    if (emit_twist) {
+        uint n_octs     = fwht_n >> 3;
+        uint oct_shift  = ctz(n_octs);
+        uint oct_mask   = n_octs - 1u;
+        uint total_work = n_octs * extra_planes;
+        ulong twist_cap  = ulong(num_tgs.y);
+        ulong twist_base = twist_cap * ulong(ep.dim);
+        for (uint idx = tid; idx < total_work; idx += tg_size) {
+            uint pl  = idx >> oct_shift;
+            uint oct = idx & oct_mask;
+            float v[8];
+            for (uint k = 0u; k < 8u; ++k) v[k] = s_tile[oct * 8u + k];
+            scar_core_twisted_e8_butterfly_inplace_f32(pl, 1, v);
+            float rho = scar_core_twisted_e8_plane_rho_f32(gp.codec_mode, pl);
+            ulong dst_off = twist_base + (ulong(pl) * twist_cap + ulong(slot_y)) * ulong(ep.dim) + ulong(c0 + oct * 8u);
+            device float4* dst4 = reinterpret_cast<device float4*>(out_x_rot + dst_off);
+            dst4[0] = float4(v[0], v[1], v[2], v[3]) * rho;
+            dst4[1] = float4(v[4], v[5], v[6], v[7]) * rho;
+        }
     }
 }
 
@@ -9972,6 +10191,8 @@ kernel void k_qw4_block_gemv(
     uint tile_shift = ctz(blks_per_tile);
     uint c_stride = scar_core_sci2d_code_stride(gp.codec_mode);
     bool use_e8_ms   = ((gp.subflags2d & SCAR_SCI2D_SUBFLAG_E8_MULTISHELL) != 0u);
+    bool is_twisted  = (scar_core_sci2d_is_twisted_e8(gp.codec_mode) != 0);
+    ulong twist_pstride_f4 = (ulong(num_tgs.y) * ulong(ep.dim)) >> 2;
     bool use_i4_scar = ((gp.subflags2d & SCAR_SCI2D_SUBFLAG_INT4_SCAR) != 0u);
     bool fp16_scales = ((gp.subflags2d & SCAR_SCI2D_SUBFLAG_FP16_SCALES) != 0u);
     uint n_tiles     = (bpr + blks_per_tile - 1u) >> tile_shift;
@@ -10050,7 +10271,10 @@ kernel void k_qw4_block_gemv(
                                     uint blk = (r0 + sub) * bpr + cb;
                                     uint bs_u = msl_qw4_block_scale_bits(blob, gp, blk);
                                     if (msl_qw4_bits_is_pos_finite(bs_u)) {
-                                        float pd = msl_qw4_block_sub4_dot(blob, gp, s_lut, blk, c_stride, use_e8_ms, sub4, xblk4);
+                                        float pd = is_twisted
+                                            ? msl_qw4_block_sub4_dot_twisted_gemv(
+                                                  blob, gp, s_lut, blk, c_stride, sub4, xblk4, twist_pstride_f4)
+                                            : msl_qw4_block_sub4_dot(blob, gp, s_lut, blk, c_stride, use_e8_ms, sub4, xblk4);
                                         msl_qw4_block_accum_hybrid(pd, bs_u, te, true, t_scale, sub4,
                                                                    fast_acc[sub], lane_m[sub], lane_e[sub]);
                                     }
@@ -10074,7 +10298,10 @@ kernel void k_qw4_block_gemv(
                                 uint blk = (r0 + sub) * bpr + cb;
                                 bs_u = msl_qw4_block_scale_bits(blob, gp, blk);
                                 if (msl_qw4_bits_is_pos_finite(bs_u)) {
-                                    pd = msl_qw4_block_sub4_dot(blob, gp, s_lut, blk, c_stride, use_e8_ms, sub4, xblk4);
+                                    pd = is_twisted
+                                        ? msl_qw4_block_sub4_dot_twisted_gemv(
+                                              blob, gp, s_lut, blk, c_stride, sub4, xblk4, twist_pstride_f4)
+                                        : msl_qw4_block_sub4_dot(blob, gp, s_lut, blk, c_stride, use_e8_ms, sub4, xblk4);
                                 }
                             }
                             msl_qw4_block_accum_hybrid(pd, bs_u, te, false, 1.0f, sub4,
@@ -10354,7 +10581,28 @@ kernel void k_qw4_block_gemm(
                                 }
                             }
                         }
-                    } else {
+                    } else if (scar_core_sci2d_is_twisted_e8(gp.codec_mode) != 0) {
+                        ushort p1 = 0u, p2 = 0u, p3 = 0u, rot16 = 0u;
+                        if (msl_qw4_twisted_load_sub4_codes(blob, gp, coff, blk, sub4, p1, p2, p3, rot16)) {
+                            bool is_race4 = (gp.codec_mode == SCAR_SCI2D_CODEC_RACE4_TWISTED_E8);
+                            for (uint og = 0u; og < 2u; ++og) {
+                                uchar c1 = uchar((p1 >> (og * 8u)) & 0xFFu);
+                                uchar c2 = uchar((p2 >> (og * 8u)) & 0xFFu);
+                                uchar c3 = uchar((p3 >> (og * 8u)) & 0xFFu);
+                                if ((c1 | c2 | c3) == 0u) continue;
+                                uint g  = sub4 * 2u + og;
+                                uint m2 = is_race4 ? scar_core_e8_ms_unpack_octad(uint(rot16), g) : 0u;
+                                float4 lv0, lv1;
+                                msl_qw4_twisted_decode_octad_f32(&s_lut, gp.codec_mode, c1, c2, c3, m2, lv0, lv1);
+                                ulong xb4 = ulong(cb) * 16UL + ulong(g) * 2UL;
+                                for (uint t = 0u; t < t_cnt; ++t) {
+                                    if (te_v[t] <= SCAR_QW4_EMPTY_EXP_FLOOR) continue;
+                                    device const float4* xr4 = reinterpret_cast<device const float4*>(x_rot + base_s_off + ulong(t) * scr_stride) + xb4;
+                                    pdot[t] += dot(lv0, xr4[0]) + dot(lv1, xr4[1]);
+                                }
+                            }
+                        }
+                    } else if (gp.codec_mode == SCAR_SCI2D_CODEC_D4_VQ4) {
                         uint c4 = *(reinterpret_cast<device const uint*>(blob + coff + ulong(sub4) * 4UL));
                         if (c4 != 0u) {
                             for (uint qg = 0u; qg < 4u; ++qg) {
@@ -10381,7 +10629,10 @@ kernel void k_qw4_block_gemm(
                 }
             }
         } else {
-            /* Law-3 100% SIMDgroup-uniform fallback when any token uses 2^E simd_shuffle_xor (zero early continues!). */
+            /* Law-3 100% SIMDgroup-uniform fallback when any token uses 2^E simd_shuffle_xor (zero early continues,
+             * and zero cold-path register hoisting across msl_qw4_block_accum_hybrid to protect hot-path PSO occupancy!). */
+            bool is_twisted_slow = (scar_core_sci2d_is_twisted_e8(gp.codec_mode) != 0);
+            bool is_race4_slow   = (gp.codec_mode == SCAR_SCI2D_CODEC_RACE4_TWISTED_E8);
             for (uint cb0 = 0u; cb0 < bpr; cb0 += 8u) {
                 uint cb = cb0 + group4;
                 bool cb_ok = (cb < bpr);
@@ -10396,7 +10647,25 @@ kernel void k_qw4_block_gemm(
                     if (bs_ok && te > SCAR_QW4_EMPTY_EXP_FLOOR) {
                         device const float4* xblk4 = reinterpret_cast<device const float4*>(
                             x_rot + base_s_off + ulong(t) * scr_stride) + ulong(cb) * 16UL;
-                        pd = msl_qw4_block_sub4_dot(blob, gp, s_lut, blk, c_stride, use_e8_ms, sub4, xblk4);
+                        if (is_twisted_slow) {
+                            ulong coff = ulong(gp.codes_offset) + ulong(blk) * ulong(c_stride);
+                            ushort p1 = 0u, p2 = 0u, p3 = 0u, rot16 = 0u;
+                            if (msl_qw4_twisted_load_sub4_codes(blob, gp, coff, blk, sub4, p1, p2, p3, rot16)) {
+                                for (uint og = 0u; og < 2u; ++og) {
+                                    uchar c1 = uchar((p1 >> (og * 8u)) & 0xFFu);
+                                    uchar c2 = uchar((p2 >> (og * 8u)) & 0xFFu);
+                                    uchar c3 = uchar((p3 >> (og * 8u)) & 0xFFu);
+                                    if ((c1 | c2 | c3) == 0u) continue;
+                                    uint g  = sub4 * 2u + og;
+                                    uint m2 = is_race4_slow ? scar_core_e8_ms_unpack_octad(uint(rot16), g) : 0u;
+                                    float4 lv0, lv1;
+                                    msl_qw4_twisted_decode_octad_f32(&s_lut, gp.codec_mode, c1, c2, c3, m2, lv0, lv1);
+                                    pd += dot(lv0, xblk4[g * 2u + 0u]) + dot(lv1, xblk4[g * 2u + 1u]);
+                                }
+                            }
+                        } else {
+                            pd = msl_qw4_block_sub4_dot(blob, gp, s_lut, blk, c_stride, use_e8_ms, sub4, xblk4);
+                        }
                     }
                     float ts = (f_ok && te > SCAR_QW4_EMPTY_EXP_FLOOR) ? msl_pow2_exact_f32(te - t_max_e[t]) : 1.0f;
                     msl_qw4_block_accum_hybrid(pd, bs_ok ? bs_u : 0u, te, f_ok, ts, sub4,
@@ -10677,7 +10946,7 @@ kernel void k_qw4_block_gemm_i4_sgm(
                                             w4[og * 2u + 1u] = half4(float4(s_lut.e8_2x[loff + 1u]) * eff_sc);
                                         }
                                     }
-                                } else {
+                                } else if (gp.codec_mode == SCAR_SCI2D_CODEC_D4_VQ4) {
                                     uint c4 = *(reinterpret_cast<device const uint*>(blob + coff + ulong(sub4) * 4UL));
                                     #pragma unroll
                                     for (uint qg = 0u; qg < 4u; ++qg) {

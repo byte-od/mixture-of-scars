@@ -6973,7 +6973,9 @@ int main(void) {
                                             scar_qw4_sub_allows_raw_f16_mat(SCAR_QW4_SUB_QSA_K_PROJ) == 1 &&
                                             scar_qw4_sub_allows_raw_f16_mat(SCAR_QW4_SUB_QSA_V_PROJ) == 1 &&
                                             scar_qw4_sub_allows_raw_f16_mat(SCAR_QW4_SUB_DN_IN_QKV) == 0 &&
-                                            scar_qw4_sub_allows_raw_f16_mat(SCAR_QW4_SUB_LM_HEAD) == 0);
+                                            scar_qw4_sub_allows_raw_f16_mat(SCAR_QW4_SUB_DN_OUT_PROJ) == 0 &&
+                                            scar_qw4_sub_allows_raw_f16_mat(SCAR_QW4_SUB_EMBED_TOKENS) == 1 &&
+                                            scar_qw4_sub_allows_raw_f16_mat(SCAR_QW4_SUB_LM_HEAD) == 1);
                                 if (cb1) scar_qw4_cpu_close(cb1);
                                 if (cb2) scar_qw4_cpu_close(cb2);
                                 if (mb1) scar_qw4_metal_close(mb1);
@@ -15666,11 +15668,194 @@ int main(void) {
                             }
                         }
 
-                        ok_27c = (wipe_ok && vac_ok && al_ok && fhc_ok && r512_clr_ok && lru_ok && waveb_ok && wavec_ok && waveq_ok && wavet2_ok && wavel1_ok && wavea1_ok && waveb1_ok && waveb2_ok && waveb3_ok && waved1_ok && wave2d0_ok && wave2d2_ok && wave2d3_ok && wave2d4_ok && wave2e2_ok && wave2e3_ok && wave2f1_ok && wave2f2_ok && wave2f3_ok && wave2g1_ok && wave2h1_ok && wave2h2_ok && wave2i1_ok && wave2i2_ok && wave2i3_ok && wave2j1a_ok && wave2j1b_ok && wave2j2_ok && wave2j3_ok && wave2j4_ok && wave2k1_ok && wave2k2_ok && wave2l1_ok && wave2l2_ok && wave2m1_ok && wave2m2_ok && wave2m3_ok);
+                        /* Gate 27ar: Apex Backbone + Twisted-E8 (Dual/Race4/Triple) + RAW_FP16 Heads + MoE LRU embed_host_pread:
+                         *   ar1: Assert pso_prep_tiles.maxTotalThreadsPerThreadgroup >= 256 (zero occupancy cliff!) &
+                         *        standalone Metal vs C99 Block-GEMV parity on Dual/Race4/Triple across FWHT-64 & FWHT_WIDE + scar/spikes.
+                         *   ar2: Full-ZC separate & tied RAW_FP16 heads + Twisted-E8 MoE E2E step & prefill (k_qw4_block_gemm) parity vs C99.
+                         *   ar3: MoE LRU embed_host_pread (0 B wired embed_tokens): step + duplicate/out-of-order prefill +
+                         *        spec_verify_tokens parity vs C99/seq + fail-closed rejection of poisoned qNaN RAW_FP16 embed_tokens. */
+                        bool wave2apex_ok = false;
+                        {
+                            bool ok_ar1 = false, ok_ar2 = false, ok_ar3 = false;
+                            /* ar1: Occupancy guard + standalone Twisted-E8 Block-GEMV parity */
+                            {
+                                id<MTLDevice> ar_dev = MTLCreateSystemDefaultDevice();
+                                NSArray<NSString*>* req_ar = @[
+                                    @"k_qw4_gemv_prep_tiles", @"k_qw4_block_gemv",
+                                    @"k_qw4_block_gemm", @"k_qw4_embed_lookup_raw_f16"
+                                ];
+                                id<MTLLibrary> ar_lib = (ar_dev != nil) ? scar_metal_load_library_common(
+                                    ar_dev, (const void*)&scar_metal_engine_load_zero_copy, "Gate27ar", req_ar) : nil;
+                                id<MTLComputePipelineState> p_pt = (ar_lib != nil)
+                                    ? scar_metal_make_pso_common(ar_dev, ar_lib, "k_qw4_gemv_prep_tiles", "Gate27ar") : nil;
+                                id<MTLComputePipelineState> p_gv = (ar_lib != nil)
+                                    ? scar_metal_make_pso_common(ar_dev, ar_lib, "k_qw4_block_gemv", "Gate27ar") : nil;
+                                id<MTLComputePipelineState> p_gm = (ar_lib != nil)
+                                    ? scar_metal_make_pso_common(ar_dev, ar_lib, "k_qw4_block_gemm", "Gate27ar") : nil;
+                                bool occ_ok = (p_pt != nil && [p_pt maxTotalThreadsPerThreadgroup] >= 256u &&
+                                               p_gv != nil && [p_gv maxTotalThreadsPerThreadgroup] >= 128u &&
+                                               p_gm != nil && [p_gm maxTotalThreadsPerThreadgroup] >= 128u);
+                                bool gemv_ok = occ_ok;
+                                const struct {
+                                    uint32_t R, C, cm, sr, sp;
+                                    int i4s, wide;
+                                } ar_cases[] = {
+                                    {  96u, 128u, SCAR_SCI2D_CODEC_TWISTED_DUAL_E8,   0u, 0u, 0, 0 },
+                                    {  96u, 512u, SCAR_SCI2D_CODEC_RACE4_TWISTED_E8,  0u, 0u, 0, 1 },
+                                    { 128u, 128u, SCAR_SCI2D_CODEC_TWISTED_TRIPLE_E8, 4u, 2u, 1, 0 },
+                                    {  64u, 512u, SCAR_SCI2D_CODEC_TWISTED_TRIPLE_E8, 0u, 0u, 0, 1 },
+                                };
+                                for (size_t ci = 0u; gemv_ok && ci < sizeof(ar_cases) / sizeof(ar_cases[0]); ++ci) {
+                                    size_t blen = 0u;
+                                    uint8_t* blob = scar_test_qw4_encode_mat(
+                                        ar_cases[ci].R, ar_cases[ci].C, ar_cases[ci].cm, 1, 0,
+                                        ar_cases[ci].sr, ar_cases[ci].i4s, ar_cases[ci].wide, ar_cases[ci].sp,
+                                        27800u + (uint32_t)ci, 0.35f, &blen);
+                                    ScarBlockViewV6 bv;
+                                    if (!blob || scar_block_view_v6_bind(blob, blen, 1, &bv) != 0) {
+                                        free(blob); gemv_ok = false; break;
+                                    }
+                                    std::vector<float> x(ar_cases[ci].C), yc(ar_cases[ci].R), ym(ar_cases[ci].R);
+                                    scar_test_qw4_fill_harmonic(x.data(), 1u, ar_cases[ci].C, 27850u + (uint32_t)ci, 0.8f);
+                                    if (scar_qw4_cpu_block_gemv_f32(&bv, x.data(), yc.data()) != 0 ||
+                                        scar_qw4_metal_block_gemv_f32(&bv, x.data(), ym.data()) != 0 ||
+                                        scar_test_cos_strict_f64(yc.data(), ym.data(), ar_cases[ci].R) < 0.99999) {
+                                        gemv_ok = false;
+                                    }
+                                    free(blob);
+                                }
+                                ok_ar1 = gemv_ok;
+                            }
+                            /* ar2 & ar3: Apex separate, tied & poisoned fixtures */
+                            {
+                                ScopedTempFile f_sep("g27ar_sep", ".qw4.scar");
+                                ScopedTempFile f_tied("g27ar_tied", ".qw4.scar");
+                                ScopedTempFile f_twemb("g27ar_twemb", ".qw4.scar");
+                                ScopedTempFile f_bad("g27ar_bad", ".qw4.scar");
+                                if (f_sep.path[0] != '\0' && f_tied.path[0] != '\0' && f_twemb.path[0] != '\0' && f_bad.path[0] != '\0' &&
+                                    scar_test_qw4_build_full_fixture_ex(
+                                        f_sep.path, nullptr, nullptr, nullptr, nullptr,
+                                        SCAR_TEST_QW4_FIX_FINAL_HC | SCAR_TEST_QW4_FIX_RAW_F16_T2 |
+                                        SCAR_TEST_QW4_FIX_APEX_HEADS_F16 | SCAR_TEST_QW4_FIX_TWISTED_E8_MOE) == 0 &&
+                                    scar_test_qw4_build_full_fixture_ex(
+                                        f_tied.path, nullptr, nullptr, nullptr, nullptr,
+                                        SCAR_TEST_QW4_FIX_APEX_TIED_HEAD | SCAR_TEST_QW4_FIX_TWISTED_E8_MOE) == 0 &&
+                                    scar_test_qw4_build_full_fixture_ex(
+                                        f_twemb.path, nullptr, nullptr, nullptr, nullptr,
+                                        SCAR_TEST_QW4_FIX_TWISTED_E8_MOE) == 0 &&
+                                    scar_test_qw4_build_full_fixture_ex(
+                                        f_bad.path, nullptr, nullptr, nullptr, nullptr,
+                                        SCAR_TEST_QW4_FIX_BAD_NAN_EMBED) == 0) {
+                                    ScarQw4EngineConfig car = cfg27;
+                                    car.ring_len = 32u; car.sink_len = 2u; car.biorth_slots = 8u;
+                                    const uint32_t pf_toks[18] = { 99u, 5u, 99u, 120u, 5u, 1u, 77u, 120u, 42u, 0u, 99u, 3u, 64u, 127u, 5u, 19u, 127u, 8u };
+
+                                    /* ar2: Full-ZC separate, tied RAW_FP16 heads & Twisted-E8 embed_tokens parity vs C99 */
+                                    {
+                                        ScarQw4CpuEngine   *cs = nullptr, *ct = nullptr, *ce = nullptr;
+                                        ScarQw4MetalEngine *ms = nullptr, *mt = nullptr, *me = nullptr;
+                                        if (scar_qw4_cpu_open(f_sep.path, f_eng.path, f_bpe.path, nullptr, &car, &cs) == 0 &&
+                                            scar_qw4_metal_open(f_sep.path, f_eng.path, f_bpe.path, nullptr, &car, &ms) == 0 &&
+                                            scar_qw4_cpu_open(f_tied.path, f_eng.path, f_bpe.path, nullptr, &car, &ct) == 0 &&
+                                            scar_qw4_metal_open(f_tied.path, f_eng.path, f_bpe.path, nullptr, &car, &mt) == 0 &&
+                                            scar_qw4_cpu_open(f_twemb.path, f_eng.path, f_bpe.path, nullptr, &car, &ce) == 0 &&
+                                            scar_qw4_metal_open(f_twemb.path, f_eng.path, f_bpe.path, nullptr, &car, &me) == 0) {
+                                            std::vector<float> lc(128u), lm(128u), ltc(128u), ltm(128u), lec(128u), lem(128u);
+                                            ScarQw4StepMetrics mc = {}, mm = {}, mtc = {}, mtm = {}, mec = {}, mem = {};
+                                            if (scar_qw4_cpu_prefill_tokens(cs, pf_toks, 18u, 0u, lc.data(), &mc) == 0 &&
+                                                scar_qw4_metal_prefill_tokens(ms, pf_toks, 18u, 0u, lm.data(), &mm) == 0 &&
+                                                scar_qw4_cpu_prefill_tokens(ct, pf_toks, 18u, 0u, ltc.data(), &mtc) == 0 &&
+                                                scar_qw4_metal_prefill_tokens(mt, pf_toks, 18u, 0u, ltm.data(), &mtm) == 0 &&
+                                                scar_qw4_cpu_prefill_tokens(ce, pf_toks, 18u, 0u, lec.data(), &mec) == 0 &&
+                                                scar_qw4_metal_prefill_tokens(me, pf_toks, 18u, 0u, lem.data(), &mem) == 0 &&
+                                                mm.delta_bytes == 0 && mtm.delta_bytes == 0 && mem.delta_bytes == 0 &&
+                                                scar_test_cos_strict_f64(lc.data(), lm.data(), 128u) > 0.99999 &&
+                                                scar_test_cos_strict_f64(ltc.data(), ltm.data(), 128u) > 0.99999 &&
+                                                scar_test_cos_strict_f64(lec.data(), lem.data(), 128u) > 0.99999) {
+                                                /* Also check single-token decode parity on top of prefill */
+                                                if (scar_qw4_cpu_step_token(cs, 33u, lc.data(), &mc) == 0 &&
+                                                    scar_qw4_metal_step_token(ms, 33u, lm.data(), &mm) == 0 &&
+                                                    scar_qw4_cpu_step_token(ct, 33u, ltc.data(), &mtc) == 0 &&
+                                                    scar_qw4_metal_step_token(mt, 33u, ltm.data(), &mtm) == 0 &&
+                                                    scar_qw4_cpu_step_token(ce, 33u, lec.data(), &mec) == 0 &&
+                                                    scar_qw4_metal_step_token(me, 33u, lem.data(), &mem) == 0 &&
+                                                    scar_test_cos_strict_f64(lc.data(), lm.data(), 128u) > 0.99999 &&
+                                                    scar_test_cos_strict_f64(ltc.data(), ltm.data(), 128u) > 0.99999 &&
+                                                    scar_test_cos_strict_f64(lec.data(), lem.data(), 128u) > 0.99999) {
+                                                    ok_ar2 = true;
+                                                }
+                                            }
+                                        }
+                                        if (me) scar_qw4_metal_close(me);
+                                        if (ce) scar_qw4_cpu_close(ce);
+                                        if (mt) scar_qw4_metal_close(mt);
+                                        if (ct) scar_qw4_cpu_close(ct);
+                                        if (ms) scar_qw4_metal_close(ms);
+                                        if (cs) scar_qw4_cpu_close(cs);
+                                    }
+
+                                    /* ar3: MoE LRU embed_host_pread == true (step + dup/out-of-order prefill + spec_verify + qNaN reject) */
+                                    {
+                                        ScarQw4MetalEngine *mb_zc = nullptr, *mb_lru = nullptr;
+                                        bool bad_zc_rej = (scar_qw4_metal_open(f_bad.path, nullptr, nullptr, nullptr, &car, &mb_zc) != 0 && mb_zc == nullptr);
+                                        setenv("SCAR_METAL_MOE_LRU_BUDGET_MB", "2", 1);
+                                        bool bad_lru_rej = (scar_qw4_metal_open(f_bad.path, nullptr, nullptr, nullptr, &car, &mb_lru) != 0 && mb_lru == nullptr);
+                                        ScarQw4MetalEngine *mlru = nullptr;
+                                        int rc_mlru = scar_qw4_metal_open(f_sep.path, f_eng.path, f_bpe.path, nullptr, &car, &mlru);
+                                        unsetenv("SCAR_METAL_MOE_LRU_BUDGET_MB");
+                                        ScarQw4CpuEngine *clru = nullptr;
+                                        int rc_clru = scar_qw4_cpu_open(f_sep.path, f_eng.path, f_bpe.path, nullptr, &car, &clru);
+                                        if (bad_zc_rej && bad_lru_rej && rc_mlru == 0 && rc_clru == 0 && mlru && clru) {
+                                            ScarQw4ModelInfo inf_lru = {};
+                                            (void)scar_qw4_metal_get_info(mlru, &inf_lru);
+                                            std::vector<float> lc(128u), lm(128u);
+                                            ScarQw4StepMetrics mc = {}, mm = {};
+                                            if (inf_lru.moe_lru_active == 1u &&
+                                                scar_qw4_cpu_prefill_tokens(clru, pf_toks, 18u, 0u, lc.data(), &mc) == 0 &&
+                                                scar_qw4_metal_prefill_tokens(mlru, pf_toks, 18u, 0u, lm.data(), &mm) == 0 &&
+                                                mm.delta_bytes == 0 &&
+                                                scar_test_cos_strict_f64(lc.data(), lm.data(), 128u) > 0.99999 &&
+                                                scar_qw4_cpu_step_token(clru, 77u, lc.data(), &mc) == 0 &&
+                                                scar_qw4_metal_step_token(mlru, 77u, lm.data(), &mm) == 0 &&
+                                                scar_test_cos_strict_f64(lc.data(), lm.data(), 128u) > 0.99999) {
+                                                /* Verify spec_verify_tokens with duplicate tokens under embed_host_pread */
+                                                const uint32_t spec_t[4] = { mm.chosen_token % 128u, 7u, 7u, 42u };
+                                                ScarQw4StepMetrics sp_m[4] = {}, sq_m = {};
+                                                uint32_t n_acc = 0u;
+                                                if (scar_qw4_metal_spec_verify_tokens(mlru, spec_t, 4u, 0u, sp_m, &n_acc) == 0 &&
+                                                    n_acc >= 1u && n_acc <= 4u) {
+                                                    bool sp_ok = true;
+                                                    for (uint32_t si = 0u; si < n_acc; ++si) {
+                                                        if (scar_qw4_cpu_step_token_ex(clru, spec_t[si], 0u, nullptr, &sq_m) != 0 ||
+                                                            sp_m[si].chosen_token != sq_m.chosen_token ||
+                                                            sp_m[si].delta_bytes != 0) {
+                                                            sp_ok = false;
+                                                            break;
+                                                        }
+                                                    }
+                                                    ok_ar3 = sp_ok;
+                                                }
+                                            }
+                                        }
+                                        if (clru)   scar_qw4_cpu_close(clru);
+                                        if (mlru)   scar_qw4_metal_close(mlru);
+                                        if (mb_lru) scar_qw4_metal_close(mb_lru);
+                                        if (mb_zc)  scar_qw4_metal_close(mb_zc);
+                                    }
+                                }
+                            }
+                            wave2apex_ok = (ok_ar1 && ok_ar2 && ok_ar3);
+                            if (!wave2apex_ok) {
+                                fprintf(stderr, "  [Gate 27ar Apex Twisted-E8 Metal detail] ar1=%d ar2=%d ar3=%d\n",
+                                        ok_ar1?1:0, ok_ar2?1:0, ok_ar3?1:0);
+                            }
+                        }
+
+                        ok_27c = (wipe_ok && vac_ok && al_ok && fhc_ok && r512_clr_ok && lru_ok && waveb_ok && wavec_ok && waveq_ok && wavet2_ok && wavel1_ok && wavea1_ok && waveb1_ok && waveb2_ok && waveb3_ok && waved1_ok && wave2d0_ok && wave2d2_ok && wave2d3_ok && wave2d4_ok && wave2e2_ok && wave2e3_ok && wave2f1_ok && wave2f2_ok && wave2f3_ok && wave2g1_ok && wave2h1_ok && wave2h2_ok && wave2i1_ok && wave2i2_ok && wave2i3_ok && wave2j1a_ok && wave2j1b_ok && wave2j2_ok && wave2j3_ok && wave2j4_ok && wave2k1_ok && wave2k2_ok && wave2l1_ok && wave2l2_ok && wave2m1_ok && wave2m2_ok && wave2m3_ok && wave2apex_ok);
                         if (!ok_27c) {
-                            fprintf(stderr, "  [Gate 27c detail] wipe=%d vac=%d al=%d fhc=%d r512=%d lru=%d waveb=%d wavec=%d waveq=%d wavet2=%d wavel1=%d wavea1=%d waveb1=%d waveb2=%d waveb3=%d waved1=%d wave2d0=%d wave2d2=%d wave2d3=%d wave2d4=%d wave2e2=%d wave2e3=%d wave2f1=%d wave2f2=%d wave2f3=%d wave2g1=%d wave2h1=%d wave2h2=%d wave2i1=%d wave2i2=%d wave2i3=%d wave2j1a=%d wave2j1b=%d wave2j2=%d wave2j3=%d wave2j4=%d wave2k1=%d wave2k2=%d wave2l1=%d wave2l2=%d wave2m1=%d wave2m2=%d wave2m3=%d\n",
+                            fprintf(stderr, "  [Gate 27c detail] wipe=%d vac=%d al=%d fhc=%d r512=%d lru=%d waveb=%d wavec=%d waveq=%d wavet2=%d wavel1=%d wavea1=%d waveb1=%d waveb2=%d waveb3=%d waved1=%d wave2d0=%d wave2d2=%d wave2d3=%d wave2d4=%d wave2e2=%d wave2e3=%d wave2f1=%d wave2f2=%d wave2f3=%d wave2g1=%d wave2h1=%d wave2h2=%d wave2i1=%d wave2i2=%d wave2i3=%d wave2j1a=%d wave2j1b=%d wave2j2=%d wave2j3=%d wave2j4=%d wave2k1=%d wave2k2=%d wave2l1=%d wave2l2=%d wave2m1=%d wave2m2=%d wave2m3=%d wave2apex=%d\n",
                                     wipe_ok?1:0, vac_ok?1:0, al_ok?1:0, fhc_ok?1:0, r512_clr_ok?1:0,
-                                    lru_ok?1:0, waveb_ok?1:0, wavec_ok?1:0, waveq_ok?1:0, wavet2_ok?1:0, wavel1_ok?1:0, wavea1_ok?1:0, waveb1_ok?1:0, waveb2_ok?1:0, waveb3_ok?1:0, waved1_ok?1:0, wave2d0_ok?1:0, wave2d2_ok?1:0, wave2d3_ok?1:0, wave2d4_ok?1:0, wave2e2_ok?1:0, wave2e3_ok?1:0, wave2f1_ok?1:0, wave2f2_ok?1:0, wave2f3_ok?1:0, wave2g1_ok?1:0, wave2h1_ok?1:0, wave2h2_ok?1:0, wave2i1_ok?1:0, wave2i2_ok?1:0, wave2i3_ok?1:0, wave2j1a_ok?1:0, wave2j1b_ok?1:0, wave2j2_ok?1:0, wave2j3_ok?1:0, wave2j4_ok?1:0, wave2k1_ok?1:0, wave2k2_ok?1:0, wave2l1_ok?1:0, wave2l2_ok?1:0, wave2m1_ok?1:0, wave2m2_ok?1:0, wave2m3_ok?1:0);
+                                    lru_ok?1:0, waveb_ok?1:0, wavec_ok?1:0, waveq_ok?1:0, wavet2_ok?1:0, wavel1_ok?1:0, wavea1_ok?1:0, waveb1_ok?1:0, waveb2_ok?1:0, waveb3_ok?1:0, waved1_ok?1:0, wave2d0_ok?1:0, wave2d2_ok?1:0, wave2d3_ok?1:0, wave2d4_ok?1:0, wave2e2_ok?1:0, wave2e3_ok?1:0, wave2f1_ok?1:0, wave2f2_ok?1:0, wave2f3_ok?1:0, wave2g1_ok?1:0, wave2h1_ok?1:0, wave2h2_ok?1:0, wave2i1_ok?1:0, wave2i2_ok?1:0, wave2i3_ok?1:0, wave2j1a_ok?1:0, wave2j1b_ok?1:0, wave2j2_ok?1:0, wave2j3_ok?1:0, wave2j4_ok?1:0, wave2k1_ok?1:0, wave2k2_ok?1:0, wave2l1_ok?1:0, wave2l2_ok?1:0, wave2m1_ok?1:0, wave2m2_ok?1:0, wave2m3_ok?1:0, wave2apex_ok?1:0);
                         }
                     }
                     if (m27) scar_qw4_metal_close(m27);

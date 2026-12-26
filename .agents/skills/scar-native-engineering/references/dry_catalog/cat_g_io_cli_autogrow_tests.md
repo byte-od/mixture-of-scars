@@ -1,6 +1,6 @@
 # Categoria G — I/O Atômico `O_EXCL`, Alinhamento `64B`, Overflow-Safe, `scar_cli_args.h` & Testes
 
-> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `G`** · **`149` Estado 1 + `11` Estado 2 = `160` símbolos (`0` Estado 3)**
+> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `G`** · **`154` Estado 1 + `11` Estado 2 = `165` símbolos (`0` Estado 3)**
 
 ## Categoria G — I/O Atômico `O_EXCL`, Alinhamento `64B`, Overflow-Safe, `scar_cli_args.h` & Testes
 
@@ -80,6 +80,7 @@
 | `scar_grow_trigger_str` | `native/include/scar_codec_internal.h` | C/C++/CUDA | Rótulo curto/detalhado de `SCAR_GROW_TRIGGER_*` |
 | `scar_cli_check_path_aliasing` | `native/include/scar_codec_internal.h` | C/C++/CUDA | Matriz fail-closed de anti-aliasing outputs × inputs em CLIs |
 | `scar_unpack_le16_to_f32` | `native/include/scar_codec_internal.h` | C/C++/CUDA | Desempacotador LE16 FP16 -> FP32 simétrico a `scar_pack_f32_to_le16_finite_bytes` |
+| `scar_unpack_le16_to_f32_sanitized` | `native/include/scar_codec_internal.h` | C/C++/CUDA | Desempacotador LE16 FP16 -> FP32 finito via `scar_core_f16_bits_to_f32_finite` (`NaN`/`±Inf` -> `0.0f`, paridade CPU + Metal + CUDA) |
 | `scar_canonical_eval_run_backend` | `native/include/scar_model_layout.h` | C/C++/CUDA | Executor unificado de avaliação canônica `L_FY` + `SCache` $\mathcal{O}(1)$ (`AGENTS.md §4.3`) |
 | `scar_cli_parse_f32_nonneg` | `native/include/scar_cli_args.h` | C/C++/CUDA | Parser fail-closed de `float >= 0` (rejeita `NaN`/`Inf`/`0x`/`-0.0`) |
 | `scar_cli_parse_f32_bounded` | `native/include/scar_cli_args.h` | C/C++/CUDA | Parser fail-closed de `float` em `[min_v, max_v]` (inclusive `min_v < 0`) |
@@ -143,6 +144,10 @@
 | `SCAR_TEST_QW4_FIX_RAW_F16_T2` | `native/tests/scar_qw4_test_fixture.h` | C/C++ | Bitmask flag `2` de fixture Qwen4-SCache: promove projeções da allowlist Tier-2 para `RAW_FP16` |
 | `SCAR_TEST_QW4_FIX_BAD_RAW_F16_QKV` | `native/tests/scar_qw4_test_fixture.h` | C/C++ | Bitmask flag `4` adversarial: força `RAW_FP16` em `DN_IN_QKV` fora da allowlist (deve ser rejeitado fail-closed) |
 | `SCAR_TEST_QW4_FIX_BAD_NAN_F16` | `native/tests/scar_qw4_test_fixture.h` | C/C++ | Bitmask flag `8` adversarial: injeta `0x7E00` (`qNaN`) em `DN_IN_A` `RAW_FP16` (deve ser rejeitado fail-closed) |
+| `SCAR_TEST_QW4_FIX_APEX_HEADS_F16` | `native/tests/scar_qw4_test_fixture.h` | C/C++ | Bitmask flag `64`: emite `EMBED_TOKENS` e `LM_HEAD` separados em `RAW_FP16` |
+| `SCAR_TEST_QW4_FIX_APEX_TIED_HEAD` | `native/tests/scar_qw4_test_fixture.h` | C/C++ | Bitmask flag `128`: emite `EMBED_TOKENS` amarrado em `RAW_FP16` sem `LM_HEAD` separado |
+| `SCAR_TEST_QW4_FIX_TWISTED_E8_MOE` | `native/tests/scar_qw4_test_fixture.h` | C/C++ | Bitmask flag `256`: codifica projeções densas e experts MoE nos modos `Twisted-E8` (`Dual`/`Race4`/`Triple`) |
+| `SCAR_TEST_QW4_FIX_BAD_NAN_EMBED` | `native/tests/scar_qw4_test_fixture.h` | C/C++ | Bitmask flag `512` adversarial: injeta `0x7E00` (`qNaN`) em `EMBED_TOKENS` `RAW_FP16` (rejeição fail-closed) |
 | `scar_test_qw4_build_full_fixture_custom` | `native/tests/scar_qw4_test_fixture.h` | C/C++ | Construtor parametrizado (`SCAR_TEST_QW4_FIX_*` bitmask, `moe_inter`, `top_k`, `include_moe`) de fixtures Qwen4 |
 | `scar_dst_path_reject_nonreg` | `native/include/scar_codec_internal.h` | C/C++ | Guarda Law-10 `lstat(!S_ISREG \|\| errno != ENOENT)` fail-closed contra symlinks/diretórios/FIFOs/`ELOOP`/`EACCES` antes de escrita atômica (`scar_container.c` + `scar_operator_core.c` + `scar_qw4_containers.c` 4×) |
 | `scar_open_regular_nofollow_at_fd` | `native/include/scar_codec_internal.h` | C/C++ | Abertura segura `fstatat(S_ISREG)` + `openat(O_NOFOLLOW|O_NONBLOCK|O_CLOEXEC)` + `fstat(dev/ino)` + `st_nlink==1` opcional |
