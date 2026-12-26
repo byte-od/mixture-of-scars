@@ -1,6 +1,6 @@
 # Categoria F3 — `scar_qw4_engine.h`, `scar_qw4_internal.h`, `scar_qw4_agent.h` & `PrefixCache`/ChatML
 
-> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `F3`** · **`225` Estado 1 + `7` Estado 2 = `232` símbolos (`0` Estado 3)**
+> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `F3`** · **`228` Estado 1 + `8` Estado 2 = `236` símbolos (`0` Estado 3)**
 
 ## Categoria F3 — `scar_qw4_engine.h`, `scar_qw4_internal.h`, `scar_qw4_agent.h` & `PrefixCache`/ChatML
 
@@ -17,7 +17,6 @@
 | `scar_qw4_default_engine_config` | `native/include/scar_qw4_engine.h` | C/C++ | Inicializador canônico de `ScarQw4EngineConfig` |
 | `scar_qw4_validate_readout_params` | `native/include/scar_qw4_engine.h` | C/C++ | Validador fail-closed único de `(inv_temp > 0, vacuum_kappa, anti_loop_pen)` |
 | `scar_qw4_validate_engine_config` | `native/include/scar_qw4_engine.h` | C/C++ | Validador fail-closed único de `ScarQw4EngineConfig` |
-| `scar_qw4_validate_deltanet_geom` | `native/include/scar_qw4_engine.h` | C/C++ | Validador único de geometria GQA DeltaNet (`kd == vd`, `nv % nk == 0`) |
 | `scar_qw4_validate_final_hc` | `native/include/scar_qw4_engine.h` | C/C++ | Validador fail-closed único de `hyper_connection_mixer` raiz (`FINAL_HC`) vs `final_norm` |
 | `scar_qw4_decode_engram_reader_step_f32` | `native/include/scar_qw4_engine.h` | C/C++/CUDA | Decodificador O(1) único de passo `SCARENG1` (1 checagem `use_cache`/token) |
 | `scar_qw4_validate_routed_expert_proj_dims` | `native/include/scar_qw4_internal.h` | C/C++/CUDA | Validador único independente de ordem `[2*moe_inter, D]` / `[D, moe_inter]` de especialistas roteados |
@@ -220,6 +219,10 @@
 | `scar_qw4_tool_open_prefix_cache` | `native/tools/scar_qw4_tool_common.h` | C/C++ | Abertura/anexação única de `ScarQw4PrefixCache` (RAM + disco `--state-dir` + stride) |
 | `scar_qw4_tool_effective_ring_len` | `native/tools/scar_qw4_tool_common.h` | C/C++ | Resolvedor único de `ring_len` efetivo CLI (`512u` single / `1280u` multi-banco aditivo / preservação de override explícito) |
 | `scar_qw4_tool_sync_prefix_after_uscar` | `native/tools/scar_qw4_tool_common.h` | C/C++ | Sincronização única pós-mutação `.uscar v2` (`purge` + `uscar_epoch` + `reset_engine_state` opcional) |
+| `scar_qw4_tool_run_auto_rrr_drain` | `native/tools/scar_qw4_tool_common.h` | C/C++ | Orquestrador fail-closed único de dreno `--auto-rrr` (`Biorth -> .uscar v2`) + sincronização de `ScarQw4PrefixCache` (compartilhado por `infer.c` e `serve.c`) |
+| `scar_qw4_validate_hc_layer_geom` | `native/include/scar_qw4_internal.h` | C/C++/CUDA | Validador único fail-closed de geometria HC4 8-tensores e `hc_count` uniforme (C99, Metal, CUDA) |
+| `scar_qw4_validate_dn_layer_geom` | `native/include/scar_qw4_internal.h` | C/C++/CUDA | Validador único fail-closed de presença 9-tensores DeltaNet, exclusão mútua QSA e geometria (C99, Metal, CUDA) |
+| `scar_qw4_validate_moe_layer_geom` | `native/include/scar_qw4_internal.h` | C/C++/CUDA | Validador único fail-closed de consistência cruzada MoE gate/slab/shared (C99, Metal, CUDA) |
 | `scar_qw4_prefix_cache_put` | `native/include/scar_qw4_agent.h` | C/C++ | Inserção LRU RAM+disco `is_root=0` em `ScarQw4PrefixCache` |
 | `ScarQw4TokenDrafter` | `native/include/scar_qw4_agent.h` | C/C++ | Índice rolling dual-hash `O(1)` (`896 KiB`, `prev2` + cadeia 4-hop `prev4`) sem modelo draft |
 | `ScarQw4SpecStats` | `native/include/scar_qw4_agent.h` | C/C++ | Telemetria especulativa |
@@ -243,6 +246,7 @@
 | `SCAR_QW4_DISK_PREFIX_CACHE_MAX_MB` | `native/include/scar_qw4_agent.h` | Teto CLI `16384u` MiB para `--disk-cache-mb` em `scar_qw4_tool_common.h` |
 | `scar_qw4_think_route_probe_cb` | `native/include/scar_qw4_agent.h` | Callback probe 1× de `scar_qw4_live_think_router_advance` |
 | `SCAR_QW4_PREFIX_CACHE_MAX_MB` | `native/include/scar_qw4_agent.h` | Teto CLI `4096u` MiB para `--cache-mb` em `scar_qw4_serve.c` |
+| `scar_qw4_validate_deltanet_geom` | `native/include/scar_qw4_engine.h` | Validador GQA DeltaNet (`kd == vd`, `nv % nk == 0`), `1×` em `scar_qw4_validate_dn_layer_geom` (unificado C99+Metal+CUDA) |
 
 ### Estado 3 — Dívida DRY Aberta
 - **0 itens.**

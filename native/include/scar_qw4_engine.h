@@ -85,7 +85,7 @@ typedef struct {
     int64_t  delta_bytes;      /* Change in persistent state bytes vs init (MUST == 0!) */
     uint64_t step_idx;         /* Monotonic token step index */
     uint64_t batch_uscar_hits; /* Total .uscar v2 recall hits across all tokens in prefill batch (or == uscar_hits on 1-token step) */
-    float    cap_margin_m8;    /* Wave 2D-3: Exact top-8 Tsallis cap margin m_8 when auto_cap_gain > 0, else 0.0f */
+    float    cap_margin_m8;    /* Wave 2D-3/2M-3: Exact top-8 Tsallis cap margin m_8 (always computed across C99/Metal/CUDA; 0.0-ULP logit invariance when auto_cap_gain == 0.0f) */
     uint32_t hier_pruned_blocks; /* Wave 2D-4: Sealed 32-slot ring blocks pruned across all (layer, head) on this step */
 } ScarQw4StepMetrics;
 

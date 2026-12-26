@@ -634,6 +634,126 @@ static inline int scar_qw4_validate_ple_layer_geom(
     return 0;
 }
 
+/* Wave 2M-3 DRY: Single-source fail-closed Hyper-Connections (HC4) 8-tensor & uniform hc_count validator
+ * shared across C99, Apple Metal, and NVIDIA CUDA. */
+static inline int scar_qw4_validate_hc_layer_geom(
+    uint32_t d_model,
+    uint32_t layer_idx,
+    int has_anorm, uint32_t anorm_r,
+    int has_adown, uint32_t adown_r, uint32_t adown_c,
+    int has_aup,   uint32_t aup_r,   uint32_t aup_c,
+    int has_ainj,  uint32_t ainj_r,  uint32_t ainj_c,
+    int has_mnorm, uint32_t mnorm_r,
+    int has_mdown, uint32_t mdown_r, uint32_t mdown_c,
+    int has_mup,   uint32_t mup_r,   uint32_t mup_c,
+    int has_minj,  uint32_t minj_r,  uint32_t minj_c,
+    uint32_t* io_hc_count,
+    int* out_has_hc,
+    uint32_t* out_r_hc
+) {
+    if (out_has_hc != NULL) *out_has_hc = 0;
+    if (out_r_hc != NULL)   *out_r_hc   = 0u;
+    if (d_model == 0u || io_hc_count == NULL || out_has_hc == NULL) return -1;
+    const int any_hc = (has_anorm || has_adown || has_aup || has_ainj ||
+                        has_mnorm || has_mdown || has_mup || has_minj) ? 1 : 0;
+    int has_hc_loc = 0;
+    uint32_t r_hc_loc = 0u;
+    if (any_hc) {
+        if (!has_anorm || !has_adown || !has_aup || !has_ainj ||
+            !has_mnorm || !has_mdown || !has_mup || !has_minj) {
+            return -1;
+        }
+        if (d_model > UINT32_MAX / 4u) return -1;
+        const uint32_t H4   = 4u * d_model;
+        const uint32_t r_hc = adown_r;
+        if (r_hc == 0u ||
+            anorm_r != H4 || mnorm_r != H4 ||
+            adown_c != H4 || aup_r != H4 || aup_c != r_hc ||
+            ainj_r  != 4u || ainj_c != H4 ||
+            mdown_r != r_hc || mdown_c != H4 ||
+            mup_r   != H4 || mup_c != r_hc ||
+            minj_r  != 4u || minj_c != H4) {
+            return -1;
+        }
+        has_hc_loc = 1;
+        r_hc_loc   = r_hc;
+    }
+    const uint32_t exp_hc = has_hc_loc ? 4u : 1u;
+    if (layer_idx == 0u) {
+        *io_hc_count = exp_hc;
+    } else if (*io_hc_count != exp_hc) {
+        return -1;
+    }
+    *out_has_hc = has_hc_loc;
+    if (out_r_hc != NULL) *out_r_hc = r_hc_loc;
+    return 0;
+}
+
+/* Wave 2M-3 DRY: Single-source fail-closed DeltaNet 9-tensor presence, QSA mutual-exclusion & geometry validator
+ * shared across C99, Apple Metal, and NVIDIA CUDA. */
+static inline int scar_qw4_validate_dn_layer_geom(
+    int any_qsa,
+    int has_qkv,    uint32_t qkv_r,
+    int has_z,      uint32_t z_r,
+    int has_a,      uint32_t a_r,
+    int has_b,      uint32_t b_r,
+    int has_out,    uint32_t out_c,
+    int has_conv1d, uint32_t conv_r, uint32_t conv_c,
+    int has_alog,   uint32_t alog_r,
+    int has_dt,     uint32_t dt_r,
+    int has_norm,   uint32_t norm_r,
+    int* out_has_dn,
+    uint32_t* out_nk,
+    uint32_t* out_kd,
+    uint32_t* out_vd
+) {
+    if (out_has_dn != NULL) *out_has_dn = 0;
+    if (out_nk != NULL)     *out_nk     = 0u;
+    if (out_kd != NULL)     *out_kd     = 0u;
+    if (out_vd != NULL)     *out_vd     = 0u;
+    if (out_has_dn == NULL) return -1;
+
+    const int any_dn = (has_qkv || has_z || has_a || has_b || has_out ||
+                        has_conv1d || has_alog || has_dt || has_norm) ? 1 : 0;
+    if (any_dn && any_qsa) return -1;
+    if (!any_dn) return 0;
+
+    if (!has_qkv || !has_out || !has_alog || !has_a || !has_b || !has_conv1d || !has_dt) return -1;
+    uint32_t nk = 0u, kd = 0u, vd = 0u;
+    if (scar_qw4_validate_deltanet_geom(alog_r, out_c, qkv_r, &nk, &kd, &vd) != 0) return -1;
+    if (dt_r != alog_r || a_r != alog_r || b_r != alog_r) return -1;
+    if (conv_r != qkv_r || conv_c == 0u || conv_c > 16u) return -1;
+    if (has_z && z_r != out_c) return -1;
+    if (has_norm && norm_r != vd) return -1;
+
+    *out_has_dn = 1;
+    if (out_nk != NULL) *out_nk = nk;
+    if (out_kd != NULL) *out_kd = kd;
+    if (out_vd != NULL) *out_vd = vd;
+    return 0;
+}
+
+/* Wave 2M-3 DRY: Single-source fail-closed MoE layer gate/slab/shared cross-consistency validator
+ * shared across C99, Apple Metal, and NVIDIA CUDA. */
+static inline int scar_qw4_validate_moe_layer_geom(
+    int has_gate, uint32_t gate_rows,
+    int has_slab, uint32_t num_experts, uint32_t top_k,
+    int has_shared_gate, int slab_has_shared, int sh_mats_ready,
+    int* out_has_moe
+) {
+    if (out_has_moe == NULL) return -1;
+    *out_has_moe = 0;
+    if (!has_gate && !has_slab && !has_shared_gate && !slab_has_shared && !sh_mats_ready) return 0;
+    if (!has_gate || !has_slab || gate_rows != num_experts ||
+        top_k == 0u || top_k > num_experts || top_k > SCAR_MOE_MAX_TOPK) {
+        return -1;
+    }
+    if (has_shared_gate && !slab_has_shared) return -1;
+    if ((slab_has_shared != 0) != (sh_mats_ready != 0)) return -1;
+    *out_has_moe = 1;
+    return 0;
+}
+
 static inline void scar_qw4_init_gpu_sample_params(
     ScarGpuQw4SampleParams* sp,
     uint32_t vocab_size,
@@ -1119,12 +1239,13 @@ int scar_qw4_biorth_rebuild_ginv_all_host(
     uint8_t* ginv_valid_direct_opt
 );
 
-/* Stage B-2 DRY (H4c): Callback-free single-source de-interleave + causal fact target build + uscar_v2_mint_rrr_cartridge
- * + CRC32 hdr refresh + anti-DSE scar_secure_zero_mem of all 4 temporary buffers (shared by Apple Metal & NVIDIA CUDA).
- * Sets *out_host_mutated_opt = 1 if MAP_SHARED fingerprint or payload_crc32 changed even on non-zero return. */
+/* Stage B-2 / Wave 2M-3 DRY (H4c): Callback-free single-source de-interleave + causal fact target build +
+ * uscar_v2_mint_rrr_cartridge + optional CRC32 hdr refresh + anti-DSE scar_secure_zero_mem (shared by C99, Metal & CUDA).
+ * io_hdr_opt may be NULL on backends that do not cache a UScarHeaderV2 (e.g., C99 CPU).
+ * Sets *out_host_mutated_opt = 1 if MAP_SHARED fingerprint (or payload_crc32 when io_hdr_opt != NULL) changed even on error. */
 int scar_qw4_uscar_mint_from_cap_rows(
     ScarMmapView* rw_mm,
-    UScarHeaderV2* io_hdr,
+    UScarHeaderV2* io_hdr_opt,
     const float* cap_rows,
     uint32_t n_obs,
     uint32_t d_model,

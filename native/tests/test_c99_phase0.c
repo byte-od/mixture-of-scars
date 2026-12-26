@@ -16127,8 +16127,9 @@ static int test_gate34_wave2d3_elastic_biorth_m8_reactive_brake(void) {
         memset(lc_cold, 0, sizeof(lc_cold));
         memset(lc_warm, 0, sizeof(lc_warm));
         ScarQw4StepMetrics mp;
-        CHECK_TRUE(ops5.step_token_ex(ops5.ctx, 77u, 0u, lc_cold, &mp) == 0 && mp.delta_bytes == 0 && mp.cap_margin_m8 == 0.0f,
-                   "Gate 34: cold probe & cap_margin_m8==0 when gain==0");
+        CHECK_TRUE(ops5.step_token_ex(ops5.ctx, 77u, 0u, lc_cold, &mp) == 0 && mp.delta_bytes == 0 &&
+                   scar_isfinite_f32(mp.cap_margin_m8) && mp.cap_margin_m8 >= 0.0f,
+                   "Gate 34: cold probe & always-on finite cap_margin_m8 >= 0 when gain==0");
 
         ScarQw4PrefixCache* pc = scar_qw4_prefix_cache_create(4u, 64ULL * 1024ULL * 1024ULL);
         CHECK_TRUE(pc &&
@@ -19837,6 +19838,139 @@ static int test_gate45_wave2m2_top1_nope_ramp_nb_elastic_think_and_prev4(void) {
     return 0;
 }
 
+/* ============================================================================
+ * Gate 46: Wave 2M-3 Always-On Exact cap_m8 (0.0-ULP when auto_cap_gain==0),
+ *          Unified C99 scar_qw4_uscar_mint_from_cap_rows (io_hdr_opt==NULL),
+ *          & Pure-C HC/DN/MoE Topology Validators
+ * ============================================================================ */
+static int test_gate46_wave2m3_always_on_m8_uscar_and_topo_validators(void) {
+    /* 46a: scar_qw4_validate_hc_layer_geom happy + adversarial (partial, overflow D, mismatch across layers) */
+    {
+        uint32_t hcc = 0u, rhc = 0u;
+        int has_hc = 0;
+        CHECK_TRUE(scar_qw4_validate_hc_layer_geom(
+                       64u, 0u, 1, 256u, 1, 16u, 256u, 1, 256u, 16u, 1, 4u, 256u,
+                       1, 256u, 1, 16u, 256u, 1, 256u, 16u, 1, 4u, 256u,
+                       &hcc, &has_hc, &rhc) == 0 &&
+                   hcc == 4u && has_hc == 1 && rhc == 16u,
+                   "Gate 46a: valid HC4 layer 0");
+        /* Layer 1 without HC must fail when layer 0 had HC4; also reject forged io_hc_count (0/2) and dirty outputs on -1 */
+        CHECK_TRUE(scar_qw4_validate_hc_layer_geom(
+                       64u, 1u, 0, 0u, 0, 0u, 0u, 0, 0u, 0u, 0, 0u, 0u,
+                       0, 0u, 0, 0u, 0u, 0, 0u, 0u, 0, 0u, 0u,
+                       &hcc, &has_hc, &rhc) != 0 && has_hc == 0 && rhc == 0u,
+                   "Gate 46a: uniform hc_count mismatch rejected with clean zero outputs");
+        hcc = 0u;
+        CHECK_TRUE(scar_qw4_validate_hc_layer_geom(
+                       64u, 1u, 0, 0u, 0, 0u, 0u, 0, 0u, 0u, 0, 0u, 0u,
+                       0, 0u, 0, 0u, 0u, 0, 0u, 0u, 0, 0u, 0u,
+                       &hcc, &has_hc, &rhc) != 0,
+                   "Gate 46a: forged io_hc_count=0 on layer>0 rejected");
+        hcc = 1u;
+        CHECK_TRUE(scar_qw4_validate_hc_layer_geom(
+                       64u, 1u, 1, 256u, 1, 16u, 256u, 1, 256u, 16u, 1, 4u, 256u,
+                       1, 256u, 1, 16u, 256u, 1, 256u, 16u, 1, 4u, 256u,
+                       &hcc, &has_hc, &rhc) != 0 && has_hc == 0 && rhc == 0u,
+                   "Gate 46a: layer 1 HC4 mismatch with hcc=1 leaves outputs clean zero");
+        /* Partial HC (missing minj) rejected */
+        hcc = 0u;
+        CHECK_TRUE(scar_qw4_validate_hc_layer_geom(
+                       64u, 0u, 1, 256u, 1, 16u, 256u, 1, 256u, 16u, 1, 4u, 256u,
+                       1, 256u, 1, 16u, 256u, 1, 256u, 16u, 0, 0u, 0u,
+                       &hcc, &has_hc, &rhc) != 0,
+                   "Gate 46a: partial HC8 rejected");
+        /* Overflow d_model > UINT32_MAX / 4 rejected */
+        CHECK_TRUE(scar_qw4_validate_hc_layer_geom(
+                       0x40000000u, 0u, 1, 0u, 1, 16u, 0u, 1, 0u, 16u, 1, 4u, 0u,
+                       1, 0u, 1, 16u, 0u, 1, 0u, 16u, 1, 4u, 0u,
+                       &hcc, &has_hc, &rhc) != 0,
+                   "Gate 46a: 4*D uint32 overflow rejected");
+    }
+
+    /* 46b: scar_qw4_validate_dn_layer_geom & scar_qw4_validate_moe_layer_geom happy + adversarial */
+    {
+        int has_dn = 0;
+        uint32_t nk = 0u, kd = 0u, vd = 0u;
+        /* Valid DeltaNet: nv=4, nk=2, kd=vd=16 -> v_total=64, qkv_total=2*32+64=128 */
+        CHECK_TRUE(scar_qw4_validate_dn_layer_geom(
+                       0, 1, 128u, 1, 64u, 1, 4u, 1, 4u, 1, 64u, 1, 128u, 4u, 1, 4u, 1, 4u, 1, 16u,
+                       &has_dn, &nk, &kd, &vd) == 0 &&
+                   has_dn == 1 && nk == 2u && kd == 16u && vd == 16u,
+                   "Gate 46b: valid DeltaNet layer");
+        /* Mutual exclusion with QSA rejected */
+        CHECK_TRUE(scar_qw4_validate_dn_layer_geom(
+                       1, 1, 128u, 1, 64u, 1, 4u, 1, 4u, 1, 64u, 1, 128u, 4u, 1, 4u, 1, 4u, 1, 16u,
+                       &has_dn, &nk, &kd, &vd) != 0,
+                   "Gate 46b: DeltaNet + QSA mutual exclusion rejected");
+        /* Invalid conv1d cols=17 rejected */
+        CHECK_TRUE(scar_qw4_validate_dn_layer_geom(
+                       0, 1, 128u, 1, 64u, 1, 4u, 1, 4u, 1, 64u, 1, 128u, 17u, 1, 4u, 1, 4u, 1, 16u,
+                       &has_dn, &nk, &kd, &vd) != 0,
+                   "Gate 46b: DeltaNet conv_k>16 rejected");
+
+        int has_moe = 0;
+        CHECK_TRUE(scar_qw4_validate_moe_layer_geom(1, 8u, 1, 8u, 2u, 1, 1, 1, &has_moe) == 0 && has_moe == 1,
+                   "Gate 46b: valid MoE layer");
+        CHECK_TRUE(scar_qw4_validate_moe_layer_geom(1, 7u, 1, 8u, 2u, 0, 0, 0, &has_moe) != 0 &&
+                   scar_qw4_validate_moe_layer_geom(1, 8u, 1, 8u, 0u, 0, 0, 0, &has_moe) != 0 &&
+                   scar_qw4_validate_moe_layer_geom(1, 8u, 1, 8u, 2u, 1, 0, 0, &has_moe) != 0 &&
+                   scar_qw4_validate_moe_layer_geom(1, 8u, 1, 8u, 2u, 0, 1, 0, &has_moe) != 0 &&
+                   scar_qw4_validate_moe_layer_geom(0, 0u, 0, 0u, 0u, 0, 1, 0, &has_moe) != 0 &&
+                   scar_qw4_validate_moe_layer_geom(0, 0u, 0, 0u, 0u, 0, 0, 1, &has_moe) != 0 &&
+                   scar_qw4_validate_moe_layer_geom(1, 8u, 1, 8u, 2u, 0, 0, 1, &has_moe) != 0,
+                   "Gate 46b: MoE adversarial & orphaned shared rejections");
+    }
+
+    /* 46c: Always-on exact cap_margin_m8 on C99 CPU when auto_cap_gain==0 (0.0-ULP logit/token parity + exact scar_top8_cap_margin_zmax_f32)
+     *      & scar_qw4_cpu_uscar_remember_tokens via unified scar_qw4_uscar_mint_from_cap_rows(io_hdr_opt=NULL) */
+    {
+        const unsigned long pid = (unsigned long)getpid();
+        char p_m[512], p_e[512], p_b[512], p_u[512];
+        CHECK_TRUE(scar_fmt_tmp_path(p_m, sizeof(p_m), "scar_g46_%lu.qw4.scar", pid) == 0 &&
+                   scar_fmt_tmp_path(p_e, sizeof(p_e), "scar_g46_%lu.eng.scar", pid) == 0 &&
+                   scar_fmt_tmp_path(p_b, sizeof(p_b), "scar_g46_%lu.bpe.scar", pid) == 0 &&
+                   scar_fmt_tmp_path(p_u, sizeof(p_u), "scar_g46_%lu.uscar",    pid) == 0,
+                   "Gate 46c: tmp paths");
+        (void)unlink(p_m); (void)unlink(p_e); (void)unlink(p_b); (void)unlink(p_u);
+        uint64_t ch46 = 0ULL;
+        CHECK_TRUE(scar_test_qw4_build_full_fixture(p_m, p_e, p_b, p_u, &ch46) == 0, "Gate 46c: fixture");
+
+        ScarQw4EngineConfig cfg;
+        scar_qw4_default_engine_config(&cfg);
+        cfg.ring_len = 32u; cfg.sink_len = 2u; cfg.biorth_slots = 16u;
+        cfg.inv_temp = 16.0f; /* sharp temp=0 regime */
+        cfg.auto_cap_gain = 0.0f;
+        ScarQw4CpuEngine* ec = NULL;
+        CHECK_TRUE(scar_qw4_cpu_open(p_m, p_e, p_b, p_u, &cfg, &ec) == 0, "Gate 46c: open CPU");
+
+        float logits[128];
+        ScarQw4StepMetrics m = { 0 };
+        CHECK_TRUE(scar_qw4_cpu_step_token_ex(ec, 7u, 0u, logits, &m) == 0 && m.delta_bytes == 0,
+                   "Gate 46c: step token");
+        /* Reference exact raw-scale m_8 computed directly from logits[128] scaled by inv_temp=16 */
+        float scaled[128];
+        for (uint32_t i = 0u; i < 128u; ++i) scaled[i] = scar_clamp_f64_to_f32((double)scar_core_sanitize_f32(logits[i]) * 16.0);
+        float zm_ref = 0.0f;
+        float ref_m8 = scar_core_qw4_unscale_m8_2e_f32(scar_top8_cap_margin_zmax_f32(scaled, 128u, &zm_ref), 16.0f);
+        CHECK_TRUE(scar_isfinite_f32(m.cap_margin_m8) && m.cap_margin_m8 > 0.0f &&
+                   fabsf(m.cap_margin_m8 - ref_m8) < 1.0e-5f,
+                   "Gate 46c: always-on cap_margin_m8 matches exact raw-scale reference even at auto_cap_gain==0, inv_temp==16");
+
+        /* Unified scar_qw4_uscar_mint_from_cap_rows(..., io_hdr_opt=NULL, ...) via remember_tokens */
+        const uint32_t rtoks[12] = { 3u, 5u, 7u, 9u, 11u, 13u, 15u, 17u, 19u, 21u, 23u, 25u };
+        uint32_t n_obs = 0u;
+        CHECK_TRUE(scar_qw4_cpu_uscar_remember_tokens(ec, 0x46464646ULL, rtoks, 12u, 4u, 1.0e-2f, 0.0f, &n_obs) == 0 &&
+                   n_obs == 12u,
+                   "Gate 46c: CPU remember_tokens via unified scar_qw4_uscar_mint_from_cap_rows(io_hdr_opt=NULL)");
+
+        scar_qw4_cpu_close(ec);
+        (void)unlink(p_u); (void)unlink(p_b); (void)unlink(p_e); (void)unlink(p_m);
+    }
+
+    printf("[PASS] Gate 46: Wave 2M-3 Always-On Exact cap_m8, Unified CPU USCAR Mint & Pure-C Topology Validators\n");
+    return 0;
+}
+
 int main(void) {
     printf("=== Sovereign Native C99/C11 Phase 0 & Phase 4 Verification Suite ===\n");
     if (test_gate1_math_2e_and_tsallis() != 0) return 1;
@@ -19884,6 +20018,7 @@ int main(void) {
     if (test_gate43_wave2l2_mdl_grace_m8_repulsion_and_supersede() != 0) return 1;
     if (test_gate44_wave2m1_row_tgs_scache_params_and_slab_alias() != 0) return 1;
     if (test_gate45_wave2m2_top1_nope_ramp_nb_elastic_think_and_prev4() != 0) return 1;
-    printf("=== ALL 45 SOVEREIGN C99 PHASE 0 & PHASE 4 GATES PASSED 100%% ===\n");
+    if (test_gate46_wave2m3_always_on_m8_uscar_and_topo_validators() != 0) return 1;
+    printf("=== ALL 46 SOVEREIGN C99 PHASE 0 & PHASE 4 GATES PASSED 100%% ===\n");
     return 0;
 }

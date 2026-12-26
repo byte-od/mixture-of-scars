@@ -842,8 +842,9 @@ int main(int argc, char** argv) {
                         (prefix_done < prefix_total || prefix_total >= (size_t)SCAR_QW4_AUTO_RRR_PREFILL_STRIDE)) {
                         uint32_t mid_obs = 0u;
                         uint64_t mid_hash = 0ULL;
-                        int mdrc = te.ops.uscar_drain_biorth(
-                            te.ops.ctx, SCAR_QW4_RRR_DRAIN_MIN_BATCH, &mid_obs, &mid_hash);
+                        int mdrc = scar_qw4_tool_run_auto_rrr_drain(
+                            &te.ops, NULL, NULL, 0,
+                            &mid_obs, &mid_hash, NULL);
                         if (mdrc < 0) {
                             fprintf(stderr, "scar-qw4-infer: mid-prefill --auto-rrr Biorth -> .uscar v2 drain failed at tok %zu\n",
                                     prefix_done);
@@ -1070,26 +1071,20 @@ done:
             fprintf(stderr, "scar-qw4-infer: --auto-rrr requires an attached --uscar <path>\n");
             exit_code = 1;
         } else {
-            uint64_t pre_fp = (te.ops.uscar_fingerprint != NULL) ? te.ops.uscar_fingerprint(te.ops.ctx) : 0ULL;
             uint32_t drained_obs = 0u;
             uint64_t drained_hash = 0ULL;
-            int drc = te.ops.uscar_drain_biorth(
-                te.ops.ctx, SCAR_QW4_RRR_DRAIN_MIN_BATCH, &drained_obs, &drained_hash);
-            if (drc < 0) {
-                uint64_t post_fp = (te.ops.uscar_fingerprint != NULL) ? te.ops.uscar_fingerprint(te.ops.ctx) : 0ULL;
-                if (prefix_cache != NULL && (post_fp == 0ULL || post_fp != pre_fp)) {
-                    (void)scar_qw4_tool_sync_prefix_after_uscar(&te.ops, prefix_cache, NULL, 0);
-                }
-                fprintf(stderr, "scar-qw4-infer: --auto-rrr Biorth -> .uscar v2 drain failed\n");
-                exit_code = 1;
-            } else if (drc > 0) {
+            int drc = scar_qw4_tool_run_auto_rrr_drain(
+                &te.ops, prefix_cache, NULL, 0,
+                &drained_obs, &drained_hash, NULL);
+            if (drc > 0 || drc == -2) {
                 printf("[scar-qw4-infer] auto_rrr_drain hash=0x%016llx obs=%u\n",
                        (unsigned long long)drained_hash, drained_obs);
-                if (prefix_cache != NULL &&
-                    scar_qw4_tool_sync_prefix_after_uscar(&te.ops, prefix_cache, NULL, 0) != 0) {
-                    fprintf(stderr, "scar-qw4-infer: failed to sync --state-dir after --auto-rrr drain\n");
-                    exit_code = 1;
-                }
+            }
+            if (drc < 0) {
+                fprintf(stderr, "scar-qw4-infer: %s\n",
+                        (drc == -2) ? "failed to sync --state-dir after --auto-rrr drain"
+                                    : "--auto-rrr Biorth -> .uscar v2 drain failed");
+                exit_code = 1;
             }
         }
     }

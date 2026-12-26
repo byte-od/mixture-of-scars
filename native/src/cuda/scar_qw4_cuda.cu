@@ -4820,7 +4820,9 @@ __global__ void k_qw4_tsallis15_stage1(
     const uint32_t* recent_tokens,
     uint32_t* tg_any_fin,
     float* tg_zmax,
-    uint32_t* d_cand_cnt
+    uint32_t* d_cand_cnt,
+    float* tg_top8_val,
+    uint32_t* tg_top8_cnt
 ) {
     uint32_t tid = threadIdx.x;
     int warp = (int)(tid >> 5);
@@ -4864,7 +4866,9 @@ __global__ void k_qw4_tsallis15_stage1(
 
     const float inv_t = scar_core_qw4_sanitize_inv_temp_f32(sp.inv_temp);
     uint32_t local_fin = 0u;
-    float    local_max = -SCAR_FLT_MAX_F32;
+    float    my_top[SCAR_CAP_MARGIN_TOP_K];
+    for (uint32_t j = 0u; j < SCAR_CAP_MARGIN_TOP_K; ++j) my_top[j] = -SCAR_FLT_MAX_F32;
+    int      my_cnt    = 0;
     size_t   stride    = (size_t)gridDim.x * 256u;
     for (size_t i64 = (size_t)blockIdx.x * 256u + (size_t)tid; i64 < (size_t)V; i64 += stride) {
         uint32_t i = (uint32_t)i64;
@@ -4894,14 +4898,31 @@ __global__ void k_qw4_tsallis15_stage1(
         }
         v = scar_dev_sanitize(v * inv_t);
         logits_work[i] = v;
-        if (v > local_max) local_max = v;
+        scar_dev_top8_insert_f32(my_top, &my_cnt, v);
     }
 
     uint32_t any_f = scar_dev_coop256_reduce_max_u32(local_fin, warp, lane);
-    float    zmax  = scar_dev_coop256_reduce_max_f32(local_max, warp, lane);
+    const size_t tg_start = (size_t)blockIdx.x * 256u;
+    uint32_t k_out = (tg_start < (size_t)V)
+        ? qw4_cu_min_u32(SCAR_CAP_MARGIN_TOP_K, (uint32_t)((size_t)V - tg_start)) : 0u;
+    int cur_ptr = 0;
+    float zmax = -SCAR_FLT_MAX_F32;
+    #pragma unroll 1
+    for (uint32_t j = 0u; j < k_out; ++j) {
+        float cand     = (cur_ptr < my_cnt) ? my_top[cur_ptr] : -SCAR_FLT_MAX_F32;
+        int   cand_idx = (cur_ptr < my_cnt) ? (int)tid : INT_MAX;
+        float gc = -SCAR_FLT_MAX_F32;
+        int   go = INT_MAX;
+        scar_dev_coop256_argmax_tiebreak_f32(cand, cand_idx, (int)tid, warp, lane, &gc, &go);
+        if (go == INT_MAX) { k_out = j; break; }
+        if ((int)tid == go) ++cur_ptr;
+        if (j == 0u) zmax = gc;
+        if (tid == 0u) tg_top8_val[(size_t)blockIdx.x * (size_t)SCAR_CAP_MARGIN_TOP_K + (size_t)j] = gc;
+    }
     if (tid == 0u) {
-        tg_any_fin[blockIdx.x] = any_f;
-        tg_zmax[blockIdx.x]    = zmax;
+        tg_any_fin[blockIdx.x]  = any_f;
+        tg_zmax[blockIdx.x]     = zmax;
+        tg_top8_cnt[blockIdx.x] = k_out;
     }
 }
 
@@ -4946,23 +4967,29 @@ __global__ void k_qw4_tsallis15_stage2(
     }
 }
 
-/* DRY delegate to scar_cuda_common.cuh scar_dev_top8_insert_f32 + scar_dev_coop256_extract_top8_f64
- * (100% pure .shared Law-6 safe, exact FP64 overflow-free Top-8 margin m_8). */
-template <typename ValFn>
-SCAR_DEV float qw4_cu_top8_margin_256(
-    ValFn val_fn,
-    uint32_t n,
+/* Wave 2M-3 DRY: Parallel Stage-1 per-TG Top-8 SRAM merge delegating to canonical scar_dev_coop256_extract_top8_f64
+ * (100% pure .shared Law-6 safe, <= 512 values, zero single-CTA DRAM vocab scan, exact FP64 Top-8 margin m_8). */
+SCAR_DEV float qw4_cu_top8_margin_tg_top8(
+    const float* tg_top8_val,
+    const uint32_t* tg_top8_cnt,
+    uint32_t vocab_size,
     uint32_t tid,
     int warp,
     int lane
 ) {
-    uint32_t k_cap = qw4_cu_min_u32(SCAR_CAP_MARGIN_TOP_K, n);
+    const uint32_t k_cap = qw4_cu_min_u32(SCAR_CAP_MARGIN_TOP_K, vocab_size);
     if (k_cap <= 1u) return 0.0f;
     float my_top[SCAR_CAP_MARGIN_TOP_K];
     for (uint32_t j = 0u; j < SCAR_CAP_MARGIN_TOP_K; ++j) my_top[j] = -SCAR_FLT_MAX_F32;
     int my_cnt = 0;
-    for (uint32_t i = tid; i < n; i += 256u) {
-        scar_dev_top8_insert_f32(my_top, &my_cnt, scar_dev_sanitize(val_fn(i)));
+    const uint32_t total_slots = SCAR_QW4_SAMP_NUM_TGS * SCAR_CAP_MARGIN_TOP_K;
+    for (uint32_t flat = tid; flat < total_slots; flat += 256u) {
+        uint32_t g   = flat / SCAR_CAP_MARGIN_TOP_K;
+        uint32_t j   = flat % SCAR_CAP_MARGIN_TOP_K;
+        uint32_t cnt = qw4_cu_min_u32(tg_top8_cnt[g], SCAR_CAP_MARGIN_TOP_K);
+        if (j < cnt) {
+            scar_dev_top8_insert_f32(my_top, &my_cnt, scar_dev_sanitize(tg_top8_val[flat]));
+        }
     }
     double top1_d = 0.0, sum_d = 0.0;
     scar_dev_coop256_extract_top8_f64(my_top, my_cnt, k_cap, (int)tid, warp, lane, &top1_d, nullptr, &sum_d);
@@ -4979,7 +5006,9 @@ __global__ void k_qw4_tsallis15_stage3(
     const uint32_t* d_cand_cnt,
     const uint32_t* d_cand_idx,
     const float* d_cand_val,
-    uint32_t* out_meta
+    uint32_t* out_meta,
+    const float* tg_top8_val,
+    const uint32_t* tg_top8_cnt
 ) {
     uint32_t tid = threadIdx.x;
     int warp = (int)(tid >> 5);
@@ -5026,8 +5055,11 @@ __global__ void k_qw4_tsallis15_stage3(
     }
 
     uint32_t ccnt  = d_cand_cnt[0];
-    uint32_t k_cap = qw4_cu_min_u32(SCAR_CAP_MARGIN_TOP_K, V);
-    float cap_m8 = 0.0f;
+    /* Wave 2M-3: Always-on exact Top-8 margin m_8 via Stage-1 per-TG Top-8 SRAM merge (0 DRAM vocab scan, 0.0-ULP when cap_gain==0). */
+    const float inv_t = scar_core_qw4_sanitize_inv_temp_f32(sp.inv_temp);
+    float scaled_m8 = qw4_cu_top8_margin_tg_top8(
+        tg_top8_val, tg_top8_cnt, V, tid, warp, lane);
+    float cap_m8 = scar_core_qw4_unscale_m8_2e_f32(scaled_m8, inv_t);
     float cap_gain_mult = 1.0f;
 
     if (ccnt >= 1u && ccnt <= SCAR_QW4_SAMP_MAX_CANDS) {
@@ -5061,11 +5093,6 @@ __global__ void k_qw4_tsallis15_stage3(
 
         double zmax_eff = (double)zmax;
         if (sp.cap_gain > 0.0f) {
-            const float inv_t = scar_core_qw4_sanitize_inv_temp_f32(sp.inv_temp);
-            float scaled_m8 = (ccnt >= k_cap)
-                ? qw4_cu_top8_margin_256([&](uint32_t i) -> float { return s_cval[i]; }, ccnt, tid, warp, lane)
-                : qw4_cu_top8_margin_256([&](uint32_t i) -> float { return logits_work[i]; }, V, tid, warp, lane);
-            cap_m8 = scar_core_qw4_unscale_m8_2e_f32(scaled_m8, inv_t);
             cap_gain_mult = scar_core_qw4_adaptive_inv_temp_f32(1.0f, sp.cap_gain, cap_m8);
             /* Wave 2J-1b: Pre-cap_gain exact 1-pass Tsallis-1.5 vacuum guard (prevents noise sharpening from masking 0xFFFFFFFFu abstention!). */
             if (cap_gain_mult != 1.0f && sp.vacuum_kappa > 0.0f && ccnt > 1u) {
@@ -5152,9 +5179,6 @@ __global__ void k_qw4_tsallis15_stage3(
 
     /* Exact full-vocab Tsallis-1.5 fallback (cand_cnt == 0 || cand_cnt > 1024) */
     if (sp.cap_gain > 0.0f) {
-        const float inv_t = scar_core_qw4_sanitize_inv_temp_f32(sp.inv_temp);
-        float scaled_m8 = qw4_cu_top8_margin_256([&](uint32_t i) -> float { return logits_work[i]; }, V, tid, warp, lane);
-        cap_m8 = scar_core_qw4_unscale_m8_2e_f32(scaled_m8, inv_t);
         cap_gain_mult = scar_core_qw4_adaptive_inv_temp_f32(1.0f, sp.cap_gain, cap_m8);
         if (cap_gain_mult != 1.0f && sp.vacuum_kappa > 0.0f) {
             if (sp.vacuum_kappa > 1.0f) {
@@ -5460,6 +5484,8 @@ struct ScarQw4CudaEngine {
     uint32_t*             d_sample_meta   = nullptr;
     uint32_t*             d_samp_tg_fin   = nullptr;
     float*                d_samp_tg_zmax  = nullptr;
+    float*                d_samp_tg_top8  = nullptr;
+    uint32_t*             d_samp_tg_t8cnt = nullptr;
     uint32_t*             d_samp_cand_cnt = nullptr;
     uint32_t*             d_samp_cand_idx = nullptr;
     float*                d_samp_cand_val = nullptr;
@@ -5938,13 +5964,15 @@ static void qw4_cu_launch_final_readout(
 
     k_qw4_tsallis15_stage1<<<SCAR_QW4_SAMP_NUM_TGS, 256u, 0, eng->stream>>>(
         sp, eng->d_logits, eng->d_logits_work, eng->d_recent_tokens,
-        eng->d_samp_tg_fin, eng->d_samp_tg_zmax, eng->d_samp_cand_cnt);
+        eng->d_samp_tg_fin, eng->d_samp_tg_zmax, eng->d_samp_cand_cnt,
+        eng->d_samp_tg_top8, eng->d_samp_tg_t8cnt);
     k_qw4_tsallis15_stage2<<<SCAR_QW4_SAMP_NUM_TGS, 256u, 0, eng->stream>>>(
         sp, eng->d_logits_work, eng->d_samp_tg_fin, eng->d_samp_tg_zmax,
         eng->d_samp_cand_cnt, eng->d_samp_cand_idx, eng->d_samp_cand_val);
     k_qw4_tsallis15_stage3<<<1u, 256u, 0, eng->stream>>>(
         sp, eng->d_logits_work, eng->d_probs_work, eng->d_samp_tg_fin, eng->d_samp_tg_zmax,
-        eng->d_samp_cand_cnt, eng->d_samp_cand_idx, eng->d_samp_cand_val, eng->d_sample_meta);
+        eng->d_samp_cand_cnt, eng->d_samp_cand_idx, eng->d_samp_cand_val, eng->d_sample_meta,
+        eng->d_samp_tg_top8, eng->d_samp_tg_t8cnt);
 }
 
 static cudaError_t qw4_cu_enqueue_telemetry_d2h(ScarQw4CudaEngine* eng, bool skip_readout) {
@@ -7034,53 +7062,49 @@ int scar_qw4_cuda_open(
 
         for (uint32_t l = 0u; l < h->num_layers; ++l) {
             Qw4CudaLayer& ly = eng->layers[l];
-            bool any_hc = ly.hc_attn_norm.present || ly.hc_attn_down.present ||
-                          ly.hc_attn_up.present || ly.hc_attn_inject.present ||
-                          ly.hc_mlp_norm.present || ly.hc_mlp_down.present ||
-                          ly.hc_mlp_up.present || ly.hc_mlp_inject.present;
-            if (any_hc) {
-                if (!ly.hc_attn_norm.present || !ly.hc_attn_down.present || !ly.hc_attn_up.present || !ly.hc_attn_inject.present ||
-                    !ly.hc_mlp_norm.present || !ly.hc_mlp_down.present || !ly.hc_mlp_up.present || !ly.hc_mlp_inject.present) {
+            {
+                int has_hc_i = 0;
+                uint32_t r_hc = 0u;
+                if (scar_qw4_validate_hc_layer_geom(
+                        D, l,
+                        ly.hc_attn_norm.present ? 1 : 0,   ly.hc_attn_norm.rows,
+                        ly.hc_attn_down.present ? 1 : 0,   ly.hc_attn_down.rows,   ly.hc_attn_down.cols,
+                        ly.hc_attn_up.present ? 1 : 0,     ly.hc_attn_up.rows,     ly.hc_attn_up.cols,
+                        ly.hc_attn_inject.present ? 1 : 0, ly.hc_attn_inject.rows, ly.hc_attn_inject.cols,
+                        ly.hc_mlp_norm.present ? 1 : 0,    ly.hc_mlp_norm.rows,
+                        ly.hc_mlp_down.present ? 1 : 0,    ly.hc_mlp_down.rows,    ly.hc_mlp_down.cols,
+                        ly.hc_mlp_up.present ? 1 : 0,      ly.hc_mlp_up.rows,      ly.hc_mlp_up.cols,
+                        ly.hc_mlp_inject.present ? 1 : 0,  ly.hc_mlp_inject.rows,  ly.hc_mlp_inject.cols,
+                        &eng->info.hc_count, &has_hc_i, &r_hc) != 0) {
                     goto fail;
                 }
-                uint32_t H4 = 4u * D;
-                uint32_t r_hc = ly.hc_attn_down.rows;
-                if (r_hc == 0u ||
-                    ly.hc_attn_norm.rows != H4 || ly.hc_mlp_norm.rows != H4 ||
-                    ly.hc_attn_down.cols != H4 || ly.hc_attn_up.rows != H4 || ly.hc_attn_up.cols != r_hc ||
-                    ly.hc_attn_inject.rows != 4u || ly.hc_attn_inject.cols != H4 ||
-                    ly.hc_mlp_down.rows != r_hc || ly.hc_mlp_down.cols != H4 ||
-                    ly.hc_mlp_up.rows != H4 || ly.hc_mlp_up.cols != r_hc ||
-                    ly.hc_mlp_inject.rows != 4u || ly.hc_mlp_inject.cols != H4) {
-                    goto fail;
+                if (has_hc_i != 0) {
+                    ly.has_hc = true;
+                    if (r_hc > max_work_dim) max_work_dim = r_hc;
                 }
-                ly.has_hc = true;
-                if (r_hc > max_work_dim) max_work_dim = r_hc;
             }
-            if (l == 0u) eng->info.hc_count = ly.has_hc ? 4u : 1u;
-            else if ((eng->info.hc_count == 4u) != ly.has_hc) goto fail;
 
-            bool any_dn = ly.dn_in_qkv.present || ly.dn_in_z.present || ly.dn_in_a.present ||
-                          ly.dn_in_b.present || ly.dn_out_proj.present || ly.dn_conv1d.present ||
-                          ly.dn_a_log.present || ly.dn_dt_bias.present || ly.dn_norm.present;
             bool any_qsa = ly.qsa_q.present || ly.qsa_k.present || ly.qsa_v.present ||
                            ly.qsa_o.present || ly.qsa_q_norm.present || ly.qsa_k_norm.present;
-            if (any_dn && any_qsa) goto fail;
-            if (any_dn) {
-                if (!ly.dn_in_qkv.present || !ly.dn_in_a.present || !ly.dn_in_b.present ||
-                    !ly.dn_out_proj.present || !ly.dn_conv1d.present || !ly.dn_a_log.present || !ly.dn_dt_bias.present) {
-                    goto fail;
-                }
-                uint32_t nv = ly.dn_a_log.rows;
-                uint32_t v_total = ly.dn_out_proj.cols;
-                uint32_t qkv_tot = ly.dn_in_qkv.rows;
-                uint32_t nk = 0u, kd = 0u, vd = 0u;
-                if (scar_qw4_validate_deltanet_geom(nv, v_total, qkv_tot, &nk, &kd, &vd) != 0) goto fail;
-                if (ly.dn_dt_bias.rows != nv || ly.dn_in_a.rows != nv || ly.dn_in_b.rows != nv) goto fail;
-                if (ly.dn_conv1d.rows != qkv_tot || ly.dn_conv1d.cols == 0u || ly.dn_conv1d.cols > 16u) goto fail;
-                if (ly.dn_in_z.present && ly.dn_in_z.rows != v_total) goto fail;
-                if (ly.dn_norm.present && ly.dn_norm.rows != vd) goto fail;
-
+            int has_dn_i = 0;
+            uint32_t nk = 0u, kd = 0u, vd = 0u;
+            if (scar_qw4_validate_dn_layer_geom(
+                    any_qsa ? 1 : 0,
+                    ly.dn_in_qkv.present ? 1 : 0,  ly.dn_in_qkv.rows,
+                    ly.dn_in_z.present ? 1 : 0,    ly.dn_in_z.rows,
+                    ly.dn_in_a.present ? 1 : 0,    ly.dn_in_a.rows,
+                    ly.dn_in_b.present ? 1 : 0,    ly.dn_in_b.rows,
+                    ly.dn_out_proj.present ? 1 : 0,ly.dn_out_proj.cols,
+                    ly.dn_conv1d.present ? 1 : 0,  ly.dn_conv1d.rows, ly.dn_conv1d.cols,
+                    ly.dn_a_log.present ? 1 : 0,   ly.dn_a_log.rows,
+                    ly.dn_dt_bias.present ? 1 : 0, ly.dn_dt_bias.rows,
+                    ly.dn_norm.present ? 1 : 0,    ly.dn_norm.rows,
+                    &has_dn_i, &nk, &kd, &vd) != 0) {
+                goto fail;
+            }
+            if (has_dn_i != 0) {
+                const uint32_t nv      = ly.dn_a_log.rows;
+                const uint32_t qkv_tot = ly.dn_in_qkv.rows;
                 ly.has_deltanet   = true;
                 ly.dn_num_k_heads = nk;
                 ly.dn_num_v_heads = nv;
@@ -7159,20 +7183,23 @@ int scar_qw4_cuda_open(
                 eng->info.scache_layers++;
             }
 
-            if (ly.moe_gate.present || ly.moe_slab_present || ly.moe_shared_gate.present) {
-                if (!ly.moe_gate.present || !ly.moe_slab_present ||
-                    ly.moe_gate.rows != ly.moe_num_experts ||
-                    h->moe_top_k == 0u || h->moe_top_k > ly.moe_num_experts || h->moe_top_k > SCAR_MOE_MAX_TOPK ||
-                    ly.d_moe_slab == nullptr || ly.d_moe_slots == nullptr) {
+            {
+                int has_moe_i = 0;
+                const int sh_ready = (ly.moe_sh_mats[0].present &&
+                                      ly.moe_sh_mats[1].present &&
+                                      ly.moe_sh_mats[2].present) ? 1 : 0;
+                if (scar_qw4_validate_moe_layer_geom(
+                        ly.moe_gate.present ? 1 : 0, ly.moe_gate.rows,
+                        ly.moe_slab_present ? 1 : 0, ly.moe_num_experts, h->moe_top_k,
+                        ly.moe_shared_gate.present ? 1 : 0, ly.moe_has_shared != 0u ? 1 : 0, sh_ready,
+                        &has_moe_i) != 0) {
                     goto fail;
                 }
-                if (ly.moe_shared_gate.present && ly.moe_has_shared == 0u) goto fail;
-                if (ly.moe_has_shared != 0u &&
-                    (!ly.moe_sh_mats[0].present || !ly.moe_sh_mats[1].present || !ly.moe_sh_mats[2].present)) {
-                    goto fail;
+                if (has_moe_i != 0) {
+                    if (ly.d_moe_slab == nullptr || ly.d_moe_slots == nullptr) goto fail;
+                    ly.has_moe = true;
+                    eng->info.moe_layers++;
                 }
-                ly.has_moe = true;
-                eng->info.moe_layers++;
             }
 
             {
@@ -7353,6 +7380,8 @@ int scar_qw4_cuda_open(
             cudaMalloc((void**)&eng->d_sample_meta,     (size_t)SCAR_QW4_SAMP_META_WORDS * sizeof(uint32_t)) != cudaSuccess ||
             cudaMalloc((void**)&eng->d_samp_tg_fin,     (size_t)SCAR_QW4_SAMP_NUM_TGS * sizeof(uint32_t)) != cudaSuccess ||
             cudaMalloc((void**)&eng->d_samp_tg_zmax,    (size_t)SCAR_QW4_SAMP_NUM_TGS * sizeof(float)) != cudaSuccess ||
+            cudaMalloc((void**)&eng->d_samp_tg_top8,    (size_t)SCAR_QW4_SAMP_NUM_TGS * (size_t)SCAR_CAP_MARGIN_TOP_K * sizeof(float)) != cudaSuccess ||
+            cudaMalloc((void**)&eng->d_samp_tg_t8cnt,   (size_t)SCAR_QW4_SAMP_NUM_TGS * sizeof(uint32_t)) != cudaSuccess ||
             cudaMalloc((void**)&eng->d_samp_cand_cnt,   sizeof(uint32_t)) != cudaSuccess ||
             cudaMalloc((void**)&eng->d_samp_cand_idx,   (size_t)SCAR_QW4_SAMP_MAX_CANDS * sizeof(uint32_t)) != cudaSuccess ||
             cudaMalloc((void**)&eng->d_samp_cand_val,   (size_t)SCAR_QW4_SAMP_MAX_CANDS * sizeof(float)) != cudaSuccess) {
@@ -7483,6 +7512,8 @@ void scar_qw4_cuda_close(ScarQw4CudaEngine* eng) {
     if (eng->d_sample_meta)    (void)cudaFree(eng->d_sample_meta);
     if (eng->d_samp_tg_fin)    (void)cudaFree(eng->d_samp_tg_fin);
     if (eng->d_samp_tg_zmax)   (void)cudaFree(eng->d_samp_tg_zmax);
+    if (eng->d_samp_tg_top8)   (void)cudaFree(eng->d_samp_tg_top8);
+    if (eng->d_samp_tg_t8cnt)  (void)cudaFree(eng->d_samp_tg_t8cnt);
     if (eng->d_samp_cand_cnt)  (void)cudaFree(eng->d_samp_cand_cnt);
     if (eng->d_samp_cand_idx)  (void)cudaFree(eng->d_samp_cand_idx);
     if (eng->d_samp_cand_val)  (void)cudaFree(eng->d_samp_cand_val);
@@ -8563,7 +8594,8 @@ int scar_qw4_cuda_uscar_remember_tokens(
     uint32_t max_obs = 0u, stride = 1u;
     scar_qw4_uscar_plan_capture(count, r_eff, &r_use, &max_obs, &stride);
     const size_t   row_f   = (size_t)scar_core_qw4_uscar_cap_row_floats(D);
-    const size_t   cap_sz  = (size_t)max_obs * row_f * sizeof(float);
+    size_t         cap_sz  = 0u;
+    if (scar_checked_mul3_sz((size_t)max_obs, row_f, sizeof(float), &cap_sz) != 0) return -1;
 
     float* d_cap = nullptr;
     if (qw4_cu_alloc_zero((void**)&d_cap, cap_sz, eng->stream) != cudaSuccess) return -1;

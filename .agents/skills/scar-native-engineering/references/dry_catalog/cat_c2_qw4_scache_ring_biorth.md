@@ -1,6 +1,6 @@
 # Categoria C2 — `SCache MH` BiorthogonalDualWheel, `knorm`, `ScarRingBank` & `MasterCtrlRing`
 
-> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `C2`** · **`239` Estado 1 + `24` Estado 2 = `263` símbolos (`0` Estado 3)**
+> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `C2`** · **`238` Estado 1 + `25` Estado 2 = `263` símbolos (`0` Estado 3)**
 
 ## Categoria C2 — `SCache MH` BiorthogonalDualWheel, `knorm`, `ScarRingBank` & `MasterCtrlRing`
 
@@ -106,7 +106,6 @@
 | `scar_core_f32_amax_exp_from_bits` | `native/include/scar_math_2e_core.inc` | All | Extrator de expoente `2^E` de `amax` por bits IEEE-754 subnormal-safe (`ring_fp16_exp` + `vec_cos_2e`) |
 | `scar_core_qw4_vec_cos_2e_f32` | `native/include/scar_math_2e_core.inc` | All | Cosseno `2^E` Law-7 FTZ/overflow-imune para dedup guardado por valor |
 | `SCAR_QW4_USCAR_INJ_SCALE_F32` | `native/include/scar_math_2e_core.inc` | All | Escala de injeção `.uscar v2` (`0.5f`) compartilhada entre C99 e Metal (`k_qw4_elem_op` `mode==5u`) |
-| `SCAR_QW4_USCAR_TARGET_GAIN_F32` | `native/include/scar_math_2e_core.inc` | All | Teto trust-region RMS (`0.25f`) de alvos causais `remember_tokens` |
 | `SCAR_QW4_USCAR_REMEMBER_KAPPA_F32` | `native/include/scar_math_2e_core.inc` | All | Limiar cosseno padrão (`0.25f`) de cartuchos Online RRR |
 | `SCAR_QW4_USCAR_RIDGE_LAMBDA_F32` | `native/include/scar_math_2e_core.inc` | All | Regularização ridge padrão (`0.05f`) de cartuchos Online RRR |
 | `SCAR_QW4_USCAR_MAX_OBS` | `native/include/scar_math_2e_core.inc` | All | Teto `64u` de observações Online RRR garantindo caminho Dual Thin-QR `< 3 ms` |
@@ -274,6 +273,7 @@
 | `SCAR_QW4_ROUTE_KNOWN_MASK` | `native/include/scar_math_2e_core.inc` | Máscara `0xC7u` de bits válidos em `route_ids[]`, `1×` em `scar_qw4_validate_route_step` |
 | `scar_core_qw4_pack_samp_cycle_meta` | `native/include/scar_math_2e_core.inc` | Empacotador `(rpos, cyc_period)` em `ScarGpuQw4SampleParams.cycle_meta`, `1×` em `scar_qw4_init_gpu_sample_params` |
 | `SCAR_CS_PRUNE_MARGIN_F32` | `native/include/scar_math_2e_core.inc` | Margem absoluta `1e-3f` em `scar_core_tsallis15_can_prune_f32` |
+| `SCAR_QW4_USCAR_TARGET_GAIN_F32` | `native/include/scar_math_2e_core.inc` | Teto trust-region RMS (`0.25f`), `1×` em `scar_qw4_uscar_mint_from_cap_rows` (unificado C99+Metal+CUDA) |
 
 ### Estado 3 — Dívida DRY Aberta
 - **0 itens.**

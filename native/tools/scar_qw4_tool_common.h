@@ -558,6 +558,58 @@ static inline int scar_qw4_tool_sync_prefix_after_uscar(
     return (prc == 0 && rrc == 0) ? 0 : -1;
 }
 
+/* Wave 2M-3 DRY: Single-source fail-closed Biorth -> .uscar v2 auto-RRR drain + prefix-cache sync helper
+ * shared across scar-qw4-infer (mid-prefill & post-decode) and scar-qw4-serve (post-turn).
+ * Return values:
+ *   >0 : drained & minted cleanly (sync succeeded or skipped when cache_opt==NULL && io_uscar_epoch_opt==NULL && !reset_engine_state)
+ *    0 : no-op (insufficient observations to mint)
+ *   -1 : uscar_drain_biorth failed (if .uscar fingerprint mutated/unreadable, *out_mutated_opt=1 and fail-closed sync ran)
+ *   -2 : uscar_drain_biorth minted (*out_mutated_opt=1), but post-drain prefix-cache/state sync failed */
+static inline int scar_qw4_tool_run_auto_rrr_drain(
+    const ScarQw4BackendOps* ops,
+    ScarQw4PrefixCache* cache_opt,
+    uint64_t* io_uscar_epoch_opt,
+    int reset_engine_state,
+    uint32_t* out_obs_opt,
+    uint64_t* out_hash_opt,
+    int* out_mutated_opt
+) {
+    if (out_obs_opt != NULL)     *out_obs_opt     = 0u;
+    if (out_hash_opt != NULL)    *out_hash_opt    = 0ULL;
+    if (out_mutated_opt != NULL) *out_mutated_opt = 0;
+    if (ops == NULL || ops->ctx == NULL || ops->uscar_drain_biorth == NULL) return -1;
+
+    const int want_sync = (cache_opt != NULL || io_uscar_epoch_opt != NULL || reset_engine_state != 0) ? 1 : 0;
+    const int track_mut = (want_sync || out_mutated_opt != NULL) ? 1 : 0;
+    const uint64_t pre_fp = (track_mut && ops->uscar_fingerprint != NULL) ? ops->uscar_fingerprint(ops->ctx) : 0ULL;
+    uint32_t obs = 0u;
+    uint64_t h   = 0ULL;
+    const int drc = ops->uscar_drain_biorth(ops->ctx, SCAR_QW4_RRR_DRAIN_MIN_BATCH, &obs, &h);
+    if (drc > 0) {
+        if (out_obs_opt != NULL)     *out_obs_opt     = obs;
+        if (out_hash_opt != NULL)    *out_hash_opt    = h;
+        if (out_mutated_opt != NULL) *out_mutated_opt = 1;
+        if (want_sync &&
+            scar_qw4_tool_sync_prefix_after_uscar(ops, cache_opt, io_uscar_epoch_opt, reset_engine_state) != 0) {
+            return -2;
+        }
+        return drc;
+    }
+    if (drc < 0) {
+        if (track_mut) {
+            const uint64_t post_fp = (ops->uscar_fingerprint != NULL) ? ops->uscar_fingerprint(ops->ctx) : 0ULL;
+            if (post_fp == 0ULL || post_fp != pre_fp) {
+                if (out_mutated_opt != NULL) *out_mutated_opt = 1;
+                if (want_sync) {
+                    (void)scar_qw4_tool_sync_prefix_after_uscar(ops, cache_opt, io_uscar_epoch_opt, reset_engine_state);
+                }
+            }
+        }
+        return -1;
+    }
+    return 0;
+}
+
 /* ============================================================================
  * Deterministic Zero-Gaussian Mini Fixture Builder (Shared by infer & serve)
  * ============================================================================ */

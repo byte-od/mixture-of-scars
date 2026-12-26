@@ -1,6 +1,6 @@
 # Categoria E3 — `scar_metal_loader.h` & Helpers `Apple Metal MSL` (`scar_infer_shaders.metal`)
 
-> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `E3`** · **`159` Estado 1 + `16` Estado 2 = `175` símbolos (`0` Estado 3)**
+> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `E3`** · **`160` Estado 1 + `17` Estado 2 = `177` símbolos (`0` Estado 3)**
 
 ## Categoria E3 — `scar_metal_loader.h` & Helpers `Apple Metal MSL` (`scar_infer_shaders.metal`)
 
@@ -93,7 +93,8 @@
 | `msl_tg_tsallis15_select_qmc_generic` | `native/src/metal/scar_infer_shaders.metal` | MSL | Template único `<ProbsPtr>` seletor cooperativo `Tsallis-1.5 + Noble-8 QMC` (`device` full-vocab + `threadgroup` SRAM em `k_qw4_tsallis15_stage3`) |
 | `msl_tg_tsallis15_select_qmc_u32` | `native/src/metal/scar_infer_shaders.metal` | MSL | Wrapper `device const float*` sobre `msl_tg_tsallis15_select_qmc_generic` (`k_head_tsallis15_readout` + fallback `k_qw4_tsallis15_stage3`) |
 | `msl_atomic_sat_add_q15_u32` | `native/src/metal/scar_infer_shaders.metal` | MSL | Acumulador CAS lock-free saturado Q15 `<= 1u << 30` (`ring_attn_q15` + `biorth_attn_q15` em `k_qw4_scache_mh_recall`) |
-| `msl_top8_margin_generic` | `native/src/metal/scar_infer_shaders.metal` | MSL | Redutor cooperativo overflow-safe Top-8 `m_8` (sem `loc_idx[8]`) |
+| `msl_top8_insert_f32` | `native/src/metal/scar_infer_shaders.metal` | MSL | Inserção ordenada Top-8 em registradores por thread (`msl_apply_cap_gain_and_zmax_dev`, `msl_top8_margin_tg_top8`, `k_qw4_tsallis15_stage1`) |
+| `msl_top8_extract_margin_f32` | `native/src/metal/scar_infer_shaders.metal` | MSL | Extrator cooperativo overflow-safe de margem `m_8` sobre Top-8 local (`msl_apply_cap_gain_and_zmax_dev`, `msl_top8_margin_tg_top8`) |
 | `msl_tsallis15_probs_from_tau_generic` | `native/src/metal/scar_infer_shaders.metal` | MSL | Template único de emissão de probabilidades `Tsallis-1.5` a partir de $\tau^*$ pré-bisseccionado |
 | `msl_qw4_rms_norm_2e_generic` | `native/src/metal/scar_infer_shaders.metal` | MSL | Template único `<IsDevice, InPtr, OutPtr>` RMS norm `2^E` bit-level FTZ-imune sem `eps` |
 | `msl_qw4_bits_is_pos_finite` | `native/src/metal/scar_infer_shaders.metal` | MSL | Predicado bit-level `uint` positivo finito imune a AGX FTZ em subnormais `1e-42f` |
@@ -186,6 +187,7 @@
 | `msl_qw4_int4_unpack16_u2` | `native/src/metal/scar_infer_shaders.metal` | Desempacotador `INT4_BLK64` 16-nibbles via `uint2` + `extract_bits` para reuso multi-token, `1×` em `k_qw4_block_gemm` |
 | `msl_qw4_int4_dot16_u2` | `native/src/metal/scar_infer_shaders.metal` | Produto escalar `INT4_BLK64` 16-elementos *word-streamed* `4-GPR` `0.0-ULP` (associação esq->dir idêntica), `1×` em `msl_qw4_block_sub4_dot` |
 | `msl_qw4_d4_quad_dot_f32` | `native/src/metal/scar_infer_shaders.metal` | Produto interno `0.0-ULP` de quadra `D4 VQ4` via `msl_qw4_d4_unpack_quad_f32x4`, `1×` em `msl_qw4_block_sub4_dot` |
+| `msl_top8_margin_tg_top8` | `native/src/metal/scar_infer_shaders.metal` | Fusão SRAM Top-8 por TG da Stage 1 (`<= 512` valores, `0` varredura DRAM), `1×` em `k_qw4_tsallis15_stage3` |
 
 ### Estado 3 — Dívida DRY Aberta
 - **0 itens.**

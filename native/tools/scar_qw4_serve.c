@@ -1369,29 +1369,22 @@ static int serve_handle_chat_completions(int cfd, ServeState* st, const ServeHtt
     /* Wave 2D-1: Unconditionally wipe ephemeral ThinkRing on turn exit (0.0 ms client latency) */
     scar_qw4_live_think_router_wipe_ephemeral(&think_rt, &st->ops);
 
-    /* Wave D1: Optional post-turn auto-RRR drain from anchor BiorthogonalDualWheel -> .uscar v2 */
+    /* Wave D1 / 2M-3 DRY: Optional post-turn auto-RRR drain from anchor BiorthogonalDualWheel -> .uscar v2 */
     int drain_minted = 0;
     if (rc == 0 && st->info.has_uscar && st->auto_rrr_drain && st->ops.uscar_drain_biorth != NULL &&
         !g_serve_stop && !oom_err && !step_err) {
-        uint64_t pre_fp = (st->ops.uscar_fingerprint != NULL) ? st->ops.uscar_fingerprint(st->ops.ctx) : 0ULL;
         uint32_t drained_n = 0u;
         uint64_t drained_h = 0ULL;
-        int drc = st->ops.uscar_drain_biorth(st->ops.ctx, SCAR_QW4_RRR_DRAIN_MIN_BATCH, &drained_n, &drained_h);
-        if (drc > 0) {
+        int drc = scar_qw4_tool_run_auto_rrr_drain(
+            &st->ops, st->cache, &st->uscar_epoch, 1,
+            &drained_n, &drained_h, &drain_minted);
+        if (drc > 0 || drc == -2) {
             st->uscar_drain_mints++;
             st->last_drain_hash = drained_h;
             st->last_drain_obs  = drained_n;
             printf("[scar-qw4-serve] auto_rrr_drain hash=0x%016llx obs=%u mints=%llu\n",
                    (unsigned long long)drained_h, drained_n, (unsigned long long)st->uscar_drain_mints);
             fflush(stdout);
-            drain_minted = 1;
-            (void)serve_sync_after_uscar_mutation(st);
-        } else if (drc < 0) {
-            uint64_t post_fp = (st->ops.uscar_fingerprint != NULL) ? st->ops.uscar_fingerprint(st->ops.ctx) : 0ULL;
-            if (post_fp == 0ULL || post_fp != pre_fp) {
-                drain_minted = 1;
-                (void)serve_sync_after_uscar_mutation(st);
-            }
         }
     }
 

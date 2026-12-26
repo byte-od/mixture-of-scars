@@ -1,6 +1,6 @@
 # Categoria E1 — `scar_cuda_common.cuh`, `Dekker-WMMA`, `MGS2`, `.shared` Cooperativo & `WY` CUDA
 
-> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `E1`** · **`93` Estado 1 + `131` Estado 2 = `224` símbolos (`0` Estado 3)**
+> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `E1`** · **`95` Estado 1 + `129` Estado 2 = `224` símbolos (`0` Estado 3)**
 
 ## Categoria E1 — `scar_cuda_common.cuh`, `Dekker-WMMA`, `MGS2`, `.shared` Cooperativo & `WY` CUDA
 
@@ -99,6 +99,8 @@
 | `scar_dev_coop256_reduce_max_f32` | `native/src/cuda/scar_cuda_common.cuh` | CUDA | Redução cooperativa `max_f32` 256T em `.shared` puro Law-6 |
 | `scar_dev_coop256_reduce_sum_f32` | `native/src/cuda/scar_cuda_common.cuh` | CUDA | Redução cooperativa `sum_f32` 256T em `.shared` puro Law-6 |
 | `scar_dev_coop256_reduce_amax_f32` | `native/src/cuda/scar_cuda_common.cuh` | CUDA | Redução cooperativa `amax_f32` 256T em `.shared` puro Law-6 |
+| `scar_dev_coop256_argmax_tiebreak_f32` | `native/src/cuda/scar_cuda_common.cuh` | CUDA | Redução cooperativa determinística `argmax` + desempate por menor índice 256T em `.shared` puro Law-6 (`scar_dev_coop256_extract_top8_f64`, `k_qw4_tsallis15_stage1`) |
+| `scar_dev_top8_insert_f32` | `native/src/cuda/scar_cuda_common.cuh` | CUDA | Inserção ordenada Top-8 em registradores por thread (`k_qw4_tsallis15_stage1`, `qw4_cu_top8_margin_tg_top8`) |
 | `scar_dev_coop_tsallis15_select_qmc_u32` | `native/src/cuda/scar_cuda_common.cuh` | CUDA | Seleção determinística `Tsallis-1.5 + Noble-8 QMC` cooperativa em `.shared` puro |
 
 ### Estado 2 — Uso Único (`<= 1` uso direto ou `1` TU local, Alvo de Promoção Definido)
@@ -197,7 +199,6 @@
 | `SCAR_CUDA_ATOMIC_GRAD_CAP_FRAC_HI_F64` | `native/src/cuda/scar_cuda_common.cuh` | Núcleo aberto (`<=1` uso externo pós-separação Titan B2B) |
 | `scar_dev_scale_2step` | `native/src/cuda/scar_cuda_common.cuh` | Núcleo aberto (`<=1` uso externo pós-separação Titan B2B) |
 | `scar_dev_coop128_reduce_sum_f32` | `native/src/cuda/scar_cuda_common.cuh` | Núcleo aberto (`<=1` uso externo pós-separação Titan B2B) |
-| `scar_dev_coop256_argmax_tiebreak_f32` | `native/src/cuda/scar_cuda_common.cuh` | Núcleo aberto (`<=1` uso externo pós-separação Titan B2B) |
 | `scar_dev_pow2_clamped_f64` | `native/src/cuda/scar_cuda_common.cuh` | Núcleo aberto (`<=1` uso externo pós-separação Titan B2B) |
 | `scar_dev_dekker_snap_anchor_exp` | `native/src/cuda/scar_cuda_common.cuh` | Núcleo aberto (`<=1` uso externo pós-separação Titan B2B) |
 | `scar_warp_reduce_sum_u32` | `native/src/cuda/scar_cuda_common.cuh` | Núcleo aberto (`<=1` uso externo pós-separação Titan B2B) |
@@ -225,7 +226,6 @@
 | `scar_dev_dekker_wmma_step_16x64_k16_persist` | `native/src/cuda/scar_cuda_common.cuh` | Núcleo aberto (`<=1` uso externo pós-separação Titan B2B) |
 | `scar_dev_dekker_wmma_acc16x64_finalize` | `native/src/cuda/scar_cuda_common.cuh` | Núcleo aberto (`<=1` uso externo pós-separação Titan B2B) |
 | `SCAR_MUON_NS_A` | `native/src/cuda/scar_cuda_common.cuh` | Núcleo aberto (`<=1` uso externo pós-separação Titan B2B) |
-| `scar_dev_top8_insert_f32` | `native/src/cuda/scar_cuda_common.cuh` | Núcleo aberto (`<=1` uso externo pós-separação Titan B2B) |
 | `cuda_mos_grouped_2bit_bwd_commit` | `native/src/cuda/scar_cuda_common.cuh` | Núcleo aberto (`<=1` uso externo pós-separação Titan B2B) |
 | `SCAR_FP16_1SLICE_RANGE_MAX` | `native/src/cuda/scar_cuda_common.cuh` | Núcleo aberto (`<=1` uso externo pós-separação Titan B2B) |
 | `scar_dev_e8_row_is_prepacked_1slice` | `native/src/cuda/scar_cuda_common.cuh` | Núcleo aberto (`<=1` uso externo pós-separação Titan B2B) |

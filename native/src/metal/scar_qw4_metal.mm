@@ -932,6 +932,8 @@ struct ScarQw4MetalEngine {
     id<MTLBuffer>         d_sample_meta   = nil; /* [SCAR_QW4_SAMP_META_WORDS] uint32_t */
     id<MTLBuffer>         d_samp_tg_fin   = nil; /* [SCAR_QW4_SAMP_NUM_TGS] uint32_t */
     id<MTLBuffer>         d_samp_tg_zmax  = nil; /* [SCAR_QW4_SAMP_NUM_TGS] float */
+    id<MTLBuffer>         d_samp_tg_top8  = nil; /* [SCAR_QW4_SAMP_NUM_TGS * SCAR_CAP_MARGIN_TOP_K] float */
+    id<MTLBuffer>         d_samp_tg_t8cnt = nil; /* [SCAR_QW4_SAMP_NUM_TGS] uint32_t */
     id<MTLBuffer>         d_samp_cand_cnt = nil; /* [1] atomic_uint */
     id<MTLBuffer>         d_samp_cand_idx = nil; /* [SCAR_QW4_SAMP_MAX_CANDS] uint32_t */
     id<MTLBuffer>         d_samp_cand_val = nil; /* [SCAR_QW4_SAMP_MAX_CANDS] float */
@@ -3979,59 +3981,52 @@ int scar_qw4_metal_open(
         for (uint32_t l = 0u; l < h->num_layers; ++l) {
             Qw4MtlLayer& ly = eng->layers[l];
 
-            /* Hyper-Connections: all-or-nothing + uniform hc_count across layers */
-            bool any_hc = ly.hc_attn_norm.present || ly.hc_attn_down.present ||
-                          ly.hc_attn_up.present || ly.hc_attn_inject.present ||
-                          ly.hc_mlp_norm.present || ly.hc_mlp_down.present ||
-                          ly.hc_mlp_up.present || ly.hc_mlp_inject.present;
-            if (any_hc) {
-                if (!ly.hc_attn_norm.present || !ly.hc_attn_down.present || !ly.hc_attn_up.present || !ly.hc_attn_inject.present ||
-                    !ly.hc_mlp_norm.present || !ly.hc_mlp_down.present || !ly.hc_mlp_up.present || !ly.hc_mlp_inject.present) {
+            /* Hyper-Connections: strict all-or-nothing & uniform hc_count across layers (Wave 2M-3 DRY) */
+            {
+                int has_hc_i = 0;
+                uint32_t r_hc = 0u;
+                if (scar_qw4_validate_hc_layer_geom(
+                        D, l,
+                        ly.hc_attn_norm.present ? 1 : 0,   ly.hc_attn_norm.rows,
+                        ly.hc_attn_down.present ? 1 : 0,   ly.hc_attn_down.rows,   ly.hc_attn_down.cols,
+                        ly.hc_attn_up.present ? 1 : 0,     ly.hc_attn_up.rows,     ly.hc_attn_up.cols,
+                        ly.hc_attn_inject.present ? 1 : 0, ly.hc_attn_inject.rows, ly.hc_attn_inject.cols,
+                        ly.hc_mlp_norm.present ? 1 : 0,    ly.hc_mlp_norm.rows,
+                        ly.hc_mlp_down.present ? 1 : 0,    ly.hc_mlp_down.rows,    ly.hc_mlp_down.cols,
+                        ly.hc_mlp_up.present ? 1 : 0,      ly.hc_mlp_up.rows,      ly.hc_mlp_up.cols,
+                        ly.hc_mlp_inject.present ? 1 : 0,  ly.hc_mlp_inject.rows,  ly.hc_mlp_inject.cols,
+                        &eng->info.hc_count, &has_hc_i, &r_hc) != 0) {
                     goto fail;
                 }
-                uint32_t H4 = 4u * D;
-                uint32_t r_hc = ly.hc_attn_down.rows;
-                if (r_hc == 0u ||
-                    ly.hc_attn_norm.rows != H4 || ly.hc_mlp_norm.rows != H4 ||
-                    ly.hc_attn_down.cols != H4 || ly.hc_attn_up.rows != H4 || ly.hc_attn_up.cols != r_hc ||
-                    ly.hc_attn_inject.rows != 4u || ly.hc_attn_inject.cols != H4 ||
-                    ly.hc_mlp_down.rows != r_hc || ly.hc_mlp_down.cols != H4 ||
-                    ly.hc_mlp_up.rows != H4 || ly.hc_mlp_up.cols != r_hc ||
-                    ly.hc_mlp_inject.rows != 4u || ly.hc_mlp_inject.cols != H4) {
-                    goto fail;
+                if (has_hc_i != 0) {
+                    ly.has_hc = true;
+                    ly.hc_lowrank = r_hc;
+                    if (r_hc > max_work_dim) max_work_dim = r_hc;
                 }
-                ly.has_hc = true;
-                ly.hc_lowrank = r_hc;
-                if (r_hc > max_work_dim) max_work_dim = r_hc;
-            }
-            if (l == 0u) {
-                eng->info.hc_count = ly.has_hc ? 4u : 1u;
-            } else if ((eng->info.hc_count == 4u) != ly.has_hc) {
-                goto fail;
             }
 
-            /* Attention / Recurrence: strictly DeltaNet XOR QSA->SCache MH (reject orphaned optionals) */
-            bool any_dn = ly.dn_in_qkv.present || ly.dn_in_z.present || ly.dn_in_a.present ||
-                          ly.dn_in_b.present || ly.dn_out_proj.present || ly.dn_conv1d.present ||
-                          ly.dn_a_log.present || ly.dn_dt_bias.present || ly.dn_norm.present;
+            /* Attention / Recurrence: strictly DeltaNet XOR QSA->SCache MH (Wave 2M-3 DRY) */
             bool any_qsa = ly.qsa_q.present || ly.qsa_k.present || ly.qsa_v.present ||
                            ly.qsa_o.present || ly.qsa_q_norm.present || ly.qsa_k_norm.present;
-            if (any_dn && any_qsa) goto fail;
-            if (any_dn) {
-                if (!ly.dn_in_qkv.present || !ly.dn_in_a.present || !ly.dn_in_b.present ||
-                    !ly.dn_out_proj.present || !ly.dn_conv1d.present || !ly.dn_a_log.present || !ly.dn_dt_bias.present) {
-                    goto fail;
-                }
-                uint32_t nv = ly.dn_a_log.rows;
-                uint32_t v_total = ly.dn_out_proj.cols;
-                uint32_t qkv_tot = ly.dn_in_qkv.rows;
-                uint32_t nk = 0u, kd = 0u, vd = 0u;
-                if (scar_qw4_validate_deltanet_geom(nv, v_total, qkv_tot, &nk, &kd, &vd) != 0) goto fail;
-                if (ly.dn_dt_bias.rows != nv || ly.dn_in_a.rows != nv || ly.dn_in_b.rows != nv) goto fail;
-                if (ly.dn_conv1d.rows != qkv_tot || ly.dn_conv1d.cols == 0u || ly.dn_conv1d.cols > 16u) goto fail;
-                if (ly.dn_in_z.present && ly.dn_in_z.rows != v_total) goto fail;
-                if (ly.dn_norm.present && ly.dn_norm.rows != vd) goto fail;
-
+            int has_dn_i = 0;
+            uint32_t nk = 0u, kd = 0u, vd = 0u;
+            if (scar_qw4_validate_dn_layer_geom(
+                    any_qsa ? 1 : 0,
+                    ly.dn_in_qkv.present ? 1 : 0,  ly.dn_in_qkv.rows,
+                    ly.dn_in_z.present ? 1 : 0,    ly.dn_in_z.rows,
+                    ly.dn_in_a.present ? 1 : 0,    ly.dn_in_a.rows,
+                    ly.dn_in_b.present ? 1 : 0,    ly.dn_in_b.rows,
+                    ly.dn_out_proj.present ? 1 : 0,ly.dn_out_proj.cols,
+                    ly.dn_conv1d.present ? 1 : 0,  ly.dn_conv1d.rows, ly.dn_conv1d.cols,
+                    ly.dn_a_log.present ? 1 : 0,   ly.dn_a_log.rows,
+                    ly.dn_dt_bias.present ? 1 : 0, ly.dn_dt_bias.rows,
+                    ly.dn_norm.present ? 1 : 0,    ly.dn_norm.rows,
+                    &has_dn_i, &nk, &kd, &vd) != 0) {
+                goto fail;
+            }
+            if (has_dn_i != 0) {
+                const uint32_t nv      = ly.dn_a_log.rows;
+                const uint32_t qkv_tot = ly.dn_in_qkv.rows;
                 ly.has_deltanet   = true;
                 ly.dn_num_k_heads = nk;
                 ly.dn_num_v_heads = nv;
@@ -4146,22 +4141,25 @@ int scar_qw4_metal_open(
                 eng->info.scache_layers++;
             }
 
-            /* MoE: reject partial MoE or orphaned moe_shared_gate */
-            if (ly.moe_gate.present || ly.moe_slab_present || ly.moe_shared_gate.present) {
-                if (!ly.moe_gate.present || !ly.moe_slab_present ||
-                    ly.moe_gate.rows != ly.moe_num_experts ||
-                    h->moe_top_k == 0u || h->moe_top_k > ly.moe_num_experts || h->moe_top_k > SCAR_MOE_MAX_TOPK) {
+            /* MoE: reject partial MoE or orphaned moe_shared_gate (Wave 2M-3 DRY) */
+            {
+                int has_moe_i = 0;
+                const int sh_ready = (ly.moe_sh_mats[0].present &&
+                                      ly.moe_sh_mats[1].present &&
+                                      ly.moe_sh_mats[2].present) ? 1 : 0;
+                if (scar_qw4_validate_moe_layer_geom(
+                        ly.moe_gate.present ? 1 : 0, ly.moe_gate.rows,
+                        ly.moe_slab_present ? 1 : 0, ly.moe_num_experts, h->moe_top_k,
+                        ly.moe_shared_gate.present ? 1 : 0, ly.moe_has_shared != 0u ? 1 : 0, sh_ready,
+                        &has_moe_i) != 0) {
                     goto fail;
                 }
-                if (!eng->moe_lru_enabled && (ly.moe_slab_buf == nil || ly.moe_slots_buf == nil)) goto fail;
-                if (eng->moe_lru_enabled && ly.moe_lru_experts.size() != (size_t)ly.moe_num_experts) goto fail;
-                if (ly.moe_shared_gate.present && ly.moe_has_shared == 0u) goto fail;
-                if (ly.moe_has_shared != 0u &&
-                    (!ly.moe_sh_mats[0].present || !ly.moe_sh_mats[1].present || !ly.moe_sh_mats[2].present)) {
-                    goto fail;
+                if (has_moe_i != 0) {
+                    if (!eng->moe_lru_enabled && (ly.moe_slab_buf == nil || ly.moe_slots_buf == nil)) goto fail;
+                    if (eng->moe_lru_enabled && ly.moe_lru_experts.size() != (size_t)ly.moe_num_experts) goto fail;
+                    ly.has_moe = true;
+                    eng->info.moe_layers++;
                 }
-                ly.has_moe = true;
-                eng->info.moe_layers++;
             }
 
             /* PLE / Engram: reject orphaned PLE descriptors & mismatched norm dims */
@@ -4337,6 +4335,8 @@ int scar_qw4_metal_open(
         eng->d_sample_meta     = alloc_scratch((size_t)SCAR_QW4_SAMP_META_WORDS * sizeof(uint32_t));
         eng->d_samp_tg_fin     = alloc_scratch((size_t)SCAR_QW4_SAMP_NUM_TGS * sizeof(uint32_t));
         eng->d_samp_tg_zmax    = alloc_scratch((size_t)SCAR_QW4_SAMP_NUM_TGS * sizeof(float));
+        eng->d_samp_tg_top8    = alloc_scratch((size_t)SCAR_QW4_SAMP_NUM_TGS * (size_t)SCAR_CAP_MARGIN_TOP_K * sizeof(float));
+        eng->d_samp_tg_t8cnt   = alloc_scratch((size_t)SCAR_QW4_SAMP_NUM_TGS * sizeof(uint32_t));
         eng->d_samp_cand_cnt   = alloc_scratch(sizeof(uint32_t));
         eng->d_samp_cand_idx   = alloc_scratch((size_t)SCAR_QW4_SAMP_MAX_CANDS * sizeof(uint32_t));
         eng->d_samp_cand_val   = alloc_scratch((size_t)SCAR_QW4_SAMP_MAX_CANDS * sizeof(float));
@@ -4381,8 +4381,8 @@ int scar_qw4_metal_open(
             !eng->d_work_a || !eng->d_work_b || !eng->d_work_c || !eng->d_work_d || !eng->d_work_e || !eng->d_work_sc || !eng->d_sc_intra_q15 ||
             !eng->d_uscar_tmp || !eng->d_uscar_hits ||
             !eng->d_logits || !eng->d_logits_work || !eng->d_probs_work || !eng->d_sample_meta ||
-            !eng->d_samp_tg_fin || !eng->d_samp_tg_zmax || !eng->d_samp_cand_cnt ||
-            !eng->d_samp_cand_idx || !eng->d_samp_cand_val) {
+            !eng->d_samp_tg_fin || !eng->d_samp_tg_zmax || !eng->d_samp_tg_top8 || !eng->d_samp_tg_t8cnt ||
+            !eng->d_samp_cand_cnt || !eng->d_samp_cand_idx || !eng->d_samp_cand_val) {
             goto fail;
         }
 
@@ -4979,7 +4979,7 @@ void scar_qw4_metal_close(ScarQw4MetalEngine* eng) {
         eng->moe_lru.clear();
         eng->moe_lru_enabled = false;
         eng->d_logits = nil; eng->d_logits_work = nil; eng->d_probs_work = nil; eng->d_sample_meta = nil;
-        eng->d_samp_tg_fin = nil; eng->d_samp_tg_zmax = nil;
+        eng->d_samp_tg_fin = nil; eng->d_samp_tg_zmax = nil; eng->d_samp_tg_top8 = nil; eng->d_samp_tg_t8cnt = nil;
         eng->d_samp_cand_cnt = nil; eng->d_samp_cand_idx = nil; eng->d_samp_cand_val = nil;
         eng->pso_embed = nil; eng->pso_prep_tiles = nil; eng->pso_prep_tiles_blk64 = nil; eng->pso_prep_scar = nil;
         eng->pso_block_gemv = nil; eng->pso_block_gemm = nil; eng->pso_block_gemm_i4_sgm = nil;
@@ -5324,7 +5324,8 @@ int scar_qw4_metal_uscar_remember_tokens(
     uint32_t max_obs = 0u, stride = 1u;
     scar_qw4_uscar_plan_capture(count, r_eff, &r_use, &max_obs, &stride);
     const size_t   row_f   = (size_t)scar_core_qw4_uscar_cap_row_floats(D);
-    const size_t   cap_sz  = (size_t)max_obs * row_f * sizeof(float);
+    size_t         cap_sz  = 0u;
+    if (scar_checked_mul3_sz((size_t)max_obs, row_f, sizeof(float), &cap_sz) != 0) return -1;
 
     int rc = -1;
     uint32_t n_obs = 0u;
@@ -6033,6 +6034,8 @@ static void qw4_encode_sample_one(
     [enc setBuffer:eng->d_samp_tg_fin offset:0 atIndex:4];
     [enc setBuffer:eng->d_samp_tg_zmax offset:0 atIndex:5];
     [enc setBuffer:eng->d_samp_cand_cnt offset:0 atIndex:6];
+    [enc setBuffer:eng->d_samp_tg_top8 offset:0 atIndex:7];
+    [enc setBuffer:eng->d_samp_tg_t8cnt offset:0 atIndex:8];
     [enc dispatchThreadgroups:MTLSizeMake(SCAR_QW4_SAMP_NUM_TGS, 1, 1)
         threadsPerThreadgroup:MTLSizeMake(scar_metal_clamped_tg_256(eng->pso_sample_s1), 1, 1)];
 
@@ -6057,6 +6060,8 @@ static void qw4_encode_sample_one(
     [enc setBuffer:eng->d_samp_cand_idx offset:0 atIndex:6];
     [enc setBuffer:eng->d_samp_cand_val offset:0 atIndex:7];
     [enc setBuffer:meta_buf offset:meta_off atIndex:8];
+    [enc setBuffer:eng->d_samp_tg_top8 offset:0 atIndex:9];
+    [enc setBuffer:eng->d_samp_tg_t8cnt offset:0 atIndex:10];
     [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1)
         threadsPerThreadgroup:MTLSizeMake(scar_metal_clamped_tg_256(eng->pso_sample_s3), 1, 1)];
 }

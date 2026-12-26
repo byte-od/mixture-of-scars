@@ -1283,35 +1283,36 @@ inline uint msl_tg_ghost_select_qmc_penalized_u32(
     return (have_nz != 0u) ? last_nz : v_lo;
 }
 
-/* Single-source zero-SRAM overflow-safe cooperative Top-8 margin m_8 helper
- * (1 pass + 8 cooperative reductions, tid tie-break without loc_idx[8], shared by
- *  msl_apply_cap_gain_and_zmax_dev and k_qw4_tsallis15_stage3). */
-template <typename PtrT>
-inline float msl_top8_margin_generic(
-    PtrT               vals,
-    uint               n,
+/* Single-source zero-SRAM Top-8 insertion & cooperative margin helpers
+ * (shared by msl_apply_cap_gain_and_zmax_dev, k_qw4_tsallis15_stage1, and msl_top8_margin_tg_top8). */
+inline void msl_top8_insert_f32(
+    thread float loc_val[SCAR_CAP_MARGIN_TOP_K],
+    thread uint& loc_cnt,
+    float        cv
+) {
+    if (cv > loc_val[SCAR_CAP_MARGIN_TOP_K - 1u]) {
+        uint pos = SCAR_CAP_MARGIN_TOP_K - 1u;
+        while (pos > 0u && cv > loc_val[pos - 1u]) {
+            loc_val[pos] = loc_val[pos - 1u];
+            --pos;
+        }
+        loc_val[pos] = cv;
+    }
+    if (loc_cnt < SCAR_CAP_MARGIN_TOP_K) ++loc_cnt;
+}
+
+inline float msl_top8_extract_margin_f32(
+    thread const float loc_val[SCAR_CAP_MARGIN_TOP_K],
+    uint               loc_cnt,
+    uint               k_cap,
     threadgroup float* s_red,
     threadgroup uint*  s_idx,
     uint               tid,
     uint               tg_size
 ) {
-    uint k_cap = min(SCAR_CAP_MARGIN_TOP_K, n);
+    k_cap   = min(k_cap, SCAR_CAP_MARGIN_TOP_K);
+    loc_cnt = min(loc_cnt, SCAR_CAP_MARGIN_TOP_K);
     if (k_cap <= 1u) return 0.0f;
-    float loc_val[SCAR_CAP_MARGIN_TOP_K];
-    for (uint j = 0u; j < SCAR_CAP_MARGIN_TOP_K; ++j) loc_val[j] = -SCAR_FLT_MAX_F32;
-    uint loc_cnt = 0u;
-    for (uint i = tid; i < n; i += tg_size) {
-        float cv = msl_sanitize_f32(vals[i]);
-        if (cv > loc_val[k_cap - 1u]) {
-            uint pos = k_cap - 1u;
-            while (pos > 0u && cv > loc_val[pos - 1u]) {
-                loc_val[pos] = loc_val[pos - 1u];
-                --pos;
-            }
-            loc_val[pos] = cv;
-        }
-        if (loc_cnt < k_cap) ++loc_cnt;
-    }
     uint cur = 0u;
     float top0 = 0.0f;
     float half_acc = 0.0f;
@@ -1320,11 +1321,39 @@ inline float msl_top8_margin_generic(
         float best_v = msl_tg_reduce_max(cand_v, s_red, tid, tg_size);
         uint  cand_t = (cur < loc_cnt && cand_v == best_v) ? tid : 0xFFFFFFFFu;
         uint  win_t  = msl_tg_reduce_min_uint(cand_t, s_idx, tid, tg_size);
-        if (tid == win_t && win_t != 0xFFFFFFFFu) ++cur;
+        if (win_t == 0xFFFFFFFFu) return 0.0f;
+        if (tid == win_t) ++cur;
         if (j == 0u) top0 = best_v;
         else half_acc += scar_core_qw4_top8_margin_term_f32(top0, best_v, k_cap);
     }
     return scar_core_qw4_top8_margin_finish_f32(half_acc);
+}
+
+/* Wave 2M-3: Parallel Stage-1 per-TG Top-8 SRAM merge (<= 512 values, 0 DRAM vocab scan, 0.0-ULP parity with C99). */
+inline float msl_top8_margin_tg_top8(
+    device const float* tg_top8_val,
+    device const uint*  tg_top8_cnt,
+    uint                vocab_size,
+    threadgroup float*  s_red,
+    threadgroup uint*   s_idx,
+    uint                tid,
+    uint                tg_size
+) {
+    const uint k_cap = min(SCAR_CAP_MARGIN_TOP_K, vocab_size);
+    if (k_cap <= 1u) return 0.0f;
+    float loc_val[SCAR_CAP_MARGIN_TOP_K];
+    for (uint j = 0u; j < SCAR_CAP_MARGIN_TOP_K; ++j) loc_val[j] = -SCAR_FLT_MAX_F32;
+    uint loc_cnt = 0u;
+    const uint total_slots = SCAR_QW4_SAMP_NUM_TGS * SCAR_CAP_MARGIN_TOP_K;
+    for (uint flat = tid; flat < total_slots; flat += tg_size) {
+        uint g   = flat / SCAR_CAP_MARGIN_TOP_K;
+        uint j   = flat % SCAR_CAP_MARGIN_TOP_K;
+        uint cnt = min(tg_top8_cnt[g], SCAR_CAP_MARGIN_TOP_K);
+        if (j < cnt) {
+            msl_top8_insert_f32(loc_val, loc_cnt, msl_sanitize_f32(tg_top8_val[flat]));
+        }
+    }
+    return msl_top8_extract_margin_f32(loc_val, loc_cnt, k_cap, s_red, s_idx, tid, tg_size);
 }
 
 /* Epistemic top-min(8,V) spherical-cap adaptive temperature T_eff = head_temp / (1 + clamp(cap_gain,0,4)/(1 + 6*m8))
@@ -1340,7 +1369,17 @@ inline float msl_apply_cap_gain_and_zmax_dev(
     uint tg_size
 ) {
     threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
-    float m8 = msl_top8_margin_generic(d_logits_row, V, s_red, s_idx, tid, tg_size);
+    float m8 = 0.0f;
+    uint k_cap = min(SCAR_CAP_MARGIN_TOP_K, V);
+    if (k_cap > 1u) {
+        float loc_val[SCAR_CAP_MARGIN_TOP_K];
+        for (uint j = 0u; j < SCAR_CAP_MARGIN_TOP_K; ++j) loc_val[j] = -SCAR_FLT_MAX_F32;
+        uint loc_cnt = 0u;
+        for (uint i = tid; i < V; i += tg_size) {
+            msl_top8_insert_f32(loc_val, loc_cnt, msl_sanitize_f32(d_logits_row[i]));
+        }
+        m8 = msl_top8_extract_margin_f32(loc_val, loc_cnt, k_cap, s_red, s_idx, tid, tg_size);
+    }
     float t_eff = scar_core_adaptive_cap_temp_f32(head_temp, cap_gain_raw, m8);
 
     float local_zmax = -SCAR_FLT_MAX_F32;
@@ -16495,7 +16534,7 @@ kernel void k_qw4_elem_op(
 
 /* Kernel QW4-10a: Parallel Stage 1 of Sovereign Tsallis-1.5 Sampler (Grid = (SCAR_QW4_SAMP_NUM_TGS, 1, 1), tg_size = 256).
  * Computes pre-sanitize any_finite, inv_temp scaling, presence-once anti-loop penalty via SRAM bloom filter,
- * per-TG zmax, and resets d_cand_cnt[0] = 0u. */
+ * per-TG zmax + exact per-TG Top-8 (Wave 2M-3, zero extra vocab scan), and resets d_cand_cnt[0] = 0u. */
 kernel void k_qw4_tsallis15_stage1(
     constant ScarGpuQw4SampleParams& sp [[buffer(0)]],
     device const float* logits_in       [[buffer(1)]],
@@ -16504,6 +16543,8 @@ kernel void k_qw4_tsallis15_stage1(
     device uint*        tg_any_fin      [[buffer(4)]], /* [SCAR_QW4_SAMP_NUM_TGS] */
     device float*       tg_zmax         [[buffer(5)]], /* [SCAR_QW4_SAMP_NUM_TGS] */
     device atomic_uint* d_cand_cnt      [[buffer(6)]], /* [1] */
+    device float*       tg_top8_val     [[buffer(7)]], /* [SCAR_QW4_SAMP_NUM_TGS * SCAR_CAP_MARGIN_TOP_K] */
+    device uint*        tg_top8_cnt     [[buffer(8)]], /* [SCAR_QW4_SAMP_NUM_TGS] */
     uint tg_x    [[threadgroup_position_in_grid]],
     uint num_tgs [[threadgroups_per_grid]],
     uint tid     [[thread_index_in_threadgroup]],
@@ -16550,7 +16591,9 @@ kernel void k_qw4_tsallis15_stage1(
 
     const float inv_t = scar_core_qw4_sanitize_inv_temp_f32(sp.inv_temp);
     uint  local_fin = 0u;
-    float local_max = -SCAR_FLT_MAX_F32;
+    float loc_top[SCAR_CAP_MARGIN_TOP_K];
+    for (uint j = 0u; j < SCAR_CAP_MARGIN_TOP_K; ++j) loc_top[j] = -SCAR_FLT_MAX_F32;
+    uint  loc_cnt = 0u;
     ulong stride = ulong(num_tgs) * ulong(tg_size);
     for (ulong i64 = ulong(tg_x) * ulong(tg_size) + ulong(tid); i64 < ulong(V); i64 += stride) {
         uint i = uint(i64);
@@ -16580,14 +16623,28 @@ kernel void k_qw4_tsallis15_stage1(
         }
         v = msl_sanitize_f32(v * inv_t);
         logits_work[i] = v;
-        if (v > local_max) local_max = v;
+        msl_top8_insert_f32(loc_top, loc_cnt, v);
     }
 
-    uint  any_f = msl_tg_reduce_max_uint(local_fin, s_idx, tid, tg_size);
-    float zmax  = msl_tg_reduce_max(local_max, s_red, tid, tg_size);
+    uint any_f = msl_tg_reduce_max_uint(local_fin, s_idx, tid, tg_size);
+    uint cur = 0u;
+    uint k_out = 0u;
+    float zmax = -SCAR_FLT_MAX_F32;
+    for (uint j = 0u; j < SCAR_CAP_MARGIN_TOP_K; ++j) {
+        float cand_v = (cur < loc_cnt) ? loc_top[cur] : -SCAR_FLT_MAX_F32;
+        float best_v = msl_tg_reduce_max(cand_v, s_red, tid, tg_size);
+        uint  cand_t = (cur < loc_cnt && cand_v == best_v) ? tid : 0xFFFFFFFFu;
+        uint  win_t  = msl_tg_reduce_min_uint(cand_t, s_idx, tid, tg_size);
+        if (win_t == 0xFFFFFFFFu) break;
+        if (tid == win_t) ++cur;
+        if (j == 0u) zmax = best_v;
+        if (tid == 0u) tg_top8_val[tg_x * SCAR_CAP_MARGIN_TOP_K + j] = best_v;
+        k_out = j + 1u;
+    }
     if (tid == 0u) {
-        tg_any_fin[tg_x] = any_f;
-        tg_zmax[tg_x]    = zmax;
+        tg_any_fin[tg_x]  = any_f;
+        tg_zmax[tg_x]     = zmax;
+        tg_top8_cnt[tg_x] = k_out;
     }
 }
 
@@ -16651,6 +16708,8 @@ kernel void k_qw4_tsallis15_stage3(
     device const uint*  d_cand_idx      [[buffer(6)]],
     device const float* d_cand_val      [[buffer(7)]],
     device uint*        out_meta        [[buffer(8)]], /* [5]: chosen_tok, is_vacuum, support_size, as_uint(max_prob), as_uint(cap_margin_m8) */
+    device const float* tg_top8_val     [[buffer(9)]], /* [SCAR_QW4_SAMP_NUM_TGS * SCAR_CAP_MARGIN_TOP_K] */
+    device const uint*  tg_top8_cnt     [[buffer(10)]],/* [SCAR_QW4_SAMP_NUM_TGS] */
     uint tid     [[thread_index_in_threadgroup]],
     uint tg_size [[threads_per_threadgroup]]
 ) {
@@ -16705,8 +16764,11 @@ kernel void k_qw4_tsallis15_stage3(
     }
 
     uint ccnt = d_cand_cnt[0];
-    uint k_cap = min(SCAR_CAP_MARGIN_TOP_K, V);
-    float cap_m8 = 0.0f;
+    /* Wave 2M-3: Always-on exact Top-8 margin m_8 via Stage-1 per-TG Top-8 SRAM merge (0 DRAM vocab scan, 0.0-ULP when cap_gain==0). */
+    const float inv_t = scar_core_qw4_sanitize_inv_temp_f32(sp.inv_temp);
+    float scaled_m8 = msl_top8_margin_tg_top8(
+        tg_top8_val, tg_top8_cnt, V, s_red, s_idx, tid, tg_size);
+    float cap_m8 = scar_core_qw4_unscale_m8_2e_f32(scaled_m8, inv_t);
     float cap_gain_mult = 1.0f;
 
     if (ccnt >= 1u && ccnt <= SCAR_QW4_SAMP_MAX_CANDS) {
@@ -16747,11 +16809,6 @@ kernel void k_qw4_tsallis15_stage3(
         }
 
         if (sp.cap_gain > 0.0f) {
-            const float inv_t = scar_core_qw4_sanitize_inv_temp_f32(sp.inv_temp);
-            float scaled_m8 = (ccnt >= k_cap)
-                ? msl_top8_margin_generic(s_cval, ccnt, s_red, s_idx, tid, tg_size)
-                : msl_top8_margin_generic(logits_work, V, s_red, s_idx, tid, tg_size);
-            cap_m8 = scar_core_qw4_unscale_m8_2e_f32(scaled_m8, inv_t);
             cap_gain_mult = scar_core_qw4_adaptive_inv_temp_f32(1.0f, sp.cap_gain, cap_m8);
             /* Wave 2J-1b: Pre-cap_gain exact 1-pass Tsallis-1.5 vacuum guard (prevents noise sharpening from masking 0xFFFFFFFFu abstention!). */
             if (cap_gain_mult != 1.0f && sp.vacuum_kappa > 0.0f && ccnt > 1u) {
@@ -16819,9 +16876,6 @@ kernel void k_qw4_tsallis15_stage3(
 
     /* Full-vocab exact fallback (e.g., flat logits where cand_cnt > 1024) */
     if (sp.cap_gain > 0.0f) {
-        const float inv_t = scar_core_qw4_sanitize_inv_temp_f32(sp.inv_temp);
-        float scaled_m8 = msl_top8_margin_generic(logits_work, V, s_red, s_idx, tid, tg_size);
-        cap_m8 = scar_core_qw4_unscale_m8_2e_f32(scaled_m8, inv_t);
         cap_gain_mult = scar_core_qw4_adaptive_inv_temp_f32(1.0f, sp.cap_gain, cap_m8);
         if (cap_gain_mult != 1.0f && sp.vacuum_kappa > 0.0f) {
             if (sp.vacuum_kappa > 1.0f) {

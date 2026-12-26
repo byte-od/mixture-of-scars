@@ -5624,10 +5624,10 @@ int scar_qw4_biorth_rebuild_ginv_all_host(
     return 0;
 }
 
-/* Stage B-2 DRY (H4c): Shared Metal + CUDA packed capture-row unpack -> causal target build -> RRR mint -> anti-DSE wipe. */
+/* Stage B-2 / Wave 2M-3 DRY (H4c): Shared C99 + Metal + CUDA packed capture-row unpack -> causal target build -> RRR mint -> anti-DSE wipe. */
 int scar_qw4_uscar_mint_from_cap_rows(
     ScarMmapView* rw_mm,
-    UScarHeaderV2* io_hdr,
+    UScarHeaderV2* io_hdr_opt,
     const float* cap_rows,
     uint32_t n_obs,
     uint32_t d_model,
@@ -5638,7 +5638,7 @@ int scar_qw4_uscar_mint_from_cap_rows(
     int* out_host_mutated_opt
 ) {
     if (out_host_mutated_opt != NULL) *out_host_mutated_opt = 0;
-    if (rw_mm == NULL || io_hdr == NULL || cap_rows == NULL ||
+    if (rw_mm == NULL || cap_rows == NULL ||
         n_obs == 0u || n_obs > (uint32_t)INT_MAX ||
         d_model == 0u || d_model > (UINT32_MAX - SCAR_QW4_USCAR_CAP_ROW_PAD_FLOATS) / 2u) {
         return -1;
@@ -5670,18 +5670,20 @@ int scar_qw4_uscar_mint_from_cap_rows(
     if (scar_qw4_build_causal_fact_targets_f32(
             q_obs, y_obs, innov, n_obs, d_model, SCAR_QW4_USCAR_TARGET_GAIN_F32, y_tgt) == 0) {
         uint64_t pre_fp = 0ULL;
-        const uint32_t pre_crc = io_hdr->payload_crc32;
+        const uint32_t pre_crc = (io_hdr_opt != NULL) ? io_hdr_opt->payload_crc32 : 0u;
         if (out_host_mutated_opt != NULL) {
             (void)uscar_v2_compute_state_fingerprint(rw_mm->base_ptr, rw_mm->byte_len, &pre_fp);
         }
         rc = uscar_v2_mint_rrr_cartridge(
             rw_mm, cartridge_hash, q_obs, y_tgt,
             (int)n_obs, r_use, ridge_lambda, horizon_kappa);
-        scar_qw4_uscar_refresh_hdr(rw_mm, io_hdr);
+        if (io_hdr_opt != NULL) {
+            scar_qw4_uscar_refresh_hdr(rw_mm, io_hdr_opt);
+        }
         if (out_host_mutated_opt != NULL) {
             uint64_t post_fp = 0ULL;
             (void)uscar_v2_compute_state_fingerprint(rw_mm->base_ptr, rw_mm->byte_len, &post_fp);
-            if (post_fp != pre_fp || io_hdr->payload_crc32 != pre_crc) {
+            if (post_fp != pre_fp || (io_hdr_opt != NULL && io_hdr_opt->payload_crc32 != pre_crc)) {
                 *out_host_mutated_opt = 1;
             }
         }
