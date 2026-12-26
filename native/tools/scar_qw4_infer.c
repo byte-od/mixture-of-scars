@@ -787,9 +787,7 @@ int main(int argc, char** argv) {
                 goto done;
             }
             const int need_routes = (info.num_ring_banks >= 2u) ? 1 : 0;
-            const int need_tags   = (need_routes &&
-                                     scar_qw4_banks_have_flag(info.ring_banks, info.num_ring_banks,
-                                                              SCAR_QW4_BANK_SUPERSEDE)) ? 1 : 0;
+            const int need_tags   = scar_qw4_banks_have_supersede(info.ring_banks, info.num_ring_banks);
             uint8_t*  p_routes = need_routes ? (uint8_t*)calloc(prompt_len, 1u) : NULL;
             uint32_t* p_tags   = need_tags   ? (uint32_t*)calloc(prompt_len, sizeof(uint32_t)) : NULL;
             if ((need_routes && p_routes == NULL) || (need_tags && p_tags == NULL)) {

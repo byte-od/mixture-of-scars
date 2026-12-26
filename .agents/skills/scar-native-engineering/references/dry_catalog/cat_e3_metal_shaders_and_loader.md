@@ -1,6 +1,6 @@
 # Categoria E3 — `scar_metal_loader.h` & Helpers `Apple Metal MSL` (`scar_infer_shaders.metal`)
 
-> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `E3`** · **`158` Estado 1 + `16` Estado 2 = `174` símbolos (`0` Estado 3)**
+> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `E3`** · **`159` Estado 1 + `16` Estado 2 = `175` símbolos (`0` Estado 3)**
 
 ## Categoria E3 — `scar_metal_loader.h` & Helpers `Apple Metal MSL` (`scar_infer_shaders.metal`)
 
@@ -165,6 +165,7 @@
 | `msl_qw4_scar_add_term_2e` | `native/src/metal/scar_infer_shaders.metal` | MSL | Acumulador `2^E` de termo de cicatriz (`2-bit`/`INT4_SCAR`) |
 | `msl_qw4_col_spike_accum_xm_2e` | `native/src/metal/scar_infer_shaders.metal` | MSL | Acumulador `2^E` `COL_SPIKE_FP16` sobre `(xm, xe)` pré-carregado (`msl_qw4_col_spike_term_2e` + `sub = 0..rps-1` em `k_qw4_block_gemv`) |
 | `msl_qw4_col_spikes_accum_row_2e` | `native/src/metal/scar_infer_shaders.metal` | MSL | Loop `2^E` unificado `COL_SPIKE_FP16` |
+| `msl_qw4_seal_hier_block` | `native/src/metal/scar_infer_shaders.metal` | MSL | Selador cooperativo exato `2^E` de bounding-ball `MasterCtrlRing` (Lei 3/7, compartilhado por `3b` single-token e `3b` chunk-end em `k_qw4_scache_mh_update`) |
 
 ### Estado 2 — Uso Único (`<= 1` uso direto ou `1` TU local, Alvo de Promoção Definido)
 | Símbolo (`<= 1` / Local) | Local Atual | Alvo de Promoção no 2º Consumidor |

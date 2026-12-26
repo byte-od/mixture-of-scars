@@ -17562,11 +17562,13 @@ static int test_gate39_wave2j4_calibrated_sc2d_and_qw4cal_c99(void) {
         CHECK_TRUE(SCAR_QW4_RAW_GEMV_ROWS_PER_TG == 16u &&
                    scar_core_qw4_raw_gemv_rows_per_sg(4u) == 1u &&
                    scar_core_qw4_raw_gemv_rows_per_sg(32u) == 1u &&
-                   scar_core_qw4_raw_gemv_rows_per_sg(64u) == 2u &&
-                   scar_core_qw4_raw_gemv_rows_per_sg(256u) == 2u &&
+                   scar_core_qw4_raw_gemv_rows_per_sg(64u) == 1u &&
+                   scar_core_qw4_raw_gemv_rows_per_sg(256u) == 1u &&
+                   scar_core_qw4_raw_gemv_rows_per_sg(257u) == 2u &&
                    scar_core_qw4_raw_gemv_rows_per_sg(512u) == 4u &&
                    scar_core_qw4_raw_gemv_rows_per_tg(4u) == 4u &&
-                   scar_core_qw4_raw_gemv_rows_per_tg(256u) == 8u &&
+                   scar_core_qw4_raw_gemv_rows_per_tg(256u) == 4u &&
+                   scar_core_qw4_raw_gemv_rows_per_tg(257u) == 8u &&
                    scar_core_qw4_raw_gemv_rows_per_tg(8192u) == 16u &&
                    SCAR_QW4_SGM_LAT_F16_SCALE_EXP_MIN == 3u &&
                    SCAR_QW4_SGM_BLOCK_MIN_ROWS == 16u &&
@@ -19491,6 +19493,114 @@ static int test_gate43_wave2l2_mdl_grace_m8_repulsion_and_supersede(void) {
     return 0;
 }
 
+/* ============================================================================
+ * Gate 44: Wave 2M-1 DRY-First Row-TG Overflow Safety, Unified GPU SCache
+ *          Params (SUPERSEDE/has_tag/hier_block_sz) & Tail-Pool Slab Alias Plan
+ * ============================================================================ */
+static int test_gate44_wave2m1_row_tgs_scache_params_and_slab_alias(void) {
+    /* 44a: scar_core_qw4_row_tgs_u32 overflow safety & bounds (clamped to [1, SCAR_QW4_MAX_ROW_TGS]) */
+    {
+        CHECK_TRUE(SCAR_QW4_MAX_ROW_TGS == 32768u &&
+                   scar_core_qw4_row_tgs_u32(0u, 16u) == 1u &&
+                   scar_core_qw4_row_tgs_u32(256u, 0u) == 1u &&
+                   scar_core_qw4_row_tgs_u32(256u, 4u) == 64u &&
+                   scar_core_qw4_row_tgs_u32(257u, 8u) == 33u &&
+                   scar_core_qw4_row_tgs_u32(UINT32_MAX, 16u) == SCAR_QW4_MAX_ROW_TGS &&
+                   scar_core_qw4_row_tgs_u32(UINT32_MAX, 1u) == SCAR_QW4_MAX_ROW_TGS &&
+                   scar_core_qw4_row_tgs_u32(UINT32_MAX, UINT32_MAX) == 1u &&
+                   scar_core_qw4_row_tgs_u32(100u, 10u) == 10u,
+                   "Gate 44a: scar_core_qw4_row_tgs_u32 overflow & clamp invariants");
+    }
+
+    /* 44b: scar_qw4_banks_have_supersede + scar_qw4_init_gpu_scache_params single/multi-bank, NULL & nb clamp */
+    {
+        ScarQw4EngineConfig cfg;
+        scar_qw4_default_engine_config(&cfg);
+        cfg.ring_len       = 128u;
+        cfg.biorth_slots   = 64u;
+        cfg.biorth_buckets = 2u;
+        cfg.hier_prune     = 1;
+        cfg.ring_fp16      = 1;
+        cfg.biorth_fp16    = 1;
+        cfg.num_ring_banks = 1u;
+        cfg.ring_banks[0].cap = 128u;
+        cfg.ring_banks[0].policy_flags = SCAR_QW4_BANK_PROMOTE | SCAR_QW4_BANK_SUPERSEDE;
+        uint32_t tags[SCAR_QW4_MAX_RING_BANKS] = { 77u, 88u, 99u, 0u, 0u, 0u, 0u, 0u };
+        ScarGpuQw4ScacheParams sp1, sp_null, sp_hi;
+        memset(&sp_null, 0xA5, sizeof(sp_null));
+        scar_qw4_init_gpu_scache_params(NULL, 64u, 1u, 64u, 64u, 64u, 64u, 1u, 1u, 0u, 0u, 0u, &cfg, 0ULL, 0u, tags, 0u, 0);
+        scar_qw4_init_gpu_scache_params(&sp_null, 64u, 1u, 64u, 64u, 64u, 64u, 1u, 1u, 0u, 0u, 0u, NULL, 0ULL, 0u, tags, 0u, 0);
+        scar_qw4_init_gpu_scache_params(
+            &sp1, 2048u, 8u, 4096u, 512u, 64u, 256u, 16u, 2u, 256u, 256u,
+            SCAR_QW4_SC_USCAR_BIT_DRAIN, &cfg, 42ULL, 5u, tags, SCAR_QW4_SC_CTRL_CHUNK_BIT, 1);
+        CHECK_TRUE(scar_qw4_banks_have_supersede(cfg.ring_banks, 1u) == 0 &&
+                   sp_null.d_model == 0u && sp_null.ring_len == 0u &&
+                   scar_core_qw4_bank_ctrl_has_tag(sp1.bank_ctrl_flags) == 0 &&
+                   sp1.write_tag == 0u &&
+                   scar_core_qw4_bank_cfg_write_bank(sp1.bank_cfg) == 0u &&
+                   sp1.hier_block_sz == SCAR_QW4_HIER_BLOCK_SIZE &&
+                   sp1.has_uscar == SCAR_QW4_SC_USCAR_BIT_DRAIN &&
+                   scar_core_qw4_bank_ctrl_biorth_fp16(sp1.bank_ctrl_flags) == 1 &&
+                   scar_core_qw4_sc_pre_ctrl_chunk(sp1.bank_ctrl_flags) == 1,
+                   "Gate 44b-1: single-bank nb==1 ignores SUPERSEDE tags, NULL guards zero & hier_block_sz sets");
+
+        cfg.num_ring_banks = 2u;
+        cfg.ring_banks[0].offset = 0u;  cfg.ring_banks[0].cap = 64u; cfg.ring_banks[0].policy_flags = SCAR_QW4_BANK_PROMOTE;
+        cfg.ring_banks[1].offset = 64u; cfg.ring_banks[1].cap = 64u; cfg.ring_banks[1].policy_flags = SCAR_QW4_BANK_SUPERSEDE;
+        ScarGpuQw4ScacheParams sp_b0, sp_b1, sp_oob;
+        scar_qw4_init_gpu_scache_params(&sp_b0, 2048u, 8u, 4096u, 512u, 64u, 256u, 16u, 2u, 0u, 0u, 0u, &cfg, 10ULL, 0u, tags, 0u, 0);
+        scar_qw4_init_gpu_scache_params(&sp_b1, 2048u, 8u, 4096u, 512u, 64u, 256u, 16u, 2u, 0u, 0u, 0u, &cfg, 10ULL, 1u, tags, 0u, 1);
+        scar_qw4_init_gpu_scache_params(&sp_oob, 2048u, 8u, 4096u, 512u, 64u, 256u, 16u, 2u, 0u, 0u, 0u, &cfg, 10ULL, 99u, tags, 0u, 1);
+        cfg.num_ring_banks = 16u; /* adversarial > SCAR_QW4_MAX_RING_BANKS must clamp to 8 without 4-bit wrap! */
+        scar_qw4_init_gpu_scache_params(&sp_hi, 2048u, 8u, 4096u, 512u, 64u, 256u, 16u, 2u, 0u, 0u, 0u, &cfg, 10ULL, 3u, tags, 0u, 1);
+        CHECK_TRUE(scar_qw4_banks_have_supersede(cfg.ring_banks, 2u) == 1 &&
+                   scar_core_qw4_bank_ctrl_has_tag(sp_b0.bank_ctrl_flags) == 1 &&
+                   sp_b0.write_tag == 0u && sp_b0.hier_block_sz == 0u &&
+                   sp_b1.write_tag == 88u && sp_b1.hier_block_sz == SCAR_QW4_HIER_BLOCK_SIZE &&
+                   scar_core_qw4_bank_cfg_write_bank(sp_oob.bank_cfg) == 0u && sp_oob.write_tag == 0u &&
+                   scar_core_qw4_bank_cfg_num_banks(sp_hi.bank_cfg) == SCAR_QW4_MAX_RING_BANKS &&
+                   scar_core_qw4_bank_cfg_write_bank(sp_hi.bank_cfg) == 3u,
+                   "Gate 44b-2: multi-bank SUPERSEDE write_tag mask, OOB wb & nb>8 clamp");
+    }
+
+    /* 44c: scar_qw4_plan_slab_alias single-pool, partial-tail skip, 2-pool split & adversarial rejections */
+    {
+        ScarQw4SlabAliasPlan p_m2, p_skip, p_split, p_bad, p_midovf;
+        const uint64_t stride_m2 = 1744896ULL;   /* ~1.66 MiB 4K-aligned Tier-2 INT4 slot */
+        const uint64_t slab_m2   = 446693376ULL; /* ~426 MiB LayerMoESlab */
+        /* M2 16 GB geometry: 3 pools (1233 + 1233 + 964 = 3430 slots); both slabs fit in Pool 2 tail */
+        CHECK_TRUE(scar_qw4_plan_slab_alias(3430u, 1233u, 3u, stride_m2, slab_m2, 40u, &p_m2) == 0 &&
+                   p_m2.valid == 1 && p_m2.slab_slots == 256u &&
+                   p_m2.pool_idx[0] == 2u && p_m2.pool_idx[1] == 2u &&
+                   p_m2.slot_start[0] == (3430u - 256u) && p_m2.slot_start[1] == (3430u - 512u) &&
+                   (p_m2.byte_off[0] & 4095ULL) == 0ULL && (p_m2.byte_off[1] & 4095ULL) == 0ULL,
+                   "Gate 44c-1: M2 35B single-tail dual-slab aliasing plan");
+        /* Partial tail pool (50 slots < 256) must be skipped without straddling! */
+        CHECK_TRUE(scar_qw4_plan_slab_alias(2516u, 1233u, 3u, stride_m2, slab_m2, 40u, &p_skip) == 0 &&
+                   p_skip.valid == 1 && p_skip.pool_idx[0] == 1u && p_skip.pool_idx[1] == 1u &&
+                   p_skip.slot_start[0] == (2466u - 256u) && p_skip.slot_start[1] == (2466u - 512u),
+                   "Gate 44c-2: skips partial tail pool smaller than 1 slab");
+        /* 2-pool split when k_slab <= slots_per_pool < 2 * k_slab */
+        CHECK_TRUE(scar_qw4_plan_slab_alias(700u, 350u, 2u, stride_m2, slab_m2, 40u, &p_split) == 0 &&
+                   p_split.valid == 1 && p_split.pool_idx[0] == 1u && p_split.pool_idx[1] == 0u &&
+                   p_split.slot_start[0] == (700u - 256u) && p_split.slot_start[1] == (350u - 256u),
+                   "Gate 44c-3: splits 2 slabs across 2 separate pools cleanly");
+        /* Fail-closed: tiny 2-layer fixture, unaligned stride, zero, overflow & mid-loop overflow leaves out_plan zeroed */
+        const uint64_t ovf_stride = (UINT64_MAX / 50ULL) & ~63ULL;
+        CHECK_TRUE(scar_qw4_plan_slab_alias(8u, 8u, 1u, 4096ULL, 16384ULL, 2u, &p_bad) != 0 && p_bad.valid == 0 &&
+                   scar_qw4_plan_slab_alias(100u, 100u, 1u, 100ULL, 4096ULL, 4u, &p_bad) != 0 &&
+                   scar_qw4_plan_slab_alias(100u, 100u, 1u, 4096ULL, 0ULL, 4u, &p_bad) != 0 &&
+                   scar_qw4_plan_slab_alias(100u, 100u, 1u, 4096ULL, UINT64_MAX, 4u, &p_bad) != 0 &&
+                   scar_qw4_plan_slab_alias(100u, 50u, 3u, 4096ULL, 4096ULL, 4u, &p_bad) != 0 &&
+                   scar_qw4_plan_slab_alias(110u, 100u, 2u, ovf_stride, 10ULL * ovf_stride, 10u, &p_midovf) != 0 &&
+                   p_midovf.valid == 0 && p_midovf.pool_idx[0] == 0u && p_midovf.slot_start[0] == 0u,
+                   "Gate 44c-4: fail-closed on tiny 2-layer fixture, unaligned stride, mid-loop overflow & bad pool count");
+    }
+
+    printf("[PASS] Gate 44: Wave 2M-1 DRY Row-TGs, Unified GPU SCache Params & Tail-Pool Slab Alias Planner\n");
+    return 0;
+}
+
 int main(void) {
     printf("=== Sovereign Native C99/C11 Phase 0 & Phase 4 Verification Suite ===\n");
     if (test_gate1_math_2e_and_tsallis() != 0) return 1;
@@ -19536,6 +19646,7 @@ int main(void) {
     if (test_gate41_wave2k2_gemv_hc4_engram_batch_and_spec_consensus() != 0) return 1;
     if (test_gate42_wave2l1_moe_lru_budget_s3fifo_and_4k_dma_dry() != 0) return 1;
     if (test_gate43_wave2l2_mdl_grace_m8_repulsion_and_supersede() != 0) return 1;
-    printf("=== ALL 43 SOVEREIGN C99 PHASE 0 & PHASE 4 GATES PASSED 100%% ===\n");
+    if (test_gate44_wave2m1_row_tgs_scache_params_and_slab_alias() != 0) return 1;
+    printf("=== ALL 44 SOVEREIGN C99 PHASE 0 & PHASE 4 GATES PASSED 100%% ===\n");
     return 0;
 }

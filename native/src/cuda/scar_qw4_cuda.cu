@@ -5459,12 +5459,6 @@ struct ScarQw4CudaEngine {
     uint32_t*             h_pin_sc_innov      = nullptr;
 };
 
-static inline uint32_t qw4_cu_host_row_ctas(uint32_t rows, uint32_t rows_per_cta) {
-    if (rows == 0u || rows_per_cta == 0u) return 1u;
-    uint32_t c = (rows + rows_per_cta - 1u) / rows_per_cta;
-    return (c < 32768u) ? c : 32768u;
-}
-
 static inline uint32_t qw4_cu_host_min_u32(uint32_t a, uint32_t b) { return (a < b) ? a : b; }
 static inline uint32_t qw4_cu_host_max_u32(uint32_t a, uint32_t b) { return (a > b) ? a : b; }
 
@@ -5580,7 +5574,7 @@ static void qw4_cu_launch_raw_f16_gemv(
     uint32_t use_alpha,
     float alpha
 ) {
-    uint32_t ctas = qw4_cu_host_row_ctas(w.rows, SCAR_QW4_GEMV_ROWS_PER_TG);
+    uint32_t ctas = scar_core_qw4_row_tgs_u32(w.rows, SCAR_QW4_GEMV_ROWS_PER_TG);
     k_qw4_raw_f16_gemv<<<ctas, 128u, 0, eng->stream>>>(
         (const uint16_t*)w.d_ptr, d_x, d_y, w.rows, w.cols, act_mode, use_alpha, alpha);
 }
@@ -5600,7 +5594,7 @@ static void qw4_cu_launch_raw_f16_gemm(
         qw4_cu_launch_raw_f16_gemv(eng, w, d_x, d_y, act_mode, use_alpha, alpha);
         return;
     }
-    uint32_t row_ctas   = qw4_cu_host_row_ctas(w.rows, SCAR_QW4_GEMM_ROWS_PER_TG);
+    uint32_t row_ctas   = scar_core_qw4_row_tgs_u32(w.rows, SCAR_QW4_GEMM_ROWS_PER_TG);
     uint32_t num_chunks = (batch_size + SCAR_QW4_GEMM_TM - 1u) / SCAR_QW4_GEMM_TM;
     k_qw4_raw_f16_gemm<<<dim3(row_ctas, num_chunks, 1u), 128u, 0, eng->stream>>>(
         (const uint16_t*)w.d_ptr, d_x, d_y, w.rows, w.cols, batch_size, y_stride, act_mode, use_alpha, alpha);
@@ -5630,7 +5624,7 @@ static void qw4_cu_launch_block_gemv(
             mat.gp, mat.d_ptr, nullptr, nullptr, eng->d_x_col_m, eng->d_x_col_e,
             eng->d_z_scar, eng->d_z_e, ep, nullptr);
     }
-    uint32_t row_ctas = qw4_cu_host_row_ctas(mat.rows, scar_core_qw4_block_gemv_rows_per_tg(mat.rows, 1u));
+    uint32_t row_ctas = scar_core_qw4_row_tgs_u32(mat.rows, scar_core_qw4_block_gemv_rows_per_tg(mat.rows, 1u));
     k_qw4_block_gemv<<<dim3(row_ctas, 1u, 1u), 128u, 0, eng->stream>>>(
         mat.gp, mat.d_ptr, nullptr, nullptr,
         eng->d_x_col_m, eng->d_x_col_e, eng->d_x_rot, eng->d_tile_e,
@@ -5672,7 +5666,7 @@ static void qw4_cu_launch_block_gemm(
             eng->d_z_scar, eng->d_z_e, ep, nullptr);
     }
     ep.aux1 = (y_stride > 0u) ? y_stride : mat.rows;
-    uint32_t row_ctas   = qw4_cu_host_row_ctas(mat.rows, SCAR_QW4_GEMM_ROWS_PER_TG);
+    uint32_t row_ctas   = scar_core_qw4_row_tgs_u32(mat.rows, SCAR_QW4_GEMM_ROWS_PER_TG);
     uint32_t num_chunks = (batch_size + SCAR_QW4_GEMM_TM - 1u) / SCAR_QW4_GEMM_TM;
     k_qw4_block_gemm<<<dim3(row_ctas, num_chunks, 1u), 128u, 0, eng->stream>>>(
         mat.gp, mat.d_ptr, nullptr, nullptr, nullptr, nullptr,
@@ -5819,37 +5813,18 @@ static void qw4_cu_launch_scache_step(
                               (ly.d_sc_drain_buf != nullptr) && (ly.d_sc_drain_meta != nullptr);
     const uint32_t nb       = (eng->cfg.num_ring_banks > 0u) ? eng->cfg.num_ring_banks : 1u;
     const uint32_t wb       = (nb >= 2u) ? scar_qw4_step_flags_route_bank(step_flags) : 0u;
-    const int      has_tag  = scar_qw4_banks_have_flag(eng->cfg.ring_banks, nb, SCAR_QW4_BANK_SUPERSEDE);
+    const uint32_t has_u    = (want_qu ? SCAR_QW4_SC_USCAR_BIT_QUERY : 0u) |
+                              (want_drain ? SCAR_QW4_SC_USCAR_BIT_DRAIN : 0u);
 
-    ScarGpuQw4ScacheParams sp = {};
-    sp.d_model         = eng->info.d_model;
-    sp.h_kv_sub        = ly.qsa_h_kv_sub;
-    sp.q_in_dim        = ly.qsa_o_in;
-    sp.kv_in_dim       = ly.qsa_kv_out;
-    sp.ring_len        = eng->cfg.ring_len;
-    sp.biorth_slots    = eng->cfg.biorth_slots;
-    sp.sub_d           = ly.qsa_sub_d;
-    sp.q_norm_dim      = ly.qsa_q_norm.present ? ly.qsa_hd : 0u;
-    sp.k_norm_dim      = ly.qsa_k_norm.present ? ly.qsa_hd : 0u;
-    sp.has_uscar       = (want_qu ? SCAR_QW4_SC_USCAR_BIT_QUERY : 0u) |
-                         (want_drain ? SCAR_QW4_SC_USCAR_BIT_DRAIN : 0u);
-    sp.head_dim        = ly.qsa_hd;
-    sp.n_q_heads       = ly.qsa_n_q;
-    sp.step_idx        = (uint32_t)step_idx;
-    sp.n_kv_heads      = ly.qsa_n_kv;
-    sp.sal_decay       = eng->cfg.sal_decay;
-    sp.surp_thresh     = eng->cfg.surp_thresh;
-    sp.so2_phase_dim   = eng->cfg.so2_phase_dim;
-    sp.so2_base_freq   = eng->cfg.so2_base_freq;
-    sp.ring_beta       = eng->cfg.scache_ring_beta;
-    sp.sink_len        = eng->cfg.sink_len;
-    const uint32_t kb  = (eng->cfg.biorth_buckets > 0u) ? eng->cfg.biorth_buckets : 1u;
-    sp.bank_cfg        = scar_core_qw4_pack_bank_cfg(nb, wb, 0xFFu, kb);
-    sp.bank_ctrl_flags = scar_core_qw4_pack_bank_ctrl(eng->cfg.ring_fp16, has_tag, eng->cfg.ring_elastic, 0u) |
-                         (eng->cfg.biorth_fp16 ? SCAR_QW4_SC_CTRL_BIORTH_FP16 : 0u);
-    sp.write_tag       = (has_tag && (eng->cfg.ring_banks[wb].policy_flags & SCAR_QW4_BANK_SUPERSEDE) != 0u)
-        ? eng->bank_write_tags[wb] : 0u;
-    sp.hier_block_sz   = (eng->info.hier_prune != 0u && ly.d_sc_hier_balls != nullptr) ? SCAR_QW4_HIER_BLOCK_SIZE : 0u;
+    ScarGpuQw4ScacheParams sp;
+    scar_qw4_init_gpu_scache_params(
+        &sp,
+        eng->info.d_model, ly.qsa_h_kv_sub, ly.qsa_o_in, ly.qsa_kv_out,
+        ly.qsa_sub_d, ly.qsa_hd, ly.qsa_n_q, ly.qsa_n_kv,
+        ly.qsa_q_norm.present ? ly.qsa_hd : 0u,
+        ly.qsa_k_norm.present ? ly.qsa_hd : 0u,
+        has_u, &eng->cfg, step_idx, wb, eng->bank_write_tags, 0u,
+        (ly.d_sc_hier_balls != nullptr) ? 1 : 0);
 
     const float* qn_ptr = (sp.q_norm_dim > 0u) ? (const float*)ly.qsa_q_norm.d_ptr : (const float*)eng->d_dummy;
     const float* kn_ptr = (sp.k_norm_dim > 0u) ? (const float*)ly.qsa_k_norm.d_ptr : (const float*)eng->d_dummy;
@@ -6221,8 +6196,7 @@ static int qw4_cu_alloc_stage_and_bind(
         }
         if (ly.has_scache) {
             const uint32_t nb = (eng->cfg.num_ring_banks > 0u) ? eng->cfg.num_ring_banks : 1u;
-            const int has_tag = scar_qw4_banks_have_flag(
-                eng->cfg.ring_banks, nb, SCAR_QW4_BANK_SUPERSEDE);
+            const int has_tag = scar_qw4_banks_have_supersede(eng->cfg.ring_banks, nb);
             const int has_birth = scar_core_qw4_ring_aux_has_birth(nb, eng->cfg.ring_elastic ? 1 : 0);
             sl.sc_w_fast.assign(ly.sc_sizes.w_fast_bytes / sizeof(float), 0.0f);
             if (eng->cfg.ring_fp16 != 0) {
@@ -6373,7 +6347,7 @@ static int qw4_cu_commit_stage_h2d(ScarQw4CudaEngine* eng, Qw4CudaStateStage& st
     {
         const uint32_t nb = (eng->cfg.num_ring_banks > 0u) ? eng->cfg.num_ring_banks : 1u;
         const uint32_t kb = (eng->cfg.biorth_buckets > 0u) ? eng->cfg.biorth_buckets : 1u;
-        const int has_tag = scar_qw4_banks_have_flag(eng->cfg.ring_banks, nb, SCAR_QW4_BANK_SUPERSEDE);
+        const int has_tag = scar_qw4_banks_have_supersede(eng->cfg.ring_banks, nb);
         const int is_fp16  = (eng->cfg.ring_fp16 != 0) ? 1 : 0;
         const int is_bfp16 = (eng->cfg.biorth_fp16 != 0) ? 1 : 0;
         const int has_birth = scar_core_qw4_ring_aux_has_birth(nb, eng->cfg.ring_elastic ? 1 : 0);
@@ -6551,7 +6525,7 @@ int scar_qw4_cuda_block_gemv_f32(
             k_qw4_gemv_prep_scar<<<dim3(gp.scar_rank, 1u, 1u), 128u, 0, st>>>(
                 gp, d_blob, nullptr, nullptr, d_xcm, d_xce, d_zs, d_ze, ep, nullptr);
         }
-        uint32_t row_ctas = qw4_cu_host_row_ctas(gp.rows, scar_core_qw4_block_gemv_rows_per_tg(gp.rows, 1u));
+        uint32_t row_ctas = scar_core_qw4_row_tgs_u32(gp.rows, scar_core_qw4_block_gemv_rows_per_tg(gp.rows, 1u));
         k_qw4_block_gemv<<<dim3(row_ctas, 1u, 1u), 128u, 0, st>>>(
             gp, d_blob, nullptr, nullptr, d_xcm, d_xce, d_xrot, d_te, d_zs, d_ze, d_e8, d_d4, d_y, ep);
         if (cudaGetLastError() != cudaSuccess) goto bg_done;
@@ -7606,7 +7580,7 @@ int scar_qw4_cuda_bank_clear_mask(ScarQw4CudaEngine* eng, uint32_t bank_mask) {
     if (scar_qw4_validate_bank_clear_mask(bank_mask, nb) != 0) return -1;
     if (bank_mask == 0u) return 0;
     const uint32_t kb = (eng->cfg.biorth_buckets > 0u) ? eng->cfg.biorth_buckets : 1u;
-    const int has_tag = scar_qw4_banks_have_flag(eng->cfg.ring_banks, nb, SCAR_QW4_BANK_SUPERSEDE);
+    const int has_tag = scar_qw4_banks_have_supersede(eng->cfg.ring_banks, nb);
     for (const Qw4CudaLayer& ly : eng->layers) {
         if (!ly.has_scache || ly.d_sc_ring_k == nullptr || ly.d_sc_meta_buf == nullptr) continue;
         ScarGpuQw4ScacheParams sp = {};
@@ -7641,7 +7615,7 @@ int scar_qw4_cuda_bank_set_tag(
     if (scar_qw4_validate_bank_set_tag(bank, tag, supersede_before, nb, eng->cfg.ring_banks) != 0) return -1;
     if (supersede_before != 0) {
         const uint32_t kb = (eng->cfg.biorth_buckets > 0u) ? eng->cfg.biorth_buckets : 1u;
-        const int has_tag = scar_qw4_banks_have_flag(eng->cfg.ring_banks, nb, SCAR_QW4_BANK_SUPERSEDE);
+        const int has_tag = scar_qw4_banks_have_supersede(eng->cfg.ring_banks, nb);
         for (const Qw4CudaLayer& ly : eng->layers) {
             if (!ly.has_scache || ly.d_sc_ring_k == nullptr || ly.d_sc_meta_buf == nullptr) continue;
             ScarGpuQw4ScacheParams sp = {};
@@ -7920,7 +7894,7 @@ int scar_qw4_cuda_step_token_ex(
             }
             ep_gu.aux1 = 2u * ly.moe_inter;
             uint32_t gu_rptg = scar_core_qw4_block_gemv_rows_per_tg(2u * ly.moe_inter, K);
-            k_qw4_block_gemv<<<dim3(qw4_cu_host_row_ctas(2u * ly.moe_inter, gu_rptg), K, 1u), 128u, 0, eng->stream>>>(
+            k_qw4_block_gemv<<<dim3(scar_core_qw4_row_tgs_u32(2u * ly.moe_inter, gu_rptg), K, 1u), 128u, 0, eng->stream>>>(
                 dummy_gp, ly.d_moe_slab, ly.d_moe_slots, eng->d_moe_topk_ids,
                 eng->d_x_col_m, eng->d_x_col_e, eng->d_x_rot, eng->d_tile_e,
                 eng->d_z_scar, eng->d_z_e, eng->d_e8_lut, eng->d_d4_lut, eng->d_moe_gu, ep_gu);
@@ -7946,7 +7920,7 @@ int scar_qw4_cuda_step_token_ex(
             }
             ep_dn.aux1 = D;
             uint32_t dn_rptg = scar_core_qw4_block_gemv_rows_per_tg(D, K);
-            k_qw4_block_gemv<<<dim3(qw4_cu_host_row_ctas(D, dn_rptg), K, 1u), 128u, 0, eng->stream>>>(
+            k_qw4_block_gemv<<<dim3(scar_core_qw4_row_tgs_u32(D, dn_rptg), K, 1u), 128u, 0, eng->stream>>>(
                 dummy_gp, ly.d_moe_slab, ly.d_moe_slots, eng->d_moe_topk_ids,
                 eng->d_x_col_m, eng->d_x_col_e, eng->d_x_rot, eng->d_tile_e,
                 eng->d_z_scar, eng->d_z_e, eng->d_e8_lut, eng->d_d4_lut, eng->d_moe_exp_out, ep_dn);
@@ -8264,7 +8238,7 @@ static int qw4_cu_prefill_chunk_async(
             }
             ep_gu.mode = 1u;
             ep_gu.aux1 = 2u * ly.moe_inter;
-            k_qw4_block_gemm<<<dim3(qw4_cu_host_row_ctas(2u * ly.moe_inter, SCAR_QW4_GEMM_ROWS_PER_TG), max_assign, 1u), 128u, 0, eng->stream>>>(
+            k_qw4_block_gemm<<<dim3(scar_core_qw4_row_tgs_u32(2u * ly.moe_inter, SCAR_QW4_GEMM_ROWS_PER_TG), max_assign, 1u), 128u, 0, eng->stream>>>(
                 dummy_gp, ly.d_moe_slab, ly.d_moe_slots, eng->d_moe_chunks, eng->d_moe_assign_dst, eng->d_moe_meta,
                 eng->d_x_col_m, eng->d_x_col_e, eng->d_x_rot, eng->d_tile_e,
                 eng->d_z_scar, eng->d_z_e, eng->d_e8_lut, eng->d_d4_lut, eng->d_moe_gu, ep_gu);
@@ -8293,7 +8267,7 @@ static int qw4_cu_prefill_chunk_async(
                     eng->d_x_col_m, eng->d_x_col_e, eng->d_z_scar, eng->d_z_e, ep_dn, eng->d_moe_meta);
             }
             ep_dn.aux1 = D;
-            k_qw4_block_gemm<<<dim3(qw4_cu_host_row_ctas(D, SCAR_QW4_GEMM_ROWS_PER_TG), max_assign, 1u), 128u, 0, eng->stream>>>(
+            k_qw4_block_gemm<<<dim3(scar_core_qw4_row_tgs_u32(D, SCAR_QW4_GEMM_ROWS_PER_TG), max_assign, 1u), 128u, 0, eng->stream>>>(
                 dummy_gp, ly.d_moe_slab, ly.d_moe_slots, eng->d_moe_chunks, eng->d_moe_assign_dst, eng->d_moe_meta,
                 eng->d_x_col_m, eng->d_x_col_e, eng->d_x_rot, eng->d_tile_e,
                 eng->d_z_scar, eng->d_z_e, eng->d_e8_lut, eng->d_d4_lut, eng->d_moe_exp_out, ep_dn);

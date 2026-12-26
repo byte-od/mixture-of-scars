@@ -2974,16 +2974,29 @@ SCAR_M2E_FN SCAR_M2E_U32 scar_core_qw4_block_gemv_rows_per_tg(SCAR_M2E_U32 rows,
 
 /* Adaptive RAW_FP16 B=1 GEMV rows/SIMDgroup (4 SGs/TG = 128 threads):
  *   - rows >= 512 (hc_up 8192 -> 512 TGs): 4 rows/SG (16 rows/TG), 4x x_in4 reuse
- *   - rows >= 64  (moe_gate/hc_down/qsa_kv 256 -> 32 TGs): 2 rows/SG (8 rows/TG), multi-core occupancy
- *   - rows <  64  (dn_in_a/b 32 -> 8 TGs, hc_inject 4 -> 1 TG): 1 row/SG (4 rows/TG), all 4 SGs active. */
+ *   - rows >  256 (257..511 -> 33..64 TGs): 2 rows/SG (8 rows/TG), balanced reuse/occupancy
+ *   - rows <= 256 (moe_gate/hc_down/qsa_kv 256 -> 64 TGs, dn_in_a/b 32 -> 8 TGs, hc_inject 4 -> 1 TG): 1 row/SG (4 rows/TG), saturates Apple M2 10-core GPU! */
 SCAR_M2E_FN SCAR_M2E_U32 scar_core_qw4_raw_gemv_rows_per_sg(SCAR_M2E_U32 rows) {
     if (rows >= (SCAR_M2E_U32)512u) return (SCAR_M2E_U32)(SCAR_QW4_RAW_GEMV_ROWS_PER_TG >> 2);
-    if (rows >= (SCAR_M2E_U32)64u)  return (SCAR_M2E_U32)(SCAR_QW4_GEMV_ROWS_PER_TG >> 2);
+    if (rows >  (SCAR_M2E_U32)256u) return (SCAR_M2E_U32)(SCAR_QW4_GEMV_ROWS_PER_TG >> 2);
     return (SCAR_M2E_U32)1u;
 }
 
 SCAR_M2E_FN SCAR_M2E_U32 scar_core_qw4_raw_gemv_rows_per_tg(SCAR_M2E_U32 rows) {
     return scar_core_qw4_raw_gemv_rows_per_sg(rows) << 2;
+}
+
+/* Wave 2M-1 DRY: Overflow-safe GPU row threadgroup/CTA count shared by Metal & CUDA (clamped to [1, SCAR_QW4_MAX_ROW_TGS]). */
+#define SCAR_QW4_MAX_ROW_TGS 32768u
+
+SCAR_M2E_FN SCAR_M2E_U32 scar_core_qw4_row_tgs_u32(
+    SCAR_M2E_U32 rows,
+    SCAR_M2E_U32 rows_per_tg
+) {
+    if (rows == (SCAR_M2E_U32)0u || rows_per_tg == (SCAR_M2E_U32)0u) return (SCAR_M2E_U32)1u;
+    SCAR_M2E_U32 tgs = (SCAR_M2E_U32)1u + (rows - (SCAR_M2E_U32)1u) / rows_per_tg;
+    if (tgs > (SCAR_M2E_U32)SCAR_QW4_MAX_ROW_TGS) tgs = (SCAR_M2E_U32)SCAR_QW4_MAX_ROW_TGS;
+    return tgs;
 }
 /* Stage 2F-2 / Wave 2J-2 / Wave 2J-4: Apple7+ simdgroup_matrix<half,8,8> SRAM-tiled prefill GEMM constants.
  * i4_sgm: 64x64 unified INT4_BLK64/GOSSET_E8/D4_VQ4 + low-rank scar (4 SGs x 32x32 when t_cnt>32, 4x1 16x32 half-skip when t_cnt<=32, 21,360 B <= 21,840 B -> 3 TGs/core).

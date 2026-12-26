@@ -1,6 +1,6 @@
 # Categoria F2 — `SCARQW41`, `SCARENG1` (`ScarEngramReader`), `SCARBPE1`, `SCARQW4S/P/C` & `SGM`
 
-> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `F2`** · **`194` Estado 1 + `13` Estado 2 = `207` símbolos (`0` Estado 3)**
+> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `F2`** · **`196` Estado 1 + `13` Estado 2 = `209` símbolos (`0` Estado 3)**
 
 ## Categoria F2 — `SCARQW41`, `SCARENG1` (`ScarEngramReader`), `SCARBPE1`, `SCARQW4S/P/C` & `SGM`
 
@@ -166,8 +166,10 @@
 | `scar_core_qw4_spec_accept_match` | `native/include/scar_math_2e_core.inc` | All | Predicado único lossless de aceite especulativo |
 | `SCAR_QW4_SC_CTRL_Q15_ONLY_SB0` | `native/include/scar_math_2e_core.inc` | All | Bit `0x04000000u` restringindo reforço Q15 em `6c_chunk` ao token garantido `sb==0` |
 | `SCAR_QW4_RAW_GEMV_ROWS_PER_TG` | `native/include/scar_math_2e_core.inc` | All | Teto `16u` linhas/TG (`4` linhas/SG em `rows >= 512`) de `k_qw4_raw_f16_gemv` |
-| `scar_core_qw4_raw_gemv_rows_per_sg` | `native/include/scar_math_2e_core.inc` | All | Seletor adaptativo `{1, 2, 4}` linhas/SG (`rows < 64`, `64..511`, `>= 512`) de `k_qw4_raw_f16_gemv` preservando ocupação multi-core |
+| `scar_core_qw4_raw_gemv_rows_per_sg` | `native/include/scar_math_2e_core.inc` | All | Seletor adaptativo `{1, 2, 4}` linhas/SG (`rows <= 256`, `257..511`, `>= 512`) de `k_qw4_raw_f16_gemv` saturando Apple Silicon |
 | `scar_core_qw4_raw_gemv_rows_per_tg` | `native/include/scar_math_2e_core.inc` | All | Largura adaptativa `{4, 8, 16}` linhas/TG de `k_qw4_raw_f16_gemv` |
+| `SCAR_QW4_MAX_ROW_TGS` | `native/include/scar_math_2e_core.inc` | All | Teto canônico `32768u` de threadgroups/CTAs por eixo de linha (Metal & CUDA) |
+| `scar_core_qw4_row_tgs_u32` | `native/include/scar_math_2e_core.inc` | All | Cálculo overflow-safe de threadgroups/CTAs por linha compartilhado por Metal & CUDA (nunca retorna `0u`) |
 | `scar_core_qmc_iso_unit_rms_f32` | `native/include/scar_math_2e_core.inc` | All | Coordenada Zero-Gaussiana isotrópica `[-sqrt(3), +sqrt(3)]` de RMS unitário via `SplitMix64` |
 | `SCAR_QW4_SGM_LAT_F16_SCALE_EXP_MIN` | `native/include/scar_math_2e_core.inc` | All | Piso `3u` (`2^-12`) de expoente FP16 normal para `E8`/`D4` em `k_qw4_block_gemm_i4_sgm` |
 | `SCAR_QW4_SGM_BLOCK_MIN_ROWS` | `native/include/scar_math_2e_core.inc` | All | Piso `16u` de linhas para despacho `k_qw4_block_gemm_i4_sgm` |

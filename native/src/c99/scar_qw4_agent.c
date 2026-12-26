@@ -1232,7 +1232,7 @@ static int qw4_validate_snap_route_pairing(
     const int hdr_el      = ((sh.flags & SCAR_QW4_STATE_FLAG_RING_ELASTIC) != 0u) ? 1 : 0;
     const int b0_el       = ((banks[0].policy_flags & SCAR_QW4_BANK_ELASTIC) != 0u) ? 1 : 0;
     const int hdr_has_tag = ((sh.flags & SCAR_QW4_STATE_FLAG_HAS_RING_TAG) != 0u) ? 1 : 0;
-    const int has_sup     = (nb >= 2u && scar_qw4_banks_have_flag(banks, nb, SCAR_QW4_BANK_SUPERSEDE)) ? 1 : 0;
+    const int has_sup     = scar_qw4_banks_have_supersede(banks, nb);
     if (hdr_el != b0_el || hdr_has_tag != has_sup) return -1;
     if ((route_tags_opt != NULL ? 1 : 0) != hdr_has_tag) return -1;
     return scar_qw4_validate_route_ids_ex(route_ids_opt, route_tags_opt, n_tokens, nb, (nb >= 2u) ? banks : NULL);

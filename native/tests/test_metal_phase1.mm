@@ -7610,7 +7610,7 @@ int main(void) {
                                 if (!dev || !lib || !p_rgv || !p_rgm || !q) {
                                     b2_raw_f16_ok = false;
                                 } else {
-                                  const uint32_t r_tiers[3] = { 19u, 67u, 515u }; /* tests all 3 adaptive rps tiers: 1 (4/TG), 2 (8/TG), 4 (16/TG) + odd tails */
+                                  const uint32_t r_tiers[4] = { 19u, 256u, 267u, 515u }; /* tests all 3 adaptive rps tiers: 1 (4/TG, <=256), 2 (8/TG, 257..511), 4 (16/TG, >=512) + odd tails */
                                   for (uint32_t R_odd : r_tiers) {
                                     if (!b2_raw_f16_ok) break;
                                     const uint32_t rptg  = scar_core_qw4_raw_gemv_rows_per_tg(R_odd);
@@ -14871,11 +14871,334 @@ int main(void) {
                             }
                         }
 
-                        ok_27c = (wipe_ok && vac_ok && al_ok && fhc_ok && r512_clr_ok && lru_ok && waveb_ok && wavec_ok && waveq_ok && wavet2_ok && wavel1_ok && wavea1_ok && waveb1_ok && waveb2_ok && waveb3_ok && waved1_ok && wave2d0_ok && wave2d2_ok && wave2d3_ok && wave2d4_ok && wave2e2_ok && wave2e3_ok && wave2f1_ok && wave2f2_ok && wave2f3_ok && wave2g1_ok && wave2h1_ok && wave2h2_ok && wave2i1_ok && wave2i2_ok && wave2i3_ok && wave2j1a_ok && wave2j1b_ok && wave2j2_ok && wave2j3_ok && wave2j4_ok && wave2k1_ok && wave2k2_ok && wave2l1_ok && wave2l2_ok);
+                        /* Gate 27ao (Wave 2M-1): Tail-Pool Slab Aliasing multi-turn E2E + Unified --hier-prune (6p+6c_chunk+spec_verify)
+                         * + Full-Accept UMA memcpy + has_uscar (0 cartridges & post-GDPR wipe 1->0) zero stale leak & live drain! */
+                        bool wave2m1_ok = false;
+                        {
+                            bool ok_ao1 = false, ok_ao2 = false, ok_ao3 = false;
+
+                            /* ao1: 4-layer MoE fixture -> moe_keys=16, slab_slots=4 -> aliased tail-pool slab-stream!
+                             * Multi-turn: Turn-1 prefill (S=140) -> 6 decode steps (fills tail slots!) -> Turn-2 prefill (S=140) -> decode;
+                             * exact 0.0-ULP memcmp==0 vs Full-ZC & delta_bytes==0! */
+                            {
+                                char p_m4[256];
+                                scar_fmt_tmp_path(p_m4, sizeof(p_m4), "scar_m2m1_4l_%lu.qw4.scar", (unsigned long)getpid());
+                                const uint32_t D4 = 64u, V4 = 128u, E4 = 4u, MI4 = 64u, NL4 = 4u;
+                                ScarQw4StreamWriter wr4 = {};
+                                int wrc = scar_qw4_writer_begin(&wr4, p_m4, SCAR_QW4_FLAG_HAS_SCACHE_10,
+                                                                D4, NL4, V4, E4, 2u, 256u);
+                                if (wrc == 0) {
+                                    wrc |= scar_test_qw4_append_mat(&wr4, 0xFFFFFFFFu, SCAR_QW4_SUB_EMBED_TOKENS, V4, D4, SCAR_SCI2D_CODEC_INT4_BLK64, 0, 0u, 0, 0u, 101u, 0.25f);
+                                    wrc |= scar_test_qw4_append_mat(&wr4, 0xFFFFFFFFu, SCAR_QW4_SUB_LM_HEAD,      V4, D4, SCAR_SCI2D_CODEC_INT4_BLK64, 0, 0u, 0, 0u, 102u, 0.20f);
+                                    wrc |= scar_test_qw4_append_f32(&wr4, 0xFFFFFFFFu, SCAR_QW4_SUB_FINAL_NORM,   D4, 0.05f);
+                                    for (uint32_t l = 0u; l < NL4 && wrc == 0; ++l) {
+                                        uint32_t bs = 200u + l * 40u;
+                                        wrc |= scar_test_qw4_append_f32(&wr4, l, SCAR_QW4_SUB_INPUT_NORM,     D4, 0.05f);
+                                        wrc |= scar_test_qw4_append_f32(&wr4, l, SCAR_QW4_SUB_POST_ATTN_NORM, D4, 0.05f);
+                                        wrc |= scar_test_qw4_append_mat(&wr4, l, SCAR_QW4_SUB_QSA_Q_PROJ, 2u * 64u, D4,      SCAR_SCI2D_CODEC_INT4_BLK64, 0, 0u, 0, 0u, bs + 3u, 0.20f);
+                                        wrc |= scar_test_qw4_append_mat(&wr4, l, SCAR_QW4_SUB_QSA_K_PROJ, 64u,      D4,      SCAR_SCI2D_CODEC_INT4_BLK64, 0, 0u, 0, 0u, bs + 4u, 0.20f);
+                                        wrc |= scar_test_qw4_append_mat(&wr4, l, SCAR_QW4_SUB_QSA_V_PROJ, 64u,      D4,      SCAR_SCI2D_CODEC_INT4_BLK64, 0, 0u, 0, 0u, bs + 5u, 0.20f);
+                                        wrc |= scar_test_qw4_append_mat(&wr4, l, SCAR_QW4_SUB_QSA_O_PROJ, D4,  2u * 64u,     SCAR_SCI2D_CODEC_INT4_BLK64, 0, 0u, 0, 0u, bs + 6u, 0.20f);
+                                        wrc |= scar_test_qw4_append_f16(&wr4, l, SCAR_QW4_SUB_MOE_GATE,   E4,  D4, bs + 7u, 0.25f);
+                                        uint8_t* eb4[8] = {};
+                                        size_t   el4[8] = {};
+                                        ScarMoeSlabEntryInput ents4[8] = {};
+                                        int e4_ok = 1;
+                                        for (uint32_t e = 0u; e < E4 && e4_ok; ++e) {
+                                            eb4[e * 2u + 0u] = scar_test_qw4_encode_mat(2u * MI4, D4, SCAR_SCI2D_CODEC_INT4_BLK64, 1, 0, 0u, 0, 0, 0u, bs + 10u + e * 2u, 0.18f, &el4[e * 2u + 0u]);
+                                            eb4[e * 2u + 1u] = scar_test_qw4_encode_mat(D4, MI4,      SCAR_SCI2D_CODEC_INT4_BLK64, 1, 0, 0u, 0, 0, 0u, bs + 11u + e * 2u, 0.18f, &el4[e * 2u + 1u]);
+                                            if (!eb4[e * 2u + 0u] || !eb4[e * 2u + 1u]) { e4_ok = 0; break; }
+                                            ents4[e * 2u + 0u].expert_id = e; ents4[e * 2u + 0u].proj_kind = 0u; ents4[e * 2u + 0u].blob = eb4[e * 2u + 0u]; ents4[e * 2u + 0u].byte_len = (uint32_t)el4[e * 2u + 0u];
+                                            ents4[e * 2u + 1u].expert_id = e; ents4[e * 2u + 1u].proj_kind = 1u; ents4[e * 2u + 1u].blob = eb4[e * 2u + 1u]; ents4[e * 2u + 1u].byte_len = (uint32_t)el4[e * 2u + 1u];
+                                        }
+                                        size_t ssz4 = e4_ok ? scar_qw4_pack_moe_slab_to_buf(E4, 0u, 2u, ents4, 2u * E4, nullptr, 0u) : 0u;
+                                        uint8_t* sl4 = (ssz4 > 0u) ? (uint8_t*)malloc(ssz4) : nullptr;
+                                        if (!sl4 || scar_qw4_pack_moe_slab_to_buf(E4, 0u, 2u, ents4, 2u * E4, sl4, ssz4) != ssz4 ||
+                                            scar_qw4_writer_append_tensor(&wr4, scar_qw4_make_tensor_id(l, SCAR_QW4_SUB_MOE_SLAB), l,
+                                                                          SCAR_QW4_TKIND_LAYER_MOE_SLAB, SCAR_QW4_SUB_MOE_SLAB,
+                                                                          E4, MI4, 0u, sl4, (uint64_t)ssz4) != 0) {
+                                            wrc = -1;
+                                        }
+                                        free(sl4);
+                                        for (uint32_t j = 0u; j < 8u; ++j) free(eb4[j]);
+                                    }
+                                    if (wrc == 0) wrc = scar_qw4_writer_commit(&wr4);
+                                    else scar_qw4_writer_abort(&wr4);
+                                }
+                                if (wrc == 0) {
+                                    ScarQw4EngineConfig c4;
+                                    scar_qw4_default_engine_config(&c4);
+                                    c4.ring_len = 64u; c4.biorth_slots = 32u; c4.biorth_buckets = 1u; c4.sink_len = 4u;
+                                    ScarQw4MetalEngine *m4_zc = nullptr, *m4_al = nullptr;
+                                    int rzc = scar_qw4_metal_open(p_m4, nullptr, nullptr, nullptr, &c4, &m4_zc);
+                                    setenv("SCAR_METAL_MOE_LRU_BUDGET_MB", "4", 1);
+                                    setenv("SCAR_METAL_MOE_SLAB_STREAM", "1", 1);
+                                    int ral = scar_qw4_metal_open(p_m4, nullptr, nullptr, nullptr, &c4, &m4_al);
+                                    unsetenv("SCAR_METAL_MOE_LRU_BUDGET_MB");
+                                    unsetenv("SCAR_METAL_MOE_SLAB_STREAM");
+                                    if (rzc == 0 && ral == 0 && m4_zc && m4_al) {
+                                        const uint32_t S4 = 140u;
+                                        std::vector<uint32_t> p4a(S4), p4b(S4);
+                                        for (uint32_t i = 0u; i < S4; ++i) {
+                                            p4a[i] = (i * 7u + 3u) % V4;
+                                            p4b[i] = (i * 11u + 5u) % V4;
+                                        }
+                                        std::vector<float> lz1(V4), la1(V4), lz2(V4), la2(V4);
+                                        ScarQw4StepMetrics mz1 = {}, ma1 = {}, mz2 = {}, ma2 = {};
+                                        ScarQw4MetalLruStats st1 = {}, st2 = {};
+                                        if (scar_qw4_metal_prefill_tokens(m4_zc, p4a.data(), S4, 0u, lz1.data(), &mz1) == 0 &&
+                                            scar_qw4_metal_prefill_tokens(m4_al, p4a.data(), S4, 0u, la1.data(), &ma1) == 0 &&
+                                            scar_qw4_metal_get_lru_stats(m4_al, &st1) == 0 &&
+                                            st1.enabled == 1u && st1.pool_slots == 16u && st1.cache_misses == 0ULL &&
+                                            ma1.delta_bytes == 0 && memcmp(lz1.data(), la1.data(), V4 * sizeof(float)) == 0) {
+                                            bool dec_ok = true;
+                                            uint32_t dt = ma1.chosen_token;
+                                            for (uint32_t s = 0u; s < 6u && dec_ok; ++s) {
+                                                ScarQw4StepMetrics dmz = {}, dma = {};
+                                                if (scar_qw4_metal_step_token(m4_zc, dt, lz2.data(), &dmz) != 0 ||
+                                                    scar_qw4_metal_step_token(m4_al, dt, la2.data(), &dma) != 0 ||
+                                                    dma.delta_bytes != 0 ||
+                                                    memcmp(lz2.data(), la2.data(), V4 * sizeof(float)) != 0) {
+                                                    dec_ok = false;
+                                                }
+                                                dt = dma.chosen_token;
+                                            }
+                                            /* Turn-2 prefill evicts live aliased tail slots cleanly & releases back to S3-FIFO! */
+                                            if (dec_ok &&
+                                                scar_qw4_metal_prefill_tokens(m4_zc, p4b.data(), S4, 0u, lz1.data(), &mz2) == 0 &&
+                                                scar_qw4_metal_prefill_tokens(m4_al, p4b.data(), S4, 0u, la1.data(), &ma2) == 0 &&
+                                                scar_qw4_metal_get_lru_stats(m4_al, &st2) == 0 &&
+                                                ma2.delta_bytes == 0 && st2.cache_hits > 0ULL &&
+                                                memcmp(lz1.data(), la1.data(), V4 * sizeof(float)) == 0) {
+                                                ScarQw4StepMetrics dmz2 = {}, dma2 = {};
+                                                if (scar_qw4_metal_step_token(m4_zc, ma2.chosen_token, lz2.data(), &dmz2) == 0 &&
+                                                    scar_qw4_metal_step_token(m4_al, ma2.chosen_token, la2.data(), &dma2) == 0 &&
+                                                    dma2.delta_bytes == 0 &&
+                                                    memcmp(lz2.data(), la2.data(), V4 * sizeof(float)) == 0) {
+                                                    ok_ao1 = true;
+                                                }
+                                            }
+                                        }
+                                    }
+                                    if (m4_al) scar_qw4_metal_close(m4_al);
+                                    if (m4_zc) scar_qw4_metal_close(m4_zc);
+                                }
+                                (void)unlink(p_m4);
+                            }
+
+                            /* ao2: Unified --hier-prune with 6p+6c_chunk prefill (ring_len=128 -> eff_pre_blk=32, use_chunk=true!)
+                             * + spec_verify (full-accept UMA memcpy & partial-accept rollback) + post-spec B=1 decode & snapshot parity! */
+                            {
+                                ScarQw4EngineConfig ch0 = cfg27, ch1 = cfg27;
+                                ch0.ring_len = 128u; ch0.biorth_slots = 32u; ch0.biorth_buckets = 1u; ch0.sink_len = 0u; ch0.hier_prune = 0;
+                                ch1 = ch0; ch1.hier_prune = 1;
+                                ScarQw4MetalEngine *mh0 = nullptr, *mh1 = nullptr;
+                                if (scar_qw4_metal_open(f_mod.path, f_eng.path, f_bpe.path, nullptr, &ch0, &mh0) == 0 &&
+                                    scar_qw4_metal_open(f_mod.path, f_eng.path, f_bpe.path, nullptr, &ch1, &mh1) == 0) {
+                                    std::vector<uint32_t> pr(160u);
+                                    for (uint32_t i = 0u; i < 160u; ++i) pr[i] = (i * 5u + 2u) % 128u;
+                                    std::vector<float> lh0(128u), lh1(128u);
+                                    ScarQw4StepMetrics sm0 = {}, sm1 = {};
+                                    if (scar_qw4_metal_prefill_tokens(mh0, pr.data(), 160u, 0u, lh0.data(), &sm0) == 0 &&
+                                        scar_qw4_metal_prefill_tokens(mh1, pr.data(), 160u, 0u, lh1.data(), &sm1) == 0 &&
+                                        memcmp(lh0.data(), lh1.data(), 128u * sizeof(float)) == 0) {
+                                        /* Full-accept spec_verify (4 tokens matching exact sequential rollout) */
+                                        uint32_t full_seq[4];
+                                        full_seq[0] = sm0.chosen_token;
+                                        ScarQw4MetalEngine* mh_ref = nullptr;
+                                        bool ref_ok = (scar_qw4_metal_open(f_mod.path, f_eng.path, f_bpe.path, nullptr, &ch0, &mh_ref) == 0 &&
+                                                       scar_qw4_metal_prefill_tokens(mh_ref, pr.data(), 160u, SCAR_QW4_STEP_SKIP_READOUT, nullptr, &sm0) == 0);
+                                        for (uint32_t k = 0u; ref_ok && k < 3u; ++k) {
+                                            ScarQw4StepMetrics rm = {};
+                                            if (scar_qw4_metal_step_token(mh_ref, full_seq[k], nullptr, &rm) != 0) { ref_ok = false; break; }
+                                            full_seq[k + 1u] = rm.chosen_token;
+                                        }
+                                        if (mh_ref) scar_qw4_metal_close(mh_ref);
+                                        ScarQw4StepMetrics sv0[4] = {}, sv1[4] = {};
+                                        uint32_t na0 = 0u, na1 = 0u;
+                                        if (ref_ok &&
+                                            scar_qw4_metal_spec_verify_tokens(mh0, full_seq, 4u, 0u, sv0, &na0) == 0 &&
+                                            scar_qw4_metal_spec_verify_tokens(mh1, full_seq, 4u, 0u, sv1, &na1) == 0 &&
+                                            na0 == 4u && na1 == 4u && sv0[3].chosen_token == sv1[3].chosen_token) {
+                                            /* Partial-accept spec_verify (token 1 intentionally wrong -> strictly pa0 < 4u!) */
+                                            const uint32_t bad_t = (sv0[3].chosen_token + 1u) % 128u;
+                                            uint32_t part_seq[4] = { sv0[3].chosen_token, bad_t, (bad_t + 1u) % 128u, (bad_t + 2u) % 128u };
+                                            uint32_t pa0 = 0u, pa1 = 0u;
+                                            if (scar_qw4_metal_spec_verify_tokens(mh0, part_seq, 4u, 0u, sv0, &pa0) == 0 &&
+                                                scar_qw4_metal_spec_verify_tokens(mh1, part_seq, 4u, 0u, sv1, &pa1) == 0 &&
+                                                pa0 == pa1 && pa0 >= 1u && pa0 < 4u && sv0[pa0 - 1u].chosen_token == sv1[pa1 - 1u].chosen_token) {
+                                                /* Post-spec B=1 decode + SCARQW4S snapshot parity (verifies UMA d_h_state sync & sealed hier_balls!) */
+                                                ScarQw4StepMetrics bm0 = {}, bm1 = {};
+                                                size_t ssz = scar_qw4_metal_state_snapshot_bytes(mh0);
+                                                std::vector<uint8_t> sb0(ssz), sb1(ssz);
+                                                size_t w0 = 0u, w1 = 0u;
+                                                if (ssz > 0u &&
+                                                    scar_qw4_metal_step_token(mh0, sv0[pa0 - 1u].chosen_token, lh0.data(), &bm0) == 0 &&
+                                                    scar_qw4_metal_step_token(mh1, sv1[pa1 - 1u].chosen_token, lh1.data(), &bm1) == 0 &&
+                                                    memcmp(lh0.data(), lh1.data(), 128u * sizeof(float)) == 0 &&
+                                                    scar_qw4_metal_save_state_mem(mh0, sb0.data(), sb0.size(), &w0) == 0 &&
+                                                    scar_qw4_metal_save_state_mem(mh1, sb1.data(), sb1.size(), &w1) == 0) {
+                                                    ok_ao2 = (w0 == w1 && w0 == ssz && memcmp(sb0.data(), sb1.data(), w0) == 0);
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                if (mh1) scar_qw4_metal_close(mh1);
+                                if (mh0) scar_qw4_metal_close(mh0);
+                            }
+
+                            /* ao3: has_uscar with 0 cartridges (empty .uscar v2) + fresh post-GDPR wipe (1->0):
+                             * chunked prefill (ring_len=128 -> use_chunk=true!) & spec_verify must NOT leak stale d_uscar_tmp
+                             * AND MUST preserve Biorth->uscar atomic drain (biorth_slots=4, surp_thresh=0.0f)! */
+                            {
+                                ScarQw4ModelInfo info_ao3 = {};
+                                (void)scar_qw4_metal_get_info(m27, &info_ao3);
+                                char p_u0[256], p_u1[256];
+                                scar_fmt_tmp_path(p_u0, sizeof(p_u0), "scar_m2m1_u0_%lu.uscar", (unsigned long)getpid());
+                                scar_fmt_tmp_path(p_u1, sizeof(p_u1), "scar_m2m1_u1_%lu.uscar", (unsigned long)getpid());
+                                (void)unlink(p_u0);
+                                (void)unlink(p_u1);
+                                const uint64_t chash_ao3 = 0xCAFE2026A0300001ULL;
+                                const uint32_t d_u = info_ao3.d_model;
+                                bool u1_built = false;
+                                if (d_u >= 64u &&
+                                    uscar_v2_create_file_excl(p_u0, d_u, d_u, 4u, 8u, (uint16_t)SCAR_QW4_USCAR_DEFAULT_RANK, nullptr, nullptr) == 0 &&
+                                    uscar_v2_create_file_excl(p_u1, d_u, d_u, 4u, 8u, (uint16_t)SCAR_QW4_USCAR_DEFAULT_RANK, nullptr, nullptr) == 0) {
+                                    ScarMmapView um1 = SCAR_MMAP_VIEW_INIT;
+                                    if (scar_mmap_open(p_u1, 1, &um1) == 0) {
+                                        std::vector<float> qo(4u * (size_t)d_u), yo(4u * (size_t)d_u);
+                                        scar_build_harmonic_unit_frame_f32(qo.data(), 4, (int)d_u, 7777ULL);
+                                        scar_build_harmonic_unit_frame_f32(yo.data(), 4, (int)d_u, 8888ULL);
+                                        for (size_t i = 0u; i < yo.size(); ++i) yo[i] *= 2.0f;
+                                        u1_built = (uscar_v2_mint_rrr_cartridge(&um1, chash_ao3, qo.data(), yo.data(), 4, 4u, 1.0e-2f, -1.0f) == 0);
+                                        scar_mmap_close(&um1);
+                                    }
+                                }
+                                ScarQw4EngineConfig cu0 = cfg27;
+                                cu0.ring_len = 128u; cu0.biorth_slots = 4u; cu0.biorth_buckets = 1u; cu0.sink_len = 0u; cu0.surp_thresh = 0.0f;
+                                ScarQw4MetalEngine *mu_none = nullptr, *mu_empty = nullptr, *mu_wiped = nullptr;
+                                if (u1_built &&
+                                    scar_qw4_metal_open(f_mod.path, f_eng.path, f_bpe.path, nullptr, &cu0, &mu_none)  == 0 &&
+                                    scar_qw4_metal_open(f_mod.path, f_eng.path, f_bpe.path, p_u0,    &cu0, &mu_empty) == 0 &&
+                                    scar_qw4_metal_open(f_mod.path, f_eng.path, f_bpe.path, p_u1,    &cu0, &mu_wiped) == 0) {
+                                    ScarQw4StepMetrics mw0 = {};
+                                    std::vector<uint32_t> pu(160u);
+                                    for (uint32_t i = 0u; i < 160u; ++i) pu[i] = 2u + ((i * 7u) % 100u);
+                                    std::vector<float> ln(128u), le(128u), lw(128u);
+                                    ScarQw4StepMetrics sn = {}, se = {}, sw = {};
+                                    if (scar_qw4_metal_step_token(mu_wiped, 5u, nullptr, &mw0) == 0 &&
+                                        scar_qw4_metal_gdpr_wipe_0x00(mu_wiped, chash_ao3) == 0 &&
+                                        scar_qw4_metal_reset_state(mu_wiped) == 0 &&
+                                        scar_qw4_metal_prefill_tokens(mu_none,  pu.data(), 160u, 0u, ln.data(), &sn) == 0 &&
+                                        scar_qw4_metal_prefill_tokens(mu_empty, pu.data(), 160u, 0u, le.data(), &se) == 0 &&
+                                        scar_qw4_metal_prefill_tokens(mu_wiped, pu.data(), 160u, 0u, lw.data(), &sw) == 0 &&
+                                        memcmp(ln.data(), le.data(), 128u * sizeof(float)) == 0 &&
+                                        memcmp(ln.data(), lw.data(), 128u * sizeof(float)) == 0) {
+                                        /* Speculative verify with 0-cartridge .uscar + verify Biorth drain still mints into p_u0! */
+                                        uint32_t sp_u[4] = { sn.chosen_token, 11u, 12u, 13u };
+                                        ScarQw4StepMetrics mvn[4] = {}, mve[4] = {};
+                                        uint32_t nn = 0u, ne = 0u;
+                                        uint32_t drained = 0u;
+                                        uint64_t dhash = 0ULL;
+                                        if (scar_qw4_metal_spec_verify_tokens(mu_none,  sp_u, 4u, 0u, mvn, &nn) == 0 &&
+                                            scar_qw4_metal_spec_verify_tokens(mu_empty, sp_u, 4u, 0u, mve, &ne) == 0 &&
+                                            nn == ne && mvn[nn - 1u].chosen_token == mve[ne - 1u].chosen_token &&
+                                            scar_qw4_metal_uscar_drain_biorth(mu_empty, 1u, &drained, &dhash) == 1 &&
+                                            drained > 0u) {
+                                            /* External MAP_SHARED .uscar v2 mint detection (0->1 on mu_wiped without reopen!) */
+                                            ScarMmapView um_ext = SCAR_MMAP_VIEW_INIT;
+                                            bool ext_mint = false;
+                                            if (scar_mmap_open(p_u1, 1, &um_ext) == 0) {
+                                                std::vector<float> qe(4u * (size_t)d_u), ye(4u * (size_t)d_u);
+                                                scar_build_harmonic_unit_frame_f32(qe.data(), 4, (int)d_u, 9991ULL);
+                                                scar_build_harmonic_unit_frame_f32(ye.data(), 4, (int)d_u, 9992ULL);
+                                                for (size_t i = 0u; i < ye.size(); ++i) ye[i] *= 2.0f;
+                                                ext_mint = (uscar_v2_mint_rrr_cartridge(&um_ext, chash_ao3 + 1ULL, qe.data(), ye.data(), 4, 4u, 1.0e-2f, -1.0f) == 0);
+                                                scar_mmap_close(&um_ext);
+                                            }
+                                            ScarQw4StepMetrics mext = {};
+                                            if (ext_mint &&
+                                                scar_qw4_metal_reset_state(mu_wiped) == 0 &&
+                                                scar_qw4_metal_prefill_tokens(mu_wiped, pu.data(), 16u, SCAR_QW4_STEP_SKIP_READOUT, nullptr, &mext) == 0 &&
+                                                mext.batch_uscar_hits > 0ULL) {
+                                                /* Adversarial external MAP_SHARED tests on mu_wiped:
+                                                 * (a) Forged header (d_bus=65535 + valid hdr_crc32) -> fail closed (0 hits, bit-exact vs mu_none).
+                                                 * (b) Restore valid header H1 -> recovers live active_cartridges=1 (uscar_hits > 0!).
+                                                 * (c) Payload-only corruption at offset >= 64 (header [0..63] untouched) -> fail closed (0 hits, 0 GPU fault!). */
+                                                ScarMmapView um_bad = SCAR_MMAP_VIEW_INIT;
+                                                UScarHeaderV2 saved_h1 = {};
+                                                bool forged = false;
+                                                if (scar_mmap_open(p_u1, 1, &um_bad) == 0) {
+                                                    memcpy(&saved_h1, um_bad.base_ptr, sizeof(saved_h1));
+                                                    UScarHeaderV2 bh = saved_h1;
+                                                    bh.d_bus = 65535u;
+                                                    bh.hdr_crc32 = scar_crc32_compute(&bh, offsetof(UScarHeaderV2, hdr_crc32), 0u);
+                                                    memcpy(um_bad.base_ptr, &bh, sizeof(bh));
+                                                    scar_mmap_close(&um_bad);
+                                                    forged = true;
+                                                }
+                                                ScarQw4StepMetrics mb_n = {}, mb_w = {}, mb_rec = {}, mb_pay = {};
+                                                std::vector<float> lb_n(128u), lb_w(128u), lb_pay(128u);
+                                                if (forged &&
+                                                    scar_qw4_metal_reset_state(mu_none) == 0 &&
+                                                    scar_qw4_metal_reset_state(mu_wiped) == 0 &&
+                                                    scar_qw4_metal_step_token(mu_none,  7u, lb_n.data(), &mb_n) == 0 &&
+                                                    scar_qw4_metal_step_token(mu_wiped, 7u, lb_w.data(), &mb_w) == 0 &&
+                                                    mb_w.uscar_hits == 0u &&
+                                                    memcmp(lb_n.data(), lb_w.data(), 128u * sizeof(float)) == 0) {
+                                                    /* (b) Restore valid header H1 -> must NOT stay stuck at 0! */
+                                                    bool restored = false;
+                                                    if (scar_mmap_open(p_u1, 1, &um_bad) == 0) {
+                                                        memcpy(um_bad.base_ptr, &saved_h1, sizeof(saved_h1));
+                                                        scar_mmap_close(&um_bad);
+                                                        restored = true;
+                                                    }
+                                                    if (restored &&
+                                                        scar_qw4_metal_reset_state(mu_wiped) == 0 &&
+                                                        scar_qw4_metal_prefill_tokens(mu_wiped, pu.data(), 16u, SCAR_QW4_STEP_SKIP_READOUT, nullptr, &mb_rec) == 0 &&
+                                                        mb_rec.batch_uscar_hits > 0ULL) {
+                                                        /* (c) Corrupt directory offset at byte >= 64 WITHOUT touching bytes [0..63]! */
+                                                        bool pay_corrupt = false;
+                                                        if (scar_mmap_open(p_u1, 1, &um_bad) == 0 &&
+                                                            um_bad.byte_len >= sizeof(UScarHeaderV2) + 8u) {
+                                                            uint64_t poison_off = 0xFFFFFFFF00000000ULL;
+                                                            memcpy(static_cast<uint8_t*>(um_bad.base_ptr) + sizeof(UScarHeaderV2), &poison_off, sizeof(poison_off));
+                                                            scar_mmap_close(&um_bad);
+                                                            pay_corrupt = true;
+                                                        }
+                                                        if (pay_corrupt &&
+                                                            scar_qw4_metal_reset_state(mu_wiped) == 0 &&
+                                                            scar_qw4_metal_step_token(mu_wiped, 7u, lb_pay.data(), &mb_pay) == 0 &&
+                                                            mb_pay.uscar_hits == 0u &&
+                                                            memcmp(lb_n.data(), lb_pay.data(), 128u * sizeof(float)) == 0) {
+                                                            ok_ao3 = true;
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                if (mu_wiped) scar_qw4_metal_close(mu_wiped);
+                                if (mu_empty) scar_qw4_metal_close(mu_empty);
+                                if (mu_none)  scar_qw4_metal_close(mu_none);
+                                (void)unlink(p_u1);
+                                (void)unlink(p_u0);
+                            }
+
+                            wave2m1_ok = (ok_ao1 && ok_ao2 && ok_ao3);
+                            if (!wave2m1_ok) {
+                                fprintf(stderr, "  [Gate 27ao Wave 2M-1 Metal detail] ao1=%d ao2=%d ao3=%d\n",
+                                        ok_ao1?1:0, ok_ao2?1:0, ok_ao3?1:0);
+                            }
+                        }
+
+                        ok_27c = (wipe_ok && vac_ok && al_ok && fhc_ok && r512_clr_ok && lru_ok && waveb_ok && wavec_ok && waveq_ok && wavet2_ok && wavel1_ok && wavea1_ok && waveb1_ok && waveb2_ok && waveb3_ok && waved1_ok && wave2d0_ok && wave2d2_ok && wave2d3_ok && wave2d4_ok && wave2e2_ok && wave2e3_ok && wave2f1_ok && wave2f2_ok && wave2f3_ok && wave2g1_ok && wave2h1_ok && wave2h2_ok && wave2i1_ok && wave2i2_ok && wave2i3_ok && wave2j1a_ok && wave2j1b_ok && wave2j2_ok && wave2j3_ok && wave2j4_ok && wave2k1_ok && wave2k2_ok && wave2l1_ok && wave2l2_ok && wave2m1_ok);
                         if (!ok_27c) {
-                            fprintf(stderr, "  [Gate 27c detail] wipe=%d vac=%d al=%d fhc=%d r512=%d lru=%d waveb=%d wavec=%d waveq=%d wavet2=%d wavel1=%d wavea1=%d waveb1=%d waveb2=%d waveb3=%d waved1=%d wave2d0=%d wave2d2=%d wave2d3=%d wave2d4=%d wave2e2=%d wave2e3=%d wave2f1=%d wave2f2=%d wave2f3=%d wave2g1=%d wave2h1=%d wave2h2=%d wave2i1=%d wave2i2=%d wave2i3=%d wave2j1a=%d wave2j1b=%d wave2j2=%d wave2j3=%d wave2j4=%d wave2k1=%d wave2k2=%d wave2l1=%d wave2l2=%d\n",
+                            fprintf(stderr, "  [Gate 27c detail] wipe=%d vac=%d al=%d fhc=%d r512=%d lru=%d waveb=%d wavec=%d waveq=%d wavet2=%d wavel1=%d wavea1=%d waveb1=%d waveb2=%d waveb3=%d waved1=%d wave2d0=%d wave2d2=%d wave2d3=%d wave2d4=%d wave2e2=%d wave2e3=%d wave2f1=%d wave2f2=%d wave2f3=%d wave2g1=%d wave2h1=%d wave2h2=%d wave2i1=%d wave2i2=%d wave2i3=%d wave2j1a=%d wave2j1b=%d wave2j2=%d wave2j3=%d wave2j4=%d wave2k1=%d wave2k2=%d wave2l1=%d wave2l2=%d wave2m1=%d\n",
                                     wipe_ok?1:0, vac_ok?1:0, al_ok?1:0, fhc_ok?1:0, r512_clr_ok?1:0,
-                                    lru_ok?1:0, waveb_ok?1:0, wavec_ok?1:0, waveq_ok?1:0, wavet2_ok?1:0, wavel1_ok?1:0, wavea1_ok?1:0, waveb1_ok?1:0, waveb2_ok?1:0, waveb3_ok?1:0, waved1_ok?1:0, wave2d0_ok?1:0, wave2d2_ok?1:0, wave2d3_ok?1:0, wave2d4_ok?1:0, wave2e2_ok?1:0, wave2e3_ok?1:0, wave2f1_ok?1:0, wave2f2_ok?1:0, wave2f3_ok?1:0, wave2g1_ok?1:0, wave2h1_ok?1:0, wave2h2_ok?1:0, wave2i1_ok?1:0, wave2i2_ok?1:0, wave2i3_ok?1:0, wave2j1a_ok?1:0, wave2j1b_ok?1:0, wave2j2_ok?1:0, wave2j3_ok?1:0, wave2j4_ok?1:0, wave2k1_ok?1:0, wave2k2_ok?1:0, wave2l1_ok?1:0, wave2l2_ok?1:0);
+                                    lru_ok?1:0, waveb_ok?1:0, wavec_ok?1:0, waveq_ok?1:0, wavet2_ok?1:0, wavel1_ok?1:0, wavea1_ok?1:0, waveb1_ok?1:0, waveb2_ok?1:0, waveb3_ok?1:0, waved1_ok?1:0, wave2d0_ok?1:0, wave2d2_ok?1:0, wave2d3_ok?1:0, wave2d4_ok?1:0, wave2e2_ok?1:0, wave2e3_ok?1:0, wave2f1_ok?1:0, wave2f2_ok?1:0, wave2f3_ok?1:0, wave2g1_ok?1:0, wave2h1_ok?1:0, wave2h2_ok?1:0, wave2i1_ok?1:0, wave2i2_ok?1:0, wave2i3_ok?1:0, wave2j1a_ok?1:0, wave2j1b_ok?1:0, wave2j2_ok?1:0, wave2j3_ok?1:0, wave2j4_ok?1:0, wave2k1_ok?1:0, wave2k2_ok?1:0, wave2l1_ok?1:0, wave2l2_ok?1:0, wave2m1_ok?1:0);
                         }
                     }
                     if (m27) scar_qw4_metal_close(m27);

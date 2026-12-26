@@ -12575,6 +12575,149 @@ inline void msl_qw4_wfast_dot_2e(
     }
 }
 
+/* Wave 2M-1 DRY: Single-source exact 2^E cooperative MasterCtrlRing bounding-ball sealer (Law-3 uniform,
+ * AGX-FTZ-immune). Shared by single-token 3b and chunk-end 3b in k_qw4_scache_mh_update. */
+inline void msl_qw4_seal_hier_block(
+    uint w_blk,
+    uint n_hblk,
+    uint n_kv,
+    uint hd,
+    uint kv_dim,
+    uint rl,
+    uint rot_dim,
+    bool is_fp16,
+    uint kvexp_off,
+    device const float* ring_k,
+    device const uint*  ring_attn_q15,
+    device float*       hier_balls,
+    threadgroup float*  s_red,
+    threadgroup uint*   s_ured,
+    uint tid,
+    uint tg_size
+) {
+    uint s_lo     = w_blk << SCAR_QW4_HIER_BLOCK_SHIFT;
+    uint h_stride = scar_core_qw4_hier_ball_stride(hd);
+    threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+    for (uint hkv = 0u; hkv < n_kv; ++hkv) {
+        device float* ball = hier_balls + (ulong(hkv) * ulong(n_hblk) + ulong(w_blk)) * ulong(h_stride);
+        device float* cb   = ball + SCAR_QW4_HIER_BALL_META_FLOATS;
+        uint bad_l = 0u;
+        if (is_fp16) {
+            for (uint j = tid; j < SCAR_QW4_HIER_BLOCK_SIZE; j += tg_size) {
+                uint pk = ring_attn_q15[ulong(kvexp_off) + ulong(hkv) * ulong(rl) + ulong(s_lo + j)];
+                int ke  = scar_core_qw4_ring_fp16_unpack_k_exp(pk);
+                if (ke < -SCAR_QW4_HIER_FP16_EXP_LIMIT || ke > SCAR_QW4_HIER_FP16_EXP_LIMIT) bad_l = 1u;
+            }
+        }
+        uint any_bad = msl_tg_reduce_max_uint(bad_l, s_ured, tid, tg_size);
+        if (any_bad != 0u) continue;
+
+        uint c_amax_l = 0u;
+        for (uint c = tid; c < hd; c += tg_size) {
+            float acc = 0.0f;
+            for (uint j = 0u; j < SCAR_QW4_HIER_BLOCK_SIZE; ++j) {
+                uint gs = s_lo + j;
+                float kv = msl_qw4_ring_load_f32(ring_k, ulong(gs) * ulong(kv_dim),
+                                                 hkv * hd + c, hd, rl, gs, is_fp16, false, ring_attn_q15, kvexp_off);
+                if (!scar_core_isfinite_f32(kv)) bad_l = 1u;
+                if (!is_fp16) {
+                    uint ku = as_type<uint>(kv) & 0x7FFFFFFFu;
+                    if (ku != 0u && ku < SCAR_QW4_HIER_MIN_NORM_BITS_U32) bad_l = 1u;
+                }
+                if (scar_core_abs_f32(kv) >= SCAR_CS_SAT_CEIL_F32) bad_l = 1u;
+                acc += SCAR_QW4_HIER_INV_BLOCK_F32 * kv;
+            }
+            if (!scar_core_isfinite_f32(acc) || scar_core_abs_f32(acc) >= SCAR_CS_SAT_CEIL_F32) bad_l = 1u;
+            cb[c] = acc;
+            uint au = as_type<uint>(acc) & 0x7FFFFFFFu;
+            if (au > c_amax_l) c_amax_l = au;
+        }
+        any_bad = msl_tg_reduce_max_uint(bad_l, s_ured, tid, tg_size);
+        uint c_amax_u = msl_tg_reduce_max_uint(c_amax_l, s_ured, tid, tg_size);
+        threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+        if (any_bad != 0u) continue;
+
+        float c_norm = 0.0f;
+        if (c_amax_u > 0u) {
+            int ec = 0;
+            (void)msl_frexp_ieee_bits(c_amax_u, ec);
+            float cn2_l = 0.0f;
+            for (uint c = tid; c < hd; c += tg_size) {
+                float v = msl_ldexp_2e_ftz_safe(cb[c], -ec);
+                cn2_l += v * v;
+            }
+            float cn2 = msl_tg_reduce_sum(cn2_l, s_red, tid, tg_size);
+            if (cn2 > 0.0f) {
+                if (ec >= 126) bad_l = 1u;
+                else c_norm = msl_ldexp_2e_ftz_safe(sqrt(cn2), ec);
+            }
+        }
+        if (!scar_core_isfinite_f32(c_norm) || c_norm >= SCAR_CS_SAT_CEIL_F32) bad_l = 1u;
+
+        float r_rot_l  = 0.0f;
+        float r_nope_l = 0.0f;
+        for (uint j = tid; j < SCAR_QW4_HIER_BLOCK_SIZE; j += tg_size) {
+            uint gs = s_lo + j;
+            ulong row_b = ulong(gs) * ulong(kv_dim);
+            uint am_rot = 0u, am_nope = 0u;
+            for (uint c = 0u; c < hd; ++c) {
+                float kv = msl_qw4_ring_load_f32(ring_k, row_b, hkv * hd + c, hd, rl, gs, is_fp16, false, ring_attn_q15, kvexp_off);
+                float hd_diff = 0.5f * kv - 0.5f * cb[c];
+                uint du = as_type<uint>(hd_diff) & 0x7FFFFFFFu;
+                if (c < rot_dim) { if (du > am_rot)  am_rot  = du; }
+                else             { if (du > am_nope) am_nope = du; }
+            }
+            if (am_rot > 0u) {
+                int er = 0;
+                (void)msl_frexp_ieee_bits(am_rot, er);
+                if (er >= 125) {
+                    bad_l = 1u;
+                } else {
+                    float s2 = 0.0f;
+                    for (uint c = 0u; c < rot_dim; ++c) {
+                        float kv = msl_qw4_ring_load_f32(ring_k, row_b, hkv * hd + c, hd, rl, gs, is_fp16, false, ring_attn_q15, kvexp_off);
+                        float v = msl_ldexp_2e_ftz_safe(0.5f * kv - 0.5f * cb[c], -er);
+                        s2 += v * v;
+                    }
+                    float rn = (s2 > 0.0f) ? msl_ldexp_2e_ftz_safe(sqrt(s2), er + 1) : 0.0f;
+                    if (!scar_core_isfinite_f32(rn) || rn >= SCAR_CS_SAT_CEIL_F32) bad_l = 1u;
+                    else if (rn > r_rot_l) r_rot_l = rn;
+                }
+            }
+            if (am_nope > 0u) {
+                int en = 0;
+                (void)msl_frexp_ieee_bits(am_nope, en);
+                if (en >= 125) {
+                    bad_l = 1u;
+                } else {
+                    float s2 = 0.0f;
+                    for (uint c = rot_dim; c < hd; ++c) {
+                        float kv = msl_qw4_ring_load_f32(ring_k, row_b, hkv * hd + c, hd, rl, gs, is_fp16, false, ring_attn_q15, kvexp_off);
+                        float v = msl_ldexp_2e_ftz_safe(0.5f * kv - 0.5f * cb[c], -en);
+                        s2 += v * v;
+                    }
+                    float rn = (s2 > 0.0f) ? msl_ldexp_2e_ftz_safe(sqrt(s2), en + 1) : 0.0f;
+                    if (!scar_core_isfinite_f32(rn) || rn >= SCAR_CS_SAT_CEIL_F32) bad_l = 1u;
+                    else if (rn > r_nope_l) r_nope_l = rn;
+                }
+            }
+        }
+        any_bad = msl_tg_reduce_max_uint(bad_l, s_ured, tid, tg_size);
+        float r_rot  = msl_tg_reduce_max(r_rot_l,  s_red, tid, tg_size);
+        float r_nope = msl_tg_reduce_max(r_nope_l, s_red, tid, tg_size);
+        if (any_bad == 0u && scar_core_isfinite_f32(r_rot) && scar_core_isfinite_f32(r_nope) &&
+            r_rot < SCAR_CS_SAT_CEIL_F32 && r_nope < SCAR_CS_SAT_CEIL_F32) {
+            if (tid == 0u) {
+                ball[SCAR_QW4_HIER_BALL_R_ROT_OFF]  = r_rot;
+                ball[SCAR_QW4_HIER_BALL_R_NOPE_OFF] = r_nope;
+                ball[SCAR_QW4_HIER_BALL_CNORM_OFF]  = c_norm;
+                ball[SCAR_QW4_HIER_BALL_VALID_OFF]  = 1.0f;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+    }
+}
+
 /* Kernel QW4-6a: Wave L1/B3/2G-1/2H-2/2I-1 Transplanted Sovereign Native GQA SCache MH State Prep & Ring/W_fast Update
  * (Supports both single-token mode and chunked T_chunk<=64 mode via SCAR_QW4_SC_CTRL_CHUNK_BIT:
  *  per-head 2^E Q/K norms + Disjoint Pinned Sinks + W_fast + Eviction Stash for Multi-TG 6b + Ring + gated qu_D).
@@ -12679,6 +12822,8 @@ kernel void k_qw4_scache_mh_update(
     float last_surp       = 0.0f;
     uint evicted          = d_sc_meta[4];
     uint sink_cnt         = min(d_sc_meta[2], sink_len);
+    static_assert(SCAR_QW4_HIER_MAX_BLOCKS <= 64u, "dirty_hblk_mask requires SCAR_QW4_HIER_MAX_BLOCKS <= 64");
+    ulong dirty_hblk_mask = 0UL;
 
     for (uint sb = 0u; sb < t_cnt; ++sb) {
         uint cur_step = sp.step_idx + sb;
@@ -13132,8 +13277,8 @@ kernel void k_qw4_scache_mh_update(
         }
         threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
 
-        /* 3b. Stage 2D-4: MasterCtrlRing bounding-ball invalidation & exact 2^E cooperative sealing (Law-3 uniform) */
-        if (!chunk_en && sp.hier_block_sz == SCAR_QW4_HIER_BLOCK_SIZE) {
+        /* 3b. Stage 2D-4 / Wave 2M-1: MasterCtrlRing bounding-ball invalidation & exact 2^E cooperative sealing */
+        if (sp.hier_block_sz == SCAR_QW4_HIER_BLOCK_SIZE) {
             uint n_hblk = scar_core_qw4_hier_num_blocks(rl);
             uint w_blk  = gslot >> SCAR_QW4_HIER_BLOCK_SHIFT;
             if (w_blk < n_hblk) {
@@ -13141,129 +13286,48 @@ kernel void k_qw4_scache_mh_update(
                 for (uint hkv = tid; hkv < n_kv; hkv += tg_size) {
                     hier_balls[(ulong(hkv) * ulong(n_hblk) + ulong(w_blk)) * ulong(h_stride) + ulong(SCAR_QW4_HIER_BALL_VALID_OFF)] = 0.0f;
                 }
-                uint s_lo = w_blk << SCAR_QW4_HIER_BLOCK_SHIFT;
-                uint s_hi = s_lo + SCAR_QW4_HIER_BLOCK_SIZE;
-                if (scar_core_qw4_hier_should_seal_block(gslot, elastic_evict ? 1 : 0, s_lo, s_hi, b_off, rval_now) != 0) {
-                    threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
-                    for (uint hkv = 0u; hkv < n_kv; ++hkv) {
-                        device float* ball = hier_balls + (ulong(hkv) * ulong(n_hblk) + ulong(w_blk)) * ulong(h_stride);
-                        device float* cb   = ball + SCAR_QW4_HIER_BALL_META_FLOATS;
-                        uint bad_l = 0u;
-                        if (is_fp16) {
-                            for (uint j = tid; j < SCAR_QW4_HIER_BLOCK_SIZE; j += tg_size) {
-                                uint pk = ring_attn_q15[ulong(kvexp_off) + ulong(hkv) * ulong(rl) + ulong(s_lo + j)];
-                                int ke  = scar_core_qw4_ring_fp16_unpack_k_exp(pk);
-                                if (ke < -SCAR_QW4_HIER_FP16_EXP_LIMIT || ke > SCAR_QW4_HIER_FP16_EXP_LIMIT) bad_l = 1u;
-                            }
-                        }
-                        uint any_bad = msl_tg_reduce_max_uint(bad_l, s_ured, tid, tg_size);
-                        if (any_bad != 0u) continue;
-
-                        uint c_amax_l = 0u;
-                        for (uint c = tid; c < hd; c += tg_size) {
-                            float acc = 0.0f;
-                            for (uint j = 0u; j < SCAR_QW4_HIER_BLOCK_SIZE; ++j) {
-                                uint gs = s_lo + j;
-                                float kv = msl_qw4_ring_load_f32(ring_k, ulong(gs) * ulong(kv_dim),
-                                                                 hkv * hd + c, hd, rl, gs, is_fp16, false, ring_attn_q15, kvexp_off);
-                                if (!scar_core_isfinite_f32(kv)) bad_l = 1u;
-                                if (!is_fp16) {
-                                    uint ku = as_type<uint>(kv) & 0x7FFFFFFFu;
-                                    if (ku != 0u && ku < SCAR_QW4_HIER_MIN_NORM_BITS_U32) bad_l = 1u;
-                                }
-                                if (scar_core_abs_f32(kv) >= SCAR_CS_SAT_CEIL_F32) bad_l = 1u;
-                                acc += SCAR_QW4_HIER_INV_BLOCK_F32 * kv;
-                            }
-                            if (!scar_core_isfinite_f32(acc) || scar_core_abs_f32(acc) >= SCAR_CS_SAT_CEIL_F32) bad_l = 1u;
-                            cb[c] = acc;
-                            uint au = as_type<uint>(acc) & 0x7FFFFFFFu;
-                            if (au > c_amax_l) c_amax_l = au;
-                        }
-                        any_bad = msl_tg_reduce_max_uint(bad_l, s_ured, tid, tg_size);
-                        uint c_amax_u = msl_tg_reduce_max_uint(c_amax_l, s_ured, tid, tg_size);
-                        threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
-                        if (any_bad != 0u) continue;
-
-                        float c_norm = 0.0f;
-                        if (c_amax_u > 0u) {
-                            int ec = 0;
-                            (void)msl_frexp_ieee_bits(c_amax_u, ec);
-                            float cn2_l = 0.0f;
-                            for (uint c = tid; c < hd; c += tg_size) {
-                                float v = msl_ldexp_2e_ftz_safe(cb[c], -ec);
-                                cn2_l += v * v;
-                            }
-                            float cn2 = msl_tg_reduce_sum(cn2_l, s_red, tid, tg_size);
-                            if (cn2 > 0.0f) {
-                                if (ec >= 126) bad_l = 1u;
-                                else c_norm = msl_ldexp_2e_ftz_safe(sqrt(cn2), ec);
-                            }
-                        }
-                        if (!scar_core_isfinite_f32(c_norm) || c_norm >= SCAR_CS_SAT_CEIL_F32) bad_l = 1u;
-
-                        float r_rot_l  = 0.0f;
-                        float r_nope_l = 0.0f;
-                        for (uint j = tid; j < SCAR_QW4_HIER_BLOCK_SIZE; j += tg_size) {
-                            uint gs = s_lo + j;
-                            ulong row_b = ulong(gs) * ulong(kv_dim);
-                            uint am_rot = 0u, am_nope = 0u;
-                            for (uint c = 0u; c < hd; ++c) {
-                                float kv = msl_qw4_ring_load_f32(ring_k, row_b, hkv * hd + c, hd, rl, gs, is_fp16, false, ring_attn_q15, kvexp_off);
-                                float hd_diff = 0.5f * kv - 0.5f * cb[c];
-                                uint du = as_type<uint>(hd_diff) & 0x7FFFFFFFu;
-                                if (c < rot_dim) { if (du > am_rot)  am_rot  = du; }
-                                else             { if (du > am_nope) am_nope = du; }
-                            }
-                            if (am_rot > 0u) {
-                                int er = 0;
-                                (void)msl_frexp_ieee_bits(am_rot, er);
-                                if (er >= 125) {
-                                    bad_l = 1u;
-                                } else {
-                                    float s2 = 0.0f;
-                                    for (uint c = 0u; c < rot_dim; ++c) {
-                                        float kv = msl_qw4_ring_load_f32(ring_k, row_b, hkv * hd + c, hd, rl, gs, is_fp16, false, ring_attn_q15, kvexp_off);
-                                        float v = msl_ldexp_2e_ftz_safe(0.5f * kv - 0.5f * cb[c], -er);
-                                        s2 += v * v;
-                                    }
-                                    float rn = (s2 > 0.0f) ? msl_ldexp_2e_ftz_safe(sqrt(s2), er + 1) : 0.0f;
-                                    if (!scar_core_isfinite_f32(rn) || rn >= SCAR_CS_SAT_CEIL_F32) bad_l = 1u;
-                                    else if (rn > r_rot_l) r_rot_l = rn;
-                                }
-                            }
-                            if (am_nope > 0u) {
-                                int en = 0;
-                                (void)msl_frexp_ieee_bits(am_nope, en);
-                                if (en >= 125) {
-                                    bad_l = 1u;
-                                } else {
-                                    float s2 = 0.0f;
-                                    for (uint c = rot_dim; c < hd; ++c) {
-                                        float kv = msl_qw4_ring_load_f32(ring_k, row_b, hkv * hd + c, hd, rl, gs, is_fp16, false, ring_attn_q15, kvexp_off);
-                                        float v = msl_ldexp_2e_ftz_safe(0.5f * kv - 0.5f * cb[c], -en);
-                                        s2 += v * v;
-                                    }
-                                    float rn = (s2 > 0.0f) ? msl_ldexp_2e_ftz_safe(sqrt(s2), en + 1) : 0.0f;
-                                    if (!scar_core_isfinite_f32(rn) || rn >= SCAR_CS_SAT_CEIL_F32) bad_l = 1u;
-                                    else if (rn > r_nope_l) r_nope_l = rn;
-                                }
-                            }
-                        }
-                        any_bad = msl_tg_reduce_max_uint(bad_l, s_ured, tid, tg_size);
-                        float r_rot  = msl_tg_reduce_max(r_rot_l,  s_red, tid, tg_size);
-                        float r_nope = msl_tg_reduce_max(r_nope_l, s_red, tid, tg_size);
-                        if (any_bad == 0u && scar_core_isfinite_f32(r_rot) && scar_core_isfinite_f32(r_nope) &&
-                            r_rot < SCAR_CS_SAT_CEIL_F32 && r_nope < SCAR_CS_SAT_CEIL_F32) {
-                            if (tid == 0u) {
-                                ball[SCAR_QW4_HIER_BALL_R_ROT_OFF]  = r_rot;
-                                ball[SCAR_QW4_HIER_BALL_R_NOPE_OFF] = r_nope;
-                                ball[SCAR_QW4_HIER_BALL_CNORM_OFF]  = c_norm;
-                                ball[SCAR_QW4_HIER_BALL_VALID_OFF]  = 1.0f;
-                            }
-                        }
-                        threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+                if (chunk_en) {
+                    dirty_hblk_mask |= (1UL << w_blk);
+                } else {
+                    uint s_lo = w_blk << SCAR_QW4_HIER_BLOCK_SHIFT;
+                    uint s_hi = s_lo + SCAR_QW4_HIER_BLOCK_SIZE;
+                    if (scar_core_qw4_hier_should_seal_block(gslot, elastic_evict ? 1 : 0, s_lo, s_hi, b_off, rval_now) != 0) {
+                        msl_qw4_seal_hier_block(w_blk, n_hblk, n_kv, hd, kv_dim, rl, rot_dim, is_fp16, kvexp_off,
+                                                ring_k, ring_attn_q15, hier_balls, s_red, s_ured, tid, tg_size);
                     }
                 }
+            }
+        }
+    }
+
+    /* Wave 2M-1: Chunk-end exact 2^E sealing of all dirtied MasterCtrlRing blocks wholly filled inside a bank. */
+    if (dirty_hblk_mask != 0UL) {
+        uint n_hblk = scar_core_qw4_hier_num_blocks(rl);
+        ulong rem_mask = dirty_hblk_mask;
+        while (rem_mask != 0UL) {
+            uint w_blk = uint(ctz(rem_mask));
+            rem_mask &= (rem_mask - 1UL);
+            uint s_lo = w_blk << SCAR_QW4_HIER_BLOCK_SHIFT;
+            uint s_hi = s_lo + SCAR_QW4_HIER_BLOCK_SIZE;
+            bool full_in_bank = false;
+            if (nb <= 1u) {
+                full_in_bank = (s_hi <= min(d_sc_meta[1], rl));
+            } else {
+                for (uint b = 0u; b < nb; ++b) {
+                    uint bsp_off = scar_core_qw4_sc_meta_bank_spec_off(n_kv, kb, nb, b);
+                    uint bst_off = scar_core_qw4_sc_meta_bank_state_off(n_kv, kb, b);
+                    uint bo = d_sc_meta[bsp_off + SCAR_QW4_SC_META_BSPEC_OFFSET_OFF];
+                    uint bc = d_sc_meta[bsp_off + SCAR_QW4_SC_META_BSPEC_CAP_OFF];
+                    uint br = min(d_sc_meta[bst_off + SCAR_QW4_SC_META_BANK_RVAL_OFF], bc);
+                    if (s_lo >= bo && s_hi <= bo + br) {
+                        full_in_bank = true;
+                        break;
+                    }
+                }
+            }
+            if (full_in_bank) {
+                msl_qw4_seal_hier_block(w_blk, n_hblk, n_kv, hd, kv_dim, rl, rot_dim, is_fp16, kvexp_off,
+                                        ring_k, ring_attn_q15, hier_balls, s_red, s_ured, tid, tg_size);
             }
         }
     }

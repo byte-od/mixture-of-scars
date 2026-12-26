@@ -1,6 +1,6 @@
 # Categoria F3 — `scar_qw4_engine.h`, `scar_qw4_internal.h`, `scar_qw4_agent.h` & `PrefixCache`/ChatML
 
-> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `F3`** · **`219` Estado 1 + `7` Estado 2 = `226` símbolos (`0` Estado 3)**
+> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `F3`** · **`223` Estado 1 + `7` Estado 2 = `230` símbolos (`0` Estado 3)**
 
 ## Categoria F3 — `scar_qw4_engine.h`, `scar_qw4_internal.h`, `scar_qw4_agent.h` & `PrefixCache`/ChatML
 
@@ -81,6 +81,7 @@
 | `scar_qw4_ring_bank_roles` | `native/include/scar_qw4_engine.h` | C/C++ | Resolvedor único de `ScarQw4RingBankRoles` |
 | `scar_qw4_ring_profile_name_from_banks` | `native/include/scar_qw4_engine.h` | C/C++ | Rotulador canônico `single\|think\|agent\|agent-pro\|custom` para `/health` e banner |
 | `scar_qw4_banks_have_flag` | `native/include/scar_qw4_engine.h` | C/C++/CUDA | Predicado único de presença de flag de política em `ScarQw4RingBankSpec[]` |
+| `scar_qw4_banks_have_supersede` | `native/include/scar_qw4_engine.h` | C/C++/CUDA | Predicado único multi-banco (`num_banks >= 2u`) de plano `ring_tag` `SUPERSEDE` (evita deriva single-bank em C99/Metal/CUDA) |
 | `scar_qw4_validate_bank_set_tag` | `native/include/scar_qw4_engine.h` | C/C++/CUDA | Validador único fail-closed de `bank_set_tag` |
 | `scar_qw4_validate_route_step` | `native/include/scar_qw4_engine.h` | C/C++ | Validador per-token fail-closed de `(raw_route, tag)` sem alocação |
 | `scar_qw4_validate_route_ids_ex` | `native/include/scar_qw4_engine.h` | C/C++ | Validador único fail-closed de `(route_ids, route_tags)` com fronteiras `CLEAR_BEFORE`/`SUPERSEDE_BEFORE` |
@@ -130,6 +131,9 @@
 | `scar_qw4_calc_moe_lru_auto_cap_bytes` | `native/include/scar_qw4_internal.h` | C/C++ | Calculadora única de folga GPU (`70%` RWSS sob `F_NOCACHE`, `55%` fallback, `87.5%` Full-ZC) |
 | `scar_qw4_calc_s3fifo_caps` | `native/include/scar_qw4_internal.h` | C/C++ | Dimensionador único de filas `S3-FIFO-MoE` (`10%` `< 256` slots, `20%` `>= 256` slots, `2x` Ghost) |
 | `scar_qw4_align_4k_dma_slot_stride` | `native/include/scar_qw4_internal.h` | C/C++ | Alinhador overflow-safe a `4 KiB` + folga de `4 KiB` para DMA direto `F_NOCACHE` (`>= 64 KiB`) |
+| `scar_qw4_init_gpu_scache_params` | `native/include/scar_qw4_internal.h` | C/C++/CUDA | Inicializador único de `ScarGpuQw4ScacheParams` compartilhado por Metal (`chunk` + `step`) e CUDA (`has_tag`, `write_tag` mascarado por `SUPERSEDE`, `hier_block_sz`) |
+| `ScarQw4SlabAliasPlan` | `native/include/scar_qw4_internal.h` | C/C++ | Plano determinístico de aliasing temporal dos 2 slabs ping-pong de prefill na cauda dos pools `S3-FIFO` |
+| `scar_qw4_plan_slab_alias` | `native/include/scar_qw4_internal.h` | C/C++ | Planejador C99 puro (overflow-safe, sem cruzamento de `MTLBuffer`, pulando caudas parciais) de aliasing `LayerMoESlab <-> S3-FIFO` |
 | `scar_qw4_cpu_collect_calib_stats` | `native/include/scar_qw4_engine.h` | C/C++ | Coletor empírico `SCARQW4C` C99 |
 | `scar_qw4_metal_collect_calib_stats` | `native/include/scar_qw4_engine.h` | C/C++ | Coletor empírico `SCARQW4C` Zero-Sync Metal (`metal.mm` + `agent.h`) |
 | `ScarQw4BackendOps` | `native/include/scar_qw4_agent.h` | C/C++ | Vtable backend-agnóstica C99/Metal/CUDA (incl. `collect_calib_stats`) para ferramentas, servidor HTTP e benchmarks agênticos |

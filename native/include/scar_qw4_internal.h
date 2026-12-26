@@ -41,8 +41,7 @@ static inline uint32_t scar_qw4_state_v2_flags_from_cfg(const ScarQw4EngineConfi
     if (cfg->ring_fp16    != 0) f |= SCAR_QW4_STATE_FLAG_RING_FP16;
     if (cfg->ring_elastic != 0) f |= SCAR_QW4_STATE_FLAG_RING_ELASTIC;
     if (cfg->biorth_fp16  != 0) f |= SCAR_QW4_STATE_FLAG_BIORTH_FP16;
-    if (cfg->num_ring_banks >= 2u &&
-        scar_qw4_banks_have_flag(cfg->ring_banks, cfg->num_ring_banks, SCAR_QW4_BANK_SUPERSEDE)) {
+    if (scar_qw4_banks_have_supersede(cfg->ring_banks, cfg->num_ring_banks)) {
         f |= SCAR_QW4_STATE_FLAG_HAS_RING_TAG;
     }
     return f;
@@ -96,7 +95,7 @@ static inline int scar_qw4_calc_scache_layer_sizes(
     const uint32_t b_sub     = cfg->biorth_slots / kb;
     const int      is_el     = (cfg->ring_elastic != 0) ? 1 : 0;
     const int      has_birth = scar_core_qw4_ring_aux_has_birth(nb, is_el);
-    const int      has_tag   = (nb >= 2u && scar_qw4_banks_have_flag(cfg->ring_banks, nb, SCAR_QW4_BANK_SUPERSEDE)) ? 1 : 0;
+    const int      has_tag   = scar_qw4_banks_have_supersede(cfg->ring_banks, nb);
     const int      is_fp16        = (cfg->ring_fp16 != 0) ? 1 : 0;
     const int      is_bfp16       = (cfg->biorth_fp16 != 0) ? 1 : 0;
     const size_t   ring_elem_bytes   = is_fp16  ? sizeof(uint16_t) : sizeof(float);
@@ -667,6 +666,68 @@ static inline void scar_qw4_init_gpu_sample_params(
             sp->loop_next_tok = loop_next;
         }
     }
+}
+
+/* Wave 2M-1 DRY: Single-source ScarGpuQw4ScacheParams initializer shared by Metal (chunked & single-step) and CUDA.
+ * Enforces nb >= 2u for has_tag, masks write_tag by SUPERSEDE policy with bounds check, and populates hier_block_sz. */
+static inline void scar_qw4_init_gpu_scache_params(
+    ScarGpuQw4ScacheParams* sp,
+    uint32_t d_model,
+    uint32_t h_kv_sub,
+    uint32_t q_in_dim,
+    uint32_t kv_in_dim,
+    uint32_t sub_d,
+    uint32_t head_dim,
+    uint32_t n_q_heads,
+    uint32_t n_kv_heads,
+    uint32_t q_norm_dim,
+    uint32_t k_norm_dim,
+    uint32_t has_uscar_bits,
+    const ScarQw4EngineConfig* cfg,
+    uint64_t step_idx,
+    uint32_t wb_in,
+    const uint32_t* bank_write_tags,
+    uint32_t extra_ctrl,
+    int has_hier_balls
+) {
+    if (sp == NULL) return;
+    memset(sp, 0, sizeof(*sp));
+    if (cfg == NULL) return;
+    const uint32_t nb = (cfg->num_ring_banks == 0u) ? 1u :
+                        ((cfg->num_ring_banks > SCAR_QW4_MAX_RING_BANKS) ? (uint32_t)SCAR_QW4_MAX_RING_BANKS : cfg->num_ring_banks);
+    const uint32_t kb = (cfg->biorth_buckets > 0u) ? cfg->biorth_buckets : 1u;
+    const uint32_t wb = (nb >= 2u && wb_in < nb) ? wb_in : 0u;
+    const int has_tag = scar_qw4_banks_have_supersede(cfg->ring_banks, nb);
+    sp->d_model         = d_model;
+    sp->h_kv_sub        = h_kv_sub;
+    sp->q_in_dim        = q_in_dim;
+    sp->kv_in_dim       = kv_in_dim;
+    sp->ring_len        = cfg->ring_len;
+    sp->biorth_slots    = cfg->biorth_slots;
+    sp->sub_d           = sub_d;
+    sp->q_norm_dim      = q_norm_dim;
+    sp->k_norm_dim      = k_norm_dim;
+    sp->has_uscar       = has_uscar_bits;
+    sp->head_dim        = head_dim;
+    sp->n_q_heads       = n_q_heads;
+    sp->step_idx        = (uint32_t)step_idx;
+    sp->n_kv_heads      = n_kv_heads;
+    sp->sal_decay       = cfg->sal_decay;
+    sp->surp_thresh     = cfg->surp_thresh;
+    sp->so2_phase_dim   = cfg->so2_phase_dim;
+    sp->so2_base_freq   = cfg->so2_base_freq;
+    sp->ring_beta       = cfg->scache_ring_beta;
+    sp->sink_len        = cfg->sink_len;
+    sp->bank_cfg        = scar_core_qw4_pack_bank_cfg(nb, wb, 0xFFu, kb);
+    sp->bank_ctrl_flags = scar_core_qw4_pack_bank_ctrl(cfg->ring_fp16, has_tag, cfg->ring_elastic, 0u) |
+                          (cfg->biorth_fp16 ? (uint32_t)SCAR_QW4_SC_CTRL_BIORTH_FP16 : 0u) |
+                          extra_ctrl;
+    sp->write_tag       = (has_tag && bank_write_tags != NULL &&
+                           (cfg->ring_banks[wb].policy_flags & SCAR_QW4_BANK_SUPERSEDE) != 0u)
+        ? bank_write_tags[wb] : 0u;
+    sp->hier_block_sz   = (cfg->hier_prune != 0 && has_hier_balls != 0 &&
+                           scar_core_qw4_hier_num_blocks(cfg->ring_len) > 0u)
+        ? (uint32_t)SCAR_QW4_HIER_BLOCK_SIZE : 0u;
 }
 
 /* Wave 2D-4 DRY: Single-source host/UMA MasterCtrlRing bounding-ball invalidation, exact sealing,
@@ -1322,6 +1383,74 @@ static inline int scar_qw4_align_4k_dma_slot_stride(
     uint64_t with_slack = raw_pair_sz;
     if (scar_checked_add_u64(&with_slack, 4096ULL) != 0) return -1;
     return scar_checked_align_pow2_u64(with_slack, 4096ULL, out_stride);
+}
+
+/* Wave 2M-1 DRY: Pure-C deterministic planner for time-multiplexing the 2 ping-pong prefill
+ * LayerMoESlab staging windows onto disjoint contiguous tail slices of existing S3-FIFO pool buffers.
+ * Never straddles across two MTLBuffers, skips partial tail pools smaller than 1 slab, enforces
+ * 64B Law-8 alignment & overflow-safe bounds, and guarantees >= min_keep_slots remain unaliased. */
+typedef struct {
+    uint32_t pool_idx[2];
+    uint32_t slot_start[2];
+    uint64_t byte_off[2];
+    uint32_t slab_slots;
+    int      valid;
+} ScarQw4SlabAliasPlan;
+
+static inline int scar_qw4_plan_slab_alias(
+    uint32_t pool_slots,
+    uint32_t slots_per_pool,
+    uint32_t num_pools,
+    uint64_t slot_stride,
+    uint64_t max_slab_bytes,
+    uint32_t min_keep_slots,
+    ScarQw4SlabAliasPlan* out_plan
+) {
+    if (out_plan == NULL) return -1;
+    memset(out_plan, 0, sizeof(*out_plan));
+    if (pool_slots == 0u || slots_per_pool == 0u || num_pools == 0u ||
+        slot_stride == 0ULL || max_slab_bytes == 0ULL || (slot_stride & 63ULL) != 0ULL) {
+        return -1;
+    }
+    const uint64_t prev_pools_slots = (uint64_t)(num_pools - 1u) * (uint64_t)slots_per_pool;
+    if (prev_pools_slots >= (uint64_t)pool_slots) return -1;
+    const uint64_t last_pool_slots = (uint64_t)pool_slots - prev_pools_slots;
+    if (last_pool_slots > (uint64_t)slots_per_pool) return -1;
+
+    const uint64_t k_slab64 = 1ULL + (max_slab_bytes - 1ULL) / slot_stride;
+    if (k_slab64 > (uint64_t)slots_per_pool) return -1;
+    if (k_slab64 > ((uint64_t)pool_slots >> 1)) return -1;
+    const uint32_t k_slab = (uint32_t)k_slab64;
+    const uint32_t total_res = 2u * k_slab;
+    if (pool_slots <= total_res || (pool_slots - total_res) < min_keep_slots) return -1;
+
+    ScarQw4SlabAliasPlan tmp;
+    memset(&tmp, 0, sizeof(tmp));
+    uint32_t placed = 0u;
+    for (uint32_t pool_rem = num_pools; pool_rem > 0u && placed < 2u; --pool_rem) {
+        const uint32_t p = pool_rem - 1u;
+        uint32_t rem = (p + 1u < num_pools) ? slots_per_pool : (uint32_t)last_pool_slots;
+        uint64_t p_bytes = 0ULL;
+        if (scar_checked_mul_u64((uint64_t)rem, slot_stride, &p_bytes) != 0) return -1;
+        while (rem >= k_slab && placed < 2u) {
+            const uint32_t local_start = rem - k_slab;
+            uint64_t boff = 0ULL;
+            uint64_t bend = 0ULL;
+            if (scar_checked_mul_u64((uint64_t)local_start, slot_stride, &boff) != 0) return -1;
+            bend = boff;
+            if (scar_checked_add_u64(&bend, max_slab_bytes) != 0 || bend > p_bytes) return -1;
+            tmp.pool_idx[placed]   = p;
+            tmp.slot_start[placed] = p * slots_per_pool + local_start;
+            tmp.byte_off[placed]   = boff;
+            rem -= k_slab;
+            placed++;
+        }
+    }
+    if (placed != 2u) return -1;
+    tmp.slab_slots = k_slab;
+    tmp.valid      = 1;
+    *out_plan = tmp;
+    return 0;
 }
 
 #ifdef __cplusplus

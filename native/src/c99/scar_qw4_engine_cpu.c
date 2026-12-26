@@ -1293,8 +1293,7 @@ int scar_qw4_cpu_open(
                 goto fail;
             }
             const int has_birth = scar_core_qw4_ring_aux_has_birth(cfg.num_ring_banks, cfg.ring_elastic);
-            const int has_tag = (cfg.num_ring_banks >= 2u &&
-                                 scar_qw4_banks_have_flag(cfg.ring_banks, cfg.num_ring_banks, SCAR_QW4_BANK_SUPERSEDE)) ? 1 : 0;
+            const int has_tag = scar_qw4_banks_have_supersede(cfg.ring_banks, cfg.num_ring_banks);
             const uint32_t kb = (cfg.biorth_buckets > 0u) ? cfg.biorth_buckets : 1u;
             const size_t wf_n = sc_sz.w_fast_bytes / sizeof(float);
             const size_t rg_n = (size_t)cfg.ring_len * (size_t)kv_out;

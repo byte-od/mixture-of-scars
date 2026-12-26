@@ -196,6 +196,15 @@ static inline int scar_qw4_banks_have_flag(
     return 0;
 }
 
+/* Wave 2M-1 DRY: Single-source multi-bank SUPERSEDE tag-plane predicate (requires num_banks >= 2u, preventing
+ * single-bank aux-plane size/index drift across C99 CPU, Containers, Agent, Apple Metal, and NVIDIA CUDA). */
+static inline int scar_qw4_banks_have_supersede(
+    const ScarQw4RingBankSpec* banks,
+    uint32_t num_banks
+) {
+    return (num_banks >= 2u && scar_qw4_banks_have_flag(banks, num_banks, SCAR_QW4_BANK_SUPERSEDE)) ? 1 : 0;
+}
+
 /* Wave 2D-0 DRY: Fail-closed validator for selective bank_clear_mask across C99 / Metal / CUDA.
  * K == 1 rejects non-zero bank_mask so SCARQW4S v1 immutable step_idx causality is never violated (use reset_state). */
 static inline int scar_qw4_validate_bank_clear_mask(uint32_t bank_mask, uint32_t num_banks) {
@@ -1182,7 +1191,7 @@ int  scar_qw4_metal_prefill_tokens(
 );
 /* Wave 2J-3: Zero-SCache-Clone GPU-Shadow speculative batch verification (1 <= count <= SCAR_QW4_SPEC_MAX_BATCH).
  * Exact vs sequential when rval+count <= b_cap (up to SGM FP16 tolerance); matches Wave 2H-2 chunked SCache when evicting;
- * transparently falls back to sequential early-exit step_token_ex when ineligible (uscar, hier_prune, small bank, sink-fill, OOM). */
+ * transparently falls back to sequential early-exit step_token_ex when ineligible (active uscar, small bank, sink-fill, OOM). */
 int  scar_qw4_metal_spec_verify_tokens(
     ScarQw4MetalEngine* eng,
     const uint32_t* token_ids,
