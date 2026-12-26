@@ -43,6 +43,7 @@ typedef struct {
     uint32_t            prefix_stride;
     float               temp;
     int                 do_self_test;
+    int                 non_selftest_opt_set;
     int                 uscar_create;
     int                 auto_rrr_drain;
     int                 biorth_buckets_set;
@@ -77,26 +78,22 @@ static inline int scar_qw4_tool_parse_common_opt(
         return 1;
     } else if (strcmp(a, "--verify-crc") == 0) {
         o->cfg.verify_crc = 1;
-        return 1;
     } else if (strcmp(a, "--no-verify-crc") == 0) {
         o->cfg.verify_crc = 0;
-        return 1;
     } else if (strcmp(a, "--state-dir") == 0) {
-        return (scar_cli_parse_path_arg(prog_tag, "--state-dir", argc, argv, io_idx, &o->state_dir) == 0) ? 1 : -1;
+        if (scar_cli_parse_path_arg(prog_tag, "--state-dir", argc, argv, io_idx, &o->state_dir) != 0) return -1;
     } else if (strcmp(a, "--disk-cache-entries") == 0) {
         if (++(*io_idx) >= argc ||
             scar_cli_parse_u32_bounded(prog_tag, "--disk-cache-entries", argv[*io_idx], 0u,
                                        SCAR_QW4_DISK_PREFIX_CACHE_MAX_ENTRIES, &o->disk_cache_entries) != 0) {
             return -1;
         }
-        return 1;
     } else if (strcmp(a, "--disk-cache-mb") == 0) {
         if (++(*io_idx) >= argc ||
             scar_cli_parse_u32_bounded(prog_tag, "--disk-cache-mb", argv[*io_idx], 0u,
                                        SCAR_QW4_DISK_PREFIX_CACHE_MAX_MB, &o->disk_cache_mb) != 0) {
             return -1;
         }
-        return 1;
     } else if (strcmp(a, "--prefix-stride") == 0) {
         if (++(*io_idx) >= argc ||
             scar_cli_parse_u32_bounded(prog_tag, "--prefix-stride", argv[*io_idx], 0u,
@@ -109,28 +106,24 @@ static inline int scar_qw4_tool_parse_common_opt(
                     (unsigned)SCAR_QW4_PREFIX_CACHE_MAX_TOKENS, o->prefix_stride);
             return -1;
         }
-        return 1;
     } else if (strcmp(a, "--model") == 0) {
-        return (scar_cli_parse_path_arg(prog_tag, "--model", argc, argv, io_idx, &o->model_path) == 0) ? 1 : -1;
+        if (scar_cli_parse_path_arg(prog_tag, "--model", argc, argv, io_idx, &o->model_path) != 0) return -1;
     } else if (strcmp(a, "--engram") == 0) {
-        return (scar_cli_parse_path_arg(prog_tag, "--engram", argc, argv, io_idx, &o->engram_path) == 0) ? 1 : -1;
+        if (scar_cli_parse_path_arg(prog_tag, "--engram", argc, argv, io_idx, &o->engram_path) != 0) return -1;
     } else if (strcmp(a, "--bpe") == 0) {
-        return (scar_cli_parse_path_arg(prog_tag, "--bpe", argc, argv, io_idx, &o->bpe_path) == 0) ? 1 : -1;
+        if (scar_cli_parse_path_arg(prog_tag, "--bpe", argc, argv, io_idx, &o->bpe_path) != 0) return -1;
     } else if (strcmp(a, "--uscar") == 0) {
-        return (scar_cli_parse_path_arg(prog_tag, "--uscar", argc, argv, io_idx, &o->uscar_path) == 0) ? 1 : -1;
+        if (scar_cli_parse_path_arg(prog_tag, "--uscar", argc, argv, io_idx, &o->uscar_path) != 0) return -1;
     } else if (strcmp(a, "--uscar-create") == 0) {
         o->uscar_create = 1;
-        return 1;
     } else if (strcmp(a, "--auto-rrr") == 0) {
         o->auto_rrr_drain = 1;
-        return 1;
     } else if (strcmp(a, "--no-auto-rrr") == 0) {
         o->auto_rrr_drain = 0;
-        return 1;
     } else if (strcmp(a, "--load-state") == 0) {
-        return (scar_cli_parse_path_arg(prog_tag, "--load-state", argc, argv, io_idx, &o->load_state_path) == 0) ? 1 : -1;
+        if (scar_cli_parse_path_arg(prog_tag, "--load-state", argc, argv, io_idx, &o->load_state_path) != 0) return -1;
     } else if (strcmp(a, "--save-state") == 0) {
-        return (scar_cli_parse_path_arg(prog_tag, "--save-state", argc, argv, io_idx, &o->save_state_path) == 0) ? 1 : -1;
+        if (scar_cli_parse_path_arg(prog_tag, "--save-state", argc, argv, io_idx, &o->save_state_path) != 0) return -1;
     } else if (strcmp(a, "--backend") == 0) {
         if (++(*io_idx) >= argc) {
             fprintf(stderr, "%s missing value for --backend\n", prog_tag);
@@ -144,21 +137,18 @@ static inline int scar_qw4_tool_parse_common_opt(
             fprintf(stderr, "%s --backend must be auto|metal|cuda|cpu (got '%s')\n", prog_tag, o->backend_str);
             return -1;
         }
-        return 1;
     } else if (strcmp(a, "--ring-len") == 0) {
         if (++(*io_idx) >= argc ||
             scar_cli_parse_u32_bounded(prog_tag, "--ring-len", argv[*io_idx],
                                        SCAR_QW4_MIN_RING_LEN, SCAR_QW4_MAX_RING_LEN, &o->cfg.ring_len) != 0) {
             return -1;
         }
-        return 1;
     } else if (strcmp(a, "--biorth-slots") == 0) {
         if (++(*io_idx) >= argc ||
             scar_cli_parse_u32_bounded(prog_tag, "--biorth-slots", argv[*io_idx],
                                        SCAR_QW4_MIN_BIORTH_SLOTS, SCAR_QW4_MAX_BIORTH_TOTAL_SLOTS, &o->cfg.biorth_slots) != 0) {
             return -1;
         }
-        return 1;
     } else if (strcmp(a, "--biorth-buckets") == 0) {
         if (++(*io_idx) >= argc ||
             scar_cli_parse_u32_bounded(prog_tag, "--biorth-buckets", argv[*io_idx],
@@ -171,14 +161,12 @@ static inline int scar_qw4_tool_parse_common_opt(
             return -1;
         }
         o->biorth_buckets_set = 1;
-        return 1;
     } else if (strcmp(a, "--sink-len") == 0) {
         if (++(*io_idx) >= argc ||
             scar_cli_parse_u32_bounded(prog_tag, "--sink-len", argv[*io_idx],
                                        0u, SCAR_QW4_MAX_SINK_LEN, &o->cfg.sink_len) != 0) {
             return -1;
         }
-        return 1;
     } else if (strcmp(a, "--sal-decay") == 0) {
         if (++(*io_idx) >= argc ||
             scar_cli_parse_f32_bounded(prog_tag, "--sal-decay", argv[*io_idx],
@@ -186,32 +174,27 @@ static inline int scar_qw4_tool_parse_common_opt(
                                        &o->cfg.sal_decay) != 0) {
             return -1;
         }
-        return 1;
     } else if (strcmp(a, "--surp-thresh") == 0) {
         if (++(*io_idx) >= argc ||
             scar_cli_parse_f32_bounded(prog_tag, "--surp-thresh", argv[*io_idx],
                                        0.0f, 1.0f, &o->cfg.surp_thresh) != 0) {
             return -1;
         }
-        return 1;
     } else if (strcmp(a, "--temp") == 0) {
         if (++(*io_idx) >= argc ||
             scar_cli_parse_f32_bounded(prog_tag, "--temp", argv[*io_idx], 0.0f, 1000.0f, &o->temp) != 0) {
             return -1;
         }
-        return 1;
     } else if (strcmp(a, "--vacuum-kappa") == 0) {
         if (++(*io_idx) >= argc ||
             scar_cli_parse_f32_bounded(prog_tag, "--vacuum-kappa", argv[*io_idx], 0.0f, 1.0f, &o->cfg.vacuum_kappa) != 0) {
             return -1;
         }
-        return 1;
     } else if (strcmp(a, "--anti-loop") == 0) {
         if (++(*io_idx) >= argc ||
             scar_cli_parse_f32_nonneg(prog_tag, "--anti-loop", argv[*io_idx], &o->cfg.anti_loop_pen) != 0) {
             return -1;
         }
-        return 1;
     } else if (strcmp(a, "--so2-phase") == 0) {
         if (++(*io_idx) >= argc ||
             scar_cli_parse_u32_bounded(prog_tag, "--so2-phase", argv[*io_idx], 0u, SCAR_QW4_MAX_HEAD_DIM, &o->cfg.so2_phase_dim) != 0) {
@@ -221,14 +204,12 @@ static inline int scar_qw4_tool_parse_common_opt(
             fprintf(stderr, "%s --so2-phase must be 0 or a multiple of 64 (got %u)\n", prog_tag, o->cfg.so2_phase_dim);
             return -1;
         }
-        return 1;
     } else if (strcmp(a, "--ring-beta") == 0) {
         if (++(*io_idx) >= argc ||
             scar_cli_parse_f32_bounded(prog_tag, "--ring-beta", argv[*io_idx], 1.0e-4f,
                                        SCAR_QW4_SCACHE_RING_BETA_MAX_F32, &o->cfg.scache_ring_beta) != 0) {
             return -1;
         }
-        return 1;
     } else if (strcmp(a, "--ring-profile") == 0) {
         if (++(*io_idx) >= argc ||
             scar_qw4_parse_ring_profile_str(argv[*io_idx], &o->ring_profile) != 0) {
@@ -236,45 +217,39 @@ static inline int scar_qw4_tool_parse_common_opt(
                     prog_tag, (*io_idx < argc) ? argv[*io_idx] : "(missing)");
             return -1;
         }
-        return 1;
     } else if (strcmp(a, "--ring-fp16") == 0) {
         o->cfg.ring_fp16 = 1;
-        return 1;
     } else if (strcmp(a, "--biorth-fp16") == 0) {
         o->cfg.biorth_fp16 = 1;
-        return 1;
     } else if (strcmp(a, "--ring-elastic") == 0) {
         o->cfg.ring_elastic = 1;
-        return 1;
     } else if (strcmp(a, "--hier-prune") == 0) {
         o->cfg.hier_prune = 1;
-        return 1;
     } else if (strcmp(a, "--auto-cap-gain") == 0) {
         if (++(*io_idx) >= argc ||
             scar_cli_parse_f32_bounded(prog_tag, "--auto-cap-gain", argv[*io_idx],
                                        0.0f, SCAR_CAP_GAIN_MAX_F32, &o->cfg.auto_cap_gain) != 0) {
             return -1;
         }
-        return 1;
     } else if (strcmp(a, "--reactive-anti-loop") == 0) {
         o->cfg.reactive_anti_loop = 1;
-        return 1;
     } else if (strcmp(a, "--think-budget") == 0) {
         if (++(*io_idx) >= argc ||
             scar_cli_parse_u32_bounded(prog_tag, "--think-budget", argv[*io_idx],
                                        0u, SCAR_QW4_AGENT_HARD_MAX_TOKENS, &o->think_budget) != 0) {
             return -1;
         }
-        return 1;
     } else if (strcmp(a, "--spec-draft") == 0) {
         if (++(*io_idx) >= argc ||
             scar_cli_parse_u32_bounded(prog_tag, "--spec-draft", argv[*io_idx],
                                        0u, SCAR_QW4_SPEC_MAX_DRAFT, &o->spec_draft) != 0) {
             return -1;
         }
-        return 1;
+    } else {
+        return 0;
     }
-    return 0;
+    o->non_selftest_opt_set = 1;
+    return 1;
 }
 
 typedef struct {
@@ -314,7 +289,7 @@ static inline int scar_qw4_tool_open_engine(
 ) {
     memset(out_te, 0, sizeof(*out_te));
     ScarQw4EngineConfig cfg = o->cfg;
-    if (!o->biorth_buckets_set && cfg.biorth_slots > SCAR_QW4_MAX_BIORTH_BUCKET_SLOTS) {
+    if (!o->biorth_buckets_set && cfg.biorth_buckets <= 1u) {
         cfg.biorth_buckets = scar_core_qw4_auto_biorth_buckets(cfg.biorth_slots);
     }
     if (o->ring_profile != SCAR_QW4_RING_PROFILE_SINGLE) {
@@ -831,7 +806,7 @@ static inline void scar_qw4_tool_print_common_opts(FILE* fp) {
         "  --ring-elastic            Enable 2-Zone Elastic Bank-0 retention (protected 25%% tail + attn head)\n"
         "  --hier-prune              Enable 2-Level MasterCtrlRing exact 0.0-ULP Cauchy-Schwarz block pruning\n"
         "  --biorth-slots <4..8192>  Per-KV-head BiorthogonalDualWheel total slots (default: 256)\n"
-        "  --biorth-buckets <1..128> Power-of-2 Walsh-Rademacher Biorth buckets (auto-derived when >256 slots)\n"
+        "  --biorth-buckets <1..128> Power-of-2 Walsh-Rademacher Biorth buckets (auto-derived when >64 slots)\n"
         "  --sink-len <0..8>         Pinned attention sink slots (default: 4)\n"
         "  --sal-decay <f32>         Biorth/Ring salience decay in [0.9,0.99999] (default: 0.9995)\n"
         "  --surp-thresh <f32>       Biorth admission surprise threshold in [0,1] (default: 0.05)\n"

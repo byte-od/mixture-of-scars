@@ -1,6 +1,6 @@
 # Categoria C2 — `SCache MH` BiorthogonalDualWheel, `knorm`, `ScarRingBank` & `MasterCtrlRing`
 
-> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `C2`** · **`224` Estado 1 + `24` Estado 2 = `248` símbolos (`0` Estado 3)**
+> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `C2`** · **`227` Estado 1 + `24` Estado 2 = `251` símbolos (`0` Estado 3)**
 
 ## Categoria C2 — `SCache MH` BiorthogonalDualWheel, `knorm`, `ScarRingBank` & `MasterCtrlRing`
 
@@ -78,7 +78,10 @@
 | `scar_core_qw4_biorth_fallback_g2_f32` | `native/include/scar_math_2e_core.inc` | All | Projeção quadrática fail-closed `g^2 ∈ [0, 1]` (`scar_core_isfinite_f32` `sNaN`-safe + `\|g\|>=1 -> 1.0f`) no fallback `!ginv_ok` Biorth |
 | `scar_qw4_biorth_fallback_g2_f64` | `native/include/scar_math_2e.h` | C/C++/CUDA | Wrapper FP64 `float-cast-overflow`-safe (`scar_isfinite_f64` + `\|g\| < 1.0` pré-cast `float`) para `!ginv_ok` Biorth |
 | `scar_core_qw4_biorth_route_bucket_ex_f32` | `native/include/scar_math_2e_core.inc` | All | Roteador único `H_8` completo 7-caracteres sobre `[c_start..hd-1]` invariante a tempo próprio `SO(2)` |
-| `scar_core_qw4_auto_biorth_buckets` | `native/include/scar_math_2e_core.inc` | All | Derivador determinístico de `biorth_buckets` potência de 2 (`>= 64` slots/balde preferencial) quando `--biorth-slots > 256` |
+| `scar_core_qw4_auto_biorth_buckets` | `native/include/scar_math_2e_core.inc` | All | Derivador determinístico de `biorth_buckets` potência de 2 (`>= 64` slots/balde preferencial) quando `--biorth-slots > 64` (`128->2, 256->4, 4096->64, 8192->128`) |
+| `scar_core_qw4_sanitize_inv_temp_f32` | `native/include/scar_math_2e_core.inc` | All | Sanitizador Law-7 bit-a-bit de `inv_temp` (positivo finito ou `1.0f`, compartilhado por C99/Metal/CUDA Stage-1/Stage-3) |
+| `scar_core_qw4_unscale_m8_2e_f32` | `native/include/scar_math_2e_core.inc` | All | Reescalador puro-inteiro `2^E` de margem `m_8` para escala raw-logit (`scaled_m8 / inv_temp`, 100% Apple AGX DAZ/FTZ-imune e overflow-safe) |
+| `scar_core_qw4_biorth_supersede_eligible_f32` | `native/include/scar_math_2e_core.inc` | All | Predicado único de elegibilidade NoPE supersede (`evict_step > slot_birth && cand_sal >= slot_sal`) protegendo agulhas de alta saliência contra erosão por filler |
 | `scar_core_qw4_map_biorth_slot_pref` | `native/include/scar_math_2e_core.inc` | All | Busca binária $\mathcal{O}(\log_2 k_b)$ compartilhada sobre prefix-sum `bpref[kb+1]` para mapeamento linear -> `(bk, m_loc)` |
 | `scar_core_qw4_vec_cos_2e_f32_f16` | `native/include/scar_math_2e_core.inc` | All | Cosseno `2^E` Law-7 FTZ/overflow-imune entre vetor FP32 e `BIORTH_FP16` |
 | `SCAR_QW4_SC_CTRL_BIORTH_FP16` | `native/include/scar_math_2e_core.inc` | All | Bit `0x08u` de `bank_ctrl_flags` habilitando `BIORTH_FP16` |

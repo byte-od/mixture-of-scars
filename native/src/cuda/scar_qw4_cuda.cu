@@ -3077,7 +3077,7 @@ __global__ void k_qw4_scache_mh_biorth_update(
                             uint32_t bbit = (uint32_t)__ffs((int)wm) - 1u;
                             wm &= (wm - 1u);
                             uint32_t m = (w << 5u) + bbit;
-                            if (m < bc && evict_step_b > bb_h[m]) {
+                            if (m < bc && scar_core_qw4_biorth_supersede_eligible_f32(evict_step_b, bb_h[m], s_eff, bsal_h[m]) != 0) {
                                 float cv = (is_bfp16 != 0)
                                     ? scar_core_qw4_vec_cos_2e_f32_f16(vr_src, ((const uint16_t*)bv_h) + (size_t)m * (size_t)hd, hd)
                                     : scar_core_qw4_vec_cos_2e_f32(vr_src, ((const float*)bv_h) + (size_t)m * (size_t)hd, hd);
@@ -4848,6 +4848,7 @@ __global__ void k_qw4_tsallis15_stage1(
     }
     __syncthreads();
 
+    const float inv_t = scar_core_qw4_sanitize_inv_temp_f32(sp.inv_temp);
     uint32_t local_fin = 0u;
     float    local_max = -SCAR_FLT_MAX_F32;
     size_t   stride    = (size_t)gridDim.x * 256u;
@@ -4855,7 +4856,7 @@ __global__ void k_qw4_tsallis15_stage1(
         uint32_t i = (uint32_t)i64;
         float lv = logits_in[i];
         if (scar_core_isfinite_f32(lv)) local_fin = 1u;
-        float v = scar_dev_sanitize(scar_dev_sanitize(lv) * sp.inv_temp);
+        float v = scar_dev_sanitize(lv);
         if ((rlen > 0u || lnext < V) && ((s_bloom[(i >> 5) & 7u] & (1u << (i & 31u))) != 0u)) {
             if (al_pen > 0.0f) {
                 for (uint32_t r = 0u; r < rlen; ++r) {
@@ -4877,6 +4878,7 @@ __global__ void k_qw4_tsallis15_stage1(
                 }
             }
         }
+        v = scar_dev_sanitize(v * inv_t);
         logits_work[i] = v;
         if (v > local_max) local_max = v;
     }
@@ -5045,9 +5047,11 @@ __global__ void k_qw4_tsallis15_stage3(
 
         double zmax_eff = (double)zmax;
         if (sp.cap_gain > 0.0f) {
-            cap_m8 = (ccnt >= k_cap)
+            const float inv_t = scar_core_qw4_sanitize_inv_temp_f32(sp.inv_temp);
+            float scaled_m8 = (ccnt >= k_cap)
                 ? qw4_cu_top8_margin_256([&](uint32_t i) -> float { return s_cval[i]; }, ccnt, tid, warp, lane)
                 : qw4_cu_top8_margin_256([&](uint32_t i) -> float { return logits_work[i]; }, V, tid, warp, lane);
+            cap_m8 = scar_core_qw4_unscale_m8_2e_f32(scaled_m8, inv_t);
             cap_gain_mult = scar_core_qw4_adaptive_inv_temp_f32(1.0f, sp.cap_gain, cap_m8);
             /* Wave 2J-1b: Pre-cap_gain exact 1-pass Tsallis-1.5 vacuum guard (prevents noise sharpening from masking 0xFFFFFFFFu abstention!). */
             if (cap_gain_mult != 1.0f && sp.vacuum_kappa > 0.0f && ccnt > 1u) {
@@ -5134,7 +5138,9 @@ __global__ void k_qw4_tsallis15_stage3(
 
     /* Exact full-vocab Tsallis-1.5 fallback (cand_cnt == 0 || cand_cnt > 1024) */
     if (sp.cap_gain > 0.0f) {
-        cap_m8 = qw4_cu_top8_margin_256([&](uint32_t i) -> float { return logits_work[i]; }, V, tid, warp, lane);
+        const float inv_t = scar_core_qw4_sanitize_inv_temp_f32(sp.inv_temp);
+        float scaled_m8 = qw4_cu_top8_margin_256([&](uint32_t i) -> float { return logits_work[i]; }, V, tid, warp, lane);
+        cap_m8 = scar_core_qw4_unscale_m8_2e_f32(scaled_m8, inv_t);
         cap_gain_mult = scar_core_qw4_adaptive_inv_temp_f32(1.0f, sp.cap_gain, cap_m8);
         if (cap_gain_mult != 1.0f && sp.vacuum_kappa > 0.0f) {
             if (sp.vacuum_kappa > 1.0f) {

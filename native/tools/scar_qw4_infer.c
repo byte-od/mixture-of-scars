@@ -396,14 +396,11 @@ int main(int argc, char** argv) {
             fprintf(stderr, "scar-qw4-infer: unknown option '%s'\n", a);
             return 1;
         }
+        opts.non_selftest_opt_set = 1;
     }
 
     if (opts.do_self_test) {
-        if (collect_calib_path != NULL || opts.model_path != NULL || opts.engram_path != NULL ||
-            opts.bpe_path != NULL || opts.uscar_path != NULL || opts.uscar_create != 0 ||
-            opts.state_dir != NULL || opts.load_state_path != NULL || opts.save_state_path != NULL ||
-            opts.prompt_file_path != NULL || prompt_str != NULL || prompt_csv != NULL ||
-            bench_steps > 0u || bench_prefill > 0u || do_gdpr_wipe || opts.spec_draft > 0u) {
+        if (opts.non_selftest_opt_set) {
             fprintf(stderr, "scar-qw4-infer: --self-test cannot be combined with operational/model/calib options\n");
             return 1;
         }
@@ -529,22 +526,22 @@ int main(int argc, char** argv) {
         memset(&lru_st, 0, sizeof(lru_st));
         (void)scar_qw4_metal_get_lru_stats(te.mtl_eng, &lru_st);
         if (lru_st.enabled != 0u) {
-            printf("[scar-qw4-infer] backend=metal-moe-lru windows=%zu zc_dense=1 wired_mb=%.1f/%.1f lru_pool_mb=%.1f lru_slots=%u pools=%u d_model=%u layers=%u (dn=%u scache=%u moe=%u hc=%u) vocab=%u ring_len=%u biorth=%u sink=%u state_bytes=%llu\n",
+            printf("[scar-qw4-infer] backend=metal-moe-lru windows=%zu zc_dense=1 wired_mb=%.1f/%.1f lru_pool_mb=%.1f lru_slots=%u pools=%u d_model=%u layers=%u (dn=%u scache=%u moe=%u hc=%u) vocab=%u ring_len=%u biorth=%u kb=%u sink=%u state_bytes=%llu\n",
                    scar_qw4_metal_window_count(te.mtl_eng),
                    (double)lru_st.wired_zc_bytes / (1024.0 * 1024.0),
                    (double)lru_st.file_bytes / (1024.0 * 1024.0),
                    (double)lru_st.pool_bytes / (1024.0 * 1024.0),
                    lru_st.pool_slots, lru_st.num_pools,
                    info.d_model, info.num_layers, info.deltanet_layers, info.scache_layers,
-                   info.moe_layers, info.hc_count, info.vocab_size, opts.cfg.ring_len, opts.cfg.biorth_slots, opts.cfg.sink_len,
+                   info.moe_layers, info.hc_count, info.vocab_size, opts.cfg.ring_len, opts.cfg.biorth_slots, info.biorth_buckets, opts.cfg.sink_len,
                    (unsigned long long)te.ops.state_bytes(te.ops.ctx));
         } else {
-            printf("[scar-qw4-infer] backend=metal-zc windows=%zu zc=%d wired_mb=%.1f/%.1f d_model=%u layers=%u (dn=%u scache=%u moe=%u hc=%u) vocab=%u ring_len=%u biorth=%u sink=%u state_bytes=%llu\n",
+            printf("[scar-qw4-infer] backend=metal-zc windows=%zu zc=%d wired_mb=%.1f/%.1f d_model=%u layers=%u (dn=%u scache=%u moe=%u hc=%u) vocab=%u ring_len=%u biorth=%u kb=%u sink=%u state_bytes=%llu\n",
                    scar_qw4_metal_window_count(te.mtl_eng), scar_qw4_metal_is_zero_copy(te.mtl_eng),
                    (double)lru_st.wired_zc_bytes / (1024.0 * 1024.0),
                    (double)lru_st.file_bytes / (1024.0 * 1024.0),
                    info.d_model, info.num_layers, info.deltanet_layers, info.scache_layers,
-                   info.moe_layers, info.hc_count, info.vocab_size, opts.cfg.ring_len, opts.cfg.biorth_slots, opts.cfg.sink_len,
+                   info.moe_layers, info.hc_count, info.vocab_size, opts.cfg.ring_len, opts.cfg.biorth_slots, info.biorth_buckets, opts.cfg.sink_len,
                    (unsigned long long)te.ops.state_bytes(te.ops.ctx));
         }
         (void)fflush(stdout);
@@ -556,23 +553,28 @@ int main(int argc, char** argv) {
         ScarQw4CudaStats cu_st;
         memset(&cu_st, 0, sizeof(cu_st));
         (void)scar_qw4_cuda_get_stats(te.cuda_eng, &cu_st);
-        printf("[scar-qw4-infer] backend=cuda dev=%d sm_%d%d weights_mb=%.1f vram_free_mb=%.1f/%.1f d_model=%u layers=%u (dn=%u scache=%u moe=%u hc=%u) vocab=%u ring_len=%u biorth=%u sink=%u state_bytes=%llu\n",
+        printf("[scar-qw4-infer] backend=cuda dev=%d sm_%d%d weights_mb=%.1f vram_free_mb=%.1f/%.1f d_model=%u layers=%u (dn=%u scache=%u moe=%u hc=%u) vocab=%u ring_len=%u biorth=%u kb=%u sink=%u state_bytes=%llu\n",
                cu_st.device_id, cu_st.cc_major, cu_st.cc_minor,
                (double)cu_st.vram_weights_bytes / (1024.0 * 1024.0),
                (double)cu_st.vram_free_bytes / (1024.0 * 1024.0),
                (double)cu_st.vram_total_bytes / (1024.0 * 1024.0),
                info.d_model, info.num_layers, info.deltanet_layers, info.scache_layers,
-               info.moe_layers, info.hc_count, info.vocab_size, opts.cfg.ring_len, opts.cfg.biorth_slots, opts.cfg.sink_len,
+               info.moe_layers, info.hc_count, info.vocab_size, opts.cfg.ring_len, opts.cfg.biorth_slots, info.biorth_buckets, opts.cfg.sink_len,
                (unsigned long long)te.ops.state_bytes(te.ops.ctx));
         (void)fflush(stdout);
         banner_printed = 1;
     }
 #endif
     if (!banner_printed) {
-        printf("[scar-qw4-infer] backend=c99 d_model=%u layers=%u (dn=%u scache=%u moe=%u hc=%u) vocab=%u ring_len=%u biorth=%u sink=%u state_bytes=%llu\n",
+        printf("[scar-qw4-infer] backend=c99 d_model=%u layers=%u (dn=%u scache=%u moe=%u hc=%u) vocab=%u ring_len=%u biorth=%u kb=%u sink=%u state_bytes=%llu\n",
                info.d_model, info.num_layers, info.deltanet_layers, info.scache_layers,
-               info.moe_layers, info.hc_count, info.vocab_size, opts.cfg.ring_len, opts.cfg.biorth_slots, opts.cfg.sink_len,
+               info.moe_layers, info.hc_count, info.vocab_size, opts.cfg.ring_len, opts.cfg.biorth_slots, info.biorth_buckets, opts.cfg.sink_len,
                (unsigned long long)te.ops.state_bytes(te.ops.ctx));
+    }
+    if (opts.ring_profile == SCAR_QW4_RING_PROFILE_AGENT || opts.ring_profile == SCAR_QW4_RING_PROFILE_AGENT_PRO) {
+        fprintf(stderr,
+                "scar-qw4-infer: advisory: --ring-profile %s reserves multi-role banks (tool/diag/goal) that unstructured CLI prompts do not populate (routing all prompt tokens to Bank 0); prefer --ring-profile think for CLI or scar-qw4-serve for structured messages[] routing.\n",
+                (opts.ring_profile == SCAR_QW4_RING_PROFILE_AGENT_PRO) ? "agent-pro" : "agent");
     }
 
     int exit_code = 0;
@@ -775,6 +777,7 @@ int main(int argc, char** argv) {
         double prefill_ms = 0.0;
         uint32_t cached_prefix_toks = 0u;
         double restore_ms = 0.0;
+        uint64_t total_uscar_hits = 0ULL;
 
         if (prefix_cache != NULL) {
             if (prompt_len > (size_t)SCAR_QW4_STATE_MAX_STEP_IDX) {
@@ -812,6 +815,7 @@ int main(int argc, char** argv) {
             cached_prefix_toks = pf_res.cached_prefix_tokens;
             restore_ms         = pf_res.restore_ms;
             prefill_ms         = pf_res.restore_ms + pf_res.prefill_ms;
+            total_uscar_hits   = pf_res.total_uscar_hits;
         } else {
             double t_prefill0 = scar_monotonic_ms();
             /* Wave C/2E-2: Batched prefill for prompt[0..prompt_len-2] with SKIP_READOUT; when --auto-rrr is active,
@@ -825,12 +829,15 @@ int main(int argc, char** argv) {
                 while (prefix_done < prefix_total) {
                     size_t rem = prefix_total - prefix_done;
                     uint32_t chunk_len = (rem > chunk_cap) ? (uint32_t)chunk_cap : (uint32_t)rem;
+                    ScarQw4StepMetrics chunk_m;
+                    memset(&chunk_m, 0, sizeof(chunk_m));
                     if (te.ops.prefill_tokens(te.ops.ctx, prompt_ids + prefix_done, chunk_len,
-                                              SCAR_QW4_STEP_SKIP_READOUT, NULL, NULL) != 0) {
+                                              SCAR_QW4_STEP_SKIP_READOUT, NULL, &chunk_m) != 0) {
                         free(prompt_ids);
                         exit_code = 1;
                         goto done;
                     }
+                    total_uscar_hits += chunk_m.batch_uscar_hits;
                     prefix_done += (size_t)chunk_len;
                     if (mid_prefill_rrr &&
                         (prefix_done < prefix_total || prefix_total >= (size_t)SCAR_QW4_AUTO_RRR_PREFILL_STRIDE)) {
@@ -860,6 +867,7 @@ int main(int argc, char** argv) {
                 exit_code = 1;
                 goto done;
             }
+            total_uscar_hits += (uint64_t)last_m.uscar_hits;
             prefill_ms = scar_monotonic_ms() - t_prefill0;
         }
         double prefill_tps = (prefill_ms > 0.0) ? ((double)prompt_len / (prefill_ms / 1000.0)) : 0.0;
@@ -970,6 +978,7 @@ int main(int argc, char** argv) {
                     if (stepped_m[si].cap_margin_m8 < m8_min) m8_min = stepped_m[si].cap_margin_m8;
                     m8_sum += (double)stepped_m[si].cap_margin_m8;
                     m8_cnt++;
+                    total_uscar_hits += (uint64_t)stepped_m[si].uscar_hits;
                 }
                 /* Emit verified speculative draft tokens [1..n_stepped-1] (guaranteed non-stop, non-vacuum, within max_tokens!) */
                 for (uint32_t si = 1u; si < n_stepped && gen_tokens < max_tokens; ++si) {
@@ -1003,6 +1012,10 @@ int main(int argc, char** argv) {
                         goto done;
                     }
                     if (brc > 0) {
+                        if (last_m.cap_margin_m8 < m8_min) m8_min = last_m.cap_margin_m8;
+                        m8_sum += (double)last_m.cap_margin_m8;
+                        m8_cnt++;
+                        total_uscar_hits += last_m.batch_uscar_hits;
                         for (uint32_t ci = 0u; ci < n_close; ++ci) {
                             infer_emit_bpe_token(bpe, close_toks[ci], 0, gen_audit, sizeof(gen_audit), &gen_audit_len, NULL, NULL);
                             if (drafter != NULL) scar_qw4_token_drafter_push(drafter, close_toks[ci]);
@@ -1027,9 +1040,9 @@ int main(int argc, char** argv) {
             ? scar_forensic_longest_common_substring_c99(gen_audit, half_g, gen_audit + half_g, gen_audit_len - half_g)
             : 0u;
         double m8_mean = (m8_cnt > 0u) ? (m8_sum / (double)m8_cnt) : 0.0;
-        printf("\n[scar-qw4-infer] done delta_bytes=%lld support=%u max_prob=%.4f m8=%.4f min_m8=%.4f mean_m8=%.4f pruned=%u uscar_hits=%u lcs_prompt=%u lcs_self=%u prefill_tok=%zu prefill_ms=%.1f prefill_tps=%.2f decode_tok=%u decode_ms=%.1f decode_tps=%.2f",
+        printf("\n[scar-qw4-infer] done delta_bytes=%lld support=%u max_prob=%.4f m8=%.4f min_m8=%.4f mean_m8=%.4f pruned=%u uscar_hits=%llu lcs_prompt=%u lcs_self=%u prefill_tok=%zu prefill_ms=%.1f prefill_tps=%.2f decode_tok=%u decode_ms=%.1f decode_tps=%.2f",
                (long long)last_m.delta_bytes, last_m.support_size, last_m.max_prob, last_m.cap_margin_m8,
-               (double)m8_min, m8_mean, last_m.hier_pruned_blocks, last_m.uscar_hits, lcs_prompt, lcs_self, prompt_len, prefill_ms, prefill_tps,
+               (double)m8_min, m8_mean, last_m.hier_pruned_blocks, (unsigned long long)total_uscar_hits, lcs_prompt, lcs_self, prompt_len, prefill_ms, prefill_tps,
                gen_tokens, dec_ms, dec_tps);
         if (opts.spec_draft > 0u) {
             double acc_pct = (spec_stats.drafted_tokens > 0ULL)

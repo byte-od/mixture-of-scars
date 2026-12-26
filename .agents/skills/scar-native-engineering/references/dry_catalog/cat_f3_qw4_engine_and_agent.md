@@ -1,6 +1,6 @@
 # Categoria F3 — `scar_qw4_engine.h`, `scar_qw4_internal.h`, `scar_qw4_agent.h` & `PrefixCache`/ChatML
 
-> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `F3`** · **`211` Estado 1 + `8` Estado 2 = `219` símbolos (`0` Estado 3)**
+> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `F3`** · **`219` Estado 1 + `7` Estado 2 = `226` símbolos (`0` Estado 3)**
 
 ## Categoria F3 — `scar_qw4_engine.h`, `scar_qw4_internal.h`, `scar_qw4_agent.h` & `PrefixCache`/ChatML
 
@@ -91,6 +91,10 @@
 | `scar_qw4_metal_bank_set_tag` | `native/include/scar_qw4_engine.h` | C/C++ | Setter/supersede O(1) de tag `ArtifactRing` Metal |
 | `scar_qw4_cuda_bank_set_tag` | `native/include/scar_qw4_engine.h` | C/C++/CUDA | Setter/supersede O(1) Zero-Sync de tag `ArtifactRing` CUDA |
 | `scar_qw4_detect_recent_cycle` | `native/include/scar_qw4_engine.h` | C/C++/CUDA | Detector determinístico de período de ciclo `1..16` no anel circular `recent_tokens` + `loop_next_tok` |
+| `SCAR_QW4_THINK_MDL_P1_MIN_REPS` | `native/include/scar_qw4_engine.h` | C/C++ | Piso canônico `8u` de repetições consecutivas `p=1` para disparo do freio MDL `<think>` |
+| `SCAR_QW4_THINK_MDL_MIN_SPAN` | `native/include/scar_qw4_engine.h` | C/C++ | Span mínimo canônico `24u` tokens (`r*p >= 24`) para disparo do freio MDL `<think>` |
+| `SCAR_QW4_THINK_MDL_MIN_REPS` | `native/include/scar_qw4_engine.h` | C/C++ | Repetições mínimas canônicas `3u` (`r >= 3`) para disparo do freio MDL `<think>` |
+| `scar_qw4_detect_think_loop_mdl` | `native/include/scar_qw4_engine.h` | C/C++ | Detector determinístico MDL anti-falso-positivo de loop `<think>` (`p=1 r>=8`; `p∈[2..16] r>=3 && r*p>=24`, `r_need*p <= rlen`) |
 | `scar_qw4_reactive_pen_f32` | `native/include/scar_qw4_engine.h` | C/C++/CUDA | Calculadora única de penalidade de repulsão reativa em ciclo |
 | `scar_qw4_init_gpu_sample_params` | `native/include/scar_qw4_internal.h` | C/C++/CUDA | Construtor único de `ScarGpuQw4SampleParams` (incl. `auto_cap_gain` + detecção reativa de ciclo) |
 | `scar_qw4_hier_invalidate_bank_host` | `native/include/scar_qw4_internal.h` | C/C++ | Invalidador O(1) de bolas `MasterCtrlRing` sobrepostas a um banco em `bank_clear_mask`/`bank_set_tag` |
@@ -200,6 +204,9 @@
 | `SCAR_QW4_THINK_CLOSE_TAG` | `native/include/scar_qw4_agent.h` | C/C++ | Delimitador canônico `"</think>"` |
 | `SCAR_QW4_THINK_CLOSE_TAG_LEN` | `native/include/scar_qw4_agent.h` | C/C++ | Comprimento estático `8u` de `SCAR_QW4_THINK_CLOSE_TAG` |
 | `SCAR_QW4_THINK_CLOSE_MAX_TOKS` | `native/include/scar_qw4_agent.h` | C/C++ | Teto canônico `16u` de tokens injetados ao fechar `</think>\n\n` |
+| `SCAR_QW4_THINK_GRACE_MIN_BUDGET` | `native/include/scar_qw4_agent.h` | C/C++ | Orçamento mínimo `64u` para ativar janela suave pré-teto de fechamento em fronteira de cláusula `<think>` |
+| `SCAR_QW4_THINK_GRACE_MAX_TOKS` | `native/include/scar_qw4_agent.h` | C/C++ | Teto `48u` tokens da janela suave pré-teto em fronteira de cláusula `<think>` |
+| `scar_qw4_tok_ends_clause` | `native/include/scar_qw4_agent.h` | C/C++ | Detector de fronteira de cláusula UTF-8 (`\n`, `.`/`?`/`!` seguido de fim/espaço/fechamento, sem falso positivo em decimais `3.14`) |
 | `scar_qw4_live_think_router_lock_closed` | `native/include/scar_qw4_agent.h` | C/C++ | Transição única de travamento (`sdec` reset + `think_closed = think_brake_fired = 1`) em `force_close_think` |
 | `scar_qw4_live_think_router_force_close_think` | `native/include/scar_qw4_agent.h` | C/C++ | Injetor determinístico de `</think>\n\n` (fallback `</think>`) com `max_emit_toks` + `batch_uscar_hits` + reset `recent_tokens` |
 | `SCAR_QW4_MIN_PREFIX_STRIDE` | `native/include/scar_qw4_agent.h` | C/C++ | Piso canônico `16u` de stride para checkpoints intermediários `SCARQW4P` em disco |
@@ -218,11 +225,11 @@
 | `scar_qw4_token_drafter_push_batch` | `native/include/scar_qw4_agent.h` | C/C++ | Seed em lote de `ScarQw4TokenDrafter` |
 | `scar_qw4_token_drafter_propose` | `native/include/scar_qw4_agent.h` | C/C++ | Proposta determinística de continuações |
 | `scar_qw4_live_think_router_step_spec` | `native/include/scar_qw4_agent.h` | C/C++ | Passo especulativo router-safe com dry-run de bancos/freio |
+| `scar_qw4_cpu_set_readout_params` | `native/include/scar_qw4_engine.h` | C/C++ | Atualizador em tempo real de `(inv_temp, vacuum_kappa, anti_loop_pen)` no motor Qwen4 C99 |
 
 ### Estado 2 — Uso Único (`<= 1` uso direto ou `1` TU local, Alvo de Promoção Definido)
 | Símbolo (`<= 1` / Local) | Local Atual | Alvo de Promoção no 2º Consumidor |
 | :--- | :--- | :--- |
-| `scar_qw4_cpu_set_readout_params` | `native/include/scar_qw4_engine.h` | Ligado via `scar_qw4_agent.c` |
 | `scar_qw4_metal_save_state_file` | `native/include/scar_qw4_engine.h` | Ligado via `scar_qw4_agent.h` |
 | `scar_qw4_metal_load_state_file` | `native/include/scar_qw4_engine.h` | Ligado via `scar_qw4_agent.h` |
 | `scar_qw4_scache_swap_slot_host` | `native/include/scar_qw4_internal.h` | Swap in-place FP32/FP16 + aux de dois slots `ScarRingBank`, `1×` em `scar_qw4_scache_reverse_range_host` |

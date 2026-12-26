@@ -13677,7 +13677,7 @@ kernel void k_qw4_scache_mh_biorth_update(
                                 uint bbit = ctz(wm);
                                 wm &= (wm - 1u);
                                 uint m = (w << 5u) + bbit;
-                                if (m < bc && evict_step_sb > bb_h[m]) {
+                                if (m < bc && scar_core_qw4_biorth_supersede_eligible_f32(evict_step_sb, bb_h[m], s_eff, bsal_h[m]) != 0) {
                                     float cv = is_bfp16
                                         ? scar_core_qw4_vec_cos_2e_f32_f16(v_old_h, bv_u16 + ulong(m) * ulong(hd), hd)
                                         : scar_core_qw4_vec_cos_2e_f32(v_old_h, bv_h + ulong(m) * ulong(hd), hd);
@@ -16456,6 +16456,7 @@ kernel void k_qw4_tsallis15_stage1(
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
+    const float inv_t = scar_core_qw4_sanitize_inv_temp_f32(sp.inv_temp);
     uint  local_fin = 0u;
     float local_max = -SCAR_FLT_MAX_F32;
     ulong stride = ulong(num_tgs) * ulong(tg_size);
@@ -16463,13 +16464,13 @@ kernel void k_qw4_tsallis15_stage1(
         uint i = uint(i64);
         float lv = logits_in[i];
         if (scar_core_isfinite_f32(lv)) local_fin = 1u;
-        float v = msl_sanitize_f32(msl_sanitize_f32(lv) * sp.inv_temp);
+        float v = msl_sanitize_f32(lv);
         if ((rlen > 0u || lnext < V) && ((s_bloom[(i >> 5) & 7u] & (1u << (i & 31u))) != 0u)) {
             if (al_pen > 0.0f) {
                 for (uint r = 0u; r < rlen; ++r) {
                     if (s_rec[r] == i) {
                         v = msl_sanitize_f32(v - al_pen);
-                        break; /* presence-once repulsion: never ban repeated structural tokens */
+                        break; /* presence-once pre-temp repulsion: never ban repeated structural tokens */
                     }
                 }
             }
@@ -16485,6 +16486,7 @@ kernel void k_qw4_tsallis15_stage1(
                 }
             }
         }
+        v = msl_sanitize_f32(v * inv_t);
         logits_work[i] = v;
         if (v > local_max) local_max = v;
     }
@@ -16653,9 +16655,11 @@ kernel void k_qw4_tsallis15_stage3(
         }
 
         if (sp.cap_gain > 0.0f) {
-            cap_m8 = (ccnt >= k_cap)
+            const float inv_t = scar_core_qw4_sanitize_inv_temp_f32(sp.inv_temp);
+            float scaled_m8 = (ccnt >= k_cap)
                 ? msl_top8_margin_generic(s_cval, ccnt, s_red, s_idx, tid, tg_size)
                 : msl_top8_margin_generic(logits_work, V, s_red, s_idx, tid, tg_size);
+            cap_m8 = scar_core_qw4_unscale_m8_2e_f32(scaled_m8, inv_t);
             cap_gain_mult = scar_core_qw4_adaptive_inv_temp_f32(1.0f, sp.cap_gain, cap_m8);
             /* Wave 2J-1b: Pre-cap_gain exact 1-pass Tsallis-1.5 vacuum guard (prevents noise sharpening from masking 0xFFFFFFFFu abstention!). */
             if (cap_gain_mult != 1.0f && sp.vacuum_kappa > 0.0f && ccnt > 1u) {
@@ -16723,7 +16727,9 @@ kernel void k_qw4_tsallis15_stage3(
 
     /* Full-vocab exact fallback (e.g., flat logits where cand_cnt > 1024) */
     if (sp.cap_gain > 0.0f) {
-        cap_m8 = msl_top8_margin_generic(logits_work, V, s_red, s_idx, tid, tg_size);
+        const float inv_t = scar_core_qw4_sanitize_inv_temp_f32(sp.inv_temp);
+        float scaled_m8 = msl_top8_margin_generic(logits_work, V, s_red, s_idx, tid, tg_size);
+        cap_m8 = scar_core_qw4_unscale_m8_2e_f32(scaled_m8, inv_t);
         cap_gain_mult = scar_core_qw4_adaptive_inv_temp_f32(1.0f, sp.cap_gain, cap_m8);
         if (cap_gain_mult != 1.0f && sp.vacuum_kappa > 0.0f) {
             if (sp.vacuum_kappa > 1.0f) {

@@ -4004,21 +4004,24 @@ SCAR_M2E_FN int scar_core_qw4_biorth_geom_valid(
             b_sub <= (SCAR_M2E_U32)SCAR_QW4_MAX_BIORTH_BUCKET_SLOTS) ? 1 : 0;
 }
 
-/* Wave 2K-1 DRY: Power-of-2 Biorth bucket auto-derivation for CLI --biorth-slots > 256 when --biorth-buckets is omitted.
- * Preserves kb == 1 for slots <= 256; for slots > 256, prefers the largest valid power-of-2 kb with b_sub >= 64
- * (e.g. 4096 -> 64, 8192 -> 128), falling back to the largest valid kb <= 128 (e.g. 300 -> 4, b_sub = 75);
- * returns 1u if no valid power-of-2 bucket count exists so scar_qw4_validate_engine_config fails closed. */
+/* Wave 2K-1 / 2L-2 DRY: Power-of-2 Biorth bucket auto-derivation when --biorth-buckets is omitted.
+ * Preserves kb == 1 for slots <= 64 (keeping library default 32 untouched); for slots > 64, prefers the largest
+ * valid power-of-2 kb with b_sub >= 64 (e.g. 128 -> 2, 256 -> 4, 4096 -> 64, 8192 -> 128), preventing R^256 full-bucket
+ * span freeze at CLI default 256 while cutting ginv VRAM 4x; for slots in (64, 128) (e.g. 72/80/96/112), picks the
+ * smallest valid kb >= 2 (largest b_sub closest to 64, avoiding tiny 4..7-slot fragmentation); returns 1u if no valid
+ * power-of-2 bucket count exists so scar_qw4_validate_engine_config fails closed. */
 SCAR_M2E_FN SCAR_M2E_U32 scar_core_qw4_auto_biorth_buckets(SCAR_M2E_U32 biorth_slots) {
-    if (biorth_slots <= (SCAR_M2E_U32)SCAR_QW4_MAX_BIORTH_BUCKET_SLOTS) {
+    const SCAR_M2E_U32 k_min_bsub = (SCAR_M2E_U32)64u;
+    if (biorth_slots <= k_min_bsub) {
         return (SCAR_M2E_U32)1u;
     }
     for (SCAR_M2E_U32 kb = (SCAR_M2E_U32)SCAR_QW4_MAX_BIORTH_BUCKETS; kb >= (SCAR_M2E_U32)2u; kb >>= (SCAR_M2E_U32)1u) {
         if (scar_core_qw4_biorth_geom_valid(biorth_slots, kb, (SCAR_M2E_U32)SCAR_QW4_MAX_BIORTH_TOTAL_SLOTS) &&
-            (biorth_slots / kb) >= (SCAR_M2E_U32)64u) {
+            (biorth_slots / kb) >= k_min_bsub) {
             return kb;
         }
     }
-    for (SCAR_M2E_U32 kb = (SCAR_M2E_U32)SCAR_QW4_MAX_BIORTH_BUCKETS; kb >= (SCAR_M2E_U32)2u; kb >>= (SCAR_M2E_U32)1u) {
+    for (SCAR_M2E_U32 kb = (SCAR_M2E_U32)2u; kb <= (SCAR_M2E_U32)SCAR_QW4_MAX_BIORTH_BUCKETS; kb <<= (SCAR_M2E_U32)1u) {
         if (scar_core_qw4_biorth_geom_valid(biorth_slots, kb, (SCAR_M2E_U32)SCAR_QW4_MAX_BIORTH_TOTAL_SLOTS)) {
             return kb;
         }
@@ -4815,4 +4818,45 @@ SCAR_M2E_FN float scar_core_qw4_sgm_row_mw_mul_f32(SCAR_M2E_U32 codec_mode, SCAR
         return 2.0f * SCAR_E8_MS_SHELL3_F32;
     }
     return 2.0f;
+}
+
+/* Wave 2L-2 DRY: Pure-bit Law-7 inv_temp sanitizer (shared by C99, Metal & CUDA Stage-1/Stage-3). */
+SCAR_M2E_FN float scar_core_qw4_sanitize_inv_temp_f32(float inv_temp) {
+    return scar_core_f32_bits_is_pos_finite(SCAR_M2E_F32_BITS(inv_temp)) ? inv_temp : 1.0f;
+}
+
+/* Wave 2L-2 DRY: Pure-integer 2^E raw-logit unscaling of top-8 cap margin (raw_m8 = scaled_m8 / inv_temp).
+ * 100% Apple AGX DAZ/FTZ-immune and overflow-safe across [2^-149 .. FLT_MAX] (zero subnormal 0/0 or +Inf).
+ * Returns 0.0f if either operand is non-positive or non-finite, exact scaled_m8 when inv_temp == 1.0f,
+ * and clamps overflow cleanly to SCAR_FLT_MAX_F32. */
+SCAR_M2E_FN float scar_core_qw4_unscale_m8_2e_f32(float scaled_m8, float inv_temp) {
+    SCAR_M2E_U32 um = SCAR_M2E_F32_BITS(scaled_m8);
+    SCAR_M2E_U32 ut = SCAR_M2E_F32_BITS(inv_temp);
+    if (!scar_core_f32_bits_is_pos_finite(um) || !scar_core_f32_bits_is_pos_finite(ut)) {
+        return 0.0f;
+    }
+    if (ut == (SCAR_M2E_U32)0x3F800000u) return scaled_m8;
+    int em = 0, et = 0;
+    float mm = scar_core_frexp_ieee_bits(um, &em);
+    float mt = scar_core_frexp_ieee_bits(ut, &et);
+    float qm = mm / mt; /* strictly normal in (0.5, 2.0) */
+    int   de = scar_core_sat_add_i32(em, -et);
+    return scar_core_qw4_ldexp_bits_f32(qm, de);
+}
+
+/* Wave 2L-2 DRY: Guarded NoPE temporal-override eligibility predicate (shared across C99, Metal & CUDA).
+ * Requires strictly newer birth AND strictly positive finite incoming salience >= finite slot salience via
+ * pure-bit IEEE-754 total order (0 FP ops -> 100% Apple AGX DAZ/FTZ-immune & sNaN/+-Inf/+-0.0 fail-closed). */
+SCAR_M2E_FN int scar_core_qw4_biorth_supersede_eligible_f32(
+    SCAR_M2E_U32 evict_step,
+    SCAR_M2E_U32 slot_birth,
+    float cand_sal,
+    float slot_sal
+) {
+    if (evict_step <= slot_birth) return 0;
+    SCAR_M2E_U32 uc = SCAR_M2E_F32_BITS(cand_sal);
+    SCAR_M2E_U32 us = SCAR_M2E_F32_BITS(slot_sal);
+    if (!scar_core_f32_bits_is_pos_finite(uc)) return 0;
+    if ((us & (SCAR_M2E_U32)0x7F800000u) == (SCAR_M2E_U32)0x7F800000u) return 0;
+    return (scar_core_f32_bits_to_total_order(uc) >= scar_core_f32_bits_to_total_order(us)) ? 1 : 0;
 }

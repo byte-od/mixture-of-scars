@@ -441,6 +441,7 @@ typedef struct {
     uint32_t            think_budget;
     uint32_t            spec_draft;
     ScarQw4TokenDrafter* drafter;
+    ScarQw4SpecStats    spec_stats;
     int                 reactive_anti_loop;
     uint64_t            init_state_bytes;
     uint64_t            uscar_epoch;
@@ -545,6 +546,7 @@ static int serve_handle_health(int cfd, ServeState* st) {
         "\"ring_profile\":\"%s\",\"num_ring_banks\":%u,\"ring_fp16\":%s,\"biorth_fp16\":%s,"
         "\"ring_elastic\":%s,\"hier_prune\":%s,\"biorth_buckets\":%u,\"auto_cap_gain\":%.3f,"
         "\"reactive_anti_loop\":%s,\"think_budget\":%u,\"spec_draft\":%u,"
+        "\"spec_rounds\":%llu,\"spec_fallback_steps\":%llu,\"spec_drafted\":%llu,\"spec_accepted\":%llu,"
         "\"has_uscar\":%s,\"uscar_epoch\":%llu,"
         "\"uscar_active_cartridges\":%u,\"uscar_capacity\":%u,\"uscar_drain_mints\":%llu,"
         "\"scache_state_bytes\":%llu,\"delta_bytes\":%lld,"
@@ -559,6 +561,10 @@ static int serve_handle_health(int cfd, ServeState* st) {
         st->info.ring_elastic ? "true" : "false", st->info.hier_prune ? "true" : "false",
         st->info.biorth_buckets, (double)st->auto_cap_gain,
         st->reactive_anti_loop ? "true" : "false", st->think_budget, st->spec_draft,
+        (unsigned long long)st->spec_stats.spec_rounds,
+        (unsigned long long)st->spec_stats.fallback_steps,
+        (unsigned long long)st->spec_stats.drafted_tokens,
+        (unsigned long long)st->spec_stats.accepted_drafts,
         st->info.has_uscar ? "true" : "false", (unsigned long long)eff_epoch,
         us.active_cartridges, us.capacity, (unsigned long long)st->uscar_drain_mints,
         (unsigned long long)sb, (long long)delta_b,
@@ -1132,7 +1138,7 @@ static int serve_handle_chat_completions(int cfd, ServeState* st, const ServeHtt
             if (scar_qw4_live_think_router_step_spec(
                     &think_rt, &st->ops, st->bpe, st->drafter, st->spec_draft,
                     req.max_tokens - gen_tokens, tok, tptr, (size_t)tlen, &m,
-                    stepped_toks, stepped_m, &n_stepped, NULL) != 0 || n_stepped == 0u) {
+                    stepped_toks, stepped_m, &n_stepped, &st->spec_stats) != 0 || n_stepped == 0u) {
                 step_err = 1;
                 finish_reason = "stop";
                 break;
@@ -2481,6 +2487,7 @@ static int serve_run_self_test(void) {
         opts8.cfg.ring_len           = 64u;
         opts8.cfg.biorth_slots       = 16u;
         opts8.cfg.biorth_buckets     = 2u;
+        opts8.biorth_buckets_set     = 1;
         opts8.cfg.sink_len           = 2u;
         opts8.cfg.auto_cap_gain      = 1.5f;
         opts8.cfg.reactive_anti_loop = 1;
@@ -2598,9 +2605,14 @@ int main(int argc, char** argv) {
             fprintf(stderr, "scar-qw4-serve: unknown option '%s'\n", a);
             return 1;
         }
+        opts.non_selftest_opt_set = 1;
     }
 
     if (opts.do_self_test) {
+        if (opts.non_selftest_opt_set) {
+            fprintf(stderr, "scar-qw4-serve: --self-test cannot be combined with operational/model options\n");
+            return 1;
+        }
         return serve_run_self_test();
     }
     if (opts.model_path == NULL) {

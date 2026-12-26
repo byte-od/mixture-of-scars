@@ -2536,7 +2536,7 @@ static int qw4_run_scache_mh_layer(
                                     uint32_t bbit = (uint32_t)__builtin_ctz(wm);
                                     wm &= (wm - 1u);
                                     uint32_t m = (w << 5u) + bbit;
-                                    if (m < bc && evict_step > bb_h[m]) {
+                                    if (m < bc && scar_core_qw4_biorth_supersede_eligible_f32(evict_step, bb_h[m], s_eff, bsal_h[m]) != 0) {
                                         float cv = is_bfp16
                                             ? scar_core_qw4_vec_cos_2e_f32_f16(v_old_h, bv_h16 + (size_t)m * (size_t)hd, hd)
                                             : scar_core_qw4_vec_cos_2e_f32(v_old_h, bv_h + (size_t)m * (size_t)hd, hd);
@@ -3546,11 +3546,9 @@ int scar_qw4_cpu_step_token_ex(
         is_vac = 1u;
 
         if (any_finite) {
-            for (uint32_t i = 0u; i < V; ++i) {
-                eng->logits_buf[i] = scar_clamp_f64_to_f32((double)scar_core_sanitize_f32(eng->logits_buf[i]) * (double)eng->cfg.inv_temp);
-            }
+            const float inv_t = scar_core_qw4_sanitize_inv_temp_f32(eng->cfg.inv_temp);
             if (eng->cfg.anti_loop_pen > 0.0f) {
-                /* Presence-once repulsion: deduplicate recent_tokens so structural tokens (\n, vars) are never banned */
+                /* Presence-once pre-temp repulsion: raw-logit scale invariant across --temp 0..inf */
                 for (uint32_t r = 0u; r < eng->recent_len; ++r) {
                     uint32_t rt = eng->recent_tokens[r];
                     if (rt >= V) continue;
@@ -3559,7 +3557,8 @@ int scar_qw4_cpu_step_token_ex(
                         if (eng->recent_tokens[p] == rt) { seen = 1; break; }
                     }
                     if (!seen) {
-                        eng->logits_buf[rt] = scar_clamp_f64_to_f32((double)eng->logits_buf[rt] - (double)eng->cfg.anti_loop_pen);
+                        eng->logits_buf[rt] = scar_clamp_f64_to_f32(
+                            (double)scar_core_sanitize_f32(eng->logits_buf[rt]) - (double)eng->cfg.anti_loop_pen);
                     }
                 }
             }
@@ -3580,17 +3579,30 @@ int scar_qw4_cpu_step_token_ex(
                             if (cyc_toks[p] == ct) { seen = 1; break; }
                         }
                         if (!seen) {
-                            eng->logits_buf[ct] = scar_clamp_f64_to_f32((double)eng->logits_buf[ct] - (double)r_pen);
+                            eng->logits_buf[ct] = scar_clamp_f64_to_f32(
+                                (double)scar_core_sanitize_f32(eng->logits_buf[ct]) - (double)r_pen);
                         }
                     }
                     if (loop_next < V) {
-                        eng->logits_buf[loop_next] = scar_clamp_f64_to_f32((double)eng->logits_buf[loop_next] - (double)r_pen);
+                        eng->logits_buf[loop_next] = scar_clamp_f64_to_f32(
+                            (double)scar_core_sanitize_f32(eng->logits_buf[loop_next]) - (double)r_pen);
                     }
+                }
+            }
+            if (inv_t == 1.0f) {
+                for (uint32_t i = 0u; i < V; ++i) {
+                    eng->logits_buf[i] = scar_core_sanitize_f32(eng->logits_buf[i]);
+                }
+            } else {
+                for (uint32_t i = 0u; i < V; ++i) {
+                    eng->logits_buf[i] = scar_clamp_f64_to_f32(
+                        (double)scar_core_sanitize_f32(eng->logits_buf[i]) * (double)inv_t);
                 }
             }
             if (eng->cfg.auto_cap_gain > 0.0f && V > 1u) {
                 float zmax_f32 = 0.0f;
-                cap_m8 = scar_top8_cap_margin_zmax_f32(eng->logits_buf, V, &zmax_f32);
+                float scaled_m8 = scar_top8_cap_margin_zmax_f32(eng->logits_buf, V, &zmax_f32);
+                cap_m8 = scar_core_qw4_unscale_m8_2e_f32(scaled_m8, inv_t);
                 float gain = scar_core_qw4_adaptive_inv_temp_f32(1.0f, eng->cfg.auto_cap_gain, cap_m8);
                 /* Wave 2J-1b: Pre-cap_gain exact 1-pass Tsallis-1.5 vacuum guard (prevents noise sharpening from masking 0xFFFFFFFFu abstention!). */
                 if (gain != 1.0f && eng->cfg.vacuum_kappa > 0.0f) {

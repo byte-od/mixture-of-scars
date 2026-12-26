@@ -16192,15 +16192,17 @@ static int test_gate34_wave2d3_elastic_biorth_m8_reactive_brake(void) {
                    rt.think_closed == 1u && rt.think_brake_fired == 1u && mb.delta_bytes == 0,
                    "Gate 34: force_close_think never truncates mid-tag under max_emit_toks=1");
 
-        /* (b) Circular cycle brake on single profile (budget=0, cycle_brake=1) */
+        /* (b) Sustained MDL cycle brake on single profile (budget=0, cycle_brake=1):
+         * 4-token [10,12,10,12] does NOT false-trigger; sustained 24-token period-2 loop triggers deterministically. */
         scar_qw4_live_think_router_init(&rt, &r_single, 1);
         scar_qw4_live_think_router_configure_brake(&rt, 0u, 1, 1);
-        CHECK_TRUE(scar_qw4_live_think_router_step_token(&rt, &ops_s, 10u, (const uint8_t*)open_tag, 7u, &mb) == 0 &&
-                   scar_qw4_live_think_router_check_brake(&rt, 10u) == 0 &&
-                   scar_qw4_live_think_router_check_brake(&rt, 12u) == 0 &&
-                   scar_qw4_live_think_router_check_brake(&rt, 10u) == 0 &&
-                   scar_qw4_live_think_router_check_brake(&rt, 12u) == 1,
-                   "Gate 34: circular period-2 <think> brake triggers deterministically");
+        int mdl_short_ok = (scar_qw4_live_think_router_step_token(&rt, &ops_s, 10u, (const uint8_t*)open_tag, 7u, &mb) == 0);
+        for (uint32_t k = 0u; k < 23u && mdl_short_ok; ++k) {
+            uint32_t tk = ((k & 1u) == 0u) ? 10u : 12u;
+            if (scar_qw4_live_think_router_check_brake(&rt, tk) != 0) mdl_short_ok = 0;
+        }
+        CHECK_TRUE(mdl_short_ok && scar_qw4_live_think_router_check_brake(&rt, 12u) == 1,
+                   "Gate 34: MDL period-2 <think> brake ignores short pairs and triggers at 24 tokens");
         scar_qw4_cpu_close(es);
     }
 
@@ -18467,8 +18469,14 @@ static int test_gate40_wave2k1_engram_reader_biorth_nope_and_dry(void) {
                    scar_qw4_validate_routed_expert_proj_dims(0u, 127u, 128u, 128u, &rt_inter) != 0 &&
                    scar_qw4_validate_routed_expert_proj_dims(0u, 256u, 128u, 128u, &rt_inter) != 0,
                    "Gate 40b: scar_qw4_validate_routed_expert_proj_dims order-independent routed MoE validation");
-        CHECK_TRUE(scar_core_qw4_auto_biorth_buckets(64u)   == 1u &&
-                   scar_core_qw4_auto_biorth_buckets(256u)  == 1u &&
+        CHECK_TRUE(scar_core_qw4_auto_biorth_buckets(32u)   == 1u &&
+                   scar_core_qw4_auto_biorth_buckets(64u)   == 1u &&
+                   scar_core_qw4_auto_biorth_buckets(72u)   == 2u &&
+                   scar_core_qw4_auto_biorth_buckets(80u)   == 2u &&
+                   scar_core_qw4_auto_biorth_buckets(96u)   == 2u &&
+                   scar_core_qw4_auto_biorth_buckets(112u)  == 2u &&
+                   scar_core_qw4_auto_biorth_buckets(128u)  == 2u &&
+                   scar_core_qw4_auto_biorth_buckets(256u)  == 4u &&
                    scar_core_qw4_auto_biorth_buckets(300u)  == 4u &&
                    scar_core_qw4_auto_biorth_buckets(512u)  == 8u &&
                    scar_core_qw4_auto_biorth_buckets(4096u) == 64u &&
@@ -19278,6 +19286,211 @@ static int test_gate42_wave2l1_moe_lru_budget_s3fifo_and_4k_dma_dry(void) {
     return 0;
 }
 
+/* ============================================================================
+ * Gate 43: Wave 2L-2 MDL <think> Brake, Soft Clause-Boundary Grace, Law-7 2^E
+ *          Raw-Scale m_8 Unscaling, Pre-Temp Repulsion & Guarded NoPE Supersede
+ * ============================================================================ */
+static int test_gate43_wave2l2_mdl_grace_m8_repulsion_and_supersede(void) {
+    /* 43a: scar_qw4_detect_think_loop_mdl bounds, zero OOB aliasing & exact thresholds */
+    uint32_t ring[SCAR_QW4_RECENT_RING_CAP];
+    memset(ring, 0, sizeof(ring));
+    CHECK_TRUE(scar_qw4_detect_think_loop_mdl(NULL, 24u, 0u) == 0u &&
+               scar_qw4_detect_think_loop_mdl(ring, 7u, 7u) == 0u &&
+               scar_qw4_detect_think_loop_mdl(ring, SCAR_QW4_RECENT_RING_CAP + 1u, 0u) == 0u &&
+               scar_qw4_detect_think_loop_mdl(ring, 24u, SCAR_QW4_RECENT_RING_CAP) == 0u,
+               "Gate 43a: MDL loop detector fail-closed on invalid ring geometry");
+    /* p=1 requires >= SCAR_QW4_THINK_MDL_P1_MIN_REPS (8) */
+    for (uint32_t i = 0u; i < 8u; ++i) ring[i] = 77u;
+    CHECK_TRUE(scar_qw4_detect_think_loop_mdl(ring, SCAR_QW4_THINK_MDL_P1_MIN_REPS - 1u, 7u) == 0u &&
+               scar_qw4_detect_think_loop_mdl(ring, SCAR_QW4_THINK_MDL_P1_MIN_REPS, 8u) == 1u,
+               "Gate 43a: p=1 triggers strictly at >= 8 repeats");
+    /* p=5 at rlen=24 MUST NOT false-trigger via OOB recent_chron_idx aliasing (r_need=5 -> need=25 > 24) */
+    ring[0] = 101u;
+    for (uint32_t i = 1u; i < 24u; ++i) ring[i] = 100u + (i % 5u);
+    CHECK_TRUE(scar_qw4_detect_think_loop_mdl(ring, SCAR_QW4_THINK_MDL_MIN_SPAN, 24u) == 0u,
+               "Gate 43a: p=5 at rlen=24 has zero OOB aliasing false trigger");
+    for (uint32_t i = 0u; i < 25u; ++i) ring[i] = 100u + (i % 5u);
+    CHECK_TRUE(scar_qw4_detect_think_loop_mdl(ring, 25u, 25u) == 5u,
+               "Gate 43a: p=5 triggers strictly at 5x5=25 tokens");
+    /* p=16 requires r >= SCAR_QW4_THINK_MDL_MIN_REPS (3) -> 48 tokens; test wrapped circular ring (rlen=64, rpos=17) */
+    for (uint32_t i = 0u; i < SCAR_QW4_RECENT_RING_CAP; ++i) ring[i] = 900u + i;
+    const uint32_t rpos_w = 17u;
+    for (uint32_t rev = 0u; rev < 48u; ++rev) {
+        uint32_t idx = scar_core_qw4_recent_chron_idx(SCAR_QW4_RECENT_RING_CAP, rpos_w, rev);
+        ring[idx] = 500u + (rev % 16u);
+    }
+    CHECK_TRUE(scar_qw4_detect_think_loop_mdl(ring, SCAR_QW4_RECENT_RING_CAP, rpos_w) == 16u,
+               "Gate 43a: wrapped ring detects p=16 r=3 (48 toks)");
+    ring[scar_core_qw4_recent_chron_idx(SCAR_QW4_RECENT_RING_CAP, rpos_w, 47u)] = 9999u;
+    CHECK_TRUE(scar_qw4_detect_think_loop_mdl(ring, SCAR_QW4_RECENT_RING_CAP, rpos_w) == 0u,
+               "Gate 43a: p=16 with only 47 matching tokens stays 0");
+
+    /* 43b: scar_qw4_tok_ends_clause + pre-budget soft clause-boundary grace */
+    CHECK_TRUE(scar_qw4_tok_ends_clause(NULL, 0u) == 0u &&
+               scar_qw4_tok_ends_clause((const uint8_t*)"3.14", 4u) == 0u &&
+               scar_qw4_tok_ends_clause((const uint8_t*)"a.b", 3u) == 0u &&
+               scar_qw4_tok_ends_clause((const uint8_t*)"word", 4u) == 0u &&
+               scar_qw4_tok_ends_clause((const uint8_t*)". ", 2u) == 1u &&
+               scar_qw4_tok_ends_clause((const uint8_t*)"? ", 2u) == 1u &&
+               scar_qw4_tok_ends_clause((const uint8_t*)"!", 1u) == 1u &&
+               scar_qw4_tok_ends_clause((const uint8_t*)".)", 2u) == 1u &&
+               scar_qw4_tok_ends_clause((const uint8_t*)"foo\nbar", 7u) == 1u,
+               "Gate 43b: scar_qw4_tok_ends_clause avoids decimal/ident misfires and detects real clause ends");
+    {
+        ScarQw4RingBankRoles roles_s;
+        memset(&roles_s, 0, sizeof(roles_s));
+        roles_s.think_bank = (uint8_t)SCAR_QW4_BANK_NONE;
+        ScarQw4LiveThinkRouter rt;
+        scar_qw4_live_think_router_init(&rt, &roles_s, 1);
+        scar_qw4_live_think_router_configure_brake(&rt, 100u, 0, 1); /* grace = min(48, 100/4) = 25 -> soft_start = 75 */
+        (void)scar_qw4_live_think_router_advance(&rt, (const uint8_t*)SCAR_QW4_THINK_OPEN_TAG, SCAR_QW4_THINK_OPEN_TAG_LEN, NULL);
+        CHECK_TRUE(rt.sdec.in_think != 0, "Gate 43b: entered <think>");
+        /* Tokens 1..74 (even with '.') must NOT close early */
+        int early_ok = 1;
+        for (uint32_t k = 1u; k <= 74u; ++k) {
+            (void)scar_qw4_live_think_router_advance(&rt, (const uint8_t*)". ", 2u, NULL);
+            if (scar_qw4_live_think_router_check_brake(&rt, 10u + k) != 0) { early_ok = 0; break; }
+        }
+        CHECK_TRUE(early_ok, "Gate 43b: tokens 1..74 before soft window do not trigger");
+        /* Token 75 with "3.14" (non-clause) must NOT close; token 76 with ". " MUST close cleanly! */
+        (void)scar_qw4_live_think_router_advance(&rt, (const uint8_t*)"3.14", 4u, NULL);
+        CHECK_TRUE(scar_qw4_live_think_router_check_brake(&rt, 200u) == 0,
+                   "Gate 43b: decimal '3.14' inside soft window does not close");
+        (void)scar_qw4_live_think_router_advance(&rt, (const uint8_t*)". ", 2u, NULL);
+        CHECK_TRUE(scar_qw4_live_think_router_check_brake(&rt, 201u) == 1,
+                   "Gate 43b: clause boundary '. ' inside [75..99] closes cleanly");
+        /* Budget < SCAR_QW4_THINK_GRACE_MIN_BUDGET (63) has grace == 0 -> hard close strictly at 63 */
+        scar_qw4_live_think_router_init(&rt, &roles_s, 1);
+        scar_qw4_live_think_router_configure_brake(&rt, SCAR_QW4_THINK_GRACE_MIN_BUDGET - 1u, 0, 1);
+        (void)scar_qw4_live_think_router_advance(&rt, (const uint8_t*)SCAR_QW4_THINK_OPEN_TAG, SCAR_QW4_THINK_OPEN_TAG_LEN, NULL);
+        int hard_ok = 1;
+        for (uint32_t k = 1u; k < SCAR_QW4_THINK_GRACE_MIN_BUDGET - 1u; ++k) {
+            (void)scar_qw4_live_think_router_advance(&rt, (const uint8_t*)"\n", 1u, NULL);
+            if (scar_qw4_live_think_router_check_brake(&rt, k) != 0) { hard_ok = 0; break; }
+        }
+        (void)scar_qw4_live_think_router_advance(&rt, (const uint8_t*)"word", 4u, NULL);
+        CHECK_TRUE(hard_ok && scar_qw4_live_think_router_check_brake(&rt, 99u) == 1 &&
+                   SCAR_QW4_THINK_GRACE_MAX_TOKS == 48u,
+                   "Gate 43b: budget < 64 enforces exact hard close with grace=0");
+    }
+
+    /* 43c: Law-7 2^E scar_core_qw4_unscale_m8_2e_f32 & scar_core_qw4_sanitize_inv_temp_f32 */
+    const float f_nan = scar_bits_to_f32(0x7FC00001u);
+    const float f_inf = scar_bits_to_f32(0x7F800000u);
+    const float f_sub = scar_bits_to_f32(0x00000004u); /* tiny subnormal ~5.6e-45 */
+    CHECK_TRUE(scar_core_qw4_sanitize_inv_temp_f32(16.0f) == 16.0f &&
+               scar_core_qw4_sanitize_inv_temp_f32(f_sub) == f_sub &&
+               scar_core_qw4_sanitize_inv_temp_f32(0.0f) == 1.0f &&
+               scar_core_qw4_sanitize_inv_temp_f32(-2.0f) == 1.0f &&
+               scar_core_qw4_sanitize_inv_temp_f32(f_nan) == 1.0f &&
+               scar_core_qw4_sanitize_inv_temp_f32(f_inf) == 1.0f,
+               "Gate 43c: scar_core_qw4_sanitize_inv_temp_f32 Law-7 bit-level checks");
+    CHECK_TRUE(scar_core_qw4_unscale_m8_2e_f32(0.0f, 16.0f) == 0.0f &&
+               scar_core_qw4_unscale_m8_2e_f32(-1.0f, 16.0f) == 0.0f &&
+               scar_core_qw4_unscale_m8_2e_f32(f_nan, 16.0f) == 0.0f &&
+               scar_core_qw4_unscale_m8_2e_f32(f_inf, 16.0f) == 0.0f &&
+               scar_core_qw4_unscale_m8_2e_f32(1.0f, 0.0f) == 0.0f &&
+               scar_core_qw4_unscale_m8_2e_f32(1.0f, f_nan) == 0.0f &&
+               scar_core_qw4_unscale_m8_2e_f32(1.2345f, 1.0f) == 1.2345f &&
+               fabsf(scar_core_qw4_unscale_m8_2e_f32(16.0f, 16.0f) - 1.0f) < 1e-6f &&
+               fabsf(scar_core_qw4_unscale_m8_2e_f32(f_sub, f_sub) - 1.0f) < 1e-6f &&
+               scar_core_qw4_unscale_m8_2e_f32(1.0e35f, 1.0e-30f) == SCAR_FLT_MAX_F32 &&
+               scar_core_qw4_unscale_m8_2e_f32(1.0e-35f, 1.0e30f) == 0.0f,
+               "Gate 43c: scar_core_qw4_unscale_m8_2e_f32 subnormal/overflow/NaN immunity");
+
+    /* 43d: Guarded NoPE supersede predicate (pure-bit total order: fail-closed on NaN/sNaN/+-Inf/+-0.0 & subnormal ordering) */
+    const float f_snan = scar_bits_to_f32(0x7F800001u);
+    const float f_ninf = scar_bits_to_f32(0xFF800000u);
+    const float f_nzer = scar_bits_to_f32(0x80000000u);
+    const float f_sub1 = scar_bits_to_f32(0x00000001u);
+    const float f_sub2 = scar_bits_to_f32(0x000002CAu);
+    CHECK_TRUE(scar_core_qw4_biorth_supersede_eligible_f32(20u, 5u, 1.50f,  1.20f) == 1 &&
+               scar_core_qw4_biorth_supersede_eligible_f32(20u, 5u, 1.20f,  1.20f) == 1 &&
+               scar_core_qw4_biorth_supersede_eligible_f32(20u, 5u, 0.80f,  1.20f) == 0 &&
+               scar_core_qw4_biorth_supersede_eligible_f32(5u,  5u, 1.50f,  0.50f) == 0 &&
+               scar_core_qw4_biorth_supersede_eligible_f32(4u,  5u, 1.50f,  0.50f) == 0 &&
+               scar_core_qw4_biorth_supersede_eligible_f32(20u, 5u, f_nan,  0.0f) == 0 &&
+               scar_core_qw4_biorth_supersede_eligible_f32(20u, 5u, f_snan, 0.0f) == 0 &&
+               scar_core_qw4_biorth_supersede_eligible_f32(20u, 5u, f_inf,  SCAR_FLT_MAX_F32) == 0 &&
+               scar_core_qw4_biorth_supersede_eligible_f32(20u, 5u, f_ninf, f_ninf) == 0 &&
+               scar_core_qw4_biorth_supersede_eligible_f32(20u, 5u, 0.0f,   0.0f) == 0 &&
+               scar_core_qw4_biorth_supersede_eligible_f32(20u, 5u, f_nzer, 0.0f) == 0 &&
+               scar_core_qw4_biorth_supersede_eligible_f32(20u, 5u, 1.0f,   f_nan) == 0 &&
+               scar_core_qw4_biorth_supersede_eligible_f32(20u, 5u, 1.0f,   f_inf) == 0 &&
+               scar_core_qw4_biorth_supersede_eligible_f32(20u, 5u, f_sub1, f_sub2) == 0 &&
+               scar_core_qw4_biorth_supersede_eligible_f32(20u, 5u, f_sub2, f_sub1) == 1 &&
+               scar_core_qw4_biorth_supersede_eligible_f32(20u, 5u, f_sub1, f_sub1) == 1 &&
+               scar_core_qw4_biorth_supersede_eligible_f32(20u, 5u, f_sub1, -1.0f) == 1,
+               "Gate 43d: scar_core_qw4_biorth_supersede_eligible_f32 pure-bit total order & DAZ/FTZ immunity");
+
+    /* 43e: C99 E2E raw-scale m_8 invariance across inv_temp=1.0 vs inv_temp=16.0 + pre-temp repulsion */
+    {
+        unsigned long pid43 = (unsigned long)getpid();
+        char p_m[512], p_e[512], p_b[512], p_u[512];
+        CHECK_TRUE(scar_fmt_tmp_path(p_m, sizeof(p_m), "scar_g43_%lu.qw4.scar", pid43) == 0 &&
+                   scar_fmt_tmp_path(p_e, sizeof(p_e), "scar_g43_%lu.eng.scar", pid43) == 0 &&
+                   scar_fmt_tmp_path(p_b, sizeof(p_b), "scar_g43_%lu.bpe.scar", pid43) == 0 &&
+                   scar_fmt_tmp_path(p_u, sizeof(p_u), "scar_g43_%lu.uscar",    pid43) == 0,
+                   "Gate 43e: format tmp paths");
+        (void)unlink(p_m); (void)unlink(p_e); (void)unlink(p_b); (void)unlink(p_u);
+        uint64_t chash43 = 0ULL;
+        int ok43e = 0;
+        ScarQw4CpuEngine *e1 = NULL, *e16 = NULL;
+        if (scar_test_qw4_build_full_fixture(p_m, p_e, p_b, p_u, &chash43) == 0) {
+            ScarQw4EngineConfig c1, c16;
+            scar_qw4_default_engine_config(&c1);
+            c1.inv_temp      = 1.0f;
+            c1.auto_cap_gain = 1.0f;
+            c1.anti_loop_pen = 0.0f;
+            c16 = c1;
+            c16.inv_temp     = 16.0f;
+            if (scar_qw4_cpu_open(p_m, p_e, p_b, NULL, &c1, &e1) == 0 &&
+                scar_qw4_cpu_open(p_m, p_e, p_b, NULL, &c16, &e16) == 0) {
+                ScarQw4StepMetrics m1, m16, m_rep;
+                if (scar_qw4_cpu_step_token(e1,  5u, NULL, &m1)  == 0 &&
+                    scar_qw4_cpu_step_token(e16, 5u, NULL, &m16) == 0 &&
+                    scar_isfinite_f32(m1.cap_margin_m8) && scar_isfinite_f32(m16.cap_margin_m8) &&
+                    m1.cap_margin_m8 > 0.0f &&
+                    fabsf(m16.cap_margin_m8 - m1.cap_margin_m8) < 1.0e-4f) {
+                    uint32_t top0 = m16.chosen_token;
+                    if (scar_qw4_cpu_set_readout_params(e16, 16.0f, 0.0f, 50.0f) == 0 &&
+                        scar_qw4_cpu_step_token(e16, top0, NULL, &m_rep) == 0 &&
+                        m_rep.chosen_token != top0 && m_rep.delta_bytes == 0) {
+                        ok43e = 1;
+                    }
+                }
+            }
+        }
+        if (e16 != NULL) scar_qw4_cpu_close(e16);
+        if (e1  != NULL) scar_qw4_cpu_close(e1);
+        (void)unlink(p_m); (void)unlink(p_e); (void)unlink(p_b); (void)unlink(p_u);
+        CHECK_TRUE(ok43e, "Gate 43e: C99 E2E raw-scale m_8 invariance & pre-temp repulsion at inv_temp=16.0");
+    }
+
+    /* 43f: Fail-closed --self-test operational flag exclusion in scar-qw4-infer & scar-qw4-serve */
+    {
+        const char* inf_cands[4] = { "build_san/scar-qw4-infer", "./scar-qw4-infer",
+                                     "build/scar-qw4-infer", "native/build/scar-qw4-infer" };
+        const char* srv_cands[4] = { "build_san/scar-qw4-serve", "./scar-qw4-serve",
+                                     "build/scar-qw4-serve", "native/build/scar-qw4-serve" };
+        const char* inf_bin = scar_test_find_cli_bin(inf_cands, 4u);
+        const char* srv_bin = scar_test_find_cli_bin(srv_cands, 4u);
+        CHECK_TRUE(inf_bin != NULL && srv_bin != NULL, "Gate 43f: CLI binaries found");
+        char cmd43[2048];
+        snprintf(cmd43, sizeof(cmd43), "%s --self-test --max-tokens 64 >/dev/null 2>&1", inf_bin);
+        CHECK_TRUE(scar_test_cli_rejected_cleanly(system(cmd43)), "Gate 43f: infer rejects --self-test --max-tokens");
+        snprintf(cmd43, sizeof(cmd43), "%s --self-test --temp 0.5 >/dev/null 2>&1", inf_bin);
+        CHECK_TRUE(scar_test_cli_rejected_cleanly(system(cmd43)), "Gate 43f: infer rejects --self-test --temp");
+        snprintf(cmd43, sizeof(cmd43), "%s --self-test --temp 0.5 >/dev/null 2>&1", srv_bin);
+        CHECK_TRUE(scar_test_cli_rejected_cleanly(system(cmd43)), "Gate 43f: serve rejects --self-test --temp");
+        snprintf(cmd43, sizeof(cmd43), "%s --self-test --port 9999 >/dev/null 2>&1", srv_bin);
+        CHECK_TRUE(scar_test_cli_rejected_cleanly(system(cmd43)), "Gate 43f: serve rejects --self-test --port");
+    }
+
+    printf("[PASS] Gate 43: Wave 2L-2 MDL <think> Brake, Soft Clause Grace, 2^E Unscale m_8, Pre-Temp Repulsion & Guarded NoPE Supersede\n");
+    return 0;
+}
+
 int main(void) {
     printf("=== Sovereign Native C99/C11 Phase 0 & Phase 4 Verification Suite ===\n");
     if (test_gate1_math_2e_and_tsallis() != 0) return 1;
@@ -19322,6 +19535,7 @@ int main(void) {
     if (test_gate40_wave2k1_engram_reader_biorth_nope_and_dry() != 0) return 1;
     if (test_gate41_wave2k2_gemv_hc4_engram_batch_and_spec_consensus() != 0) return 1;
     if (test_gate42_wave2l1_moe_lru_budget_s3fifo_and_4k_dma_dry() != 0) return 1;
-    printf("=== ALL 42 SOVEREIGN C99 PHASE 0 & PHASE 4 GATES PASSED 100%% ===\n");
+    if (test_gate43_wave2l2_mdl_grace_m8_repulsion_and_supersede() != 0) return 1;
+    printf("=== ALL 43 SOVEREIGN C99 PHASE 0 & PHASE 4 GATES PASSED 100%% ===\n");
     return 0;
 }

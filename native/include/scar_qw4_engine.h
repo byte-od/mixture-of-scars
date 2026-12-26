@@ -510,6 +510,53 @@ static inline uint32_t scar_qw4_detect_recent_cycle(
     return 0u;
 }
 
+/* Wave 2L-2 DRY: High-confidence MDL suffix-loop detector dedicated to <think> brake (eliminates false mid-derivation
+ * truncations on natural p=1 r=3 tokens like "...", "---" or p=2..16 r=2 pairs like "a, b, a, b", while catching real
+ * stuck loops deterministically: p == 1 requires >= 8 consecutive repeats; p in [2..16] requires r >= 3 and r*p >= 24,
+ * strictly bounded by r_need * p <= recent_len <= SCAR_QW4_RECENT_RING_CAP so zero OOB ring aliasing can occur). */
+#define SCAR_QW4_THINK_MDL_P1_MIN_REPS 8u
+#define SCAR_QW4_THINK_MDL_MIN_SPAN    24u
+#define SCAR_QW4_THINK_MDL_MIN_REPS    3u
+
+static inline uint32_t scar_qw4_detect_think_loop_mdl(
+    const uint32_t* recent_ring,
+    uint32_t recent_len,
+    uint32_t recent_pos
+) {
+    if (recent_ring == NULL || recent_len < SCAR_QW4_THINK_MDL_P1_MIN_REPS ||
+        recent_len > SCAR_QW4_RECENT_RING_CAP || recent_pos >= SCAR_QW4_RECENT_RING_CAP) {
+        return 0u;
+    }
+    {
+        uint32_t t0 = recent_ring[scar_core_qw4_recent_chron_idx(recent_len, recent_pos, 0u)];
+        int all_eq = 1;
+        for (uint32_t k = 1u; k < SCAR_QW4_THINK_MDL_P1_MIN_REPS; ++k) {
+            if (recent_ring[scar_core_qw4_recent_chron_idx(recent_len, recent_pos, k)] != t0) {
+                all_eq = 0;
+                break;
+            }
+        }
+        if (all_eq) return 1u;
+    }
+    if (recent_len < SCAR_QW4_THINK_MDL_MIN_SPAN) return 0u;
+    uint32_t max_p = recent_len / SCAR_QW4_THINK_MDL_MIN_REPS;
+    if (max_p > SCAR_QW4_REACTIVE_MAX_PERIOD) max_p = SCAR_QW4_REACTIVE_MAX_PERIOD;
+    for (uint32_t p = 2u; p <= max_p; ++p) {
+        uint32_t r_need = (SCAR_QW4_THINK_MDL_MIN_SPAN + p - 1u) / p;
+        if (r_need < SCAR_QW4_THINK_MDL_MIN_REPS) r_need = SCAR_QW4_THINK_MDL_MIN_REPS;
+        if (r_need * p > recent_len) continue;
+        uint32_t cmp_len = (r_need - 1u) * p;
+        int match = 1;
+        for (uint32_t k = 0u; k < cmp_len; ++k) {
+            uint32_t a = recent_ring[scar_core_qw4_recent_chron_idx(recent_len, recent_pos, k)];
+            uint32_t b = recent_ring[scar_core_qw4_recent_chron_idx(recent_len, recent_pos, k + p)];
+            if (a != b) { match = 0; break; }
+        }
+        if (match) return p;
+    }
+    return 0u;
+}
+
 /* Stage 2D-3 DRY: Single-source reactive cycle repulsion penalty (0.0f when disabled or no active cycle). */
 static inline float scar_qw4_reactive_pen_f32(int reactive_enabled, uint32_t cycle_period, float anti_loop_pen) {
     if (reactive_enabled == 0 || cycle_period == 0u) return 0.0f;

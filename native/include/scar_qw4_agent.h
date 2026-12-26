@@ -694,7 +694,8 @@ typedef struct {
     uint8_t  think_brake_fired;
     uint8_t  think_rlen;
     uint8_t  think_rpos;
-    uint32_t think_budget; /* Stage 2D-3: 0 = unlimited; > 0 = max tokens inside <think> before forced </think>\n\n */
+    uint8_t  last_was_clause_end;
+    uint32_t think_budget; /* Stage 2D-3 / Wave 2L-2: 0 = unlimited; > 0 = hard max <think> tokens (with pre-budget clause-boundary soft close when >= 64) */
     uint32_t think_toks;
     uint32_t think_recent[SCAR_QW4_RECENT_RING_CAP];
 } ScarQw4LiveThinkRouter;
@@ -747,13 +748,35 @@ static inline void scar_qw4_live_think_router_configure_brake(
     }
 }
 
-#define SCAR_QW4_THINK_OPEN_TAG       "<think>"
-#define SCAR_QW4_THINK_OPEN_TAG_LEN   7u
-#define SCAR_QW4_THINK_CLOSE_TAG      "</think>"
-#define SCAR_QW4_THINK_CLOSE_TAG_LEN  8u
-#define SCAR_QW4_THINK_CLOSE_MAX_TOKS 16u
+#define SCAR_QW4_THINK_OPEN_TAG         "<think>"
+#define SCAR_QW4_THINK_OPEN_TAG_LEN     7u
+#define SCAR_QW4_THINK_CLOSE_TAG        "</think>"
+#define SCAR_QW4_THINK_CLOSE_TAG_LEN    8u
+#define SCAR_QW4_THINK_CLOSE_MAX_TOKS   16u
+#define SCAR_QW4_THINK_GRACE_MIN_BUDGET 64u
+#define SCAR_QW4_THINK_GRACE_MAX_TOKS   48u
 typedef char scar_assert_qw4_think_open_len[(sizeof(SCAR_QW4_THINK_OPEN_TAG) - 1u == SCAR_QW4_THINK_OPEN_TAG_LEN) ? 1 : -1];
 typedef char scar_assert_qw4_think_close_len[(sizeof(SCAR_QW4_THINK_CLOSE_TAG) - 1u == SCAR_QW4_THINK_CLOSE_TAG_LEN) ? 1 : -1];
+
+/* Wave 2L-2 DRY: Clause-boundary detector for pre-budget soft <think> closing (handles '\n', '.', '?', '!' followed
+ * by end-of-token, whitespace, or closing quote/bracket so decimals like "3.14" or identifiers "a.b" never misfire). */
+static inline uint8_t scar_qw4_tok_ends_clause(const uint8_t* tok_bytes, size_t tok_len) {
+    if (tok_bytes == NULL || tok_len == 0u) return 0u;
+    for (size_t i = 0u; i < tok_len; ++i) {
+        uint8_t c = tok_bytes[i];
+        if (c == (uint8_t)'\n') return 1u;
+        if (c == (uint8_t)'.' || c == (uint8_t)'?' || c == (uint8_t)'!') {
+            if (i + 1u == tok_len) return 1u;
+            uint8_t nx = tok_bytes[i + 1u];
+            if (nx == (uint8_t)' '  || nx == (uint8_t)'\t' || nx == (uint8_t)'\r' || nx == (uint8_t)'\n' ||
+                nx == (uint8_t)'"'  || nx == (uint8_t)'\'' || nx == (uint8_t)')'  || nx == (uint8_t)']'  ||
+                nx == (uint8_t)'}'  || nx == (uint8_t)'*') {
+                return 1u;
+            }
+        }
+    }
+    return 0u;
+}
 
 static inline uint8_t scar_qw4_live_think_router_advance(
     ScarQw4LiveThinkRouter* rt,
@@ -763,8 +786,10 @@ static inline uint8_t scar_qw4_live_think_router_advance(
 ) {
     if (out_clear_recent_around_step != NULL) *out_clear_recent_around_step = 0;
     if (rt == NULL || rt->think_closed) {
+        if (rt != NULL) rt->last_was_clause_end = 0u;
         return (rt != NULL) ? rt->ctx_bank : 0u;
     }
+    rt->last_was_clause_end = scar_qw4_tok_ends_clause(tok_bytes, tok_len);
     const int has_think_bank = (rt->think_bank != (uint8_t)SCAR_QW4_BANK_NONE) ? 1 : 0;
     int route_think = (rt->sdec.in_think != 0) ? 1 : 0;
 
@@ -779,10 +804,12 @@ static inline uint8_t scar_qw4_live_think_router_advance(
                 &rt->sdec, tok_bytes + i, step, scar_qw4_think_route_probe_cb, &emitted_prose);
             if (emitted_prose != 0u && !prev_in_think) {
                 rt->think_closed = 1u;
+                rt->last_was_clause_end = 0u;
                 return rt->ctx_bank;
             }
             if (prev_in_think && rt->sdec.in_think == 0) {
                 rt->think_closed = 1u;
+                rt->last_was_clause_end = 0u;
                 if (out_clear_recent_around_step != NULL) *out_clear_recent_around_step = 1;
                 route_think = 1;
                 break;
@@ -821,21 +848,29 @@ static inline int scar_qw4_live_think_router_step_token(
     return 0;
 }
 
-/* Stage 2D-3: Call AFTER step_token while more generation tokens remain. Returns 1 iff <think> budget
- * or circular <think> loop fired and caller should invoke scar_qw4_live_think_router_force_close_think. */
+/* Stage 2D-3 / Wave 2L-2: Call AFTER step_token while more generation tokens remain. Returns 1 iff <think> budget
+ * (hard cap at think_budget, or clean clause boundary inside [think_budget - min(48, budget/4), think_budget) when
+ * think_budget >= 64) or sustained MDL <think> loop fired and caller should invoke scar_qw4_live_think_router_force_close_think. */
 static inline int scar_qw4_live_think_router_check_brake(
     ScarQw4LiveThinkRouter* rt,
     uint32_t token_id
 ) {
     if (rt == NULL || rt->think_closed != 0u || rt->sdec.in_think == 0 || rt->think_brake_fired != 0u) return 0;
     if (rt->think_budget == 0u && rt->enable_think_cycle_brake == 0u) return 0;
-    rt->think_toks++;
-    if (rt->think_budget > 0u && rt->think_toks >= rt->think_budget) return 1;
+    if (rt->think_toks < UINT32_MAX) rt->think_toks++;
+    if (rt->think_budget > 0u) {
+        if (rt->think_toks >= rt->think_budget) return 1;
+        if (rt->think_budget >= SCAR_QW4_THINK_GRACE_MIN_BUDGET && rt->last_was_clause_end != 0u) {
+            uint32_t grace = rt->think_budget >> 2;
+            if (grace > SCAR_QW4_THINK_GRACE_MAX_TOKS) grace = SCAR_QW4_THINK_GRACE_MAX_TOKS;
+            if (rt->think_toks >= rt->think_budget - grace) return 1;
+        }
+    }
     if (rt->enable_think_cycle_brake != 0u) {
         rt->think_recent[rt->think_rpos] = token_id;
         rt->think_rpos = (uint8_t)((rt->think_rpos + 1u) & (SCAR_QW4_RECENT_RING_CAP - 1u));
         if (rt->think_rlen < SCAR_QW4_RECENT_RING_CAP) rt->think_rlen++;
-        if (scar_qw4_detect_recent_cycle(rt->think_recent, (uint32_t)rt->think_rlen, (uint32_t)rt->think_rpos, NULL) > 0u) {
+        if (scar_qw4_detect_think_loop_mdl(rt->think_recent, (uint32_t)rt->think_rlen, (uint32_t)rt->think_rpos) > 0u) {
             return 1;
         }
     }
@@ -845,8 +880,9 @@ static inline int scar_qw4_live_think_router_check_brake(
 static inline void scar_qw4_live_think_router_lock_closed(ScarQw4LiveThinkRouter* rt) {
     if (rt == NULL) return;
     scar_qw4_stream_decoder_init_ex(&rt->sdec, 0, 1);
-    rt->think_closed      = 1u;
-    rt->think_brake_fired = 1u;
+    rt->think_closed        = 1u;
+    rt->think_brake_fired   = 1u;
+    rt->last_was_clause_end = 0u;
 }
 
 /* Stage 2D-3 / Wave 2K-1: Deterministically steps "</think>\n\n" (fallback "</think>") bounded strictly by
