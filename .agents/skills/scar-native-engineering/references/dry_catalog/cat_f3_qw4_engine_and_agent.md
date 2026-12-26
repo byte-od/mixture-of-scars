@@ -1,6 +1,6 @@
 # Categoria F3 — `scar_qw4_engine.h`, `scar_qw4_internal.h`, `scar_qw4_agent.h` & `PrefixCache`/ChatML
 
-> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `F3`** · **`208` Estado 1 + `8` Estado 2 = `216` símbolos (`0` Estado 3)**
+> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `F3`** · **`211` Estado 1 + `8` Estado 2 = `219` símbolos (`0` Estado 3)**
 
 ## Categoria F3 — `scar_qw4_engine.h`, `scar_qw4_internal.h`, `scar_qw4_agent.h` & `PrefixCache`/ChatML
 
@@ -123,6 +123,9 @@
 | `scar_qw4_calib_sq_to_rms_f32` | `native/include/scar_qw4_internal.h` | C/C++/CUDA | Conversor fail-closed `sqrt(sq_sum * inv_n)` -> `float >= 0` |
 | `scar_qw4_calib_mass_to_f32` | `native/include/scar_qw4_internal.h` | C/C++/CUDA | Conversor fail-closed `mass_d` -> `float >= 0` |
 | `scar_qw4_finalize_calib_2e_host` | `native/include/scar_qw4_internal.h` | C/C++/CUDA | Finalizador alignment-safe `2^E` `(m, e) -> (gu_col_rms, exp_mass)` |
+| `scar_qw4_calc_moe_lru_auto_cap_bytes` | `native/include/scar_qw4_internal.h` | C/C++ | Calculadora única de folga GPU (`70%` RWSS sob `F_NOCACHE`, `55%` fallback, `87.5%` Full-ZC) |
+| `scar_qw4_calc_s3fifo_caps` | `native/include/scar_qw4_internal.h` | C/C++ | Dimensionador único de filas `S3-FIFO-MoE` (`10%` `< 256` slots, `20%` `>= 256` slots, `2x` Ghost) |
+| `scar_qw4_align_4k_dma_slot_stride` | `native/include/scar_qw4_internal.h` | C/C++ | Alinhador overflow-safe a `4 KiB` + folga de `4 KiB` para DMA direto `F_NOCACHE` (`>= 64 KiB`) |
 | `scar_qw4_cpu_collect_calib_stats` | `native/include/scar_qw4_engine.h` | C/C++ | Coletor empírico `SCARQW4C` C99 |
 | `scar_qw4_metal_collect_calib_stats` | `native/include/scar_qw4_engine.h` | C/C++ | Coletor empírico `SCARQW4C` Zero-Sync Metal (`metal.mm` + `agent.h`) |
 | `ScarQw4BackendOps` | `native/include/scar_qw4_agent.h` | C/C++ | Vtable backend-agnóstica C99/Metal/CUDA (incl. `collect_calib_stats`) para ferramentas, servidor HTTP e benchmarks agênticos |

@@ -1,6 +1,6 @@
 # Categoria F2 — `SCARQW41`, `SCARENG1` (`ScarEngramReader`), `SCARBPE1`, `SCARQW4S/P/C` & `SGM`
 
-> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `F2`** · **`193` Estado 1 + `13` Estado 2 = `206` símbolos (`0` Estado 3)**
+> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `F2`** · **`194` Estado 1 + `13` Estado 2 = `207` símbolos (`0` Estado 3)**
 
 ## Categoria F2 — `SCARQW41`, `SCARENG1` (`ScarEngramReader`), `SCARBPE1`, `SCARQW4S/P/C` & `SGM`
 
@@ -174,6 +174,7 @@
 | `SCAR_QW4_SGM_BLOCK_MIN_BPR` | `native/include/scar_math_2e_core.inc` | All | Piso `4u` (`padded_cols >= 256`) de blocos por linha para amortização de barreiras SGM |
 | `SCAR_QW4_SGM_MOE_MIN_BATCH` | `native/include/scar_math_2e_core.inc` | All | Limiar `16u` de tokens em janela MoE agrupada para despacho SGM |
 | `SCAR_QW4_ELEM_MODE_CALIB_ACCUM` | `native/include/scar_math_2e_core.inc` | All | Modo `11u` Zero-Sync `2^E` de acumulação empírica `SCARQW4C` em `k_qw4_elem_op` |
+| `SCAR_QW4_ELEM_MODE_MOE_WARM_COUNT` | `native/include/scar_math_2e_core.inc` | All | Modo `12u` Zero-Atomic de acumulação multi-janela de frequências MoE para warm-up `S3-FIFO` em `k_qw4_elem_op` |
 | `SCAR_QW4_MAX_LAYERS` | `native/include/scar_qw4_containers.h` | C/C++ | Teto canônico `1024u` de camadas em containers/ferramentas Qw4 (`SCARQW41`, `SCARQW4S`, `SCARQW4C`, `scar-qw4-convert`) |
 | `SCAR_QW4_MAX_DIM` | `native/include/scar_qw4_containers.h` | C/C++ | Teto canônico `65536u` de `d_model`/linhas raw I64 em containers/ferramentas Qw4 (`SCARQW41`, `SCARQW4S`, `SCARQW4C`) |
 | `SCAR_QW4_MAX_EXPERTS` | `native/include/scar_qw4_containers.h` | C/C++ | Teto canônico `4096u` de especialistas por camada em containers/ferramentas Qw4 (`SCARQW41`, `LayerMoESlab`, `SCARQW4C`) |

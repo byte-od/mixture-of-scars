@@ -8720,8 +8720,17 @@ inline void msl_qw4_simd32_dot_2e_exact_generic(
     out_max_ep = max_ep;
 }
 
+/* Wave 2L-1 DRY: 128-bit aligned vector load overloads for threadgroup & device address spaces (zero scalar load regression). */
+inline float4 msl_load_aligned_f32x4(threadgroup const float* a, uint c4) {
+    return reinterpret_cast<threadgroup const float4*>(a)[c4];
+}
+inline float4 msl_load_aligned_f32x4(device const float* a, uint c4) {
+    return reinterpret_cast<device const float4*>(a)[c4];
+}
+
+template <typename PtrA>
 inline void msl_qw4_simd32_dot_2e_tg_dev(
-    threadgroup const float* a,
+    PtrA a,
     device const float* b,
     uint len,
     uint lane,
@@ -8733,10 +8742,9 @@ inline void msl_qw4_simd32_dot_2e_tg_dev(
         uint n4 = len >> 2;
         bool ok = true;
         float acc = 0.0f;
-        threadgroup const float4* a4 = reinterpret_cast<threadgroup const float4*>(a);
-        device const float4*      b4 = reinterpret_cast<device const float4*>(b);
+        device const float4* b4 = reinterpret_cast<device const float4*>(b);
         for (uint c4 = lane; c4 < n4; c4 += 32u) {
-            float4 va = a4[c4];
+            float4 va = msl_load_aligned_f32x4(a, c4);
             float4 vb = b4[c4];
             if (!msl_qw4_f32x4_is_fast_normal(va) || !msl_qw4_f32x4_is_fast_normal(vb)) {
                 ok = false;
@@ -8806,10 +8814,11 @@ inline void msl_qw4_simd32_dot_2e_exact_f16_generic(
     out_max_ep = max_ep;
 }
 
-/* Wave 2D-2: SIMD32 hybrid normal / exact 2^E dot product (threadgroup float a x device FP16 ushort b_u16).
- * Law-7 AGX-FTZ-immune via msl_qw4_f16_to_f32_finite; Law-8 8B alignment guarded on ushort4 fast path. */
+/* Wave 2D-2/2L-1: SIMD32 hybrid normal / exact 2^E dot product (<PtrA> float a x device FP16 ushort b_u16).
+ * Law-7 AGX-FTZ-immune via msl_qw4_f16_to_f32_finite; Law-8 16B/8B alignment guarded on float4/ushort4 fast path. */
+template <typename PtrA>
 inline void msl_qw4_simd32_dot_2e_tg_dev_f16(
-    threadgroup const float* a,
+    PtrA a,
     device const ushort* b_u16,
     uint len,
     uint lane,
@@ -8821,10 +8830,9 @@ inline void msl_qw4_simd32_dot_2e_tg_dev_f16(
         uint n4 = len >> 2;
         bool ok = true;
         float acc = 0.0f;
-        threadgroup const float4* a4 = reinterpret_cast<threadgroup const float4*>(a);
-        device const ushort4*     b4 = reinterpret_cast<device const ushort4*>(b_u16);
+        device const ushort4* b4 = reinterpret_cast<device const ushort4*>(b_u16);
         for (uint c4 = lane; c4 < n4; c4 += 32u) {
-            float4 va = a4[c4];
+            float4 va = msl_load_aligned_f32x4(a, c4);
             ushort4 uh = b4[c4];
             if (!msl_qw4_f32x4_is_fast_normal(va) || !msl_qw4_f16x4_is_fast_normal(uh)) {
                 ok = false;
@@ -11534,6 +11542,7 @@ kernel void k_qw4_moe_route_tsallis15(
         }
         for (uint e = 0u; e < E; ++e) {
             float sc = msl_sanitize_f32(sc_b[e]);
+            if (K > 0u && top_ids[K - 1u] != 0xFFFFFFFFu && sc <= top_val[K - 1u]) continue;
             for (uint k = 0u; k < K; ++k) {
                 if (top_ids[k] == 0xFFFFFFFFu || sc > top_val[k]) {
                     for (uint j = K - 1u; j > k; --j) {
@@ -14096,7 +14105,8 @@ kernel void k_qw4_scache_score_precomp(
     uint lane  = tid & 31u;
 
 #if (!defined(SCAR_MSL_ENABLE_SGM) || (SCAR_MSL_ENABLE_SGM != 0)) && defined(__METAL_VERSION__) && (__METAL_VERSION__ >= 230)
-    if (tg_size == 128u) {
+    /* Wave 2L-1: t_blk == 1 (B=1 decode 6p) routes to exact 0.0-ULP FP32 2^E cooperative SG path below (zero half MMA drift!). */
+    if (tg_size == 128u && t_blk >= 2u) {
         constexpr uint K_CACHE_STRIDE = 264u; /* 264 halfs = 528 B (16B-aligned, 528 % 128 == 16 B bank-conflict-free) */
         constexpr uint Q_TILE_STRIDE  = 136u; /* 136 halfs = 272 B (16B-aligned, 272 % 128 == 16 B bank-conflict-free; cuts barriers -75% for hd<=256!) */
         static_assert(K_CACHE_STRIDE >= 256u && ((K_CACHE_STRIDE * sizeof(half)) & 15u) == 0u,
@@ -14480,12 +14490,12 @@ kernel void k_qw4_scache_score_precomp(
                     device const ushort* kh = is_bio
                         ? (bk_u16 + ulong(ksrc) * ulong(hd))
                         : (rk_u16 + ulong(ksrc) * ulong(kv_dim) + kv_hoff);
-                    msl_qw4_simd32_dot_2e_exact_f16_generic(qp, kh, hd, lane, dot_s, max_ep);
+                    msl_qw4_simd32_dot_2e_tg_dev_f16(qp, kh, hd, lane, dot_s, max_ep);
                 } else {
                     device const float* kf = is_bio
                         ? (bk_h + ulong(ksrc) * ulong(hd))
                         : (ring_k + ulong(ksrc) * ulong(kv_dim) + kv_hoff);
-                    msl_qw4_simd32_dot_2e_exact_generic(qp, kf, hd, lane, dot_s, max_ep);
+                    msl_qw4_simd32_dot_2e_tg_dev(qp, kf, hd, lane, dot_s, max_ep);
                 }
                 if (lane == 0u) {
                     float sc_v = is_bio
@@ -16362,6 +16372,31 @@ kernel void k_qw4_elem_op(
             }
             buf_d[idx] = acc_m;
             exp_e[idx] = acc_e;
+        }
+    } else if (ep.mode == SCAR_QW4_ELEM_MODE_MOE_WARM_COUNT) {
+        /* Wave 2L-1: Zero-atomic O(log A) binary-search GPU multi-window expert frequency accumulator over sorted d_moe_assign_eid.
+         * Grid = (1, 1, 1); ep.dim = num_experts, ep.group_dim = max_assign, ep.aux0 = (w_off == 0 ? 0 : 1).
+         * buf_a = d_moe_assign_eid[slot], aux_meta = d_moe_meta[slot], buf_out = d_moe_warm_cnt[slot]. */
+        uint E = ep.dim;
+        device const uint* eid_p = reinterpret_cast<device const uint*>(buf_a);
+        device uint*       cnt_p = reinterpret_cast<device uint*>(buf_out);
+        uint total_a = min(aux_meta[0], ep.group_dim);
+        for (uint e = tid; e < E; e += tg_size) {
+            uint lo = 0u, hi = total_a;
+            while (lo < hi) {
+                uint mid = lo + ((hi - lo) >> 1u);
+                if (eid_p[mid] < e) lo = mid + 1u;
+                else                hi = mid;
+            }
+            uint lb = lo;
+            lo = lb; hi = total_a;
+            while (lo < hi) {
+                uint mid = lo + ((hi - lo) >> 1u);
+                if (eid_p[mid] <= e) lo = mid + 1u;
+                else                 hi = mid;
+            }
+            uint run = lo - lb;
+            cnt_p[e] = (ep.aux0 == 0u) ? run : (cnt_p[e] + run);
         }
     }
 }

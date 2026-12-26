@@ -325,6 +325,7 @@ static int qw4_bind_mtl_mat_or_raw_f16(
 
 static constexpr uint32_t kQw4LruEmpty                 = 0xFFFFFFFFu;
 static constexpr uint32_t kQw4PrefillSuperBatchMax     = 8192u;
+static constexpr uint64_t kQw4CompactMacRwssMaxBytes   = 12ULL << 30;
 static constexpr uint64_t kQw4PrefillHStateCapBytes    = 256ULL << 20;
 static constexpr uint64_t kQw4PrefillHStateFloorBytes  = 64ULL << 20;
 static constexpr uint64_t kQw4PrefillEngramCapBytes    = 64ULL << 20;
@@ -374,6 +375,7 @@ struct Qw4MoeLruCache {
     std::vector<uint8_t>  slot_queue;     /* 0=free/detached, 1=S, 2=M */
     std::vector<uint8_t>  slot_freq;      /* saturating [0..3] */
     std::vector<uint64_t> slot_pin_epoch; /* cur_pin_epoch while pinned in current layer */
+    std::vector<uint32_t> slot_gu_pad;    /* Wave 2L-1: [pool_slots] 4 KiB DMA head_pad (0 for slab warmup/split/fallback) */
     std::vector<uint32_t> ghost_ring;     /* [g_cap] metadata-only ghost FIFO */
     std::vector<uint32_t> ghost_pos;      /* [num_layers * num_experts] -> ring idx or kQw4LruEmpty */
 
@@ -387,7 +389,8 @@ struct Qw4MoeLruCache {
         g_cap = 0u; g_head = 0u;
         free_stack.clear(); expert_to_slot.clear(); slot_to_expert.clear();
         prev_slot.clear(); next_slot.clear(); slot_queue.clear();
-        slot_freq.clear(); slot_pin_epoch.clear(); ghost_ring.clear(); ghost_pos.clear();
+        slot_freq.clear(); slot_pin_epoch.clear(); slot_gu_pad.clear();
+        ghost_ring.clear(); ghost_pos.clear();
     }
 
     void slot_pool_and_off(uint32_t s, uint32_t* out_pool, uint64_t* out_off) const {
@@ -460,6 +463,7 @@ struct Qw4MoeLruCache {
         slot_to_expert[s] = kQw4LruEmpty;
         slot_queue[s]     = 0u;
         slot_freq[s]      = 0u;
+        slot_gu_pad[s]    = 0u;
         prev_slot[s]      = kQw4LruEmpty;
         next_slot[s]      = kQw4LruEmpty;
     }
@@ -559,6 +563,7 @@ struct Qw4MoeLruCache {
             slot_to_expert[s] = kQw4LruEmpty;
             slot_queue[s]     = 0u;
             slot_freq[s]      = 0u;
+            slot_gu_pad[s]    = 0u;
             prev_slot[s]      = kQw4LruEmpty;
             next_slot[s]      = kQw4LruEmpty;
             return s;
@@ -577,14 +582,18 @@ struct Qw4MoeLruCache {
 struct Qw4MoeMissJob {
     int                  io_fd;
     size_t               file_len;
-    uint8_t*             dst_gu;
-    uint8_t*             dst_dn;
+    uint8_t*             dst_base;      /* Wave 2L-1: 4 KiB-aligned slot base for direct DMA contiguous read */
+    uint8_t*             dst_gu;        /* dst_base + gu_pad (64B-aligned gate_up payload) */
+    uint8_t*             dst_dn;        /* dst_base + gu_pad + down_rel (64B-aligned down payload) */
+    size_t               read_off;      /* Contiguous pread file offset (4 KiB-aligned when DMA active) */
+    size_t               read_len;      /* Contiguous pread byte length (clamped to file_len - read_off) */
     size_t               gu_off;
     size_t               dn_off;
     uint32_t             gu_len;
     uint32_t             dn_len;
+    uint32_t             gu_pad;        /* Saved to lru.slot_gu_pad[slot] on commit */
     uint64_t             down_rel;
-    uint64_t             slot_stride;
+    bool                 is_contig;     /* Single-source contiguity flag shared by Phase A & Phase B */
     uint32_t             eid;
     uint32_t             key;
     uint32_t             slot;
@@ -766,6 +775,7 @@ struct ScarQw4MetalEngine {
     size_t                moe_slab_stream_cap  = 0u;
     id<MTLBuffer>         moe_slab_stream_bufs[2] = {nil, nil}; /* Ping-pong contiguous LayerMoESlab staging (lazy-faulted on S >= 128!) */
     id<MTLBuffer>         d_moe_slab_slots[2]     = {nil, nil}; /* Ping-pong ScarGpuMoeExpertSlot[2 * E] */
+    id<MTLBuffer>         d_moe_warm_cnt[2]       = {nil, nil}; /* Wave 2L-1: Ping-pong GPU multi-window warm-up expert histogram [E] */
     dispatch_queue_t      moe_prefetch_queue   = nil;
     std::atomic<int>      moe_prefetch_cancel{0};
     Qw4SlabPrefetchJob    moe_prefetch_job     = {};
@@ -1973,9 +1983,8 @@ static inline int qw4_validate_and_build_routed_slot(
 static void qw4_moe_read_task_one(Qw4MoeReadTask* t) {
     Qw4MoeMissJob* j = t->job;
     if (t->kind == 0u) {
-        /* Fast path: 1 contiguous pread when down immediately follows 64B-aligned gate_up on disk! */
-        const size_t span_len = (size_t)(j->down_rel + (uint64_t)j->dn_len);
-        if (scar_pread_exact_fd(j->io_fd, j->dst_gu, span_len, (uint64_t)j->gu_off, (uint64_t)j->file_len) != 0) return;
+        /* Fast path: 1 contiguous pread (4 KiB-aligned direct DMA into dst_base when enabled; dst_gu = dst_base + gu_pad). */
+        if (scar_pread_exact_fd(j->io_fd, j->dst_base, j->read_len, (uint64_t)j->read_off, (uint64_t)j->file_len) != 0) return;
         if (j->need_validate) {
             uint32_t inter_chk = j->moe_inter;
             if (inter_chk == 0u) return;
@@ -2243,18 +2252,54 @@ static int qw4_moe_lru_load_expert_set(
         }
         lru.slot_pin_epoch[s] = lru.cur_pin_epoch;
 
+        uint8_t* const dst_base = pool_ptrs[pidx] + (size_t)local_off;
+        const bool is_contig = (meta.gu_file_off <= eng->qw4_zc.file_len &&
+                                down_rel64 <= (uint64_t)(eng->qw4_zc.file_len - meta.gu_file_off) &&
+                                meta.dn_file_off == meta.gu_file_off + (size_t)down_rel64 &&
+                                (uint64_t)meta.dn_byte_len <= lru.slot_stride - down_rel64);
+        uint32_t gu_pad = 0u;
+        size_t   read_off = meta.gu_file_off;
+        size_t   read_len = (size_t)(down_rel64 + (uint64_t)meta.dn_byte_len);
+        if (is_contig && eng->moe_direct_io_active &&
+            (((uintptr_t)dst_base & 4095u) == 0u) && ((meta.gu_file_off & 63u) == 0u)) {
+            const uint32_t hp = (uint32_t)(meta.gu_file_off & 4095u);
+            const size_t   a_off = meta.gu_file_off - (size_t)hp;
+            uint64_t raw_need = (uint64_t)hp;
+            uint64_t a_len64  = 0ULL;
+            if (scar_checked_add_u64(&raw_need, down_rel64) == 0 &&
+                scar_checked_add_u64(&raw_need, (uint64_t)meta.dn_byte_len) == 0 &&
+                scar_checked_align_pow2_u64(raw_need, 4096ULL, &a_len64) == 0) {
+                const uint64_t file_rem = (uint64_t)(eng->qw4_zc.file_len - a_off);
+                if (a_len64 > file_rem) a_len64 = file_rem;
+                uint64_t dn_end_off = local_off;
+                if (a_len64 >= raw_need &&
+                    a_len64 <= lru.slot_stride &&
+                    a_len64 <= (lru.pool_buf_bytes[pidx] - local_off) &&
+                    scar_checked_add_u64(&dn_end_off, (uint64_t)hp) == 0 &&
+                    scar_checked_add_u64(&dn_end_off, down_rel64) == 0 &&
+                    dn_end_off <= (uint64_t)UINT32_MAX) {
+                    gu_pad   = hp;
+                    read_off = a_off;
+                    read_len = (size_t)a_len64;
+                }
+            }
+        }
         Qw4MoeMissJob& jb = jobs[num_misses++];
         memset(&jb, 0, sizeof(jb));
         jb.io_fd          = io_fd;
         jb.file_len       = eng->qw4_zc.file_len;
-        jb.dst_gu         = pool_ptrs[pidx] + (size_t)local_off;
-        jb.dst_dn         = pool_ptrs[pidx] + (size_t)(local_off + down_rel64);
+        jb.dst_base       = dst_base;
+        jb.dst_gu         = dst_base + (size_t)gu_pad;
+        jb.dst_dn         = dst_base + (size_t)gu_pad + (size_t)down_rel64;
+        jb.read_off       = read_off;
+        jb.read_len       = read_len;
         jb.gu_off         = meta.gu_file_off;
         jb.dn_off         = meta.dn_file_off;
         jb.gu_len         = meta.gu_byte_len;
         jb.dn_len         = meta.dn_byte_len;
+        jb.gu_pad         = gu_pad;
         jb.down_rel       = down_rel64;
-        jb.slot_stride    = lru.slot_stride;
+        jb.is_contig      = is_contig;
         jb.eid            = eid;
         jb.key            = key;
         jb.slot           = s;
@@ -2273,11 +2318,7 @@ static int qw4_moe_lru_load_expert_set(
     size_t num_tasks = 0u;
     for (uint32_t j = 0u; j < num_misses; ++j) {
         Qw4MoeMissJob& jb = jobs[j];
-        const bool contiguous = (jb.gu_off <= jb.file_len && jb.down_rel <= (uint64_t)(jb.file_len - jb.gu_off) &&
-                                 jb.dn_off == jb.gu_off + (size_t)jb.down_rel &&
-                                 jb.down_rel <= jb.slot_stride &&
-                                 (uint64_t)jb.dn_len <= jb.slot_stride - jb.down_rel);
-        if (contiguous) {
+        if (jb.is_contig) {
             tasks[num_tasks++] = { &jb, 0u };
         } else {
             tasks[num_tasks++] = { &jb, 1u };
@@ -2329,8 +2370,10 @@ static int qw4_moe_lru_load_expert_set(
             }
             lru.slot_to_expert[jb.slot] = jb.key;
             lru.expert_to_slot[jb.key]  = jb.slot;
-            lru.slot_freq[jb.slot]      = 0u;
             const bool was_ghost = lru.ghost_take(jb.key);
+            /* Wave 2L-1: Ghost-confirmed recurring experts enter M with 1 second-chance clock credit (freq=1). */
+            lru.slot_freq[jb.slot]      = was_ghost ? 1u : 0u;
+            lru.slot_gu_pad[jb.slot]    = jb.gu_pad;
             const uint8_t dst_q = (was_ghost || lru.s_cap == 0u) ? 2u : 1u;
             lru.push_back_q(jb.slot, dst_q);
             lru.cache_misses++;
@@ -2338,6 +2381,7 @@ static int qw4_moe_lru_load_expert_set(
             lru.slot_to_expert[jb.slot] = kQw4LruEmpty;
             lru.slot_queue[jb.slot]     = 0u;
             lru.slot_freq[jb.slot]      = 0u;
+            lru.slot_gu_pad[jb.slot]    = 0u;
             lru.free_stack.push_back(jb.slot);
             any_err = true;
         }
@@ -2357,14 +2401,23 @@ static int qw4_moe_lru_load_expert_set(
         uint64_t local_off = 0ULL;
         lru.slot_pool_and_off(s, &pidx, &local_off);
         const uint64_t down_rel64 = SCAR_ALIGN64_U64((uint64_t)meta.gu_byte_len);
-        if (pidx >= lru.num_pools || local_off + down_rel64 > (uint64_t)UINT32_MAX) return -1;
+        uint64_t gu_off64 = local_off;
+        uint64_t dn_off64 = 0ULL;
+        if (pidx >= lru.num_pools ||
+            scar_checked_add_u64(&gu_off64, (uint64_t)lru.slot_gu_pad[s]) != 0 ||
+            (dn_off64 = gu_off64, scar_checked_add_u64(&dn_off64, down_rel64) != 0) ||
+            gu_off64 > (uint64_t)UINT32_MAX || dn_off64 > (uint64_t)UINT32_MAX ||
+            gu_off64 > lru.pool_buf_bytes[pidx] || (uint64_t)meta.gu_byte_len > lru.pool_buf_bytes[pidx] - gu_off64 ||
+            dn_off64 > lru.pool_buf_bytes[pidx] || (uint64_t)meta.dn_byte_len > lru.pool_buf_bytes[pidx] - dn_off64) {
+            return -1;
+        }
 
         act_slots[u * 2u + 0u]                 = meta.gu_slot;
-        act_slots[u * 2u + 0u].blob_rel_offset = (uint32_t)local_off;
+        act_slots[u * 2u + 0u].blob_rel_offset = (uint32_t)gu_off64;
         act_slots[u * 2u + 0u].pool_idx        = pidx;
 
         act_slots[u * 2u + 1u]                 = meta.dn_slot;
-        act_slots[u * 2u + 1u].blob_rel_offset = (uint32_t)(local_off + down_rel64);
+        act_slots[u * 2u + 1u].blob_rel_offset = (uint32_t)dn_off64;
         act_slots[u * 2u + 1u].pool_idx        = pidx;
 
         qw4_merge_routed_slot_caps(meta.gu_slot.gemv, 0u, eng->prep_tg_64, eng->prep_tg_256, &wcaps);
@@ -2737,7 +2790,7 @@ static int qw4_slab_commit_and_build_slots(
 }
 
 /* Stage 2F-3: Synchronous decode-friendly Top-K S3-FIFO warm-up from RAM-resident ping-pong slab (0 extra SSD reads!).
- * Invoked ONLY on is_last_super right after slab_cb[slot] completes and before overwriting moe_slab_stream_bufs[slot]. */
+ * Invoked on the final slab-streamed super-chunk right after slab_cb[slot] completes and before overwriting moe_slab_stream_bufs[slot]. */
 static void qw4_moe_slab_warmup_s3fifo(
     ScarQw4MetalEngine* eng,
     uint32_t layer_idx,
@@ -2745,8 +2798,7 @@ static void qw4_moe_slab_warmup_s3fifo(
 ) {
     if (eng == nullptr || !eng->moe_lru_enabled || !eng->moe_slab_stream_enabled ||
         slot >= 2u || layer_idx >= eng->layers.size() || eng->info.moe_layers == 0u ||
-        eng->moe_slab_stream_bufs[slot] == nil || eng->d_moe_meta[slot] == nil ||
-        eng->d_moe_assign_eid[slot] == nil) {
+        eng->moe_slab_stream_bufs[slot] == nil || eng->d_moe_warm_cnt[slot] == nil) {
         return;
     }
     Qw4MoeLruCache& lru = eng->moe_lru;
@@ -2759,13 +2811,15 @@ static void qw4_moe_slab_warmup_s3fifo(
         ly.moe_num_experts != lru.num_experts || ly.moe_lru_experts.size() != (size_t)ly.moe_num_experts) {
         return;
     }
-    const uint32_t quota = std::min(ly.moe_num_experts, lru.pool_slots / eng->info.moe_layers);
+    /* Wave 2L-1: Size per-layer warm-up quota from m_cap (when m_cap >= moe_layers) so final layers 32..39
+     * land symmetrically in Main queue M instead of spilling into S and getting evicted on Token #1! */
+    const uint32_t quota_base = (lru.m_cap >= eng->info.moe_layers) ? lru.m_cap : lru.pool_slots;
+    const uint32_t quota = std::min(ly.moe_num_experts, quota_base / eng->info.moe_layers);
     if (quota == 0u) return;
 
-    const uint32_t* meta_p = static_cast<const uint32_t*>([eng->d_moe_meta[slot] contents]);
-    const uint32_t* eid_p  = static_cast<const uint32_t*>([eng->d_moe_assign_eid[slot] contents]);
+    const uint32_t* cnt_p  = static_cast<const uint32_t*>([eng->d_moe_warm_cnt[slot] contents]);
     const uint8_t*  slab_p = static_cast<const uint8_t*>([eng->moe_slab_stream_bufs[slot] contents]);
-    if (meta_p == nullptr || eid_p == nullptr || slab_p == nullptr) return;
+    if (cnt_p == nullptr || slab_p == nullptr) return;
 
     uint8_t* pool_ptrs[SCAR_METAL_MOE_MAX_POOLS] = {nullptr, nullptr, nullptr, nullptr};
     for (uint32_t p = 0u; p < lru.num_pools; ++p) {
@@ -2774,20 +2828,13 @@ static void qw4_moe_slab_warmup_s3fifo(
         if (pool_ptrs[p] == nullptr) return;
     }
 
-    const uint32_t total_a = std::min(meta_p[0], eng->moe_group_max_assign);
-    if (total_a == 0u) return;
-
-    /* Run-length frequency count over already-sorted & Law-7-filtered d_moe_assign_eid[slot][0..total_a-1] */
+    /* Wave 2L-1: Exact GPU-accumulated frequency across ALL B_w windows of the final slab-streamed super-chunk! */
     struct WarmPair { uint32_t cnt; uint32_t eid; };
     std::vector<WarmPair> freq;
-    freq.reserve((size_t)std::min(ly.moe_num_experts, total_a));
-    uint32_t i = 0u;
-    while (i < total_a) {
-        const uint32_t eid = eid_p[i];
-        uint32_t j = i + 1u;
-        while (j < total_a && eid_p[j] == eid) j++;
-        if (eid < ly.moe_num_experts) freq.push_back({ j - i, eid });
-        i = j;
+    freq.reserve((size_t)ly.moe_num_experts);
+    for (uint32_t eid = 0u; eid < ly.moe_num_experts; ++eid) {
+        const uint32_t c = cnt_p[eid];
+        if (c > 0u) freq.push_back({ c, eid });
     }
     if (freq.empty()) return;
     const size_t n_take = std::min<size_t>((size_t)quota, freq.size());
@@ -2844,6 +2891,7 @@ static void qw4_moe_slab_warmup_s3fifo(
         lru.slot_to_expert[s] = key;
         lru.expert_to_slot[(size_t)key] = s;
         lru.slot_freq[s] = 1u;
+        lru.slot_gu_pad[s] = 0u;
         lru.slot_pin_epoch[s] = lru.cur_pin_epoch;
         (void)lru.ghost_take(key);
         const uint8_t dst_q = (lru.m_cap > 0u && lru.m_len < lru.m_cap) ? 2u : ((lru.s_cap > 0u) ? 1u : 2u);
@@ -3360,6 +3408,10 @@ int scar_qw4_metal_open(
 #ifdef F_RDAHEAD
                 (void)fcntl(eng->qw4_zc.fd, F_RDAHEAD, 0);
 #endif
+            }
+            if (max_slot_stride > 0ULL &&
+                scar_qw4_align_4k_dma_slot_stride(max_slot_stride, eng->moe_direct_io_active ? 1 : 0, &max_slot_stride) != 0) {
+                goto fail;
             }
         } else {
             if (scar_metal_zc_attach_windows(eng->device, &eng->qw4_zc,
@@ -4157,6 +4209,12 @@ int scar_qw4_metal_open(
                 ? std::min<uint64_t>(kQw4PrefillHStateCapBytes, std::max<uint64_t>(kQw4PrefillHStateFloorBytes, rwss_bytes >> 5))
                 : kQw4PrefillHStateCapBytes;
             uint64_t cap = (uint64_t)kQw4PrefillSuperBatchMax;
+            /* Wave 2L-1: On 16 GB Macs (rwss <= 12 GiB) in budgeted MoE-LRU auto-mode, cap B_super <= 2048 to reclaim
+             * ~240 MiB of prefill-only d_batch_h_state/d_engram_cat directly into the decode S3-FIFO expert pool! */
+            if (eng->moe_lru_enabled && budget_rc != 1 && rwss_bytes > 0ULL &&
+                rwss_bytes <= kQw4CompactMacRwssMaxBytes && cap > 2048ULL) {
+                cap = 2048ULL;
+            }
             if (tok_h_bytes > 0ULL) cap = std::min<uint64_t>(cap, h_cap / tok_h_bytes);
             if (eng->any_ple && tok_e_bytes > 0ULL) cap = std::min<uint64_t>(cap, kQw4PrefillEngramCapBytes / tok_e_bytes);
             cap = (cap / (uint64_t)B_max) * (uint64_t)B_max;
@@ -4430,6 +4488,7 @@ int scar_qw4_metal_open(
             eng->moe_prefetch_queue = nil;
             eng->moe_slab_stream_bufs[0] = nil; eng->moe_slab_stream_bufs[1] = nil;
             eng->d_moe_slab_slots[0]     = nil; eng->d_moe_slab_slots[1]     = nil;
+            eng->d_moe_warm_cnt[0]       = nil; eng->d_moe_warm_cnt[1]       = nil;
             eng->moe_slab_val_tmp.clear();
             eng->moe_slab_stream_cap     = 0u;
             eng->moe_slab_stream_enabled = false;
@@ -4440,26 +4499,15 @@ int scar_qw4_metal_open(
         const bool can_group_moe = (eng->info.moe_layers > 0u) &&
                                    (h->num_experts <= SCAR_QW4_MOE_COUNT_SORT_MAX_E);
 
-        /* Single-source auto working-set availability:
-         *   - Budgeted MoE LRU: 55% RWSS - wired - state - scratch - OS headroom (preserves UBC/SSD headroom)
-         *   - Full Zero-Copy  : 87.5% RWSS - wired - state - scratch (caps B_moe safely above 75% wired models!) */
+        /* Wave 2L-1 DRY: Single-source auto GPU working-set availability (70% RWSS under F_NOCACHE direct I/O!). */
         auto calc_auto_gpu_avail = [&](uint64_t scratch_bytes) -> uint64_t {
-            const uint64_t auto_working_cap = eng->moe_lru_enabled
-                ? ((rwss_bytes / 20ULL) * 11ULL)
-                : ((rwss_bytes / 8ULL)  * 7ULL);
-            const uint64_t wired_bytes = (uint64_t)eng->qw4_zc.total_window_bytes();
-            uint64_t fixed_gpu_bytes = wired_bytes;
-            if (scar_checked_add_u64(&fixed_gpu_bytes, state_bytes) != 0 ||
-                scar_checked_add_u64(&fixed_gpu_bytes, scratch_bytes) != 0) {
-                return 0ULL;
-            }
-            const uint64_t os_headroom = eng->moe_lru_enabled
-                ? std::min<uint64_t>(512ULL * 1024ULL * 1024ULL, rwss_bytes >> 4)
-                : 0ULL;
-            if (auto_working_cap > fixed_gpu_bytes && (auto_working_cap - fixed_gpu_bytes) > os_headroom) {
-                return auto_working_cap - fixed_gpu_bytes - os_headroom;
-            }
-            return 0ULL;
+            return scar_qw4_calc_moe_lru_auto_cap_bytes(
+                rwss_bytes,
+                eng->moe_lru_enabled ? 1 : 0,
+                eng->moe_direct_io_active ? 1 : 0,
+                (uint64_t)eng->qw4_zc.total_window_bytes(),
+                state_bytes,
+                scratch_bytes);
         };
 
         /* 9a. Pre-validate LRU pool limits & attempt fail-soft Double-Buffered Slab-Stream BEFORE sizing B_moe_max! */
@@ -4495,14 +4543,19 @@ int scar_qw4_metal_open(
             if (budget_rc == 1 && (budget_mb << 20) < (uint64_t)min_pool_sz) goto fail;
 
             size_t slab_slots_sz = 0u;
+            size_t warm_cnt_sz   = 0u;
             bool try_slab_stream = want_slab_stream_cfg &&
                 (scar_checked_mul3_sz(2u, (size_t)h->num_experts, sizeof(ScarGpuMoeExpertSlot), &slab_slots_sz) == 0) &&
-                (slab_slots_sz <= max_buf_len);
+                (scar_checked_mul_sz((size_t)h->num_experts, sizeof(uint32_t), &warm_cnt_sz) == 0) &&
+                (slab_slots_sz <= max_buf_len) && (warm_cnt_sz <= max_buf_len);
+            if (warm_cnt_sz < 64u) warm_cnt_sz = 64u;
             if (try_slab_stream) {
                 uint64_t two_slabs = max_slab_bytes;
                 if (scar_checked_add_u64(&two_slabs, max_slab_bytes) != 0 ||
                     scar_checked_add_u64(&two_slabs, (uint64_t)slab_slots_sz) != 0 ||
-                    scar_checked_add_u64(&two_slabs, (uint64_t)slab_slots_sz) != 0) {
+                    scar_checked_add_u64(&two_slabs, (uint64_t)slab_slots_sz) != 0 ||
+                    scar_checked_add_u64(&two_slabs, (uint64_t)warm_cnt_sz) != 0 ||
+                    scar_checked_add_u64(&two_slabs, (uint64_t)warm_cnt_sz) != 0) {
                     try_slab_stream = false;
                 } else {
                     slab_stream_total_bytes = two_slabs;
@@ -4531,18 +4584,22 @@ int scar_qw4_metal_open(
                 id<MTLBuffer> sb1 = (sb0 != nil) ? [eng->device newBufferWithLength:(NSUInteger)max_slab_bytes options:shr] : nil;
                 id<MTLBuffer> ss0 = (sb1 != nil) ? [eng->device newBufferWithLength:(NSUInteger)slab_slots_sz options:shr] : nil;
                 id<MTLBuffer> ss1 = (ss0 != nil) ? [eng->device newBufferWithLength:(NSUInteger)slab_slots_sz options:shr] : nil;
-                dispatch_queue_t pq = (ss1 != nil) ? dispatch_queue_create("com.scar.qw4.moe.prefetch", DISPATCH_QUEUE_SERIAL) : nil;
-                if (sb0 != nil && sb1 != nil && ss0 != nil && ss1 != nil && pq != nil) {
+                id<MTLBuffer> wc0 = (ss1 != nil) ? [eng->device newBufferWithLength:(NSUInteger)warm_cnt_sz options:shr] : nil;
+                id<MTLBuffer> wc1 = (wc0 != nil) ? [eng->device newBufferWithLength:(NSUInteger)warm_cnt_sz options:shr] : nil;
+                dispatch_queue_t pq = (wc1 != nil) ? dispatch_queue_create("com.scar.qw4.moe.prefetch", DISPATCH_QUEUE_SERIAL) : nil;
+                if (sb0 != nil && sb1 != nil && ss0 != nil && ss1 != nil && wc0 != nil && wc1 != nil && pq != nil) {
                     eng->moe_slab_stream_bufs[0] = sb0;
                     eng->moe_slab_stream_bufs[1] = sb1;
                     eng->d_moe_slab_slots[0]     = ss0;
                     eng->d_moe_slab_slots[1]     = ss1;
+                    eng->d_moe_warm_cnt[0]       = wc0;
+                    eng->d_moe_warm_cnt[1]       = wc1;
                     eng->moe_prefetch_queue      = pq;
                     eng->moe_slab_stream_cap     = (size_t)max_slab_bytes;
                     eng->moe_slab_val_tmp.resize((size_t)h->num_experts);
                     eng->moe_slab_stream_enabled = true;
                 } else {
-                    sb0 = nil; sb1 = nil; ss0 = nil; ss1 = nil; pq = nil;
+                    sb0 = nil; sb1 = nil; ss0 = nil; ss1 = nil; wc0 = nil; wc1 = nil; pq = nil;
                     /* Fail-soft to S3-FIFO wave LRU (never fail open() on slab-stream allocation pressure!) */
                 }
             }
@@ -4558,6 +4615,12 @@ int scar_qw4_metal_open(
                     : kQw4MoeScratchCapBytes;
                 for (uint32_t tier : kQw4MoeGroupTiers) {
                     if (tier > eng->prefill_super_batch) continue;
+                    /* Wave 2L-1: On 16 GB Macs (rwss <= 12 GiB) in budgeted MoE-LRU auto-mode, cap B_moe <= 1024 to
+                     * reclaim ~215 MiB of prefill scratch into the decode S3-FIFO pool (1024 still saturates SGM!). */
+                    if (eng->moe_lru_enabled && budget_rc != 1 && rwss_bytes > 0ULL &&
+                        rwss_bytes <= kQw4CompactMacRwssMaxBytes && tier > 1024u) {
+                        continue;
+                    }
                     MoeScratchPlan plan_t = {};
                     if (!compute_moe_scratch_plan(tier, tier * (uint32_t)SCAR_MOE_MAX_TOPK, &plan_t)) continue;
                     if (plan_t.total_bytes > scr_cap) continue;
@@ -4671,12 +4734,9 @@ int scar_qw4_metal_open(
             eng->moe_lru.cache_misses    = 0ULL;
             eng->moe_lru.cache_evictions = 0ULL;
 
-            /* S3-FIFO-MoE split: 10% Small S + 90% Main M + 2x Ghost G (degenerates cleanly to 1-queue Clock when pool_slots < 4) */
-            const uint32_t s_cap = (pool_slots >= 4u) ? std::max(1u, pool_slots / 10u) : 0u;
-            const uint32_t m_cap = pool_slots - s_cap;
-            const uint32_t g_cap = (s_cap > 0u)
-                ? (uint32_t)std::min<uint64_t>((uint64_t)pool_slots * 2ULL, (uint64_t)moe_keys_sz)
-                : 0u;
+            /* Wave 2L-1 DRY: Single-source S3-FIFO-MoE sizing (10% S < 256 slots; 20% S >= 256 slots; 2x Ghost G). */
+            uint32_t s_cap = 0u, m_cap = 0u, g_cap = 0u;
+            scar_qw4_calc_s3fifo_caps(pool_slots, (uint64_t)moe_keys_sz, &s_cap, &m_cap, &g_cap);
             eng->moe_lru.s_head = kQw4LruEmpty; eng->moe_lru.s_tail = kQw4LruEmpty;
             eng->moe_lru.s_len  = 0u;           eng->moe_lru.s_cap  = s_cap;
             eng->moe_lru.m_head = kQw4LruEmpty; eng->moe_lru.m_tail = kQw4LruEmpty;
@@ -4694,6 +4754,7 @@ int scar_qw4_metal_open(
             eng->moe_lru.slot_queue.assign((size_t)pool_slots, 0u);
             eng->moe_lru.slot_freq.assign((size_t)pool_slots, 0u);
             eng->moe_lru.slot_pin_epoch.assign((size_t)pool_slots, 0ULL);
+            eng->moe_lru.slot_gu_pad.assign((size_t)pool_slots, 0u);
             eng->moe_lru.ghost_ring.assign((size_t)g_cap, kQw4LruEmpty);
             eng->moe_lru.ghost_pos.assign(total_keys_sz, kQw4LruEmpty);
 
@@ -4756,6 +4817,7 @@ void scar_qw4_metal_close(ScarQw4MetalEngine* eng) {
         for (uint32_t st = 0u; st < 2u; ++st) {
             eng->moe_slab_stream_bufs[st] = nil;
             eng->d_moe_slab_slots[st]     = nil;
+            eng->d_moe_warm_cnt[st]       = nil;
         }
         eng->moe_slab_val_tmp.clear();
         eng->moe_slab_stream_enabled = false;
@@ -5419,7 +5481,133 @@ int scar_qw4_metal_load_state_file(ScarQw4MetalEngine* eng, const char* path, in
     return rc;
 }
 
-/* DRY single-source encoder for 1 SCache MH token step (6a prep/ring + conditional multi-TG 6b Biorth Woodbury + 6c recall + optional .uscar v2). */
+/* Wave 2J-3/2L-1 DRY: Single-source ScarGpuQw4ScacheParams initializer for chunked precomp/recall/commit. */
+static ScarGpuQw4ScacheParams qw4_init_scache_chunk_params(
+    const ScarQw4MetalEngine* eng,
+    const Qw4MtlLayer& ly,
+    uint64_t step0,
+    uint32_t nb,
+    uint32_t wb,
+    uint32_t kb,
+    int has_tag,
+    uint32_t bfp16_bit,
+    uint32_t extra_ctrl,
+    uint32_t t_cnt
+) {
+    ScarGpuQw4ScacheParams psp = {};
+    psp.d_model         = eng->info.d_model;
+    psp.h_kv_sub        = ly.qsa_h_kv_sub;
+    psp.q_in_dim        = ly.qsa_o_in;
+    psp.kv_in_dim       = ly.qsa_kv_out;
+    psp.ring_len        = eng->cfg.ring_len;
+    psp.biorth_slots    = eng->cfg.biorth_slots;
+    psp.sub_d           = ly.qsa_sub_d;
+    psp.head_dim        = ly.qsa_hd;
+    psp.n_q_heads       = ly.qsa_n_q;
+    psp.step_idx        = (uint32_t)step0;
+    psp.n_kv_heads      = ly.qsa_n_kv;
+    psp.sal_decay       = eng->cfg.sal_decay;
+    psp.surp_thresh     = eng->cfg.surp_thresh;
+    psp.so2_phase_dim   = eng->cfg.so2_phase_dim;
+    psp.so2_base_freq   = eng->cfg.so2_base_freq;
+    psp.ring_beta       = eng->cfg.scache_ring_beta;
+    psp.sink_len        = eng->cfg.sink_len;
+    psp.bank_cfg        = scar_core_qw4_pack_bank_cfg(nb, wb, 0xFFu, kb);
+    psp.bank_ctrl_flags = scar_core_qw4_pack_bank_ctrl(eng->cfg.ring_fp16, has_tag, eng->cfg.ring_elastic, 0u) |
+                          bfp16_bit | extra_ctrl |
+                          scar_core_qw4_pack_sc_pre_ctrl(1, t_cnt);
+    psp.write_tag       = (wb < SCAR_QW4_MAX_RING_BANKS) ? eng->bank_write_tags[wb] : 0u;
+    return psp;
+}
+
+/* Wave 2L-1 DRY: Single-source clamped threadgroup width for k_qw4_scache_score_precomp (6p). */
+static inline NSUInteger qw4_scache_precomp_tg(const ScarQw4MetalEngine* eng) {
+    if (eng == nullptr || eng->pso_scache_score_precomp == nil) return 0u;
+    const NSUInteger raw = scar_metal_clamped_tg_256(eng->pso_scache_score_precomp);
+    return (raw >= 128u) ? 128u : ((raw >= 32u) ? (raw & ~(NSUInteger)31u) : raw);
+}
+
+/* Wave 2L-1 DRY: Single-source SCACHE_PREP_Q_SO2 + k_qw4_scache_score_precomp (6p) pair encoder shared by
+ * qw4_metal_encode_layer_attn_batch (prefill/spec) and qw4_encode_scache_mh_step (B=1 decode biorth >= 2048). */
+static ScarGpuQw4ScacheParams qw4_encode_scache_score_precomp_pair(
+    const ScarQw4MetalEngine* eng,
+    id<MTLComputeCommandEncoder> enc,
+    const Qw4MtlLayer& ly,
+    uint64_t step0,
+    uint32_t nb,
+    uint32_t wb,
+    uint32_t kb,
+    int has_tag,
+    uint32_t t_cnt,
+    NSUInteger q0_off,
+    id<MTLBuffer> sc_k_buf,
+    NSUInteger sc_k_off,
+    NSUInteger o0_off,
+    bool use_chunk,
+    bool spec_mode
+) {
+    const NSUInteger pre_tg     = qw4_scache_precomp_tg(eng);
+    const uint32_t bfp16_bit    = eng->cfg.biorth_fp16 ? (uint32_t)SCAR_QW4_SC_CTRL_BIORTH_FP16 : 0u;
+    const uint32_t q_stride     = (ly.qsa_has_gate != 0u) ? (2u * ly.qsa_o_in) : ly.qsa_o_in;
+    const uint32_t sc_rl_p      = std::min(std::max(eng->cfg.ring_len, 1u), (uint32_t)SCAR_QW4_MAX_RING_LEN);
+    const uint32_t sc_bmax_p    = std::min(std::max(eng->cfg.biorth_slots, 1u), (uint32_t)SCAR_QW4_MAX_BIORTH_TOTAL_SLOTS);
+    const NSUInteger k_tiles    = std::max<NSUInteger>(
+        1u, ((NSUInteger)sc_rl_p + (NSUInteger)sc_bmax_p + (NSUInteger)SCAR_QW4_SC_PRE_SGM_K_TILE - 1u) /
+            (NSUInteger)SCAR_QW4_SC_PRE_SGM_K_TILE);
+    const NSUInteger qprep_tg   = scar_metal_clamped_tg_256(eng->pso_elem_op);
+    const NSUInteger we_len     = [eng->d_work_e length];
+    const uint64_t qpre_bytes   = scar_core_qw4_q_pre_f16_bytes(t_cnt, ly.qsa_n_q, ly.qsa_hd);
+    const bool use_q_pre_f16    = eng->supports_sgm && (pre_tg == 128u) &&
+                                  (t_cnt >= 2u) && (ly.qsa_hd >= SCAR_QW4_Q_PRE_F16_MIN_HD) &&
+                                  (t_cnt <= (uint32_t)SCAR_QW4_SC_PRE_BLK) &&
+                                  (o0_off <= we_len) && (qpre_bytes <= (uint64_t)(we_len - o0_off));
+
+    ScarGpuQw4ElemParams qep = {};
+    qep.dim        = ly.qsa_hd;
+    qep.num_groups = ly.qsa_n_q;
+    qep.group_dim  = q_stride;
+    qep.mode       = SCAR_QW4_ELEM_MODE_SCACHE_PREP_Q_SO2;
+    qep.aux0       = (uint32_t)step0;
+    qep.aux1       = scar_core_qw4_so2_eff_dim(eng->cfg.so2_phase_dim, ly.qsa_hd) |
+                     (use_q_pre_f16 ? (uint32_t)SCAR_QW4_SO2_PREP_QPRE_F16_BIT : 0u);
+    qep.alpha      = eng->cfg.so2_base_freq;
+    [enc setComputePipelineState:eng->pso_elem_op];
+    [enc setBytes:&qep length:sizeof(qep) atIndex:0];
+    [enc setBuffer:eng->d_work_a offset:q0_off atIndex:1];
+    [enc setBuffer:(use_chunk ? sc_k_buf : eng->d_dummy) offset:(use_chunk ? sc_k_off : 0u) atIndex:2];
+    [enc setBuffer:eng->d_dummy offset:0 atIndex:3];
+    [enc setBuffer:eng->d_work_d offset:0 atIndex:4];
+    [enc setBuffer:(use_q_pre_f16 ? eng->d_work_e : eng->d_dummy) offset:(use_q_pre_f16 ? o0_off : 0u) atIndex:5];
+    [enc setBuffer:eng->d_dummy offset:0 atIndex:6];
+    const NSUInteger prep_gx = (NSUInteger)std::max(ly.qsa_n_q, 1u) +
+                               (use_chunk ? (NSUInteger)std::max(ly.qsa_n_kv, 1u) : 0u);
+    [enc dispatchThreadgroups:MTLSizeMake(prep_gx, (NSUInteger)t_cnt, 1)
+        threadsPerThreadgroup:MTLSizeMake(qprep_tg, 1, 1)];
+
+    const uint32_t pre_extra_ctrl =
+        (ly.qsa_has_gate ? (uint32_t)SCAR_QW4_SC_CTRL_HAS_Q_GATE : 0u) |
+        (use_q_pre_f16 ? (uint32_t)SCAR_QW4_SC_CTRL_Q_PRE_F16 : 0u) |
+        (spec_mode ? (uint32_t)SCAR_QW4_SC_CTRL_Q15_ONLY_SB0 : 0u) |
+        (use_chunk ? (uint32_t)SCAR_QW4_SC_CTRL_CHUNK_BIT : 0u);
+    ScarGpuQw4ScacheParams psp = qw4_init_scache_chunk_params(
+        eng, ly, step0, nb, wb, kb, has_tag, bfp16_bit, pre_extra_ctrl, t_cnt);
+    [enc setComputePipelineState:eng->pso_scache_score_precomp];
+    [enc setBytes:&psp length:sizeof(psp) atIndex:0];
+    [enc setBuffer:eng->d_work_d offset:0 atIndex:1];
+    [enc setBuffer:ly.sc_ring_k offset:0 atIndex:2];
+    [enc setBuffer:ly.sc_biorth_k offset:0 atIndex:3];
+    [enc setBuffer:ly.sc_meta_buf offset:0 atIndex:4];
+    [enc setBuffer:ly.sc_ring_attn_q15 offset:0 atIndex:5];
+    [enc setBuffer:eng->d_sc_pre_scores offset:0 atIndex:6];
+    [enc setBuffer:eng->d_sc_dirty_log offset:0 atIndex:7];
+    [enc setBuffer:ly.sc_biorth_knorm offset:0 atIndex:8];
+    [enc setBuffer:(use_q_pre_f16 ? eng->d_work_e : eng->d_dummy) offset:(use_q_pre_f16 ? o0_off : 0u) atIndex:9];
+    [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)std::max(ly.qsa_n_kv, 1u), k_tiles, 1)
+        threadsPerThreadgroup:MTLSizeMake(pre_tg, 1, 1)];
+    return psp;
+}
+
+/* DRY single-source encoder for 1 SCache MH token step (6a prep/ring + conditional multi-TG 6b Biorth Woodbury + optional B=1 exact FP32 6p + 6c recall + optional .uscar v2). */
 static void qw4_encode_scache_mh_step(
     ScarQw4MetalEngine* eng,
     id<MTLComputeCommandEncoder> enc,
@@ -5436,7 +5624,8 @@ static void qw4_encode_scache_mh_step(
     NSUInteger uscar_hit_off,
     bool q_norm_hoisted = false,
     bool pre_en = false,
-    uint32_t pre_sub_b = 0u
+    uint32_t pre_sub_b = 0u,
+    bool decode_pre_en = false
 ) {
     const bool want_capture = is_anchor_layer && (eng->d_cap_qy != nil);
     const bool want_qu      = eng->has_uscar && is_anchor_layer && (!mute_uscar || want_capture);
@@ -5444,6 +5633,15 @@ static void qw4_encode_scache_mh_step(
     const uint32_t nb       = (eng->cfg.num_ring_banks > 0u) ? eng->cfg.num_ring_banks : 1u;
     const uint32_t wb       = (nb >= 2u) ? scar_qw4_step_flags_route_bank(step_flags) : 0u;
     const bool use_pre      = pre_en && (eng->d_sc_pre_scores != nil) && (eng->d_sc_dirty_log != nil);
+    /* Wave 2L-1: For B=1 decode once Biorth is active (step_idx >= ring_len + sink_len) with biorth >= 2048,
+     * run exact 0.0-ULP FP32 6p (t_blk=1) between 6b and 6c so biorth_k is read 1x per KV head (not 8x),
+     * while short contexts (bcnt == 0) pay 0 extra GPU dispatches! */
+    const bool use_decode_pre = decode_pre_en && !use_pre && (o_off == 0u) && (eng->cfg.biorth_slots >= 2048u) &&
+                                (step_idx >= (uint64_t)eng->cfg.ring_len + (uint64_t)eng->cfg.sink_len) &&
+                                (eng->info.hier_prune == 0u) && (eng->d_sc_pre_scores != nil) &&
+                                (eng->d_sc_dirty_log != nil) && (ly.qsa_hd <= SCAR_QW4_MAX_HEAD_DIM) &&
+                                (ly.qsa_n_kv > 0u) && ((ly.qsa_n_q % ly.qsa_n_kv) == 0u) &&
+                                (qw4_scache_precomp_tg(eng) >= 32u);
 
     ScarGpuQw4ScacheParams sp = {};
     sp.d_model         = eng->info.d_model;
@@ -5527,8 +5725,21 @@ static void qw4_encode_scache_mh_step(
             threadsPerThreadgroup:MTLSizeMake(bio_tg, 1, 1)];
     }
 
+    /* Wave 2L-1: Exact 0.0-ULP FP32 6p (t_blk=1) between 6b and 6c (6a/6b ran with pre_en=0 + d_dummy; 6p zeroes d_sc_dirty_log!). */
+    ScarGpuQw4ScacheParams sp_rec = sp;
+    id<MTLBuffer> rec_dirty_buf   = dirty_buf;
+    if (use_decode_pre) {
+        const uint32_t bfp16_bit = eng->cfg.biorth_fp16 ? (uint32_t)SCAR_QW4_SC_CTRL_BIORTH_FP16 : 0u;
+        (void)qw4_encode_scache_score_precomp_pair(
+            eng, enc, ly, step_idx, nb, wb, kb, has_tag,
+            1u, q_off, eng->d_dummy, 0u, o_off, false, false);
+        sp_rec.bank_ctrl_flags = scar_core_qw4_pack_bank_ctrl(eng->cfg.ring_fp16, has_tag, eng->cfg.ring_elastic, 0u) |
+                                 bfp16_bit | scar_core_qw4_pack_sc_pre_ctrl(1, 0u);
+        rec_dirty_buf = eng->d_sc_dirty_log;
+    }
+
     [enc setComputePipelineState:eng->pso_scache_recall];
-    [enc setBytes:&sp length:sizeof(sp) atIndex:0];
+    [enc setBytes:&sp_rec length:sizeof(sp_rec) atIndex:0];
     [enc setBuffer:eng->d_work_a offset:q_off atIndex:1];
     [enc setBuffer:ly.sc_w_fast offset:0 atIndex:2];
     [enc setBuffer:ly.sc_ring_k offset:0 atIndex:3];
@@ -5544,7 +5755,7 @@ static void qw4_encode_scache_mh_step(
     [enc setBuffer:hier_buf offset:0 atIndex:13];
     [enc setBuffer:eng->d_uscar_hits offset:uscar_hit_off atIndex:14];
     [enc setBuffer:pre_buf offset:0 atIndex:15];
-    [enc setBuffer:dirty_buf offset:0 atIndex:16];
+    [enc setBuffer:rec_dirty_buf offset:0 atIndex:16];
     [enc setBuffer:ly.sc_biorth_knorm offset:0 atIndex:17];
     const NSUInteger raw_rec_tg = scar_metal_clamped_tg_256(eng->pso_scache_recall);
     const NSUInteger rec_tg     = (raw_rec_tg >= 32u) ? (raw_rec_tg & ~(NSUInteger)31u) : raw_rec_tg;
@@ -5862,45 +6073,6 @@ static void qw4_encode_deltanet_recur_batch(
     }
 }
 
-/* Wave 2J-3 DRY: Single-source ScarGpuQw4ScacheParams initializer for chunked precomp/recall/commit. */
-static ScarGpuQw4ScacheParams qw4_init_scache_chunk_params(
-    const ScarQw4MetalEngine* eng,
-    const Qw4MtlLayer& ly,
-    uint64_t step0,
-    uint32_t nb,
-    uint32_t wb,
-    uint32_t kb,
-    int has_tag,
-    uint32_t bfp16_bit,
-    uint32_t extra_ctrl,
-    uint32_t t_cnt
-) {
-    ScarGpuQw4ScacheParams psp = {};
-    psp.d_model         = eng->info.d_model;
-    psp.h_kv_sub        = ly.qsa_h_kv_sub;
-    psp.q_in_dim        = ly.qsa_o_in;
-    psp.kv_in_dim       = ly.qsa_kv_out;
-    psp.ring_len        = eng->cfg.ring_len;
-    psp.biorth_slots    = eng->cfg.biorth_slots;
-    psp.sub_d           = ly.qsa_sub_d;
-    psp.head_dim        = ly.qsa_hd;
-    psp.n_q_heads       = ly.qsa_n_q;
-    psp.step_idx        = (uint32_t)step0;
-    psp.n_kv_heads      = ly.qsa_n_kv;
-    psp.sal_decay       = eng->cfg.sal_decay;
-    psp.surp_thresh     = eng->cfg.surp_thresh;
-    psp.so2_phase_dim   = eng->cfg.so2_phase_dim;
-    psp.so2_base_freq   = eng->cfg.so2_base_freq;
-    psp.ring_beta       = eng->cfg.scache_ring_beta;
-    psp.sink_len        = eng->cfg.sink_len;
-    psp.bank_cfg        = scar_core_qw4_pack_bank_cfg(nb, wb, 0xFFu, kb);
-    psp.bank_ctrl_flags = scar_core_qw4_pack_bank_ctrl(eng->cfg.ring_fp16, has_tag, eng->cfg.ring_elastic, 0u) |
-                          bfp16_bit | extra_ctrl |
-                          scar_core_qw4_pack_sc_pre_ctrl(1, t_cnt);
-    psp.write_tag       = (wb < SCAR_QW4_MAX_RING_BANKS) ? eng->bank_write_tags[wb] : 0u;
-    return psp;
-}
-
 /* Wave 2J-3 DRY: Single-source SCache chunked 6a (Ring/W_fast update) + conditional 6b (Biorth update) encoder.
  * Shared by qw4_metal_encode_layer_attn_batch (prefill) and scar_qw4_metal_spec_verify_tokens (Phase 4b commit). */
 static void qw4_encode_scache_chunk_commit(
@@ -6195,7 +6367,8 @@ int scar_qw4_metal_step_token_ex(
 
                     const bool mute_uscar = ((step_flags & SCAR_QW4_STEP_MUTE_USCAR) != 0u);
                     const bool is_anc     = (l == eng->uscar_anchor_layer);
-                    qw4_encode_scache_mh_step(eng, enc, ly, eng->step_idx, step_flags, is_anc, mute_uscar, 0u, 0u, 0u, 0u, 1u, 0u);
+                    qw4_encode_scache_mh_step(eng, enc, ly, eng->step_idx, step_flags, is_anc, mute_uscar,
+                                              0u, 0u, 0u, 0u, 1u, 0u, false, false, 0u, true);
 
                     /* SCache finish: y_sc[o_in] + optional 0.5*uscar_tmp[idx % D] + optional C^1 Q-gate -> d_work_d[o_in] */
                     {
@@ -6623,15 +6796,7 @@ static void qw4_metal_encode_layer_attn_batch(
             const uint32_t wb     = (nb >= 2u) ? scar_qw4_step_flags_route_bank(step_flags) : 0u;
             const uint32_t kb     = (eng->cfg.biorth_buckets > 0u) ? eng->cfg.biorth_buckets : 1u;
             const int has_tag     = (nb >= 2u && scar_qw4_banks_have_flag(eng->cfg.ring_banks, nb, SCAR_QW4_BANK_SUPERSEDE)) ? 1 : 0;
-            const uint32_t bfp16_bit = eng->cfg.biorth_fp16 ? (uint32_t)SCAR_QW4_SC_CTRL_BIORTH_FP16 : 0u;
-            const NSUInteger raw_pre_tg = scar_metal_clamped_tg_256(eng->pso_scache_score_precomp);
-            const NSUInteger pre_tg     = (raw_pre_tg >= 128u) ? 128u : ((raw_pre_tg >= 32u) ? (raw_pre_tg & ~(NSUInteger)31u) : raw_pre_tg);
-            const uint32_t sc_rl_p      = std::min(std::max(eng->cfg.ring_len, 1u), (uint32_t)SCAR_QW4_MAX_RING_LEN);
-            const uint32_t sc_bmax_p    = std::min(std::max(eng->cfg.biorth_slots, 1u), (uint32_t)SCAR_QW4_MAX_BIORTH_TOTAL_SLOTS);
-            const NSUInteger k_tiles    = std::max<NSUInteger>(
-                1u, ((NSUInteger)sc_rl_p + (NSUInteger)sc_bmax_p + (NSUInteger)SCAR_QW4_SC_PRE_SGM_K_TILE - 1u) /
-                    (NSUInteger)SCAR_QW4_SC_PRE_SGM_K_TILE);
-            const NSUInteger qprep_tg   = scar_metal_clamped_tg_256(eng->pso_elem_op);
+            const NSUInteger pre_tg = qw4_scache_precomp_tg(eng);
             uint32_t b_cap_eff = eng->cfg.ring_len;
             bool wb_non_freeze = (wb != 0u);
             if (nb >= 2u && wb < nb) {
@@ -6644,7 +6809,6 @@ static void qw4_metal_encode_layer_attn_batch(
 
             const bool can_chunk_cfg = (eng->pso_scache_recall_chunk != nil) && !want_cap && !want_uscar;
             const uint32_t eff_pre_blk = scar_core_qw4_sc_eff_pre_blk(b_cap_eff, can_chunk_cfg ? 1 : 0);
-            const NSUInteger we_len = [eng->d_work_e length];
 
             for (uint32_t b0 = 0u; b0 < B_m; b0 += eff_pre_blk) {
                 const uint32_t t_cnt = std::min(eff_pre_blk, B_m - b0);
@@ -6663,55 +6827,10 @@ static void qw4_metal_encode_layer_attn_batch(
                     const NSUInteger q0_off  = (NSUInteger)((size_t)b0 * (size_t)q_stride * sizeof(float));
                     const NSUInteger kv0_off = (NSUInteger)((size_t)b0 * (size_t)ly.qsa_kv_out * sizeof(float));
                     const NSUInteger o0_off  = (NSUInteger)((size_t)b0 * (size_t)ly.qsa_o_in * sizeof(float));
-                    const uint64_t qpre_bytes = scar_core_qw4_q_pre_f16_bytes(t_cnt, ly.qsa_n_q, ly.qsa_hd);
-                    const bool use_q_pre_f16 = eng->supports_sgm && (pre_tg == 128u) &&
-                                               (ly.qsa_hd >= SCAR_QW4_Q_PRE_F16_MIN_HD) &&
-                                               (t_cnt <= (uint32_t)SCAR_QW4_SC_PRE_BLK) &&
-                                               (o0_off <= we_len) && (qpre_bytes <= (uint64_t)(we_len - o0_off));
-                    /* Wave 2H-1/2H-2/2I-2: Pack & SO(2)-rotate Q (and K when chunked) into dead d_work_d,
-                     * and optionally pre-quantize [q_meta | q_f16] into dead d_work_e + o0_off! */
-                    ScarGpuQw4ElemParams qep = {};
-                    qep.dim        = ly.qsa_hd;
-                    qep.num_groups = ly.qsa_n_q;
-                    qep.group_dim  = q_stride;
-                    qep.mode       = SCAR_QW4_ELEM_MODE_SCACHE_PREP_Q_SO2;
-                    qep.aux0       = (uint32_t)step0;
-                    qep.aux1       = scar_core_qw4_so2_eff_dim(eng->cfg.so2_phase_dim, ly.qsa_hd) |
-                                     (use_q_pre_f16 ? (uint32_t)SCAR_QW4_SO2_PREP_QPRE_F16_BIT : 0u);
-                    qep.alpha      = eng->cfg.so2_base_freq;
-                    [enc setComputePipelineState:eng->pso_elem_op];
-                    [enc setBytes:&qep length:sizeof(qep) atIndex:0];
-                    [enc setBuffer:eng->d_work_a offset:q0_off atIndex:1];
-                    [enc setBuffer:(use_chunk ? sc_k_buf : eng->d_dummy) offset:(use_chunk ? (sc_k_off + kv0_off) : 0u) atIndex:2];
-                    [enc setBuffer:eng->d_dummy offset:0 atIndex:3];
-                    [enc setBuffer:eng->d_work_d offset:0 atIndex:4];
-                    [enc setBuffer:(use_q_pre_f16 ? eng->d_work_e : eng->d_dummy) offset:(use_q_pre_f16 ? o0_off : 0u) atIndex:5];
-                    [enc setBuffer:eng->d_dummy offset:0 atIndex:6];
-                    const NSUInteger prep_gx = (NSUInteger)std::max(ly.qsa_n_q, 1u) +
-                                               (use_chunk ? (NSUInteger)std::max(ly.qsa_n_kv, 1u) : 0u);
-                    [enc dispatchThreadgroups:MTLSizeMake(prep_gx, (NSUInteger)t_cnt, 1)
-                        threadsPerThreadgroup:MTLSizeMake(qprep_tg, 1, 1)];
-
-                    const uint32_t pre_extra_ctrl =
-                        (ly.qsa_has_gate ? (uint32_t)SCAR_QW4_SC_CTRL_HAS_Q_GATE : 0u) |
-                        (use_q_pre_f16 ? (uint32_t)SCAR_QW4_SC_CTRL_Q_PRE_F16 : 0u) |
-                        (spec_mode ? (uint32_t)SCAR_QW4_SC_CTRL_Q15_ONLY_SB0 : 0u) |
-                        (use_chunk ? (uint32_t)SCAR_QW4_SC_CTRL_CHUNK_BIT : 0u);
-                    ScarGpuQw4ScacheParams psp = qw4_init_scache_chunk_params(
-                        eng, ly, step0, nb, wb, kb, has_tag, bfp16_bit, pre_extra_ctrl, t_cnt);
-                    [enc setComputePipelineState:eng->pso_scache_score_precomp];
-                    [enc setBytes:&psp length:sizeof(psp) atIndex:0];
-                    [enc setBuffer:eng->d_work_d offset:0 atIndex:1];
-                    [enc setBuffer:ly.sc_ring_k offset:0 atIndex:2];
-                    [enc setBuffer:ly.sc_biorth_k offset:0 atIndex:3];
-                    [enc setBuffer:ly.sc_meta_buf offset:0 atIndex:4];
-                    [enc setBuffer:ly.sc_ring_attn_q15 offset:0 atIndex:5];
-                    [enc setBuffer:eng->d_sc_pre_scores offset:0 atIndex:6];
-                    [enc setBuffer:eng->d_sc_dirty_log offset:0 atIndex:7];
-                    [enc setBuffer:ly.sc_biorth_knorm offset:0 atIndex:8];
-                    [enc setBuffer:(use_q_pre_f16 ? eng->d_work_e : eng->d_dummy) offset:(use_q_pre_f16 ? o0_off : 0u) atIndex:9];
-                    [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)std::max(ly.qsa_n_kv, 1u), k_tiles, 1)
-                        threadsPerThreadgroup:MTLSizeMake(pre_tg, 1, 1)];
+                    ScarGpuQw4ScacheParams psp = qw4_encode_scache_score_precomp_pair(
+                        eng, enc, ly, step0, nb, wb, kb, has_tag,
+                        t_cnt, q0_off, sc_k_buf, sc_k_off + kv0_off, o0_off,
+                        use_chunk, spec_mode);
 
                     if (use_chunk) {
                         /* Wave 2H-2/2J-1a/2J-3: Chunked Parallel SCache (6p -> 6c_chunk; 6a+6b deferred in spec_mode!) */
@@ -7101,6 +7220,7 @@ static int qw4_metal_prefill_super_chunk(
     const uint32_t* chunk_tokens,
     uint32_t S,
     bool is_last_super,
+    bool do_slab_warmup,
     uint32_t step_flags,
     float* out_last_logits_opt,
     ScarQw4StepMetrics* out_last_metrics
@@ -7229,6 +7349,24 @@ static int qw4_metal_prefill_super_chunk(
                                 eng, ly, w_off, B_w,
                                 eng->moe_slab_stream_bufs[cur_slot], 0u, eng->d_moe_slab_slots[cur_slot],
                                 cur_slot, cbs.enc);
+                            if (do_slab_warmup && eng->d_moe_warm_cnt[cur_slot] != nil) {
+                                ScarGpuQw4ElemParams wep = {};
+                                wep.dim       = ly.moe_num_experts;
+                                wep.group_dim = eng->moe_group_max_assign;
+                                wep.mode      = SCAR_QW4_ELEM_MODE_MOE_WARM_COUNT;
+                                wep.aux0      = (w_off == 0u) ? 0u : 1u;
+                                const NSUInteger w_tg = scar_metal_clamped_tg_256(eng->pso_elem_op);
+                                [cbs.enc setComputePipelineState:eng->pso_elem_op];
+                                [cbs.enc setBytes:&wep length:sizeof(wep) atIndex:0];
+                                [cbs.enc setBuffer:eng->d_moe_assign_eid[cur_slot] offset:0 atIndex:1];
+                                [cbs.enc setBuffer:eng->d_dummy offset:0 atIndex:2];
+                                [cbs.enc setBuffer:eng->d_dummy offset:0 atIndex:3];
+                                [cbs.enc setBuffer:eng->d_moe_warm_cnt[cur_slot] offset:0 atIndex:4];
+                                [cbs.enc setBuffer:eng->d_dummy offset:0 atIndex:5];
+                                [cbs.enc setBuffer:eng->d_moe_meta[cur_slot] offset:0 atIndex:6];
+                                [cbs.enc dispatchThreadgroups:MTLSizeMake(1, 1, 1)
+                                    threadsPerThreadgroup:MTLSizeMake(w_tg, 1, 1)];
+                            }
                             w_off += B_w;
                         }
 
@@ -7248,7 +7386,7 @@ static int qw4_metal_prefill_super_chunk(
                         /* Drain previous MoE layer's CB so prev_slot is 100% free before warm-up & next prefetch */
                         if (slab_cb[prev_slot] != nil) {
                             if (!qw4_drain_cb(slab_cb[prev_slot])) goto chunk_fail;
-                            if (is_last_super && slab_owner[prev_slot] != UINT32_MAX) {
+                            if (do_slab_warmup && slab_owner[prev_slot] != UINT32_MAX) {
                                 qw4_moe_slab_warmup_s3fifo(eng, slab_owner[prev_slot], prev_slot);
                             }
                             slab_owner[prev_slot] = UINT32_MAX;
@@ -7317,7 +7455,7 @@ static int qw4_metal_prefill_super_chunk(
             const uint32_t dslot = (moe_ord + di) & 1u;
             if (slab_cb[dslot] != nil) {
                 if (!qw4_drain_cb(slab_cb[dslot])) rc = -1;
-                if (rc == 0 && is_last_super && slab_owner[dslot] != UINT32_MAX) {
+                if (rc == 0 && do_slab_warmup && slab_owner[dslot] != UINT32_MAX) {
                     qw4_moe_slab_warmup_s3fifo(eng, slab_owner[dslot], dslot);
                 }
                 slab_owner[dslot] = UINT32_MAX;
@@ -7406,12 +7544,14 @@ int scar_qw4_metal_prefill_tokens(
     while (pos < count) {
         const uint32_t S = std::min(eng->prefill_super_batch, count - pos);
         const bool is_last_super = (pos + S >= count);
+        /* Wave 2L-1: Trigger slab warm-up on the LAST slab-streamed super-chunk (handles count = 2048 + 52 ragged tail!). */
+        const bool do_slab_warmup = is_last_super || ((count - (pos + S)) < SCAR_QW4_SLAB_STREAM_MIN_S);
         @autoreleasepool {
             uint32_t* uh = static_cast<uint32_t*>([eng->d_uscar_hits contents]);
             memset(uh, 0, SCAR_QW4_HIT_BUF_WORDS * sizeof(uint32_t));
         }
         if (qw4_metal_prefill_super_chunk(
-                eng, token_ids + pos, S, is_last_super, step_flags,
+                eng, token_ids + pos, S, is_last_super, do_slab_warmup, step_flags,
                 is_last_super ? out_last_logits_opt : nullptr,
                 is_last_super ? out_last_metrics : nullptr) != 0) {
             if (pos > 0u) eng->state_poisoned = true;
@@ -7551,9 +7691,7 @@ static bool qw4_metal_spec_verify_eligible(
         eng->d_sc_pre_scores == nil || eng->d_sc_dirty_log == nil) {
         return false;
     }
-    const NSUInteger raw_pre_tg = scar_metal_clamped_tg_256(eng->pso_scache_score_precomp);
-    const NSUInteger pre_tg     = (raw_pre_tg >= 128u) ? 128u : ((raw_pre_tg >= 32u) ? (raw_pre_tg & ~(NSUInteger)31u) : raw_pre_tg);
-    if (pre_tg < 32u) return false;
+    if (qw4_scache_precomp_tg(eng) < 32u) return false;
 
     const uint32_t nb = (eng->cfg.num_ring_banks > 0u) ? eng->cfg.num_ring_banks : 1u;
     const uint32_t wb = (nb >= 2u) ? scar_qw4_step_flags_route_bank(step_flags) : 0u;

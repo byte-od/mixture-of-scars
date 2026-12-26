@@ -1,6 +1,6 @@
 # Categoria E3 — `scar_metal_loader.h` & Helpers `Apple Metal MSL` (`scar_infer_shaders.metal`)
 
-> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `E3`** · **`156` Estado 1 + `17` Estado 2 = `173` símbolos (`0` Estado 3)**
+> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `E3`** · **`158` Estado 1 + `16` Estado 2 = `174` símbolos (`0` Estado 3)**
 
 ## Categoria E3 — `scar_metal_loader.h` & Helpers `Apple Metal MSL` (`scar_infer_shaders.metal`)
 
@@ -137,7 +137,9 @@
 | `msl_qw4_scale_dot_2e_knorm_f32` | `native/src/metal/scar_infer_shaders.metal` | MSL | Escalador `2^E` Biorth fundindo `sc_biorth_knorm` 32-bit em `k_qw4_scache_score_precomp` e `k_qw4_scache_mh_recall` |
 | `msl_qw4_simd32_dot_2e_exact_generic` | `native/src/metal/scar_infer_shaders.metal` | MSL | Template `<PtrA>` dot SIMD32 `2^E` exato FP32 |
 | `msl_qw4_simd32_dot_2e_exact_f16_generic` | `native/src/metal/scar_infer_shaders.metal` | MSL | Template `<PtrA>` dot SIMD32 `2^E` exato FP16 |
-| `msl_qw4_simd32_dot_2e_tg_dev` | `native/src/metal/scar_infer_shaders.metal` | MSL | Produto interno SIMD32 híbrido normal-range `float4` Lei 7/8 / exato `2^E` (`msl_qw4_ring_slot_score_sg` + `k_qw4_scache_mh_recall`) |
+| `msl_load_aligned_f32x4` | `native/src/metal/scar_infer_shaders.metal` | MSL | Overload 128-bit alinhado `float4` para `threadgroup`/`device` (`msl_qw4_simd32_dot_2e_tg_dev` + `msl_qw4_simd32_dot_2e_tg_dev_f16`) |
+| `msl_qw4_simd32_dot_2e_tg_dev` | `native/src/metal/scar_infer_shaders.metal` | MSL | Template `<PtrA>` produto interno SIMD32 híbrido normal-range `float4` Lei 7/8 / exato `2^E` (`msl_qw4_ring_slot_score_sg` + `k_qw4_scache_score_precomp` + `k_qw4_scache_mh_recall`) |
+| `msl_qw4_simd32_dot_2e_tg_dev_f16` | `native/src/metal/scar_infer_shaders.metal` | MSL | Template `<PtrA>` produto interno SIMD32 híbrido `float4`×`ushort4` + `2^E` FTZ-imune (`msl_qw4_ring_slot_score_sg` + `k_qw4_scache_score_precomp` + `k_qw4_scache_mh_recall`) |
 | `msl_qw4_dn_recur_batch_reg` | `native/src/metal/scar_infer_shaders.metal` | MSL | Template `<SubShift>` (`4u`/`5u`) de recorrência DeltaNet residente em registradores `0` barreiras no loop `b` (`k_qw4_deltanet_recur_batch`) |
 | `msl_qw4_wfast_dot_2e` | `native/src/metal/scar_infer_shaders.metal` | MSL | Template `<BPtr>` híbrido `float4` Lei 7/8 / exato `2^E` de produto interno `W_fast` (`k_qw4_scache_mh_update` + `k_qw4_scache_mh_recall`) |
 | `msl_qw4_scache_load_v_elem` | `native/src/metal/scar_infer_shaders.metal` | MSL | Loader unificado Ring/Sink/Biorth de elemento `V` com `v_exp` |
@@ -180,7 +182,6 @@
 | `msl_e8_octad4_dot_h4` | `native/src/metal/scar_infer_shaders.metal` | FMA `half4` por octade com promoção imediata `float4`, `1×` em `k_e8_fwht64_ternary_gemm_pre` |
 | `msl_qw4_biorth_woodbury_update` | `native/src/metal/scar_infer_shaders.metal` | Atualização incremental slim Schur–Woodbury $\mathcal{O}(M^2)$ de $G^{-1}$ e `u_loo`, zero polos duais, `1×` em `k_qw4_scache_mh_biorth_update` |
 | `msl_qw4_f16x4_is_fast_normal` | `native/src/metal/scar_infer_shaders.metal` | Predicado `ushort4` FP16 fast-normal, `1×` em `msl_qw4_simd32_dot_2e_tg_dev_f16` |
-| `msl_qw4_simd32_dot_2e_tg_dev_f16` | `native/src/metal/scar_infer_shaders.metal` | Dot SIMD32 `ushort4` + `2^E` FTZ-imune para `Ring FP16`, `1×` em `msl_qw4_ring_slot_score_sg` |
 | `msl_qw4_int4_unpack16_u2` | `native/src/metal/scar_infer_shaders.metal` | Desempacotador `INT4_BLK64` 16-nibbles via `uint2` + `extract_bits` para reuso multi-token, `1×` em `k_qw4_block_gemm` |
 | `msl_qw4_int4_dot16_u2` | `native/src/metal/scar_infer_shaders.metal` | Produto escalar `INT4_BLK64` 16-elementos *word-streamed* `4-GPR` `0.0-ULP` (associação esq->dir idêntica), `1×` em `msl_qw4_block_sub4_dot` |
 | `msl_qw4_d4_quad_dot_f32` | `native/src/metal/scar_infer_shaders.metal` | Produto interno `0.0-ULP` de quadra `D4 VQ4` via `msl_qw4_d4_unpack_quad_f32x4`, `1×` em `msl_qw4_block_sub4_dot` |

@@ -19213,6 +19213,71 @@ static int test_gate41_wave2k2_gemv_hc4_engram_batch_and_spec_consensus(void) {
     return 0;
 }
 
+static int test_gate42_wave2l1_moe_lru_budget_s3fifo_and_4k_dma_dry(void) {
+    /* 42a: scar_qw4_calc_moe_lru_auto_cap_bytes (70% RWSS w/ F_NOCACHE, 55% w/o direct I/O, 87.5% Full-ZC, overflow/zero) */
+    const uint64_t rwss_16g = 10922ULL * 1024ULL * 1024ULL; /* Apple M2 16 GB RWSS (~10.67 GiB) */
+    const uint64_t wired    = 1500ULL * 1024ULL * 1024ULL;
+    const uint64_t state    =  310ULL * 1024ULL * 1024ULL;
+    const uint64_t scr      =  380ULL * 1024ULL * 1024ULL;
+    const uint64_t cap_dio  = scar_qw4_calc_moe_lru_auto_cap_bytes(rwss_16g, 1, 1, wired, state, scr);
+    const uint64_t cap_nodio = scar_qw4_calc_moe_lru_auto_cap_bytes(rwss_16g, 1, 0, wired, state, scr);
+    const uint64_t cap_zc   = scar_qw4_calc_moe_lru_auto_cap_bytes(rwss_16g, 0, 0, wired, state, scr);
+    const uint64_t exp_dio  = ((rwss_16g / 10ULL) * 7ULL) - (wired + state + scr) - (512ULL << 20);
+    const uint64_t exp_nodio = ((rwss_16g / 20ULL) * 11ULL) - (wired + state + scr) - (512ULL << 20);
+    const uint64_t exp_zc   = ((rwss_16g / 8ULL) * 7ULL) - (wired + state + scr);
+    CHECK_TRUE(cap_dio == exp_dio && cap_nodio == exp_nodio && cap_zc == exp_zc,
+               "Gate 42a: exact 70%/55%/87.5% RWSS headroom formulas");
+    CHECK_TRUE(cap_dio > cap_nodio + (1500ULL << 20),
+               "Gate 42a: F_NOCACHE direct I/O reclaims >1.5 GiB over legacy 55% cap on 16 GB Mac");
+    CHECK_TRUE(scar_qw4_calc_moe_lru_auto_cap_bytes(0ULL, 1, 1, 0ULL, 0ULL, 0ULL) == 0ULL,
+               "Gate 42a: rwss=0 fail-safe returns 0");
+    CHECK_TRUE(scar_qw4_calc_moe_lru_auto_cap_bytes(rwss_16g, 1, 1, UINT64_MAX - 10ULL, 100ULL, 0ULL) == 0ULL,
+               "Gate 42a: uint64 overflow fail-safe returns 0");
+    /* Small rwss uses rwss >> 4 (< 512 MiB) headroom */
+    const uint64_t rwss_small = 2048ULL << 20;
+    const uint64_t cap_small = scar_qw4_calc_moe_lru_auto_cap_bytes(rwss_small, 1, 1, 0ULL, 0ULL, 0ULL);
+    CHECK_TRUE(cap_small == ((rwss_small / 10ULL) * 7ULL) - (rwss_small >> 4),
+               "Gate 42a: small rwss uses rwss>>4 os_headroom");
+
+    /* 42b: scar_qw4_calc_s3fifo_caps (Gate 27n-3 <256 preservation + >=256 20% S-queue + uint32 clamp) */
+    uint32_t sc = 99u, mc = 99u, gc = 99u;
+    scar_qw4_calc_s3fifo_caps(0u, 1000ULL, &sc, &mc, &gc);
+    CHECK_TRUE(sc == 0u && mc == 0u && gc == 0u, "Gate 42b: pool_slots=0");
+    scar_qw4_calc_s3fifo_caps(3u, 1000ULL, &sc, &mc, &gc);
+    CHECK_TRUE(sc == 0u && mc == 3u && gc == 0u, "Gate 42b: pool_slots=3 degenerates to 1-queue Clock");
+    scar_qw4_calc_s3fifo_caps(4u, 8ULL, &sc, &mc, &gc);
+    CHECK_TRUE(sc == 1u && mc == 3u && gc == 8u, "Gate 42b: pool_slots=4 preserves Gate 27n-3 (1/3/8)");
+    scar_qw4_calc_s3fifo_caps(255u, 10240ULL, &sc, &mc, &gc);
+    CHECK_TRUE(sc == 25u && mc == 230u && gc == 510u, "Gate 42b: pool_slots=255 stays at 10%");
+    scar_qw4_calc_s3fifo_caps(256u, 10240ULL, &sc, &mc, &gc);
+    CHECK_TRUE(sc == 51u && mc == 205u && gc == 512u, "Gate 42b: pool_slots=256 switches to 20%");
+    scar_qw4_calc_s3fifo_caps(2500u, 10240ULL, &sc, &mc, &gc);
+    CHECK_TRUE(sc == 500u && mc == 2000u && gc == 5000u, "Gate 42b: 35B pool_slots=2500 -> s_cap=500 (>320 tok), m_cap=2000");
+    scar_qw4_calc_s3fifo_caps(2500u, 100ULL, &sc, &mc, &gc);
+    CHECK_TRUE(gc == 100u, "Gate 42b: g_cap clamped by moe_keys_sz");
+    scar_qw4_calc_s3fifo_caps(0xC0000000u, UINT64_MAX, &sc, &mc, &gc);
+    CHECK_TRUE(gc == UINT32_MAX - 1u, "Gate 42b: g_cap clamped < UINT32_MAX (kQw4LruEmpty)");
+
+    /* 42c: scar_qw4_align_4k_dma_slot_stride (tiny fixture passthrough + 4K+slack alignment + overflow fail-closed) */
+    uint64_t st = 0ULL;
+    CHECK_TRUE(scar_qw4_align_4k_dma_slot_stride(0ULL, 1, &st) != 0, "Gate 42c: zero raw_pair_sz rejected");
+    CHECK_TRUE(scar_qw4_align_4k_dma_slot_stride(65536ULL, 1, NULL) != 0, "Gate 42c: NULL out_stride rejected");
+    CHECK_TRUE(scar_qw4_align_4k_dma_slot_stride(65472ULL, 1, &st) == 0 && st == 65472ULL,
+               "Gate 42c: < 64 KiB fixture unchanged (protects Gate 27u 128 KiB cap)");
+    CHECK_TRUE(scar_qw4_align_4k_dma_slot_stride(1690048ULL, 0, &st) == 0 && st == 1690048ULL,
+               "Gate 42c: direct_io=0 leaves stride unchanged");
+    CHECK_TRUE(scar_qw4_align_4k_dma_slot_stride(65536ULL, 1, &st) == 0 && st == 69632ULL && (st & 4095ULL) == 0ULL,
+               "Gate 42c: exact 64 KiB + 4 KiB slack = 68 KiB 4K-aligned");
+    CHECK_TRUE(scar_qw4_align_4k_dma_slot_stride(1690048ULL, 1, &st) == 0 &&
+               (st & 4095ULL) == 0ULL && st >= 1690048ULL + 4096ULL && st <= 1690048ULL + 8192ULL,
+               "Gate 42c: 35B expert stride 4K-aligned with full head+tail slack");
+    CHECK_TRUE(scar_qw4_align_4k_dma_slot_stride(UINT64_MAX - 1024ULL, 1, &st) != 0,
+               "Gate 42c: uint64 overflow rejected fail-closed");
+
+    printf("[PASS] Gate 42: Wave 2L-1 MoE-LRU Auto-Budget, S3-FIFO Sizing & 4 KiB Direct-DMA Stride DRY Contracts\n");
+    return 0;
+}
+
 int main(void) {
     printf("=== Sovereign Native C99/C11 Phase 0 & Phase 4 Verification Suite ===\n");
     if (test_gate1_math_2e_and_tsallis() != 0) return 1;
@@ -19256,6 +19321,7 @@ int main(void) {
     if (test_gate39_wave2j4_calibrated_sc2d_and_qw4cal_c99() != 0) return 1;
     if (test_gate40_wave2k1_engram_reader_biorth_nope_and_dry() != 0) return 1;
     if (test_gate41_wave2k2_gemv_hc4_engram_batch_and_spec_consensus() != 0) return 1;
-    printf("=== ALL 41 SOVEREIGN C99 PHASE 0 & PHASE 4 GATES PASSED 100%% ===\n");
+    if (test_gate42_wave2l1_moe_lru_budget_s3fifo_and_4k_dma_dry() != 0) return 1;
+    printf("=== ALL 42 SOVEREIGN C99 PHASE 0 & PHASE 4 GATES PASSED 100%% ===\n");
     return 0;
 }

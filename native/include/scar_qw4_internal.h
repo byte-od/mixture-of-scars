@@ -1246,6 +1246,84 @@ static inline void scar_qw4_finalize_calib_2e_host(
     }
 }
 
+/* Wave 2L-1 DRY: Single-source auto GPU working-set headroom calculator shared by Metal MoE-LRU & unit tests.
+ *   - Budgeted MoE LRU + F_NOCACHE direct I/O: 70% RWSS - fixed - os_headroom (zero UBC bloat from routed preads!)
+ *   - Budgeted MoE LRU without direct I/O    : 55% RWSS - fixed - os_headroom (preserves macOS UBC headroom)
+ *   - Full Zero-Copy                         : 87.5% RWSS - fixed */
+static inline uint64_t scar_qw4_calc_moe_lru_auto_cap_bytes(
+    uint64_t rwss_bytes,
+    int moe_lru_enabled,
+    int moe_direct_io_active,
+    uint64_t wired_bytes,
+    uint64_t state_bytes,
+    uint64_t scratch_bytes
+) {
+    const uint64_t auto_working_cap = moe_lru_enabled
+        ? (moe_direct_io_active ? ((rwss_bytes / 10ULL) * 7ULL) : ((rwss_bytes / 20ULL) * 11ULL))
+        : ((rwss_bytes / 8ULL) * 7ULL);
+    uint64_t fixed_gpu_bytes = wired_bytes;
+    if (scar_checked_add_u64(&fixed_gpu_bytes, state_bytes) != 0 ||
+        scar_checked_add_u64(&fixed_gpu_bytes, scratch_bytes) != 0) {
+        return 0ULL;
+    }
+    uint64_t os_headroom = 0ULL;
+    if (moe_lru_enabled) {
+        const uint64_t cap_512m = 512ULL * 1024ULL * 1024ULL;
+        const uint64_t sixteenth = rwss_bytes >> 4;
+        os_headroom = (sixteenth < cap_512m) ? sixteenth : cap_512m;
+    }
+    if (auto_working_cap > fixed_gpu_bytes && (auto_working_cap - fixed_gpu_bytes) > os_headroom) {
+        return auto_working_cap - fixed_gpu_bytes - os_headroom;
+    }
+    return 0ULL;
+}
+
+/* Wave 2L-1 DRY: Single-source S3-FIFO-MoE queue sizing (10% S for tiny pools < 256 preserving Gate 27n-3;
+ * 20% S for pools >= 256 preventing single-token 40x8=320 thrash; 2x Ghost ring clamped < UINT32_MAX). */
+static inline void scar_qw4_calc_s3fifo_caps(
+    uint32_t pool_slots,
+    uint64_t moe_keys_sz,
+    uint32_t* out_s_cap,
+    uint32_t* out_m_cap,
+    uint32_t* out_g_cap
+) {
+    uint32_t s_cap = 0u;
+    if (pool_slots >= 256u) {
+        s_cap = pool_slots / 5u;
+    } else if (pool_slots >= 4u) {
+        s_cap = pool_slots / 10u;
+        if (s_cap == 0u) s_cap = 1u;
+    }
+    const uint32_t m_cap = pool_slots - s_cap;
+    uint32_t g_cap = 0u;
+    if (s_cap > 0u) {
+        uint64_t g64 = (uint64_t)pool_slots * 2ULL;
+        if (moe_keys_sz < g64) g64 = moe_keys_sz;
+        if (g64 >= (uint64_t)UINT32_MAX) g64 = (uint64_t)UINT32_MAX - 1ULL;
+        g_cap = (uint32_t)g64;
+    }
+    if (out_s_cap != NULL) *out_s_cap = s_cap;
+    if (out_m_cap != NULL) *out_m_cap = m_cap;
+    if (out_g_cap != NULL) *out_g_cap = g_cap;
+}
+
+/* Wave 2L-1 DRY: Overflow-safe 4 KiB-aligned Direct-I/O slot stride padding (+4 KiB head slack & 4 KiB round-up
+ * strictly when F_NOCACHE direct I/O is active and raw_pair_sz >= 64 KiB, preserving tiny unit-test pool caps). */
+static inline int scar_qw4_align_4k_dma_slot_stride(
+    uint64_t raw_pair_sz,
+    int direct_io_active,
+    uint64_t* out_stride
+) {
+    if (out_stride == NULL || raw_pair_sz == 0ULL) return -1;
+    if (!direct_io_active || raw_pair_sz < 65536ULL) {
+        *out_stride = raw_pair_sz;
+        return 0;
+    }
+    uint64_t with_slack = raw_pair_sz;
+    if (scar_checked_add_u64(&with_slack, 4096ULL) != 0) return -1;
+    return scar_checked_align_pow2_u64(with_slack, 4096ULL, out_stride);
+}
+
 #ifdef __cplusplus
 }
 #endif
