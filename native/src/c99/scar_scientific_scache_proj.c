@@ -906,9 +906,9 @@ int scar_phys_scache_recall_partial_uscar_f32(
                 }
             }
 
-            /* Pass 2: sharp C^1 spherical cap accumulation over resonating validated cartridges (> 0.15) */
-            if (best_uscar_sim > 0.15) {
-                float uscar_kappa = fmaxf(0.15f, fminf(0.999f, (float)(best_uscar_sim * 0.85)));
+            /* Pass 2: sharp C^1 spherical cap accumulation over resonating validated cartridges (> SCAR_USCAR_DEFAULT_KAPPA_F32) */
+            if (best_uscar_sim > (double)SCAR_USCAR_DEFAULT_KAPPA_F32) {
+                float uscar_kappa = fmaxf(SCAR_USCAR_DEFAULT_KAPPA_F32, fminf(0.999f, (float)(best_uscar_sim * 0.85)));
                 for (uint32_t i = 0u; i < uh.num_cartridges; ++i) {
                     UScarCartridgeMeta mc;
                     memcpy(&mc, ubase + (size_t)(uh.meta_offset + (uint64_t)i * sizeof(UScarCartridgeMeta)), sizeof(mc));
@@ -1019,7 +1019,7 @@ int scar_phys_scache_recall_partial_uscar_f32(
 
     /* Out-of-cone epistemic 0x00 vacuum abstention */
     const int ram_resonates   = (n_act > 0u && max_abs_sim > 0.05) ? 1 : 0;
-    const int uscar_resonates = (best_uscar_sim > 0.15 && uscar_weight_sum > 0.0) ? 1 : 0;
+    const int uscar_resonates = (best_uscar_sim > (double)SCAR_USCAR_DEFAULT_KAPPA_F32 && uscar_weight_sum > 0.0) ? 1 : 0;
     if (!ram_resonates && !uscar_resonates) {
         return 0; /* Hidden channels remain exact 0.0f */
     }

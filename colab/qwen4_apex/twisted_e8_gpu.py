@@ -33,12 +33,21 @@ from typing import Any, Dict, Optional, Tuple, Union
 import torch
 
 from scar_codec_bridge import (
+    SCAR_APEX_COL_IMP_ALPHA_F32,
+    SCAR_EXP2_HORNER_C1_F32,
+    SCAR_EXP2_HORNER_C2_F32,
+    SCAR_EXP2_HORNER_C3_F32,
+    SCAR_EXP2_HORNER_C4_F32,
+    SCAR_EXP2_HORNER_C5_F32,
+    SCAR_EXP2_HORNER_C6_F32,
+    SCAR_FLT_MAX_F32,
     SCAR_FP16_EXP_MASK,
     SCAR_FP16_MAX_F32,
     SCAR_FP16_MAX_LT2_BITS,
     SCAR_FP16_ONE_BITS,
     SCAR_FP16_SIGN_MASK,
     SCAR_FP16_TWO_BITS,
+    SCAR_LOG2E_F32,
     SCAR_QW4_SAT_RADIUS_F32,
     SCAR_SCI2D_CODEC_RACE4_TWISTED_E8,
     SCAR_SCI2D_CODEC_TWISTED_DUAL_E8,
@@ -56,15 +65,15 @@ from scar_codec_bridge import (
     scar_sci_default_signs64,
 )
 
-# Canonical single-source FP32 / 2^E Horner constants (1:1 mirror of scar_math_2e_core.inc)
-_FLT_MAX_F32 = 3.402823466e38
-_LOG2E_F32   = 1.4426950408889634
-_EXP_C1      = 0.69314718
-_EXP_C2      = 0.24022651
-_EXP_C3      = 0.05550411
-_EXP_C4      = 0.00961813
-_EXP_C5      = 0.00133336
-_EXP_C6      = 0.00017071
+# Canonical single-source FP32 / 2^E Horner aliases imported from scar_codec_bridge
+_FLT_MAX_F32 = SCAR_FLT_MAX_F32
+_LOG2E_F32   = SCAR_LOG2E_F32
+_EXP_C1      = SCAR_EXP2_HORNER_C1_F32
+_EXP_C2      = SCAR_EXP2_HORNER_C2_F32
+_EXP_C3      = SCAR_EXP2_HORNER_C3_F32
+_EXP_C4      = SCAR_EXP2_HORNER_C4_F32
+_EXP_C5      = SCAR_EXP2_HORNER_C5_F32
+_EXP_C6      = SCAR_EXP2_HORNER_C6_F32
 
 # =============================================================================
 # High-Occupancy Tensor-Core (`tf32x3`) Tiled Triton SRAM Kernels + Safe Fallback
@@ -1056,7 +1065,7 @@ def split_pos_scale_2e_f16_gpu(s: torch.Tensor) -> Tuple[torch.Tensor, torch.Ten
 def weighted_bilateral_ruiz_gpu(
     W: torch.Tensor,
     col_imp: Optional[torch.Tensor] = None,
-    alpha: float = 0.5,
+    alpha: float = SCAR_APEX_COL_IMP_ALPHA_F32,
     iters: int = 6,
 ) -> Dict[str, torch.Tensor]:
     """
@@ -2103,7 +2112,7 @@ def verify_gpu_math_against_c11(codec: ScarCodecLib, device: torch.device) -> No
     # 5. Verify Weighted Ruiz col_imp preservation + IEEE-754 extremes (1e20, 1e-20, 1e-42, all-zero, ceiling 2^127)
     W_sk = torch.sin(torch.arange(64 * 64, dtype=torch.float32, device=device).reshape(64, 64) * 0.19)
     ci_sk = torch.cat((torch.full((32,), 8.0, device=device), torch.full((32,), 1.0, device=device)))
-    r_sk = weighted_bilateral_ruiz_gpu(W_sk, col_imp=ci_sk, alpha=0.5)
+    r_sk = weighted_bilateral_ruiz_gpu(W_sk, col_imp=ci_sk, alpha=SCAR_APEX_COL_IMP_ALPHA_F32)
     hot_rms = float(torch.linalg.vector_norm(r_sk["W_eq"][:, :32]).item())
     cold_rms = float(torch.linalg.vector_norm(r_sk["W_eq"][:, 32:]).item())
     assert hot_rms / max(cold_rms, 1e-12) > 2.5, f"Weighted Ruiz cancelled col_imp! ratio={hot_rms / max(cold_rms, 1e-12):.3f}"

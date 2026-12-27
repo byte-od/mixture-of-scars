@@ -165,7 +165,7 @@ SCAR_HD void scar_equilibrate_amax_2e_f16(
         /* Monotonic finite FP32 ceiling at e_exp == 127: 1.9990234375f * 2^127 <= FLT_MAX (R2-MATH-01) */
         m_f16 = SCAR_FP16_MAX_LT2_BITS;
     }
-    if ((m_f16 & 0x8000u) != 0u || (m_f16 & 0x7C00u) == 0x7C00u || (m_f16 & 0x7FFFu) == 0u) {
+    if ((m_f16 & SCAR_FP16_SIGN_MASK) != 0u || (m_f16 & SCAR_FP16_EXP_MASK) == SCAR_FP16_EXP_MASK || (m_f16 & SCAR_FP16_ABS_MASK) == 0u) {
         m_f16 = SCAR_FP16_ONE_BITS;
     }
     float m_q = scar_f16_bits_to_f32(m_f16);
@@ -184,7 +184,7 @@ SCAR_HD int scar_decode_equilibration_2e_f16(
     float* out_inv_s1,
     float* out_inv_s2
 ) {
-    if ((m_f16 & 0x8000u) != 0u || (m_f16 & 0x7C00u) == 0x7C00u || (m_f16 & 0x7FFFu) == 0u) {
+    if ((m_f16 & SCAR_FP16_SIGN_MASK) != 0u || (m_f16 & SCAR_FP16_EXP_MASK) == SCAR_FP16_EXP_MASK || (m_f16 & SCAR_FP16_ABS_MASK) == 0u) {
         return -1;
     }
     if (exp2 < -160 || exp2 > 130) {
@@ -241,7 +241,7 @@ SCAR_HD void scar_equilibrate_amax_2e_f64_f16(
     } else if (m_f16 >= SCAR_FP16_TWO_BITS) {
         m_f16 = SCAR_FP16_MAX_LT2_BITS; /* Monotonic ceiling at e_exp == 130 (V701-ADV-03) */
     }
-    if ((m_f16 & 0x8000u) != 0u || (m_f16 & 0x7C00u) == 0x7C00u || (m_f16 & 0x7FFFu) == 0u) {
+    if ((m_f16 & SCAR_FP16_SIGN_MASK) != 0u || (m_f16 & SCAR_FP16_EXP_MASK) == SCAR_FP16_EXP_MASK || (m_f16 & SCAR_FP16_ABS_MASK) == 0u) {
         m_f16 = SCAR_FP16_ONE_BITS;
     }
     float m_q = scar_f16_bits_to_f32(m_f16);
@@ -256,7 +256,7 @@ SCAR_HD int scar_decode_bilateral_equilibration_2e_f16(
     int16_t exp2,
     float* out_m_q
 ) {
-    if ((m_f16 & 0x8000u) != 0u || (m_f16 & 0x7C00u) == 0x7C00u || (m_f16 & 0x7FFFu) == 0u) {
+    if ((m_f16 & SCAR_FP16_SIGN_MASK) != 0u || (m_f16 & SCAR_FP16_EXP_MASK) == SCAR_FP16_EXP_MASK || (m_f16 & SCAR_FP16_ABS_MASK) == 0u) {
         return -1;
     }
     if (exp2 < -300 || exp2 > 130) {
@@ -363,7 +363,7 @@ SCAR_HD uint64_t scar_op_e8_shells_bytes(uint32_t rows, uint32_t cols) {
 
 SCAR_HD uint64_t scar_op_e8_shells_offset(uint32_t rows, uint32_t cols) {
     uint64_t c_bytes = scar_op_e8_bytes(rows, cols);
-    return (c_bytes + 63ULL) & ~63ULL;
+    return SCAR_ALIGN64_U64(c_bytes);
 }
 
 SCAR_HD uint64_t scar_op_e8_ms_slab_bytes(uint32_t rows, uint32_t cols) {

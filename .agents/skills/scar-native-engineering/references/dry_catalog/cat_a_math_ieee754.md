@@ -1,6 +1,6 @@
 # Categoria A — Aritmética IEEE-754, `2^E` Sterbenz–Dekker, Conversores `0-ULP` & Solvers
 
-> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `A`** · **`187` Estado 1 + `24` Estado 2 = `211` símbolos (`0` Estado 3)**
+> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `A`** · **`194` Estado 1 + `31` Estado 2 = `225` símbolos (`0` Estado 3)**
 
 ## Categoria A — Aritmética IEEE-754, `2^E` Sterbenz–Dekker, Conversores `0-ULP` & Solvers
 
@@ -194,6 +194,13 @@
 | `scar_core_fma_2e_bits_exp` | `native/include/scar_math_2e_core.inc` | All | FMA em quadro de expoente `2^E` com `extra_e` a partir de bits IEEE-754 |
 | `scar_core_fma_2e_bits` | `native/include/scar_math_2e_core.inc` | All | Wrapper `extra_e=0` de `scar_core_fma_2e_bits_exp` |
 | `scar_core_f16_bits_to_f32_finite` | `native/include/scar_math_2e_core.inc` | All | Decodificador sanitizado FP16->FP32 (`NaN`/`Inf` -> `0.0f`, subnormais AGX FTZ-imunes) |
+| `scar_algebraic_sigmoid_f32` | `native/include/scar_math_2e.h` | `C11/C++20/CUDA` | Oráculo exclusivo de teste em `test_c99_phase0.c`/overlay `scar_b2b`, `0` chamadores de produção |
+| `SCAR_FP16_EXP_MASK` | `native/include/scar_math_2e_core.inc` | `C11/C++20/CUDA/MSL` | Máscara de expoente IEEE-754 binary16 (`0x7C00u`) |
+| `SCAR_FP16_SIGN_MASK` | `native/include/scar_math_2e_core.inc` | `C11/C++20/CUDA/MSL` | Máscara de sinal IEEE-754 binary16 (`0x8000u`) |
+| `SCAR_FP16_ABS_MASK` | `native/include/scar_math_2e_core.inc` | `C11/C++20/CUDA/MSL` | Máscara de magnitude IEEE-754 binary16 (`0x7FFFu`) |
+| `SCAR_FP16_POS_MAX_BITS` | `native/include/scar_math_2e_core.inc` | `C11/C++20/CUDA/MSL` | Máximo finito positivo binary16 (`0x7BFFu`, `+65504`) |
+| `scar_core_c1_x_logistic_f32` | `native/include/scar_math_2e_core.inc` | `C11/C++20/CUDA/MSL` | Ativação auto-comportada $C^1$ `x * c1_logistic(x)` sem `libm`/`SiLU` |
+| `scar_core_signed_sqrt_f32` | `native/include/scar_math_2e_core.inc` | `C11/C++20/CUDA/MSL` | Raiz quadrada com sinal $2^E$ imune a FTZ (`sign(x)*sqrt(\|x\|)`) |
 
 ### Estado 2 — Uso Único (`<= 1` uso direto ou `1` TU local, Alvo de Promoção Definido)
 | Símbolo (`<= 1` / Local) | Local Atual | Alvo de Promoção no 2º Consumidor |
@@ -213,7 +220,6 @@
 | `msl_dd_fma_f32` | `native/src/metal/scar_infer_shaders.metal` | `1×` em `msl_oblique_pass2_elem_fast` |
 | `msl_dd_exp_from_f32` | `native/src/metal/scar_infer_shaders.metal` | `1×` em `msl_oblique_pass2_elem_dd_exp` |
 | `msl_median_pair_f32_bits` | `native/src/metal/scar_infer_shaders.metal` | Média FTZ-imune `MslDdExp` de par mediano par em `scar_metal_sci2d_enc_classify_infill_amax_kernel`, `1×` local |
-| `scar_algebraic_sigmoid_f32` | `native/include/scar_math_2e.h` | Oráculo exclusivo de teste em `test_c99_phase0.c`/overlay `scar_b2b`, `0` chamadores de produção |
 | `SCAR_QW4_SAT_RADIUS_F32` | `native/include/scar_math_2e_core.inc` | `1.0e-3f`, `2×` interno em `scar_core_qw4_sat_inv_rms_2e_f32` |
 | `scar_cap_inv_norm_f64` | `native/include/scar_math_2e.h` | Núcleo aberto (`<=1` uso externo pós-separação Titan B2B) |
 | `scar_dev_isfinite_f64` | `native/src/cuda/scar_cuda_common.cuh` | Núcleo aberto (`<=1` uso externo pós-separação Titan B2B) |
@@ -222,6 +228,14 @@
 | `scar_dev_noble8_kronecker_dither` | `native/src/cuda/scar_cuda_common.cuh` | Núcleo aberto (`<=1` uso externo pós-separação Titan B2B) |
 | `SCAR_QW4_RING_FP16_EXP_SHIFT` | `native/include/scar_math_2e_core.inc` | Shift `13` interno a `scar_core_qw4_ring_fp16_exp_from_amax_u32` |
 | `SCAR_QW4_RING_FP16_NORM_MAX_U16` | `native/include/scar_math_2e_core.inc` | Teto normalizado `0x7000u` interno a `scar_core_qw4_ring_fp16_max_abs_u16` |
+| `SCAR_FP16_NEG_MAX_BITS` | `native/include/scar_math_2e_core.inc` | Máximo finito negativo binary16 (`0xFBFFu`, `-65504`, `1×` em `scar_core_f32_to_f16_finite_bits`) |
+| `SCAR_LOG2E_F32` | `native/include/scar_math_2e_core.inc` | Constante `log2(e)` FP32 para redução de faixa $2^E$ em `scar_core_c1_exp_rate_f32` |
+| `SCAR_EXP2_HORNER_C1_F32` | `native/include/scar_math_2e_core.inc` | Coeficiente Horner $c_1$ de $2^f$ em `scar_core_c1_exp_rate_f32` |
+| `SCAR_EXP2_HORNER_C2_F32` | `native/include/scar_math_2e_core.inc` | Coeficiente Horner $c_2$ de $2^f$ em `scar_core_c1_exp_rate_f32` |
+| `SCAR_EXP2_HORNER_C3_F32` | `native/include/scar_math_2e_core.inc` | Coeficiente Horner $c_3$ de $2^f$ em `scar_core_c1_exp_rate_f32` |
+| `SCAR_EXP2_HORNER_C4_F32` | `native/include/scar_math_2e_core.inc` | Coeficiente Horner $c_4$ de $2^f$ em `scar_core_c1_exp_rate_f32` |
+| `SCAR_EXP2_HORNER_C5_F32` | `native/include/scar_math_2e_core.inc` | Coeficiente Horner $c_5$ de $2^f$ em `scar_core_c1_exp_rate_f32` |
+| `SCAR_EXP2_HORNER_C6_F32` | `native/include/scar_math_2e_core.inc` | Coeficiente Horner $c_6$ de $2^f$ em `scar_core_c1_exp_rate_f32` |
 
 ### Estado 3 — Dívida DRY Aberta
 - **0 itens.**

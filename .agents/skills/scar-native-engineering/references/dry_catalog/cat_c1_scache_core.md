@@ -1,6 +1,6 @@
 # Categoria C1 — `SCache` O(1) Core, `Chunkwise WY`, `Behrens–Scharf`, `GoldenSlice` & `Ghost-Jump`
 
-> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `C1`** · **`96` Estado 1 + `69` Estado 2 = `165` símbolos (`0` Estado 3)**
+> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `C1`** · **`99` Estado 1 + `66` Estado 2 = `165` símbolos (`0` Estado 3)**
 
 ## Categoria C1 — `SCache` O(1) Core, `Chunkwise WY`, `Behrens–Scharf`, `GoldenSlice` & `Ghost-Jump`
 
@@ -103,20 +103,20 @@
 | `scar_phys_scache_build_cs_balls` | `native/include/scar_scientific_codec.h` | C11 (`libscar_codec`) | Construtor FP64-exato de bolas Cauchy-Schwarz sobre slots de `ScarPhysicalSCacheO1` |
 | `scar_phys_scache_recall_full_tsallis15_pruned_f32` | `native/include/scar_scientific_codec.h` | C11 (`libscar_codec`) | Recall `Tsallis-1.5` `0.0-ULP` com poda Cauchy-Schwarz 0-malloc em `sc->recall_scratch` |
 | `scar_scache_biorth_recall_unbounded_f32` | `native/include/scar_api.h` | C/C++ | Recall biortogonal sem teto com normalização `2^E` |
+| `scar_wy_subspace_row_from_channel` | `native/include/scar_model_layout.h` | `C11/C++20/CUDA` | Oráculo exclusivo de teste `test_c99_phase0.c`, `0` chamadores de produção |
+| `SCAR_USCAR_DEFAULT_KAPPA_F32` | `native/include/scar_math_2e_core.inc` | `C11/C++20/CUDA/MSL` | Limiar padrão `0.15f` de vácuo/ressonância `.uscar v2` (`SCache`) |
+| `scar_core_ghost_ngram_repeat_score_f32` | `native/include/scar_math_2e_core.inc` | `C11/C++20/CUDA/MSL` | Penalidade n-grama/run anti-loop `Ghost-Jump` |
 
 ### Estado 2 — Uso Único (`<= 1` uso direto ou `1` TU local, Alvo de Promoção Definido)
 | Símbolo (`<= 1` / Local) | Local Atual | Alvo de Promoção no 2º Consumidor |
 | :--- | :--- | :--- |
 | `SCAR_BEHRENS_CALIB_GRAM_RIDGE_F64` | `native/include/scar_math_2e.h` | Núcleo aberto + overlay `scar_b2b`; promover no 2º calibrador |
-| `scar_wy_subspace_row_from_channel` | `native/include/scar_model_layout.h` | Oráculo exclusivo de teste `test_c99_phase0.c`, `0` chamadores de produção |
 | `scar_dev_scache_ring_weights128_f32` | `native/src/cuda/scar_cuda_common.cuh` | Wrapper fino `128T` sobre `scar_dev_scache_ring_weights_warp_f32<128>`, overlay `scar_b2b` Ghost-Jump |
 | `scar_dev_scache_biorth_weights128_f32` | `native/src/cuda/scar_cuda_common.cuh` | Wrapper fino `128T` sobre `scar_dev_scache_biorth_weights_warp_f32<128>`, overlay `scar_b2b` Ghost-Jump |
 | `SCAR_WY_BETA_BASE_F32` | `native/include/scar_math_2e_core.inc` | `0.15f`, `1×` em `scar_core_wy_beta_f32` |
 | `SCAR_BIORTH_CHOL_DIAG_MIN_F32` | `native/include/scar_math_2e_core.inc` | `1e-6f`, `1×` em `scar_codec_simd.c` |
 | `SCAR_BEHRENS_INIT_DAMP_F32` | `native/include/scar_math_2e_core.inc` | `1×` em `scar_container.c` |
-| `SCAR_USCAR_DEFAULT_KAPPA_F32` | `native/include/scar_math_2e_core.inc` | `1×` em `scar_uscar_v2.c` |
 | `SCAR_GHOST_TRANS_LOGIT_W_F32` | `native/include/scar_math_2e_core.inc` | `1×` em `scar_core_ghost_trans_conf_f32` |
-| `scar_core_ghost_ngram_repeat_score_f32` | `native/include/scar_math_2e_core.inc` | Penalidade n-grama/run anti-loop `Ghost-Jump`, `1×` em `scar_core_ghost_penalized_score_f32` |
 | `SCAR_PROJ_CALIB_BETA_SCALE_F32` | `native/include/scar_math_2e.h` | Núcleo aberto + overlay `scar_b2b` |
 | `scar_core_wy_mh_decay_slope_f32` | `native/include/scar_math_2e_core.inc` | LUT periódica 16-entradas log-espaçada $\tau_h \in [4..8192]$, `1×` em `scar_core_wy_decay_slope_ex_f32` |
 | `scar_core_cycle_has_interleaved_mem` | `native/include/scar_math_2e_core.inc` | Regra canônica de posicionamento intercalado dos estágios internos `L_mem`, `1×` em `scar_container.c` |
@@ -125,8 +125,8 @@
 | `scar_scache_can_ring_banded` | `native/src/cuda/scar_cuda_common.cuh` | Predicado de elegibilidade `Banded Ring` `is_mh && rl<=512`, `1×` em `scar_scache_use_split_rb_fast` |
 | `SCAR_RING_BANDED_MAX_RL` | `native/src/cuda/scar_cuda_common.cuh` | Teto `512u` de `ring_len` elegível ao `Banded Ring` `Dekker-WMMA`, `1×` em `scar_scache_can_ring_banded` |
 | `scar_scache_can_biorth_bucket` | `native/src/cuda/scar_cuda_common.cuh` | Predicado de elegibilidade `2-Stage Biorth` `bbuckets>=2 && spb<=64`, `1×` em `scar_scache_use_split_rb_fast` |
-| `scar_dev_biorth_pack_max_u64` | `native/src/cuda/scar_cuda_common.cuh` | Empacotador `uint64_t` ordenável para `atomicMax` com tie-break determinístico menor `s`, `1×` em `scar_biorth_bucket_fwd_kernel` |
-| `scar_dev_atomic_max_u64` | `native/src/cuda/scar_cuda_common.cuh` | `atomicMax` portátil `uint64_t` via `atomicCAS` para `sm_75..120`, `1×` em `scar_biorth_bucket_fwd_kernel` |
+| `scar_dev_biorth_pack_max_u64` | `native/src/cuda/scar_cuda_common.cuh` | Empacotador `uint64_t` ordenável para `atomicMax` com tie-break determinístico menor `s`, `1×` em `scar_biorth_bucket_fwd_kernel` (`overlay byte-od/scar_b2b`) |
+| `scar_dev_atomic_max_u64` | `native/src/cuda/scar_cuda_common.cuh` | `atomicMax` portátil `uint64_t` via `atomicCAS` para `sm_75..120`, `1×` em `scar_biorth_bucket_fwd_kernel` (`overlay byte-od/scar_b2b`) |
 | `SCAR_GOLDEN_GRAD_CLAMP_F32` | `native/include/scar_math_2e_core.inc` | Núcleo aberto (`<=1` uso externo pós-separação Titan B2B) |
 | `scar_core_wy_gamma_f32` | `native/include/scar_math_2e_core.inc` | Núcleo aberto (`<=1` uso externo pós-separação Titan B2B) |
 | `SCAR_BEHRENS_CALIB_PIVOT_MIN_F64` | `native/include/scar_math_2e.h` | Núcleo aberto (`<=1` uso externo pós-separação Titan B2B) |

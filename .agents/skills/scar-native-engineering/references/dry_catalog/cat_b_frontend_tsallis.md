@@ -1,6 +1,6 @@
 # Categoria B — `ByteShockFrontEnd`, `F2 CSR`, `HEAD_SCALARS`, `Tsallis-1.5` & `Gate G0/S1/S2`
 
-> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `B`** · **`76` Estado 1 + `20` Estado 2 = `96` símbolos (`0` Estado 3)**
+> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `B`** · **`79` Estado 1 + `17` Estado 2 = `96` símbolos (`0` Estado 3)**
 
 ## Categoria B — `ByteShockFrontEnd`, `F2 CSR`, `HEAD_SCALARS`, `Tsallis-1.5` & `Gate G0/S1/S2`
 
@@ -83,15 +83,15 @@
 | `scar_core_noble8_qmc_u01_f32` | `native/include/scar_math_2e_core.inc` | All | Quantil determinístico `Noble-8 QMC` 128-bit em `(0, 1)` (zero PRNG/Gaussiana) |
 | `scar_tsallis15_select_qmc_u32` | `native/include/scar_math_2e.h` | C/C++/CUDA | Seletor pós-Transformer por inversão de CDF `Noble-8 QMC` sobre suporte esparso `Tsallis-1.5` (zero `argmax`) |
 | `scar_core_tsallis15_simplex_inv_temp_f32` | `native/include/scar_math_2e_core.inc` | All | Alinhamento de curvatura $1/\sqrt{K}$ no centróide do $K$-simplex `Tsallis-1.5` para roteamento MoE Top-K |
+| `SCAR_TSALLIS15_BISECT_ITERS_F32` | `native/include/scar_math_2e_core.inc` | `C11/C++20/CUDA/MSL` | Iterações canônicas (`28`) da bisseção `Tsallis-1.5` |
+| `scar_core_tsallis15_hi_f32` | `native/include/scar_math_2e_core.inc` | `C11/C++20/CUDA/MSL` | Cota superior analítica `-2/sqrt(V)` da bisseção `Tsallis-1.5` |
+| `SCAR_TSALLIS15_LO_F32` | `native/include/scar_math_2e_core.inc` | `C11/C++20/CUDA/MSL` | Cota inferior analítica `-2.0f` da bisseção `Tsallis-1.5` |
 
 ### Estado 2 — Uso Único (`<= 1` uso direto ou `1` TU local, Alvo de Promoção Definido)
 | Símbolo (`<= 1` / Local) | Local Atual | Alvo de Promoção no 2º Consumidor |
 | :--- | :--- | :--- |
 | `SCAR_F2_FIR_DECAY_F32` | `native/include/scar_math_2e_core.inc` | `1×` interno em `scar_core_f2_boundary_step_f32`; promover no 2º uso direto |
-| `SCAR_TSALLIS15_BISECT_ITERS_F32` | `native/include/scar_math_2e_core.inc` | `28` iterações; `1×` em `msl_tsallis15_bisect_tau_generic` |
 | `SCAR_TSALLIS15_BISECT_ITERS_F64` | `native/include/scar_math_2e_core.inc` | `36` iterações; `1×` em `scar_dev_coop_tsallis15_bisect_fn_f64` |
-| `scar_core_tsallis15_hi_f32` | `native/include/scar_math_2e_core.inc` | `-2/sqrt(V)`; `1×` em `msl_tsallis15_bisect_tau_generic` |
-| `SCAR_TSALLIS15_LO_F32` | `native/include/scar_math_2e_core.inc` | `-2.0f`; `1×` em `msl_tsallis15_bisect_tau_generic` |
 | `SCAR_TSALLIS15_BISECT_ITERS_EVAL` | `native/include/scar_math_2e_core.inc` | `52` iterações; `1×` em `scar_tsallis15_fenchel_young_loss_f64` |
 | `scar_core_adaptive_cap_temp_f32` | `native/include/scar_math_2e_core.inc` | `1×` em `scar_infer_shaders.metal`; promover no 2º uso direto |
 | `scar_head_scalar_default_v9` | `native/include/scar_model_layout.h` | `1×` em `scar_container.c`; promover no 2º construtor v9 |

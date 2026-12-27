@@ -1,6 +1,6 @@
 # Categoria D1 — `Gosset E8`, `D4 VQ4`, `FWHT-64`, Ternário `2-bit`, `UVV`, `Cayley` & `MoS`
 
-> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `D1`** · **`184` Estado 1 + `63` Estado 2 = `247` símbolos (`0` Estado 3)**
+> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `D1`** · **`188` Estado 1 + `59` Estado 2 = `247` símbolos (`0` Estado 3)**
 
 ## Categoria D1 — `Gosset E8`, `D4 VQ4`, `FWHT-64`, Ternário `2-bit`, `UVV`, `Cayley` & `MoS`
 
@@ -191,6 +191,10 @@
 | `scar_encode_d4_vec4` | `native/include/scar_codec_internal.h` | C/C++ | Quantizador 4D `D4 VQ4` delegando a `scar_encode_d4_vec4_soa` |
 | `scar_eval_2d_ternary_scar_row_f32` | `native/include/scar_operator_core.h` | C/C++ | Avaliador de linha inteira ternária 2D |
 | `scar_eval_2d_ternary_scar_row_ranks_f32` | `native/include/scar_operator_core.h` | C/C++ | Avaliador de linha inteira ternária 2D per-rank |
+| `scar_encode_e8_vec8` | `native/include/scar_math_2e.h` | `C11/C++20/CUDA` | Oráculo de referência 8D exercitado em `test_c99_phase0.c`/overlay `scar_b2b` |
+| `SCAR_P3D_FREQ_SILVER` | `native/include/scar_math_2e_core.inc` | `C11/C++20/CUDA/MSL` | Constante de razão de prata `2.41421356f` (`PointScarFlow 3D`) |
+| `SCAR_INIT_TAU_BUS_QKV` | `native/include/scar_model_layout.h` | `C11/C++20/CUDA` | Limiar inicial `0.85f` de cicatriz `BUS_QKV` |
+| `scar_core_e8_ms_should_use_lm_block64` | `native/include/scar_math_2e_core.inc` | `C11/C++20/CUDA/MSL` | Gate Block-64 por curtose + fração de baixa energia `2^E`-prescalado para `M_LM` vs `M_canon` |
 
 ### Estado 2 — Uso Único (`<= 1` uso direto ou `1` TU local, Alvo de Promoção Definido)
 | Símbolo (`<= 1` / Local) | Local Atual | Alvo de Promoção no 2º Consumidor |
@@ -201,24 +205,20 @@
 | `SCAR_QUANT_E8_RMS_GAIN_F32` | `native/include/scar_math_2e_core.inc` | `1.15f`, `1×` interno em `scar_core_quant_build_cands3` |
 | `SCAR_QUANT_E8_RMS_LO_F32` | `native/include/scar_math_2e_core.inc` | `0.75f`, `1×` interno em `scar_core_quant_build_cands3` |
 | `scar_ternary_byte_has_invalid_11` | `native/include/scar_math_2e.h` | `1×` em `scar_operator_core.c` |
-| `scar_encode_e8_vec8` | `native/include/scar_math_2e.h` | Oráculo de referência 8D exercitado em `test_c99_phase0.c`/overlay `scar_b2b` |
 | `scar_fit_2d_equilibrated_scar_f32` | `native/include/scar_operator_core.h` | Wrapper legado 1-eixo `SC2DSCAR v1`, `0` chamadores ativos |
 | `scar_layer_rademacher_sign` | `native/src/cuda/scar_cuda_common.cuh` | Oráculo exclusivo de teste overlay `scar_b2b`, `0` chamadores de produção |
 | `scar_core_ternary_tail_mask` | `native/include/scar_math_2e_core.inc` | `1×` delegado por `scar_ternary_tail_mask` |
 | `scar_core_ternary_byte_has_invalid_11` | `native/include/scar_math_2e_core.inc` | `1×` delegado por `scar_ternary_byte_has_invalid_11` |
 | `SCAR_P3D_HALF_PI_F32` | `native/include/scar_math_2e_core.inc` | `1.57079632679f`, `1×` em `Point3D` |
-| `SCAR_P3D_FREQ_SILVER` | `native/include/scar_math_2e_core.inc` | `2.41421356f`, `1×` em `Point3D` |
 | `SCAR_QMC_DITHER_LO` | `native/include/scar_math_2e.h` | `1e-4f`, `1×` em `scar_noble8_kronecker_dither` |
 | `SCAR_QMC_DITHER_HI` | `native/include/scar_math_2e.h` | `0.9999f`, `1×` em `scar_noble8_kronecker_dither` |
 | `SCAR_TAU_UPDATE_LO_CUDA` | `native/include/scar_model_layout.h` | `-4.0f`, overlay `scar_b2b` |
 | `SCAR_TAU_UPDATE_HI_CUDA` | `native/include/scar_model_layout.h` | `4.0f`, overlay `scar_b2b` |
-| `SCAR_INIT_TAU_BUS_QKV` | `native/include/scar_model_layout.h` | `0.85f`, `1×` em `scar_container.c` |
 | `SCAR_INIT_TAU_FLOW` | `native/include/scar_model_layout.h` | `0.50f`, `1×` em `scar_container.c` |
 | `SCAR_E8_MS_RADIAL_RMS_TARGET` | `native/include/scar_math_2e_core.inc` | `1.50`, alvo radial compressivo `E8-MultiShell`, overlay `scar_b2b` |
 | `SCAR_E8_MS_GATE_KURT_MAX_F32` | `native/include/scar_math_2e_core.inc` | `3.2f`, `1×` em `scar_core_e8_ms_should_use_lm_block64` |
 | `SCAR_E8_MS_GATE_PLOW_MAX_F32` | `native/include/scar_math_2e_core.inc` | `0.02f`, `1×` em `scar_core_e8_ms_should_use_lm_block64` |
 | `SCAR_E8_MS_GATE_LOW_RMS_FRAC_F32` | `native/include/scar_math_2e_core.inc` | `0.30f`, `1×` em `scar_core_e8_ms_should_use_lm_block64` |
-| `scar_core_e8_ms_should_use_lm_block64` | `native/include/scar_math_2e_core.inc` | Gate Block-64 por curtose + fração de baixa energia `2^E`-prescalado para `M_LM` vs `M_canon` |
 | `SCAR_CAYLEY_UV_CLAMP_ABS` | `native/include/scar_math_2e_core.inc` | Núcleo aberto (`<=1` uso externo pós-separação Titan B2B) |
 | `SCAR_E8_MS_RADIAL_RMS_CEIL` | `native/include/scar_math_2e_core.inc` | Núcleo aberto (`<=1` uso externo pós-separação Titan B2B) |
 | `SCAR_C1_TAU_E8_SCAR` | `native/include/scar_math_2e.h` | Núcleo aberto (`<=1` uso externo pós-separação Titan B2B) |

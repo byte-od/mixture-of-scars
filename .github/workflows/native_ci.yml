@@ -1,4 +1,4 @@
-name: Sovereign Native CI (C11 SIMD, Apple Metal Zero-Copy, CUDA sm_80 Syntax)
+name: Sovereign Native CI (C11 SIMD, Apple Metal Zero-Copy, CUDA sm_80/sm_89/sm_120 Syntax)
 
 on:
   push:
@@ -64,7 +64,7 @@ jobs:
           done
 
   ubuntu-native-c11-cuda-syntax:
-    name: Sovereign Native Full Gate (Ubuntu Linux x86_64 AVX2/FMA + CUDA sm_80 Syntax)
+    name: Sovereign Native Full Gate (Ubuntu Linux x86_64 AVX2/FMA + CUDA sm_80/sm_89/sm_120 Syntax)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
@@ -76,7 +76,7 @@ jobs:
           sudo apt-get update -y
           sudo apt-get install -y clang cmake make zsh gawk pkg-config
 
-      - name: Run 5-Gate Sovereign Native Verification (C11/C++20 Headers, 8x CUDA sm_80, ASan+UBSan, -O3)
+      - name: Run 5-Gate Sovereign Native Verification (C11/C++20 Headers, 2x CUDA sm_80/sm_89/sm_120, ASan+UBSan, -O3)
         shell: zsh -euo pipefail {0}
         run: |
           zsh .agents/skills/scar-native-engineering/scripts/verify_native_gates.sh --full

@@ -1,6 +1,6 @@
 # Categoria D2 — `SC2DSCAR v2/v3`, `SCARNDv1`, `SZR6 v2`, `Ruiz` Bilateral & Codecs Científicos
 
-> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `D2`** · **`115` Estado 1 + `9` Estado 2 = `124` símbolos (`0` Estado 3)**
+> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `D2`** · **`116` Estado 1 + `8` Estado 2 = `124` símbolos (`0` Estado 3)**
 
 ## Categoria D2 — `SC2DSCAR v2/v3`, `SCARNDv1`, `SZR6 v2`, `Ruiz` Bilateral & Codecs Científicos
 
@@ -122,6 +122,7 @@
 | `scar_core_twisted_e8_apply_stage_f32` | `native/include/scar_math_2e_core.inc` | All | Estágio ortogonal `Uniform3+SignMask` 2×2 por índice de estágio (`0..2`, mantém apenas 3 escalares vivos por estágio, `-6` GPRs de pico) |
 | `scar_core_twisted_e8_butterfly_inplace_f32` | `native/include/scar_math_2e_core.inc` | All | Borboleta ortogonal enxuta in-place de 3 estágios $Q_m$/$Q_m^\top$ para octetos finitos limitados (`E8` / `s_tile` / encoder / C99 / Metal / CUDA) |
 | `scar_core_twisted_e8_add_plane_f32` | `native/include/scar_math_2e_core.inc` | All | Acumulador único de plano residual `Twisted-E8` (`io_w8 += rho * Q_m u`) em C99, Metal MSL e CUDA |
+| `scar_core_int4_byte_sym_valid` | `native/include/scar_math_2e_core.inc` | `C11/C++20/CUDA/MSL` | Validador Law-1 de rejeição do nibble `-8`/`0x8` |
 
 ### Estado 2 — Uso Único (`<= 1` uso direto ou `1` TU local, Alvo de Promoção Definido)
 | Símbolo (`<= 1` / Local) | Local Atual | Alvo de Promoção no 2º Consumidor |
@@ -134,7 +135,6 @@
 | `SCAR_SCI2D_SUBFLAG_KNOWN_MASK` | `native/include/scar_math_2e_core.inc` | Máscara `0x7FFFu` de validação `SC2DSCAR v2`; `scar_scientific_2d.c` |
 | `SCAR_SCI2D_SUBFLAG_LEGACY_MASK` | `native/include/scar_math_2e_core.inc` | Máscara `0x03FFu` de subflags legados para guarda fail-closed GPU; `scar_scientific_codec.h` |
 | `scar_core_sci2d_blkmean_eval_dc_f32` | `native/include/scar_math_2e_core.inc` | Avaliador FP32 de energia DC por bloco + Q8 `[0..256]`; `1×` em `scar_infer_shaders.metal` |
-| `scar_core_int4_byte_sym_valid` | `native/include/scar_math_2e_core.inc` | Validador Law-1 de rejeição do nibble `-8`/`0x8` |
 
 ### Estado 3 — Dívida DRY Aberta
 - **0 itens.**

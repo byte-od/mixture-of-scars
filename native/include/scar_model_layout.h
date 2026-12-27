@@ -70,7 +70,7 @@ extern "C" {
 /* Canonical model dimension alignment & operator width helpers (single source across C99/Metal/CUDA) */
 SCAR_HD uint32_t scar_model_align64_dim(uint32_t d) {
     if (d >= SCAR_MAX_DIM_ALIGN64) return SCAR_MAX_DIM_ALIGN64;
-    uint32_t a = (d + 63u) & ~63u;
+    uint32_t a = (uint32_t)SCAR_ALIGN64_U64((uint64_t)d);
     if (a < 64u) a = 64u;
     return a;
 }
@@ -82,7 +82,7 @@ SCAR_HD uint32_t scar_model_qkv_rows(uint32_t dk, uint32_t db, uint32_t G) {
 SCAR_HD uint32_t scar_model_flow_cond_cols(uint32_t d_partner, uint32_t db) {
     uint64_t raw = (uint64_t)d_partner + (uint64_t)db + 4ULL;
     if (raw > (uint64_t)(UINT32_MAX - 63u)) return (UINT32_MAX & ~63u);
-    return (uint32_t)((raw + 63ULL) & ~63ULL);
+    return (uint32_t)SCAR_ALIGN64_U64(raw);
 }
 
 /* Single-source Law-10 checkpoint cadence: always >= 10 steps (Zero-Sync friendly) */

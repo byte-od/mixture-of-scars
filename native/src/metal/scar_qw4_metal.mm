@@ -8171,9 +8171,7 @@ int scar_qw4_metal_spec_verify_tokens(
     }
 
     const uint32_t B         = count;
-    const uint32_t D         = eng->info.d_model;
     const uint32_t V         = eng->info.vocab_size;
-    const uint32_t hc        = eng->info.hc_count;
     const uint64_t base_step = eng->step_idx;
     const int      has_bpe_i = eng->has_bpe ? 1 : 0;
     const uint32_t eos_id    = eng->has_bpe ? eng->bpe_view.hdr.eos_id : 0u;
@@ -8344,8 +8342,7 @@ int scar_qw4_metal_spec_verify_tokens(
             eng->state_poisoned = true;
             return -1;
         }
-        const NSUInteger h_acc_off = (NSUInteger)((size_t)(n_acc - 1u) * (size_t)hc * (size_t)D * sizeof(float));
-        /* Wave 2M-1: Skip MTLBlitCommandEncoder entirely on full accept (n_acc == B); sync d_h_state via UMA memcpy after commit_cb! */
+        /* Wave 2M-1: Skip MTLBlitCommandEncoder entirely on full accept (n_acc == B). */
         if (n_acc < B) {
             id<MTLBlitCommandEncoder> blit = [commit_cb blitCommandEncoder];
             if (blit == nil) {
@@ -8430,11 +8427,6 @@ int scar_qw4_metal_spec_verify_tokens(
             eng->state_poisoned = true;
             return -1;
         }
-
-        /* Sync final accepted hidden state into d_h_state for SCARQW4S snapshot parity (1 us UMA memcpy, 0 Blit encoder!) */
-        memcpy([eng->d_h_state contents],
-               static_cast<const uint8_t*>([eng->d_batch_h_state contents]) + (size_t)h_acc_off,
-               (size_t)hc * (size_t)D * sizeof(float));
 
         /* Commit host recurrent state strictly for n_acc tokens! */
         memcpy(eng->ple_tok_hist, ple_commit_hist_at[n_acc - 1u], sizeof(eng->ple_tok_hist));

@@ -1,6 +1,6 @@
 # Categoria E3 — `scar_metal_loader.h` & Helpers `Apple Metal MSL` (`scar_infer_shaders.metal`)
 
-> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `E3`** · **`164` Estado 1 + `17` Estado 2 = `181` símbolos (`0` Estado 3)**
+> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `E3`** · **`166` Estado 1 + `17` Estado 2 = `183` símbolos (`0` Estado 3)**
 
 ## Categoria E3 — `scar_metal_loader.h` & Helpers `Apple Metal MSL` (`scar_infer_shaders.metal`)
 
@@ -171,6 +171,8 @@
 | `msl_qw4_twisted_decode_octad_f32` | `native/src/metal/scar_infer_shaders.metal` | MSL | Template único decodificador de octeto `Twisted-E8` (`Dual`/`Race4`/`Triple`) compartilhado por `k_qw4_embed_lookup` e `k_qw4_block_gemm` |
 | `msl_qw4_twisted_load_sub4_codes` | `native/src/metal/scar_infer_shaders.metal` | MSL | Carregador de códigos `p1`/`p2`/`p3`/`rot16` `Twisted-E8` com fast-skip compartilhado por `block_gemv` e `block_gemm` (fast+slow) |
 | `msl_qw4_block_sub4_dot_twisted_gemv` | `native/src/metal/scar_infer_shaders.metal` | MSL | Dot `Twisted-E8` 16-colunas por dualidade ortogonal sobre planos pré-rotacionados `Q_m^T x` em `k_qw4_block_gemv` |
+| `msl_sanitize_f32` | `native/src/metal/scar_infer_shaders.metal` | `MSL` | Sanitizador MSL FP32 (`NaN -> 0`, `±Inf -> ±FLT_MAX`) |
+| `msl_qw4_ld_u16` | `native/src/metal/scar_infer_shaders.metal` | `MSL` | Leitor MSL desalinhamento-seguro de `uint16_t` LE (`Lei 8`) |
 
 ### Estado 2 — Uso Único (`<= 1` uso direto ou `1` TU local, Alvo de Promoção Definido)
 | Símbolo (`<= 1` / Local) | Local Atual | Alvo de Promoção no 2º Consumidor |

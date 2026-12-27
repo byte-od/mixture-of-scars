@@ -3005,7 +3005,7 @@ void scar_default_config(ScarEngineConfig* cfg, uint32_t d_model) {
     cfg->f2_coalesce_theta = 0.25f;
     cfg->s1_g0_theta = 0.35f;
     cfg->s2_surprise_theta = 0.60f;
-    cfg->vacuum_kappa = 0.15f;
+    cfg->vacuum_kappa = SCAR_USCAR_DEFAULT_KAPPA_F32;
     cfg->rrr_rho_thresh = 0.65f;
     cfg->vernier_bits = 4u;
     cfg->fast_scar_rank = 0u;

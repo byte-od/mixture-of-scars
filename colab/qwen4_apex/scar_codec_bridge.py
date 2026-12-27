@@ -73,6 +73,16 @@ SCAR_FP16_POS_MAX_BITS             = 0x7BFF
 SCAR_FP16_NEG_MAX_BITS             = 0xFBFF
 SCAR_SCI2D_IMP_MIN_POS_F32         = 1.0e-12
 SCAR_QW4_SAT_RADIUS_F32            = 1.0e-3
+SCAR_FLT_MAX_F32                   = 3.402823466e38
+SCAR_LOG2E_F32                     = 1.4426950408889634
+SCAR_EXP2_HORNER_C1_F32            = 0.69314718
+SCAR_EXP2_HORNER_C2_F32            = 0.24022651
+SCAR_EXP2_HORNER_C3_F32            = 0.05550411
+SCAR_EXP2_HORNER_C4_F32            = 0.00961813
+SCAR_EXP2_HORNER_C5_F32            = 0.00133336
+SCAR_EXP2_HORNER_C6_F32            = 0.00017071
+SCAR_APEX_COL_IMP_ALPHA_F32        = 0.5   # LDLQ-paired Ruiz exponent (softer than RTN C11 default 0.75)
+SCAR_QW4_MAX_PLE_SHARDS            = 4096
 
 SCAR_TWISTED_E8_RHO1_F32           = 0.5625   # Exact dyadic 9/16
 SCAR_TWISTED_E8_RHO2_F32           = 0.3125   # Exact dyadic 5/16
@@ -817,7 +827,7 @@ def classify_qwen4_tensor(raw_name: str, num_layers: int) -> Tuple[str, int, int
         pe = pr[len("ple_embedding."):] if pr.startswith("ple_embedding.") else pr
         if pe.startswith("ngram_embedding.shard_") and pe.endswith(".weight"):
             sid_s = pe[len("ngram_embedding.shard_"):-len(".weight")]
-            if sid_s.isdigit():
+            if sid_s.isdigit() and int(sid_s) < SCAR_QW4_MAX_PLE_SHARDS:
                 return ("PLE_SHARD", layer_idx, 0, int(sid_s))
         if pe == "ngram_embedding.weight":
             return ("PLE_SHARD", layer_idx, 0, 0)
@@ -1250,7 +1260,7 @@ class ScarCodecLib:
         use_int4_scar: int = 0,
         num_col_spikes: int = 0,
         col_importance_opt: Any = None,
-        col_imp_alpha: float = 0.5,
+        col_imp_alpha: float = SCAR_APEX_COL_IMP_ALPHA_F32,
         coupled_scar_passes: int = 1,
     ) -> bytearray:
         """Encode extended SC2DSCAR v2 directly into a single bytearray (zero dst.raw copy!)."""
@@ -2011,7 +2021,7 @@ def run_bridge_self_test(lib_path: Optional[str] = None) -> None:
     dense_blob = codec.encode_extended_sc2d(
         mat, dense_r, dense_c, codec_mode=SCAR_SCI2D_CODEC_INT4_BLK64,
         use_fp16_scales=1, use_fwht_wide=1, scar_rank=8, use_int4_scar=1,
-        num_col_spikes=8, col_importance_opt=imp, col_imp_alpha=0.5, coupled_scar_passes=2,
+        num_col_spikes=8, col_importance_opt=imp, col_imp_alpha=SCAR_APEX_COL_IMP_ALPHA_F32, coupled_scar_passes=2,
     )
     _, dr, dc = codec.decode_sc2d(dense_blob)
     assert (dr, dc) == (dense_r, dense_c)

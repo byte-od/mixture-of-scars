@@ -1,6 +1,6 @@
 # Categoria G — I/O Atômico `O_EXCL`, Alinhamento `64B`, Overflow-Safe, `scar_cli_args.h` & Testes
 
-> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `G`** · **`154` Estado 1 + `11` Estado 2 = `165` símbolos (`0` Estado 3)**
+> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `G`** · **`156` Estado 1 + `9` Estado 2 = `165` símbolos (`0` Estado 3)**
 
 ## Categoria G — I/O Atômico `O_EXCL`, Alinhamento `64B`, Overflow-Safe, `scar_cli_args.h` & Testes
 
@@ -161,14 +161,14 @@
 | `scar_read_regular_file_bounded` | `native/include/scar_codec_internal.h` | C/C++ | Wrapper `nofollow=1` (`O_NOFOLLOW`) sobre `scar_read_regular_file_bounded_ex` |
 | `scar_secure_zero_mem` | `native/include/scar_codec_internal.h` | C/C++/CUDA | Zeroização `volatile uint8_t*` anti-DSE |
 | `SCAR_NOINLINE` | `native/include/scar_codec_internal.h` | C/C++ | Atributo portátil `noinline` para isolar frames grandes de caminhos frios fora do prólogo do hot path |
+| `SCAR_TEST_QW4_FIX_SPLIT_MOE_BLOB` | `native/tests/scar_qw4_test_fixture.h` | `C11/C++20` | Bitmask `16`: empacota `MOESLAB1` não-contíguo `gate_up` antes de `down` para exercitar Split-Blob `pread` |
+| `SCAR_TEST_QW4_FIX_NO_HC_NO_NORM` | `native/tests/scar_qw4_test_fixture.h` | `C11/C++20` | Bitmask `32`: omite `HC` + `INPUT_NORM` + `POST_ATTN_NORM` para exercitar `norm_in == d_batch_h_state @ norm_in_off > 0` |
 
 ### Estado 2 — Uso Único (`<= 1` uso direto ou `1` TU local, Alvo de Promoção Definido)
 | Símbolo (`<= 1` / Local) | Local Atual | Alvo de Promoção no 2º Consumidor |
 | :--- | :--- | :--- |
 | `scar_arena_init_ext` | `native/include/scar_scientific_codec.h` | API pública de arena sobre buffer externo 64B via `scar_align64_uptr` |
 | `scar_canonical_eval_print_summary` | `native/include/scar_codec_internal.h` | Overlay `scar_b2b` |
-| `SCAR_TEST_QW4_FIX_SPLIT_MOE_BLOB` | `native/tests/scar_qw4_test_fixture.h` | Bitmask `16`: empacota `MOESLAB1` não-contíguo `gate_up` antes de `down` para exercitar Split-Blob `pread` |
-| `SCAR_TEST_QW4_FIX_NO_HC_NO_NORM` | `native/tests/scar_qw4_test_fixture.h` | Bitmask `32`: omite `HC` + `INPUT_NORM` + `POST_ATTN_NORM` para exercitar `norm_in == d_batch_h_state @ norm_in_off > 0` |
 | `scar_cli_parse_f64_nonneg` | `native/include/scar_cli_args.h` | `1×` em `scar_cli.c` via `cli_parse_common_sci_flag` |
 | `scar_test_fill_m56_decode_matrix` | `native/tests/scar_test_common.h` | Núcleo aberto (`<=1` uso externo pós-separação Titan B2B) |
 | `scar_test_fill_p4_szr6_dtype_buf` | `native/tests/scar_test_common.h` | Núcleo aberto (`<=1` uso externo pós-separação Titan B2B) |

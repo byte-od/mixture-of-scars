@@ -1,6 +1,6 @@
 # Categoria F3 — `scar_qw4_engine.h`, `scar_qw4_internal.h`, `scar_qw4_agent.h` & `PrefixCache`/ChatML
 
-> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `F3`** · **`228` Estado 1 + `8` Estado 2 = `236` símbolos (`0` Estado 3)**
+> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `F3`** · **`231` Estado 1 + `6` Estado 2 = `237` símbolos (`0` Estado 3)**
 
 ## Categoria F3 — `scar_qw4_engine.h`, `scar_qw4_internal.h`, `scar_qw4_agent.h` & `PrefixCache`/ChatML
 
@@ -118,10 +118,10 @@
 | `scar_qw4_validate_spec_verify_args` | `native/include/scar_qw4_engine.h` | C/C++/CUDA | Validador fail-closed de `spec_verify_tokens` rejeitando `SKIP_READOUT` |
 | `scar_qw4_spec_verify_seq_cb` | `native/include/scar_qw4_engine.h` | C/C++/CUDA | Verificador sequencial early-exit único (`C99` + `CUDA` + fallback `Metal`) |
 | `scar_qw4_cpu_spec_verify_tokens` | `native/include/scar_qw4_engine.h` | C/C++ | Verificação especulativa C99 |
-| `scar_qw4_metal_spec_verify_tokens` | `native/include/scar_qw4_engine.h` | C/C++ | Verificação especulativa Zero-SCache-Clone Metal (`metal.mm` + `agent.h`) |
-| `scar_qw4_metal_set_readout_params` | `native/include/scar_qw4_engine.h` | C/C++ | Atualização readout-only `Tsallis-1.5`/vácuo/anti-loop em Metal (`metal.mm` + `agent.h`) |
+| `scar_qw4_metal_spec_verify_tokens` | `native/include/scar_qw4_engine.h` | C/C++ | Verificação especulativa Zero-SCache-Clone Metal (`scar_qw4_metal.mm` + `scar_qw4_agent.h`) |
+| `scar_qw4_metal_set_readout_params` | `native/include/scar_qw4_engine.h` | C/C++ | Atualização readout-only `Tsallis-1.5`/vácuo/anti-loop em Metal (`scar_qw4_metal.mm` + `scar_qw4_agent.h`) |
 | `scar_qw4_raw_f16_matvec` | `native/include/scar_qw4_internal.h` | C/C++ | Matvec FP16 bruto com acumulação FP64 |
-| `scar_qw4_moe_route_topk_tsallis15_f32` | `native/include/scar_qw4_internal.h` | C/C++ | Roteador MoE Top-K + `Tsallis-1.5` (`engine_cpu.c` + sondas QMC `convert.c`) |
+| `scar_qw4_moe_route_topk_tsallis15_f32` | `native/include/scar_qw4_internal.h` | C/C++ | Roteador MoE Top-K + `Tsallis-1.5` (`scar_qw4_engine_cpu.c` + sondas QMC `scar_qw4_convert.c`) |
 | `scar_qw4_init_model_info_base` | `native/include/scar_qw4_internal.h` | C/C++/CUDA | Inicializador base único de `ScarQw4ModelInfo` em `scar_qw4_{cpu,metal,cuda}_open` |
 | `scar_qw4_validate_collect_calib_args` | `native/include/scar_qw4_internal.h` | C/C++/CUDA | Validador fail-closed de `collect_calib_stats` |
 | `scar_qw4_calib_sq_to_rms_f32` | `native/include/scar_qw4_internal.h` | C/C++/CUDA | Conversor fail-closed `sqrt(sq_sum * inv_n)` -> `float >= 0` |
@@ -134,7 +134,7 @@
 | `ScarQw4SlabAliasPlan` | `native/include/scar_qw4_internal.h` | C/C++ | Plano determinístico de aliasing temporal dos 2 slabs ping-pong de prefill na cauda dos pools `S3-FIFO` |
 | `scar_qw4_plan_slab_alias` | `native/include/scar_qw4_internal.h` | C/C++ | Planejador C99 puro (overflow-safe, sem cruzamento de `MTLBuffer`, pulando caudas parciais) de aliasing `LayerMoESlab <-> S3-FIFO` |
 | `scar_qw4_cpu_collect_calib_stats` | `native/include/scar_qw4_engine.h` | C/C++ | Coletor empírico `SCARQW4C` C99 |
-| `scar_qw4_metal_collect_calib_stats` | `native/include/scar_qw4_engine.h` | C/C++ | Coletor empírico `SCARQW4C` Zero-Sync Metal (`metal.mm` + `agent.h`) |
+| `scar_qw4_metal_collect_calib_stats` | `native/include/scar_qw4_engine.h` | C/C++ | Coletor empírico `SCARQW4C` Zero-Sync Metal (`scar_qw4_metal.mm` + `scar_qw4_agent.h`) |
 | `ScarQw4BackendOps` | `native/include/scar_qw4_agent.h` | C/C++ | Vtable backend-agnóstica C99/Metal/CUDA (incl. `collect_calib_stats`) para ferramentas, servidor HTTP e benchmarks agênticos |
 | `scar_qw4_backend_init_cpu` | `native/include/scar_qw4_agent.h` | C/C++ | Inicializador de `ScarQw4BackendOps` sobre `ScarQw4CpuEngine` |
 | `scar_qw4_backend_init_metal` | `native/include/scar_qw4_agent.h` | C/C++ | Inicializador inline de `ScarQw4BackendOps` sobre `ScarQw4MetalEngine` |
@@ -219,7 +219,7 @@
 | `scar_qw4_tool_open_prefix_cache` | `native/tools/scar_qw4_tool_common.h` | C/C++ | Abertura/anexação única de `ScarQw4PrefixCache` (RAM + disco `--state-dir` + stride) |
 | `scar_qw4_tool_effective_ring_len` | `native/tools/scar_qw4_tool_common.h` | C/C++ | Resolvedor único de `ring_len` efetivo CLI (`512u` single / `1280u` multi-banco aditivo / preservação de override explícito) |
 | `scar_qw4_tool_sync_prefix_after_uscar` | `native/tools/scar_qw4_tool_common.h` | C/C++ | Sincronização única pós-mutação `.uscar v2` (`purge` + `uscar_epoch` + `reset_engine_state` opcional) |
-| `scar_qw4_tool_run_auto_rrr_drain` | `native/tools/scar_qw4_tool_common.h` | C/C++ | Orquestrador fail-closed único de dreno `--auto-rrr` (`Biorth -> .uscar v2`) + sincronização de `ScarQw4PrefixCache` (compartilhado por `infer.c` e `serve.c`) |
+| `scar_qw4_tool_run_auto_rrr_drain` | `native/tools/scar_qw4_tool_common.h` | C/C++ | Orquestrador fail-closed único de dreno `--auto-rrr` (`Biorth -> .uscar v2`) + sincronização de `ScarQw4PrefixCache` (compartilhado por `scar_qw4_infer.c` e `scar_qw4_serve.c`) |
 | `scar_qw4_validate_hc_layer_geom` | `native/include/scar_qw4_internal.h` | C/C++/CUDA | Validador único fail-closed de geometria HC4 8-tensores e `hc_count` uniforme (C99, Metal, CUDA) |
 | `scar_qw4_validate_dn_layer_geom` | `native/include/scar_qw4_internal.h` | C/C++/CUDA | Validador único fail-closed de presença 9-tensores DeltaNet, exclusão mútua QSA e geometria (C99, Metal, CUDA) |
 | `scar_qw4_validate_moe_layer_geom` | `native/include/scar_qw4_internal.h` | C/C++/CUDA | Validador único fail-closed de consistência cruzada MoE gate/slab/shared (C99, Metal, CUDA) |
@@ -235,12 +235,13 @@
 | `scar_qw4_token_drafter_propose` | `native/include/scar_qw4_agent.h` | C/C++ | Proposta determinística de continuações |
 | `scar_qw4_live_think_router_step_spec` | `native/include/scar_qw4_agent.h` | C/C++ | Passo especulativo router-safe com dry-run de bancos/freio |
 | `scar_qw4_cpu_set_readout_params` | `native/include/scar_qw4_engine.h` | C/C++ | Atualizador em tempo real de `(inv_temp, vacuum_kappa, anti_loop_pen)` no motor Qwen4 C99 |
+| `scar_qw4_metal_save_state_file` | `native/include/scar_qw4_engine.h` | `C11/Metal/CUDA` | Ligado via `scar_qw4_agent.h` |
+| `scar_qw4_metal_load_state_file` | `native/include/scar_qw4_engine.h` | `C11/Metal/CUDA` | Ligado via `scar_qw4_agent.h` |
+| `scar_qw4_validate_qsa_gqa_geom` | `native/include/scar_qw4_engine.h` | `C11/Metal/CUDA` | Validador fail-closed de geometria QSA/GQA (`num_heads`, `kv_heads`, `head_dim`) |
 
 ### Estado 2 — Uso Único (`<= 1` uso direto ou `1` TU local, Alvo de Promoção Definido)
 | Símbolo (`<= 1` / Local) | Local Atual | Alvo de Promoção no 2º Consumidor |
 | :--- | :--- | :--- |
-| `scar_qw4_metal_save_state_file` | `native/include/scar_qw4_engine.h` | Ligado via `scar_qw4_agent.h` |
-| `scar_qw4_metal_load_state_file` | `native/include/scar_qw4_engine.h` | Ligado via `scar_qw4_agent.h` |
 | `scar_qw4_scache_swap_slot_host` | `native/include/scar_qw4_internal.h` | Swap in-place FP32/FP16 + aux de dois slots `ScarRingBank`, `1×` em `scar_qw4_scache_reverse_range_host` |
 | `scar_qw4_state_v2_flags_from_cfg` | `native/include/scar_qw4_internal.h` | Derivador `1×` em `scar_qw4_state_bind_init_common` |
 | `SCAR_QW4_DISK_PREFIX_CACHE_MAX_MB` | `native/include/scar_qw4_agent.h` | Teto CLI `16384u` MiB para `--disk-cache-mb` em `scar_qw4_tool_common.h` |

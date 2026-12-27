@@ -1,6 +1,6 @@
 # Categoria F1 — Containers Core `mmap`, Lei 1, `.scar v6`, `SCARFD10`, `.uscar v2`, `.stel` & `SZR6`
 
-> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `F1`** · **`119` Estado 1 + `10` Estado 2 = `129` símbolos (`0` Estado 3)**
+> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `F1`** · **`121` Estado 1 + `8` Estado 2 = `129` símbolos (`0` Estado 3)**
 
 ## Categoria F1 — Containers Core `mmap`, Lei 1, `.scar v6`, `SCARFD10`, `.uscar v2`, `.stel` & `SZR6`
 
@@ -126,15 +126,15 @@
 | `SCAR_USCAR_HDR_META_OFFSET_BYTE` | `native/include/scar_math_2e_core.inc` | All | Offset ABI `48u` de `UScarHeaderV2::meta_offset` verificado por `offsetof` em `scar_api.h` |
 | `SCAR_USCAR_FLAG_WIPED_0X00` | `native/include/scar_math_2e_core.inc` | All | Flag `0x80u` de cartucho apagado GDPR `0x00` verificado em `scar_api.h` |
 | `SCAR_USCAR_SROT_CAP` | `native/include/scar_math_2e_core.inc` | All | Capacidade canônica `4096u` do scratch rotacionado `.uscar v2` |
+| `scar_write_buffer_atomic_excl` | `native/include/scar_codec_internal.h` | `C11/C++20` | Escrita atômica `O_EXCL` + `link(tmp, dst)` exclusivo com `(st_dev, st_ino)` pré-publicação |
+| `scar_bv6_row_exp2` | `native/include/scar_scientific_codec.h` | `C11/C++20` | Oráculo exclusivo de teste em `test_scar_scientific_adversarial.c`/overlay `scar_b2b`, `0` chamadores de produção |
 
 ### Estado 2 — Uso Único (`<= 1` uso direto ou `1` TU local, Alvo de Promoção Definido)
 | Símbolo (`<= 1` / Local) | Local Atual | Alvo de Promoção no 2º Consumidor |
 | :--- | :--- | :--- |
-| `scar_write_buffer_atomic_excl` | `native/include/scar_codec_internal.h` | `link(tmp, dst)` exclusivo com `(st_dev, st_ino)` pré-publicação, `1×` em `scar_uscar_v2.c` |
 | `scar_titan_cuda_engine_get_uscar_caps` | `native/include/scar_api.h` | Já na C ABI pública (`scar_api.h` / overlay `scar_b2b`; consulta TOCTOU-free de `num_buckets`/`max_leaf_cap` do `.uscar v2` mapeado) |
 | `SCAR_ZND_FLAG_KNOWN_MASK` | `native/include/scar_math_2e_core.inc` | Máscara `0x007Fu` de validação `SZR6 v2`; `1×` em `scar_scientific_nd_zarr.c` |
 | `scar_bv6_u8_offset_or` | `native/include/scar_scientific_codec.h` | Helper interno de offset `uint8_t` bounds-checked de `ScarBlockViewV6`, `8×` interno em `scar_scientific_codec.h` |
-| `scar_bv6_row_exp2` | `native/include/scar_scientific_codec.h` | Oráculo exclusivo de teste em `test_scar_scientific_adversarial.c`/overlay `scar_b2b`, `0` chamadores de produção |
 | `scar_titan_cuda_engine_get_config` | `native/include/scar_api.h` | Núcleo aberto (`<=1` uso externo pós-separação Titan B2B) |
 | `scar_titan_cuda_set_exec_thresholds` | `native/include/scar_api.h` | Núcleo aberto (`<=1` uso externo pós-separação Titan B2B) |
 | `scar_titan_cuda_set_cycle_chunk_pulses` | `native/include/scar_api.h` | Núcleo aberto (`<=1` uso externo pós-separação Titan B2B) |

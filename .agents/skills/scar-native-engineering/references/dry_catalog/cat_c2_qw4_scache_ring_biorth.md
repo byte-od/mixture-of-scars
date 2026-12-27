@@ -1,6 +1,6 @@
 # Categoria C2 — `SCache MH` BiorthogonalDualWheel, `knorm`, `ScarRingBank` & `MasterCtrlRing`
 
-> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `C2`** · **`238` Estado 1 + `25` Estado 2 = `263` símbolos (`0` Estado 3)**
+> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `C2`** · **`239` Estado 1 + `24` Estado 2 = `263` símbolos (`0` Estado 3)**
 
 ## Categoria C2 — `SCache MH` BiorthogonalDualWheel, `knorm`, `ScarRingBank` & `MasterCtrlRing`
 
@@ -117,7 +117,7 @@
 | `SCAR_QW4_RRR_DRAIN_RING_HASHES` | `native/include/scar_math_2e_core.inc` | All | Número de hashes rotativos (`64u`) do anel de drain automático |
 | `SCAR_QW4_RRR_DRAIN_HASH_BASE` | `native/include/scar_math_2e_core.inc` | All | Base reservada `0x5252524452414940ULL` de cartuchos auto-RRR |
 | `SCAR_QW4_RRR_DRAIN_HASH_MASK` | `native/include/scar_math_2e_core.inc` | All | Máscara `0xFFFFFFFFFFFFFFC0ULL` (`[BASE..BASE+63]`) de proteção do namespace reservado auto-RRR |
-| `SCAR_QW4_RRR_DRAIN_WINDOW_OBS` | `native/include/scar_math_2e_core.inc` | All | Tamanho de janela temporal coerente `16u` obs para cartuchos rank-8 em `scar_qw4_drain_biorth_ring_to_uscar` |
+| `SCAR_QW4_RRR_DRAIN_WINDOW_OBS` | `native/include/scar_math_2e_core.inc` | All | Tamanho de janela temporal coerente `16u` obs para cartuchos rank-8 |
 | `SCAR_QW4_RRR_DRAIN_MAX_WINDOWS` | `native/include/scar_math_2e_core.inc` | All | Teto `8u` janelas temporais por chamada de drain |
 | `SCAR_QW4_AUTO_RRR_PREFILL_STRIDE` | `native/include/scar_math_2e_core.inc` | All | Passo canônico `2048u` tokens de drain `--auto-rrr` entre chunks de prefill |
 | `scar_core_qw4_uscar_anchor_sc_ord` | `native/include/scar_math_2e_core.inc` | All | Camada âncora canônica a `3/4` de profundidade (`(3*(N-1))/4`) |
@@ -245,6 +245,7 @@
 | `scar_core_qw4_ring_nb_max_q15_u32` | `native/include/scar_math_2e_core.inc` | All | Varredor único de vizinhos do anel em Q15 (`+1..+8` FIFO; `+-1..+-8` filtrado por birth futuro `1..12`; `C99 == Metal == CUDA`) |
 | `scar_core_qw4_bank_should_elastic_evict` | `native/include/scar_math_2e_core.inc` | All | Predicado único de despejo elástico por banco (`Bank 0` após `sink_cnt >= sink_len`; `EPHEMERAL` `b > 0` imediato) |
 | `scar_core_qw4_biorth_nope_cos_score_f32` | `native/include/scar_math_2e_core.inc` | All | Cosseno NoPE exato sem overflow até `FLT_MAX` em `{0} U [0.975, 1.0]` para seleção Top-1 de supersede (`C99 == Metal == CUDA`) |
+| `SCAR_QW4_REACTIVE_MAX_PEN_F32` | `native/include/scar_math_2e_core.inc` | `C11/C++20/CUDA/MSL` | Teto `8.0f` de penalidade reativa de repetição |
 
 ### Estado 2 — Uso Único (`<= 1` uso direto ou `1` TU local, Alvo de Promoção Definido)
 | Símbolo (`<= 1` / Local) | Local Atual | Alvo de Promoção no 2º Consumidor |
@@ -269,7 +270,6 @@
 | `SCAR_QW4_SC_CTRL_PRE_EN_BIT` | `native/include/scar_math_2e_core.inc` | Bit `0x00010000u` de `bank_ctrl_flags` para `pre_en` |
 | `SCAR_QW4_SC_CTRL_PRE_SUB_SHIFT` | `native/include/scar_math_2e_core.inc` | Shift `17u` de `sub_b`/`t_blk` em `bank_ctrl_flags` |
 | `SCAR_QW4_SC_CTRL_PRE_SUB_MASK` | `native/include/scar_math_2e_core.inc` | Máscara 7-bit `0x7Fu` de `sub_b`/`t_blk` em `[0..127]` em `bank_ctrl_flags` |
-| `SCAR_QW4_REACTIVE_MAX_PEN_F32` | `native/include/scar_math_2e_core.inc` | Teto `8.0f` de penalidade reativa, `1×` em `scar_qw4_reactive_pen_f32` |
 | `SCAR_QW4_ROUTE_KNOWN_MASK` | `native/include/scar_math_2e_core.inc` | Máscara `0xC7u` de bits válidos em `route_ids[]`, `1×` em `scar_qw4_validate_route_step` |
 | `scar_core_qw4_pack_samp_cycle_meta` | `native/include/scar_math_2e_core.inc` | Empacotador `(rpos, cyc_period)` em `ScarGpuQw4SampleParams.cycle_meta`, `1×` em `scar_qw4_init_gpu_sample_params` |
 | `SCAR_CS_PRUNE_MARGIN_F32` | `native/include/scar_math_2e_core.inc` | Margem absoluta `1e-3f` em `scar_core_tsallis15_can_prune_f32` |

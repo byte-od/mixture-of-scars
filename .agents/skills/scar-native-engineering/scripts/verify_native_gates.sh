@@ -1644,7 +1644,7 @@ if ! LC_ALL=C awk -v n_cat="${#DRY_CATALOG_SHARDS[@]}" '
       }
     }
     for (s in s2) {
-      if (s2_nf[s] >= 4 || (s2[s] ~ /\.inc$/ && s2_nf[s] >= 3 && s2_cnt[s] >= 3) || (s2[s] ~ /\.(h|cuh)$/ && s2_nf[s] >= 3 && s2_cnt[s] >= 4)) {
+      if (s2_nf[s] >= 4 || (s2[s] ~ /\.inc$/ && s2_nf[s] >= 3 && s2_cnt[s] >= 3) || (s2[s] ~ /\.(h|cuh)$/ && s2_nf[s] >= 3 && s2_cnt[s] >= 3)) {
         printf "[FAIL] DRY catalog Estado 2 under-promotion (%s): '\''%s'\'' is used across %d files (%d active occurrences; promote to Estado 1)!\n", sym_sh[s], s, s2_nf[s], s2_cnt[s] > "/dev/stderr"
         bad++
       }

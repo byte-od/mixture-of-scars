@@ -1,6 +1,6 @@
 # Categoria E1 — `scar_cuda_common.cuh`, `Dekker-WMMA`, `MGS2`, `.shared` Cooperativo & `WY` CUDA
 
-> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `E1`** · **`95` Estado 1 + `129` Estado 2 = `224` símbolos (`0` Estado 3)**
+> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `E1`** · **`95` Estado 1 + `125` Estado 2 = `220` símbolos (`0` Estado 3)**
 
 ## Categoria E1 — `scar_cuda_common.cuh`, `Dekker-WMMA`, `MGS2`, `.shared` Cooperativo & `WY` CUDA
 
@@ -141,10 +141,6 @@
 | `scar_dev_coop128_reduce_max_f32` | `native/src/cuda/scar_cuda_common.cuh` | Overlay `scar_b2b` |
 | `scar_dev_coop128_reduce_max_f64` | `native/src/cuda/scar_cuda_common.cuh` | Overlay `scar_b2b` |
 | `scar_dev_coop128_reduce_max_i32` | `native/src/cuda/scar_cuda_common.cuh` | Redução cooperativa `max_i32` 128T em `.shared` puro Law-6, `1×` em `scar_qw4_cuda.cu` |
-| `scar_dev_coop64_reduce_amax_f64` | `native/src/cuda/scar_cuda_common.cuh` | Pré-alocado em `.shared` puro para novos kernels 64T |
-| `scar_dev_coop64_reduce_max_f64` | `native/src/cuda/scar_cuda_common.cuh` | Pré-alocado em `.shared` puro para novos kernels 64T |
-| `scar_dev_coop256_reduce_max_f64` | `native/src/cuda/scar_cuda_common.cuh` | Pré-alocado em `.shared` puro para novos kernels 256T |
-| `scar_dev_coop256_reduce_amax_f64` | `native/src/cuda/scar_cuda_common.cuh` | Pré-alocado em `.shared` puro para novos kernels 256T |
 | `SCAR_MUON_TRUST_REGION_REF_F32` | `native/src/cuda/scar_cuda_common.cuh` | `0.05f`, escala de referência da região de confiança por norma de gradiente no `Riemannian Muon`, overlay `scar_b2b` |
 | `SCAR_MUON_NS_B` | `native/src/cuda/scar_cuda_common.cuh` | `-4.7750`, coeficiente `b` de `Newton–Schulz`, overlay `scar_b2b` |
 | `SCAR_MUON_NS_C` | `native/src/cuda/scar_cuda_common.cuh` | `2.0315`, coeficiente `c` de `Newton–Schulz`, overlay `scar_b2b` |

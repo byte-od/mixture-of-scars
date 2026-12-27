@@ -1,6 +1,6 @@
 # Categoria F2 — `SCARQW41`, `SCARENG1` (`ScarEngramReader`), `SCARBPE1`, `SCARQW4S/P/C` & `SGM`
 
-> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `F2`** · **`196` Estado 1 + `13` Estado 2 = `209` símbolos (`0` Estado 3)**
+> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `F2`** · **`202` Estado 1 + `8` Estado 2 = `210` símbolos (`0` Estado 3)**
 
 ## Categoria F2 — `SCARQW41`, `SCARENG1` (`ScarEngramReader`), `SCARBPE1`, `SCARQW4S/P/C` & `SGM`
 
@@ -160,7 +160,7 @@
 | `SCAR_QW4_SLAB_STREAM_MIN_S` | `native/include/scar_math_2e_core.inc` | All | Limiar `128u` de tokens para streaming assíncrono contíguo `LayerMoESlab` |
 | `SCAR_QW4_SGM_MIN_BATCH` | `native/include/scar_math_2e_core.inc` | All | Limiar mínimo `4u` de batch para SGM Apple7+ (`qw4_can_use_i4_sgm_batch` + `qw4_can_use_raw_f16_sgm`) |
 | `SCAR_QW4_SPEC_MAX_DRAFT` | `native/include/scar_math_2e_core.inc` | All | Horizonte máximo `8u` de rascunho especulativo |
-| `SCAR_QW4_SPEC_MAX_BATCH` | `native/include/scar_math_2e_core.inc` | All | Lote máximo `9u` (`1 + MAX_DRAFT`) de verificação especulativa (`engine.h` + `agent.h` + `metal.mm` + `infer.c` + `serve.c`/`27ai`) |
+| `SCAR_QW4_SPEC_MAX_BATCH` | `native/include/scar_math_2e_core.inc` | All | Lote máximo `9u` (`1 + MAX_DRAFT`) de verificação especulativa (`scar_qw4_engine.h` + `scar_qw4_agent.h` + `scar_qw4_metal.mm` + `scar_qw4_infer.c` + `scar_qw4_serve.c`/`27ai`) |
 | `SCAR_QW4_SPEC_RING_CAP` | `native/include/scar_math_2e_core.inc` | All | Janela circular `O(1)` `32768u` do rascunhador `ScarQw4TokenDrafter` |
 | `scar_core_qw4_spec_draft_horizon` | `native/include/scar_math_2e_core.inc` | All | Seletor adaptativo de horizonte especulativo via `match_len` + `m_8`/`max_prob` + vácuo |
 | `scar_core_qw4_spec_accept_match` | `native/include/scar_math_2e_core.inc` | All | Predicado único lossless de aceite especulativo |
@@ -203,23 +203,24 @@
 | `scar_engram_reader_stage_hdr` | `native/include/scar_qw4_containers.h` | C/C++ | Etapa 1 single-FD anti-TOCTOU de `ScarEngramReader` (abre `fd` regular e valida Law-1 `hdr + meta`) |
 | `scar_engram_reader_finalize_open` | `native/include/scar_qw4_containers.h` | C/C++ | Etapa 2 single-FD de `ScarEngramReader` adotando `mmap` ou cache `32 MiB` `F_NOCACHE` conforme orçamento RWSS real |
 | `scar_qw4_decode_engram_reader_batch_f32` | `native/include/scar_qw4_containers.h` | C/C++/CUDA | Decodificador em lote `0.0-ULP` `SCARENG1` (paralelo `mmap` ou misses ordenados por LBA e coalescidos em páginas de `16 KiB` `F_NOCACHE`) |
+| `SCAR_ENGRAM_FLAG_KNOWN_MASK` | `native/include/scar_qw4_containers.h` | `C11/Metal/CUDA` | Máscara `0x0001u` de flags conhecidas em `ScarEngramHeaderV1` |
+| `scar_json_parse_i64` | `native/include/scar_codec_internal.h` | `C11/C++20` | Parser overflow-safe JSON `int64_t` em `scar_safetensors.c` |
+| `SCAR_QW4_SPEC_H2_SIZE` | `native/include/scar_math_2e_core.inc` | `C11/C++20/CUDA/MSL` | Tabela 2-gram `65536u` em `ScarQw4TokenDrafter` |
+| `SCAR_QW4_SPEC_H4_SIZE` | `native/include/scar_math_2e_core.inc` | `C11/C++20/CUDA/MSL` | Tabela 4-gram `65536u` em `ScarQw4TokenDrafter` |
+| `scar_core_qw4_bank_ctrl_q15_only_sb0` | `native/include/scar_math_2e_core.inc` | `C11/C++20/CUDA/MSL` | Extrator bit 26 `Q15_ONLY_SB0` em `k_qw4_scache_mh_recall_chunk` |
+| `scar_core_ple_conv_ring_len` | `native/include/scar_math_2e_core.inc` | `C11/C++20/CUDA/MSL` | Comprimento canônico do anel causal PLE Conv1D |
 
 ### Estado 2 — Uso Único (`<= 1` uso direto ou `1` TU local, Alvo de Promoção Definido)
 | Símbolo (`<= 1` / Local) | Local Atual | Alvo de Promoção no 2º Consumidor |
 | :--- | :--- | :--- |
 | `ScarQw4SubId` | `native/include/scar_qw4_containers.h` | Enum canônico de sub-IDs `SCARQW41` |
-| `SCAR_ENGRAM_FLAG_KNOWN_MASK` | `native/include/scar_qw4_containers.h` | Máscara `0x0001u` de flags conhecidas em `ScarEngramHeaderV1` |
-| `scar_json_parse_i64` | `native/include/scar_codec_internal.h` | Parser overflow-safe JSON `int64_t` em `scar_safetensors.c` |
 | `scar_hash_bytes_fnv1a32_nonzero` | `native/include/scar_codec_internal.h` | Hash FNV-1a 32-bit `0 -> 1u` para tags `ArtifactRing`, `1×` em `qw4_extract_artifact_path_tag` |
 | `SCAR_QW4_SGM_RAW_MIN_ROWS` | `native/include/scar_math_2e_core.inc` | Piso `8u` linhas para despacho `k_qw4_raw_f16_gemm_sgm`, `1×` em `scar_qw4_metal.mm` |
 | `SCAR_QW4_SGM_MAX_EXP_SPAN` | `native/include/scar_math_2e_core.inc` | Span máximo `8` de `tile_e` para `k_qw4_block_gemm_i4_sgm`, `1×` em MSL |
 | `SCAR_QW4_SGM_F16_SCALE_EXP_MIN` | `native/include/scar_math_2e_core.inc` | Piso `1u` `2^-14` de expoente FP16 normal de `block_scale`, `1×` em MSL |
 | `SCAR_QW4_SGM_F16_SCALE_EXP_MAX` | `native/include/scar_math_2e_core.inc` | Teto `26u` `2^12` anti-overflow de `8*bs` em `half`, `1×` em MSL |
-| `SCAR_QW4_SPEC_H2_SIZE` | `native/include/scar_math_2e_core.inc` | Tabela 2-gram `65536u` em `ScarQw4TokenDrafter` |
-| `SCAR_QW4_SPEC_H4_SIZE` | `native/include/scar_math_2e_core.inc` | Tabela 4-gram `65536u` em `ScarQw4TokenDrafter` |
 | `SCAR_QW4_SPEC_MAX_HOPS` | `native/include/scar_math_2e_core.inc` | Limite `16u` saltos na cadeia 2-gram `O(1)` em `scar_qw4_agent.c` |
 | `SCAR_QW4_SPEC_MAX_MATCH_EXT` | `native/include/scar_math_2e_core.inc` | Extensão reversa máxima `16u` tokens em `scar_qw4_agent.c` |
-| `scar_core_qw4_bank_ctrl_q15_only_sb0` | `native/include/scar_math_2e_core.inc` | Extrator bit 26 `Q15_ONLY_SB0` em `k_qw4_scache_mh_recall_chunk` |
 
 ### Estado 3 — Dívida DRY Aberta
 - **0 itens.**

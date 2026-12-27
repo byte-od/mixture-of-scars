@@ -871,27 +871,6 @@ SCAR_DEV double scar_dev_coop64_reduce_sum_f64(double val, int warp, int lane) {
     return scar_isfinite_f64(total) ? total : 0.0;
 }
 
-SCAR_DEV double scar_dev_coop64_reduce_amax_f64(double val, int warp, int lane) {
-    __shared__ double s_coop64_amax_f64[2];
-    if (!scar_isfinite_f64(val) || val < 0.0) val = 0.0;
-    val = scar_warp_reduce_max_f64(val);
-    if (lane == 0) s_coop64_amax_f64[warp] = val;
-    __syncthreads();
-    double gm = fmax(s_coop64_amax_f64[0], s_coop64_amax_f64[1]);
-    __syncthreads();
-    return (scar_isfinite_f64(gm) && gm > 0.0) ? gm : 0.0;
-}
-
-SCAR_DEV double scar_dev_coop64_reduce_max_f64(double val, int warp, int lane) {
-    __shared__ double s_coop64_smax_f64[2];
-    val = scar_warp_reduce_max_f64(val);
-    if (lane == 0) s_coop64_smax_f64[warp] = val;
-    __syncthreads();
-    double gm = fmax(s_coop64_smax_f64[0], s_coop64_smax_f64[1]);
-    __syncthreads();
-    return gm;
-}
-
 SCAR_DEV float scar_dev_coop64_reduce_sum_f32(float val, int warp, int lane) {
     __shared__ float s_coop64_sum_f32[2];
     val = scar_warp_reduce_sum(val);
@@ -926,39 +905,6 @@ SCAR_DEV double scar_dev_coop256_reduce_sum_f64(double val, int warp, int lane) 
                  + (s_coop256_sum_f64[6] + s_coop256_sum_f64[7]);
     __syncthreads();
     return scar_isfinite_f64(total) ? total : 0.0;
-}
-
-SCAR_DEV double scar_dev_coop256_reduce_max_f64(double val, int warp, int lane) {
-    __shared__ double s_coop256_smax_f64[8];
-    val = scar_warp_reduce_max_f64(val);
-    if (lane == 0) s_coop256_smax_f64[warp] = val;
-    __syncthreads();
-    double m0 = fmax(s_coop256_smax_f64[0], s_coop256_smax_f64[1]);
-    double m1 = fmax(s_coop256_smax_f64[2], s_coop256_smax_f64[3]);
-    double m2 = fmax(s_coop256_smax_f64[4], s_coop256_smax_f64[5]);
-    double m3 = fmax(s_coop256_smax_f64[6], s_coop256_smax_f64[7]);
-    double m01 = fmax(m0, m1);
-    double m23 = fmax(m2, m3);
-    double gm  = fmax(m01, m23);
-    __syncthreads();
-    return gm;
-}
-
-SCAR_DEV double scar_dev_coop256_reduce_amax_f64(double val, int warp, int lane) {
-    __shared__ double s_coop256_amax_f64[8];
-    if (!scar_isfinite_f64(val) || val < 0.0) val = 0.0;
-    val = scar_warp_reduce_max_f64(val);
-    if (lane == 0) s_coop256_amax_f64[warp] = val;
-    __syncthreads();
-    double m0 = fmax(s_coop256_amax_f64[0], s_coop256_amax_f64[1]);
-    double m1 = fmax(s_coop256_amax_f64[2], s_coop256_amax_f64[3]);
-    double m2 = fmax(s_coop256_amax_f64[4], s_coop256_amax_f64[5]);
-    double m3 = fmax(s_coop256_amax_f64[6], s_coop256_amax_f64[7]);
-    double m01 = fmax(m0, m1);
-    double m23 = fmax(m2, m3);
-    double gm  = fmax(m01, m23);
-    __syncthreads();
-    return (scar_isfinite_f64(gm) && gm > 0.0) ? gm : 0.0;
 }
 
 SCAR_DEV float scar_dev_coop256_reduce_sum_f32(float val, int warp, int lane) {

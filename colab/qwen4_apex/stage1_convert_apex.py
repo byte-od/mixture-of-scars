@@ -57,6 +57,8 @@ from scar_codec_bridge import (
     CODEC_NAME_TO_MODE,
     DISTILL_ANCHORS_FILE,
     DISTILL_TOP128_FILE,
+    SCAR_APEX_COL_IMP_ALPHA_F32,
+    SCAR_FLT_MAX_F32,
     SCAR_MOE_PROJ_DOWN,
     SCAR_MOE_PROJ_GATE_UP,
     SCAR_MOE_PROJ_SHARED_DOWN,
@@ -96,7 +98,6 @@ from scar_codec_bridge import (
     verify_drive_mount,
 )
 from twisted_e8_gpu import (
-    _FLT_MAX_F32,
     align_moe_gate_topk_tsallis15_gpu,
     apply_block_fwht_to_hessian,
     block8_cholesky_ldlq_factors_batched,
@@ -771,7 +772,7 @@ def _tensor_to_raw_bytes(t: torch.Tensor, kind: int) -> Tuple[Any, int, int]:
 
     if kind == SCAR_QW4_TKIND_RAW_FP32:
         tf = t.detach().cpu().to(torch.float32).contiguous()
-        torch.nan_to_num_(tf, nan=0.0, posinf=_FLT_MAX_F32, neginf=-_FLT_MAX_F32)
+        torch.nan_to_num_(tf, nan=0.0, posinf=SCAR_FLT_MAX_F32, neginf=-SCAR_FLT_MAX_F32)
         return tf.numpy().astype("<f4").tobytes(), rows, cols
 
     if kind == SCAR_QW4_TKIND_RAW_FP16:
@@ -1329,7 +1330,7 @@ def _pack_single_layer_apex(
                 1 if is_dense else 0,
                 8 if is_dense else 0,
                 imp,
-                0.5 if imp is not None else 0.0,
+                SCAR_APEX_COL_IMP_ALPHA_F32 if imp is not None else 0.0,
                 2 if is_dense else 1,
             )
             non_moe_jobs.append(("SC2D", sub_id, (rows, cols, fut)))
@@ -1362,7 +1363,7 @@ def _pack_single_layer_apex(
                 mat, rr, cc, SCAR_SCI2D_CODEC_INT4_BLK64,
                 1, 0, 1, 0, 0,
                 4 if (cc >= 64 and rr >= 32) else 0,
-                imp, 0.5 if imp is not None else 0.0, 1,
+                imp, SCAR_APEX_COL_IMP_ALPHA_F32 if imp is not None else 0.0, 1,
             )))
         del w_sg, w_su, w_sd, w_sgu_cat, w_sgu_sm, w_sd_sm
 
@@ -1461,11 +1462,11 @@ def _pack_single_layer_apex(
                     eid = e0 + g
                     slab_futs_by_codec["int4"].append((eid, SCAR_MOE_PROJ_GATE_UP, dense_pool.submit(
                         codec.encode_extended_sc2d, w_gu_c[g], gu_r, gu_c, SCAR_SCI2D_CODEC_INT4_BLK64,
-                        1, 0, 1 if fw_gu > 0 else 0, 0, 0, 0, igu_c[g], 0.5, 1,
+                        1, 0, 1 if fw_gu > 0 else 0, 0, 0, 0, igu_c[g], SCAR_APEX_COL_IMP_ALPHA_F32, 1,
                     )))
                     slab_futs_by_codec["int4"].append((eid, SCAR_MOE_PROJ_DOWN, dense_pool.submit(
                         codec.encode_extended_sc2d, w_dn_c[g], dn_r, dn_c, SCAR_SCI2D_CODEC_INT4_BLK64,
-                        1, 0, 1 if fw_dn > 0 else 0, 0, 0, 0, idn_c[g], 0.5, 1,
+                        1, 0, 1 if fw_dn > 0 else 0, 0, 0, 0, idn_c[g], SCAR_APEX_COL_IMP_ALPHA_F32, 1,
                     )))
 
             if any_twisted:

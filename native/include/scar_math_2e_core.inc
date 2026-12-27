@@ -48,6 +48,11 @@
 #define SCAR_FP16_ONE_BITS                    0x3C00u
 #define SCAR_FP16_MAX_LT2_BITS                0x3FFFu
 #define SCAR_FP16_TWO_BITS                    0x4000u
+#define SCAR_FP16_EXP_MASK                    0x7C00u
+#define SCAR_FP16_SIGN_MASK                   0x8000u
+#define SCAR_FP16_ABS_MASK                    0x7FFFu
+#define SCAR_FP16_POS_MAX_BITS                0x7BFFu
+#define SCAR_FP16_NEG_MAX_BITS                0xFBFFu
 #endif
 #ifndef SCAR_SCI2D_CODEC_D4_VQ4
 #define SCAR_SCI2D_CODEC_D4_VQ4               0u
@@ -1441,7 +1446,7 @@ SCAR_M2E_FN void scar_core_tsallis15_probs_small_f32(
         if (!scar_core_isfinite_f32(d)) d = -SCAR_M2E_FLT_MAX;
         dz[i] = d;
     }
-    float lo = -2.0f;
+    float lo = SCAR_TSALLIS15_LO_F32;
     float hi = scar_core_tsallis15_hi_f32((SCAR_M2E_U32)V);
     for (int it = 0; it < 30; ++it) {
         float mid = 0.5f * (lo + hi);
@@ -2474,8 +2479,8 @@ SCAR_M2E_FN float scar_core_f16_bits_to_f32(SCAR_M2E_U32 h_u32) {
 /* Single-source IEEE-754 binary16 finite non-zero predicate (shared across C11/C++20/CUDA/Metal MSL) */
 SCAR_M2E_FN int scar_core_f16_is_finite_nonzero(SCAR_M2E_U32 h_u32) {
     SCAR_M2E_U32 h = h_u32 & (SCAR_M2E_U32)0xFFFFu;
-    return ((h & (SCAR_M2E_U32)0x7C00u) != (SCAR_M2E_U32)0x7C00u) &&
-           ((h & (SCAR_M2E_U32)0x7FFFu) != (SCAR_M2E_U32)0u);
+    return ((h & (SCAR_M2E_U32)SCAR_FP16_EXP_MASK) != (SCAR_M2E_U32)SCAR_FP16_EXP_MASK) &&
+           ((h & (SCAR_M2E_U32)SCAR_FP16_ABS_MASK) != (SCAR_M2E_U32)0u);
 }
 
 /* Single-source IEEE-754 binary16 finite signed quantizer (clamps +-SCAR_FP16_MAX_F32, flushes +-0/Inf/NaN -> 0) */
@@ -2484,22 +2489,24 @@ SCAR_M2E_FN SCAR_M2E_U32 scar_core_f32_to_f16_finite_bits(float v) {
     if (v > SCAR_FP16_MAX_F32) v = SCAR_FP16_MAX_F32;
     else if (v < -SCAR_FP16_MAX_F32) v = -SCAR_FP16_MAX_F32;
     SCAR_M2E_U32 h = scar_core_f32_to_f16_bits(v);
-    if ((h & (SCAR_M2E_U32)0x7C00u) == (SCAR_M2E_U32)0x7C00u) {
-        return ((h & (SCAR_M2E_U32)0x8000u) != (SCAR_M2E_U32)0u) ? (SCAR_M2E_U32)0xFBFFu : (SCAR_M2E_U32)0x7BFFu;
+    if ((h & (SCAR_M2E_U32)SCAR_FP16_EXP_MASK) == (SCAR_M2E_U32)SCAR_FP16_EXP_MASK) {
+        return ((h & (SCAR_M2E_U32)SCAR_FP16_SIGN_MASK) != (SCAR_M2E_U32)0u)
+            ? (SCAR_M2E_U32)SCAR_FP16_NEG_MAX_BITS
+            : (SCAR_M2E_U32)SCAR_FP16_POS_MAX_BITS;
     }
-    return ((h & (SCAR_M2E_U32)0x7FFFu) != (SCAR_M2E_U32)0u) ? h : (SCAR_M2E_U32)0u;
+    return ((h & (SCAR_M2E_U32)SCAR_FP16_ABS_MASK) != (SCAR_M2E_U32)0u) ? h : (SCAR_M2E_U32)0u;
 }
 
 /* Single-source IEEE-754 binary16 positive block-scale quantizer (<=0/non-finite -> 0, >65504 -> 0x7BFF) */
 SCAR_M2E_FN SCAR_M2E_U32 scar_core_f32_to_f16_pos_scale_bits(float sc) {
     if (!scar_core_isfinite_f32(sc) || !(sc > 0.0f)) return (SCAR_M2E_U32)0u;
-    if (sc > SCAR_FP16_MAX_F32) return (SCAR_M2E_U32)0x7BFFu;
+    if (sc > SCAR_FP16_MAX_F32) return (SCAR_M2E_U32)SCAR_FP16_POS_MAX_BITS;
     SCAR_M2E_U32 h = scar_core_f32_to_f16_bits(sc);
-    if ((h & (SCAR_M2E_U32)0x8000u) != (SCAR_M2E_U32)0u ||
-        (h & (SCAR_M2E_U32)0x7C00u) == (SCAR_M2E_U32)0x7C00u) {
-        return (SCAR_M2E_U32)0x7BFFu;
+    if ((h & (SCAR_M2E_U32)SCAR_FP16_SIGN_MASK) != (SCAR_M2E_U32)0u ||
+        (h & (SCAR_M2E_U32)SCAR_FP16_EXP_MASK) == (SCAR_M2E_U32)SCAR_FP16_EXP_MASK) {
+        return (SCAR_M2E_U32)SCAR_FP16_POS_MAX_BITS;
     }
-    return ((h & (SCAR_M2E_U32)0x7FFFu) != (SCAR_M2E_U32)0u) ? h : (SCAR_M2E_U32)0u;
+    return ((h & (SCAR_M2E_U32)SCAR_FP16_ABS_MASK) != (SCAR_M2E_U32)0u) ? h : (SCAR_M2E_U32)0u;
 }
 
 /* Single-source finite FP16 block-mean quantizer (clamps +-SCAR_FP16_MAX_F32, flushes +-0/Inf/NaN -> 0) */
@@ -2816,12 +2823,22 @@ SCAR_M2E_FN SCAR_M2E_U64 scar_core_engram_ngram_hash_u64(
  *     (100% Zero-Transcendental / Zero-SiLU / Overflow-Immune)
  * ============================================================================ */
 
+#ifndef SCAR_LOG2E_F32
+#define SCAR_LOG2E_F32                        1.4426950408889634f
+#define SCAR_EXP2_HORNER_C1_F32               0.69314718f
+#define SCAR_EXP2_HORNER_C2_F32               0.24022651f
+#define SCAR_EXP2_HORNER_C3_F32               0.05550411f
+#define SCAR_EXP2_HORNER_C4_F32               0.00961813f
+#define SCAR_EXP2_HORNER_C5_F32               0.00133336f
+#define SCAR_EXP2_HORNER_C6_F32               0.00017071f
+#endif
+
 /* Pure 2^E + degree-6 polynomial positive rate mapping for [-87, 88] (zero libm expf, strictly normal FP32). */
 SCAR_M2E_FN float scar_core_c1_exp_rate_f32(float a_log) {
     float a = scar_core_sanitize_f32(a_log);
     if (a < -87.0f) return 0.0f;
     if (a >  88.0f) a = 88.0f;
-    float t = a * 1.4426950408889634f; /* a * log2(e) */
+    float t = a * SCAR_LOG2E_F32; /* a * log2(e) */
     int ei = (int)t;
     if ((float)ei > t) --ei;
     float f = t - (float)ei;
@@ -2829,8 +2846,8 @@ SCAR_M2E_FN float scar_core_c1_exp_rate_f32(float a_log) {
     if (f > 1.0f) f = 1.0f;
     if (ei < -126) ei = -126;
     if (ei >  126) ei =  126;
-    float p = 1.0f + f * (0.69314718f + f * (0.24022651f + f * (0.05550411f +
-              f * (0.00961813f + f * (0.00133336f + f * 0.00017071f)))));
+    float p = 1.0f + f * (SCAR_EXP2_HORNER_C1_F32 + f * (SCAR_EXP2_HORNER_C2_F32 + f * (SCAR_EXP2_HORNER_C3_F32 +
+              f * (SCAR_EXP2_HORNER_C4_F32 + f * (SCAR_EXP2_HORNER_C5_F32 + f * SCAR_EXP2_HORNER_C6_F32)))));
     return scar_core_pow2_exact_f32(ei) * p;
 }
 
@@ -4330,9 +4347,9 @@ SCAR_M2E_FN float scar_core_qw4_vec_cos_2e_f32(
 /* Stage B-2 DRY (H1): Finite-sanitized FP16 -> FP32 decode (NaN/Inf -> 0.0f, AGX subnormal FTZ-immune). */
 SCAR_M2E_FN float scar_core_f16_bits_to_f32_finite(SCAR_M2E_U32 h_bits) {
     SCAR_M2E_U32 h = h_bits & (SCAR_M2E_U32)0xFFFFu;
-    if ((h & (SCAR_M2E_U32)0x7C00u) == (SCAR_M2E_U32)0x7C00u) return 0.0f;
+    if ((h & (SCAR_M2E_U32)SCAR_FP16_EXP_MASK) == (SCAR_M2E_U32)SCAR_FP16_EXP_MASK) return 0.0f;
 #ifdef __METAL_VERSION__
-    if ((h & (SCAR_M2E_U32)0x7C00u) != (SCAR_M2E_U32)0u) return float(as_type<half>((ushort)h));
+    if ((h & (SCAR_M2E_U32)SCAR_FP16_EXP_MASK) != (SCAR_M2E_U32)0u) return float(as_type<half>((ushort)h));
 #endif
     return scar_core_f16_bits_to_f32(h);
 }

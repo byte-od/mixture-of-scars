@@ -33,8 +33,7 @@ extern "C" {
 #define SCAR_QW4_VERSION             1u
 #define SCAR_QW4_FLAG_HAS_SCACHE_10  0x0001u /* 10x QSA replaced by SCache O(1) */
 #define SCAR_QW4_FLAG_HAS_ENGRAM_EXT 0x0002u /* External SCARENG1 file paired */
-#define SCAR_QW4_FLAG_TOP64_PRUNED   0x0004u /* Pruned expert subset (< 256) */
-#define SCAR_QW4_FLAG_KNOWN_MASK     0x0007u
+#define SCAR_QW4_FLAG_KNOWN_MASK     0x0003u
 #define SCAR_QW4_MAX_LAYERS          1024u
 #define SCAR_QW4_MAX_DIM             65536u
 #define SCAR_QW4_MAX_EXPERTS         4096u
