@@ -576,6 +576,48 @@
       - **Onda `2M-4A` (Ápice Matemático & Agêntico `16K–128K`, pré-revisada `4/4`):** (A1) Identidade exata de Schur–Fedorov $r_{\perp,-s}^2 = \min(1, r_\perp^2 + (z_s u_{\text{loo}}(s))^2)$ eliminando auto-sombreamento no `BiorthogonalDualWheel` (`C99`/`Metal`/`CUDA`, `0 B` SMEM extra); (A2) correção de sinal termodinâmico em `scar_core_qw4_adaptive_inv_temp_f32(m_8)` (`>= 1,0f` preservando Stage-2 `-2,0001f`); (A3) evicção elástica normalizada por taxa 128-bit via `scar_core_mulhi_u64` (FIFO exato para agulhas passivas `asum==0`); (A4) repulsão MDL progressiva `p <= 32` (`cycle_reps` nos bits `[16..23]` de `cycle_meta`, escalonando `loop_next`, `r >= 4` em `p=1`); (A5) `reasoning_effort`/`think_budget` por request + reserva automática de saída (`67/80 -> ~73–75/80`), handoff zero-copy de snapshots (`-310..510 MiB` RAM de pico) + aviso `cache_mb`, e headers SSE antecipados / heartbeat `: keep-alive` + abort em disconnect (100% em `scar_qw4_serve.c`).
       - **Onda `2M-4B` (Ápice de Velocidade Sistemas):** (B1) Speculation SSD-aware em malha fechada + consenso 3/4-gram + quarentena anti-poluição S3-FIFO (eliminando a regressão `3,90 tok/s` / `+7.440` misses SSD no `IND-1` `sd8` -> `~4,4 tok/s`); (B2) Aliasing temporal de cauda para `B_super = 4096/8192` (`+25%..+60%` no prefill `4K–16K`, `-92 GiB` SSD wear em `16K`, `+46` slots S3-FIFO livres a `+0 MiB` RAM); (B3) desbloqueio do DMA `QD=8` `16 KiB` do `ScarEngramReader` em `B=1` + correção de OOM state-wipe em `scar_qw4_metal_uscar_remember_tokens` *(remoção de `d_h_state` `memcpy` morto em `spec_verify_tokens` concluída na auditoria pós-`2N-2`)*.
 
+---
+
+## 31. Auditoria Arquitetural Cega Pós-`2N-2` (`ed40724`, 4 Papéis) — Oportunidades Priorizadas para a Retomada do Titan Soberano & `ScarCodec`
+
+> **Base Certificada (`ed40724`):** `0 P0` em `194.401 LOC`, `verify_native_gates.sh --quick` 100% PASS (`13` shards DRY · `1.975 E1 + 382 E2 = 2.357` símbolos · `0 E3`, Gate 3/5 apertado), `3/3 CLEAN_ZERO_BUGS`. Backlog abaixo aguardando a 2ª onda de descobertas antes de definir a ordem final de execução.
+
+### 31.1 Desacoplamento Estrutural Recomendado (`Qwen4 PoC` vs Núcleo Soberano Titan)
+- **Acoplamento Físico Mapeado (`~73K LOC` / `38%` do repo):** PoC `Qwen4` ocupa `31,6%` de `libscar_codec` (`16.399/51.828 LOC`, incl. `5.622 LOC` de `scar_qw4_agent.c`), `67,7%` de `libscar_metal_infer` (`8.528/12.605 LOC`), `53,4%` de `scar.metallib` (`9.187/17.205 LOC`) e `44,9%` de `scar_math_2e_core.inc` (`149` funções `scar_core_qw4_*`).
+- **Ação Estrutural:** Extrair targets opcionais `libscar_qw4_core`, `libscar_qw4_metal`, `scar_qw4.metallib` e `scar_qw4_math_core.inc` (flag `SCAR_BUILD_QW4`), mantendo os `27` primitivos gerais (`Twisted-E8`, `C^1`, `2^E`, `Tsallis-1.5`) no núcleo soberano e cortando rebuilds Metal do Titan pela metade sem perder reprodutibilidade do `Paper 2b`.
+
+### 31.2 Tier 1 — Ganhos Imediatos de Altíssimo ROI
+1. **Desbloqueio de `Twisted-E8` (`codec_mode 3/4/5`) na Stack Científica + 2 Bugs Gratuitos no Encoder C99 (`Paper 1b`):**
+   - Remover trava `scar_sci2d_is_legacy_v2_mode()` (`scar_scientific_codec.h:612`) em `scar-cli compress` (`scar_cli.c:717,1173`), `SCARNDv1`, `SZR6 v2` (`scar_scientific_nd_zarr.c:117`), `scar-physics-bench` (`scar_physics_bench.c:3735`) e Metal/CUDA Sci2D;
+   - Corrigir grid de escala C99 `k_sc_mults[5]` (`scar_scientific_2d.c:2380-2390`, faltando dividir por $\text{target\_rms} = \sqrt{1+\rho_1^2(+\rho_2^2)}$) e os 2 slots desperdiçados no Beam-16 (`scar_scientific_2d.c:2284-2291` -> `(ord[0],ord[4])` e `(ord[0],ord[5])`); plugar `sym_h8=1` e `use_lm` (`scar_math_2e_core.inc:1741,1974`) + `Top-K2 = 2` no Triple Stage-2 e otimização de incoerência $W(E_8)$ nas 4 rotações Givens.
+2. **Solver Quadrático Active-Set `Tsallis-1.5` (`8×–16×` Menos Varreduras, `0–1 ULP` KKT Exato):**
+   - Substituir bisseção de `30–52` iterações + corte frouxo `zi > -4.0` em `scar_math_2e.h:1066-1237` e `scar_math_2e_core.inc:1429-1481` por corte exato `zi > -2.0` + active-set quadrático safeguarded em 3 acumuladores `(k, M1, M2)` (`2–4` passadas, `0` malloc/sort, `0` drift de renormalização em `L_FY`).
+3. **Correção de 2 Gargalos Físicos Escondidos no Apple Metal (`8–15×` Sci2D + `.uscar v2` CRC32 por Token):**
+   - Eliminar `scar_crc32_compute` full-file em toda chamada `forward` de `refresh_live_uscar_header` (`scar_metal_infer.mm:822-855`, `~4 ms/tok` em 100 MB) e a dupla passagem CRC32 no load (`scar_container.c:4411,4473`, `scar_metal_infer.mm:876`);
+   - Corrigir `SC2DSCAR v2 Metal-ZC` (`117 vs 862 MB/s` decode; `10,4 vs 17,1 MB/s` encode): substituir `20` barreiras de `msl_fwht64_tg` (`scar_infer_shaders.metal:261-289`) por `simd_shuffle_xor` + `2` barreiras, adicionar fast-path normal em `msl_unscale_bilateral_prod_2e_f32` (`L142-205`, evitando `ulong*ulong` emulado), estagiar LUT `half4` em SRAM no decode e substituir os `20` `MTLBuffer`s/chamada + Ruiz 1-TG em `scar_scientific_metal.mm:863-995` por workspace pooled.
+4. **Rampa Estrutural do Titan Soberano (`SCARFD11`, `scar_lean_cpu` MH4, `M-B2.1/2/6` & Build Incremental):**
+   - Evoluir `ScarTensorDesc` (`64 B` fixos, `scar_containers.h:183-195`) recuperando 4 B de `name[20] -> name[16]` para `codec_mode`/`subflags`/`aux_u16` (habilitando o 8º eixo `Twisted-E8`), elevar `SCAR_BIORTH_MAX_BUCKETS` (`scar_model_layout.h:321`) de `64 -> >= 256` e abrir espaço limpo de `layer_id`;
+   - Destravar `enable_scache_mh != 0` / `num_mem_stages > 1` em `scar_lean_cpu.c:321` (restaurando pré-validação C99 `< 2s` para `Titan-1024-MH4`), incluir `scar_lean` em `CMakeLists.txt:296`, implementar `M-B2.1` (`bpb_eps`), `M-B2.2` (`scar_longctx_bench.c`) e `M-B2.6` (`uscar_v2_expand_isometric`), passar `native/Makefile` para `.o` incrementais (`5–10×` mais rápido) e adicionar smoke-test de ABI do `scar_codec_bridge.py` no gate.
+
+### 31.3 Tier 2 — Transferência `Qwen4 -> Titan`, Upgrades Matemáticos & Silício
+5. **Backport `scar_qw4_metal.mm -> scar_metal_infer.mm` (`10–40×` Prefill & Titan > 16 GB no Mac):** portar `simdgroup_matrix` `64×64` para `encode_e8_ternary_gemm_slice` (`scar_metal_infer.mm:691-757`, eliminando `2048×` releituras de pesos em `N > 64`), remover teto hardcoded `kMetalHardCapBytes = 1.5 GiB` (`L48`), compartilhar `S3-FIFO` + `F_NOCACHE` `pread`, paralelizar `SCache` em `grid=(B,G,1)` (`3–8×` em `B=1`), fazer hoist de `R_mix` fora do loop de experts em `k_cayley_mos_schur_strang_indirect` (`scar_infer_shaders.metal:4258`), fundir `m_8` Top-8 em SRAM + guarda pré-`cap_gain` no readout `SCARFD10`, e usar `MTLIndirectCommandBuffer` (`ICB`).
+6. **Upgrades Matemáticos Pós-Backprop do Titan:**
+   - **`V1` Effective-Rank Adaptive Ridge + Cache de `P_null`** (`scar_operator_core.c:4152`, `scar_lean_cpu.c:1192`: $r_{\text{eff}} = (\operatorname{tr} C)^2/\|C\|_F^2$ evita esmagar `99%` dos gradientes em blocos isotrópicos e elimina Cholesky redundante a cada passo);
+   - **`MoS` Primal-Dual $\kappa_e$ Balancing + Ortogonalização Simplética $(u, b_\perp)$** (`scar_lean_cpu.c:863`, `scar_operator_core.c:2945`: elimina experts mortos e auto-cancelamento em $u b^T - b u^T$);
+   - **`Cayley` 2-RHS Batched Adjoint** (`scar_lean_cpu.c:790-791`: `2×` speedup `0.0-ULP` exato), **Yoshida–Suzuki 4ª ordem** ($O(\Delta t^5)$, Paper 4), **`ATLS` Joint-Gram $\gamma^*$** (`0` bytes extras), **`PPMI-1.5` Hellinger bidirecional** (`scar_corpus_ppmi.c:664,736`) e **unificação do sinal termodinâmico de `cap_gain(m_8)`** (`scar_math_2e_core.inc:669 vs 4228`).
+7. **Órgãos Prontos Desconectados, `SCache`/`SCARNDv1` & `CUDA`/`Paper 2b`:**
+   - Ligar órgãos órfãos (`0` chamadores): `scar_phys_scache_build_cs_balls` (`scar_scientific_scache_proj.c:1199`), `scar_shard_sample_frontier_batch` (`scar_corpus_ppmi.c:392`), `Branch C` 2-estágios (Spatial-Sign + MP $q_{25}$/TW) em `SCAR_LID_BEHRENS_SCHARF`, e `uscar_v2_mint_rrr_cartridge` online em `SCARFD10`;
+   - Trocar hash de 8 coordenadas cruas (`scar_engine_cpu.c:1405`) por `scar_core_qw4_biorth_route_bucket_ex_f32`, portar Schur–Woodbury $\mathcal{O}(M^2)$ (`<= 64×` em `uscar_v2_refresh_bucket_duals`) + acumulador de precisão comutativo (`Paper 3`/`Paper 5`), portar **Top-1 NoPE Supersede + `W_fast` Dispersion Gate** para `SCARFD10`, e elevar `VirtualGhostJumpDelta` (`scar_engine_cpu.c:2447`) para `MoS + MH4`;
+   - **`SCARNDv1` 3D (`50–200×` SVD / `8–20×` encode):** `FWHT`-SVD determinístico Zero-Gaussiano (`scar_scientific_nd_zarr.c:628`), loop tileado (`L511-565`) e reuso de `scar_cuda_gram_sym_*` (`scar_scientific_cuda.cu:846`);
+   - **C99/CUDA:** pool persistente de pthreads no Linux (`scar_operator_core.c:153`), SIMD `4×4` GEMM/quant E8 (`scar_codec_simd.c`), Tensor Cores `mma.sync`/`cp.async` + `__launch_bounds__` em `scar_qw4_cuda.cu` (`6–18×` prefill) e workspace pooled em `scar_scientific_cuda.cu` (`3–8×`);
+   - **Empacotamento editorial `Paper 2b`** (`paper_latex/paper2b_qwen3_e8_operators/` + harness reprodutível congelado).
+
+### 31.4 Armadilhas a Evitar (Filtro de ROI)
+- Não reabrir ondas `2M-4A/2M-4B` no `Qwen4` agora (o `Triple-E8 Distilled` já saturado no teto do motor);
+- Não paralelizar `Papers 4/5/6/7` antes de fechar `Paper 2b`, `Paper 1b` e `Paper 2a` (Titan Soberano);
+- Manter `SCARFD11` em struct fixo `64 B` (zero metadados JSON dinâmicos).
+
+
 
 
 
