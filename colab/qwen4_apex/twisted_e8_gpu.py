@@ -1184,8 +1184,7 @@ def block8_cholesky_ldlq_factors_batched(
     C_chol32, info32 = torch.linalg.cholesky_ex(H32)
     del H32
 
-    idx = torch.arange(B, device=dev)
-    C_diag_f32 = C_chol32.reshape(G, B, 8, B, 8)[:, idx, :, idx, :].contiguous()
+    C_diag_f32 = C_chol32.reshape(G, B, 8, B, 8).diagonal(dim1=1, dim2=3).permute(0, 3, 1, 2).contiguous()
     rhs32 = C_chol32.reshape(G, C_dim, B, 8).permute(0, 2, 3, 1)
     sol32 = torch.linalg.solve_triangular(C_diag_f32.transpose(-1, -2), rhs32, upper=True)
     del C_chol32, rhs32
@@ -1211,7 +1210,7 @@ def block8_cholesky_ldlq_factors_batched(
                 for mult in (1.0, 3.0, 10.0, 30.0, 100.0):
                     c_try, inf_try = torch.linalg.cholesky_ex(h64 + (damp_frac * mult) * eye64)
                     if int(inf_try.item()) == 0:
-                        cd64 = c_try.reshape(B, 8, B, 8)[idx, :, idx, :].contiguous()
+                        cd64 = c_try.reshape(B, 8, B, 8).diagonal(dim1=0, dim2=2).permute(2, 0, 1).contiguous()
                         rhs64 = c_try.reshape(C_dim, B, 8).permute(1, 2, 0)
                         s64 = torch.linalg.solve_triangular(cd64.transpose(-1, -2), rhs64, upper=True)
                         lg = s64.permute(2, 0, 1).reshape(C_dim, C_dim).to(torch.float32)
@@ -1228,7 +1227,7 @@ def block8_cholesky_ldlq_factors_batched(
     L_blk = L.reshape(G, B, 8, B, 8)
     mask_upper = torch.triu(torch.ones((B, B), dtype=torch.bool, device=dev), diagonal=1)
     L_blk.masked_fill_(mask_upper.view(1, B, 1, B, 1), 0.0)
-    L_blk[:, idx, :, idx, :] = torch.eye(8, dtype=torch.float32, device=dev).view(1, 1, 8, 8)
+    L_blk.diagonal(dim1=1, dim2=3).copy_(torch.eye(8, dtype=torch.float32, device=dev).view(1, 8, 8, 1))
 
     if squeeze:
         return L[0], C_diag_f32[0]
