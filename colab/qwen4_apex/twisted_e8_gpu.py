@@ -1160,7 +1160,8 @@ def block8_cholesky_ldlq_factors_batched(
         whenever a rank-deficient/outlier Hessian would amplify LDLQ null-space noise, falling back
         cleanly to `I` if still above ceiling!
     """
-    if not math.isfinite(float(max_fb_energy)) or float(max_fb_energy) < 0.0:
+    max_fb = float(max_fb_energy)
+    if not math.isfinite(max_fb) or max_fb < 0.0:
         raise ValueError(f"max_fb_energy must be finite and >= 0, got {max_fb_energy}")
     squeeze = (H.ndim == 2)
     Hb = H.unsqueeze(0) if squeeze else H
@@ -1226,12 +1227,12 @@ def block8_cholesky_ldlq_factors_batched(
         | (~torch.isfinite(C_diag_f32).all(dim=(-1, -2, -3)))
         | (~torch.isfinite(L).all(dim=(-1, -2)))
     )
-    if max_fb_energy > 0.0:
+    if max_fb > 0.0:
         L_off = L.clone()
         L_off.reshape(G, B, 8, B, 8).diagonal(dim1=1, dim2=3).zero_()
         fb_energy = (L_off * L_off).sum(dim=-2).amax(dim=-1)
         del L_off
-        bad_mask = bad_mask | (valid & ((~torch.isfinite(fb_energy)) | (fb_energy > float(max_fb_energy))))
+        bad_mask = bad_mask | (valid & ((~torch.isfinite(fb_energy)) | (fb_energy > max_fb)))
 
     bad_ids = bad_mask.nonzero(as_tuple=False).flatten().tolist()
     if bad_ids:
@@ -1256,12 +1257,12 @@ def block8_cholesky_ldlq_factors_batched(
                             lg_b = lg.reshape(B, 8, B, 8)
                             lg_b.masked_fill_(mask_upper.view(B, 1, B, 1), 0.0)
                             lg_b.diagonal(dim1=0, dim2=2).copy_(eye8_1.view(8, 8, 1))
-                            if max_fb_energy > 0.0:
+                            if max_fb > 0.0:
                                 lg_off = lg.clone()
                                 lg_off.reshape(B, 8, B, 8).diagonal(dim1=0, dim2=2).zero_()
                                 fb_g = float((lg_off * lg_off).sum(dim=0).amax().item())
                                 del lg_off
-                                if not math.isfinite(fb_g) or fb_g > float(max_fb_energy):
+                                if not math.isfinite(fb_g) or fb_g > max_fb:
                                     continue
                             L[gi].copy_(lg)
                             C_diag_f32[gi].copy_(cdg)
@@ -2034,9 +2035,15 @@ def verify_gpu_math_against_c11(codec: ScarCodecLib, device: torch.device) -> No
 
     # 4. End-to-end Rademacher + Kronecker FWHT-512 + Shared LDLQ -> pack -> C11 decode parity + SNR
     G, R, C = 2, 32, 512
-    idx = torch.arange(G * R * C, dtype=torch.float32, device=device).reshape(G, R, C)
-    W = torch.sin(idx * 0.13) * 0.35 + torch.cos(idx * 0.29) * 0.25
-    X_s = torch.sin(torch.arange(G * 1024 * C, dtype=torch.float32, device=device).reshape(G, 1024, C) * 0.07)
+    g_w = torch.arange(G, dtype=torch.float32, device=device).view(G, 1, 1)
+    r_w = torch.arange(R, dtype=torch.float32, device=device).view(1, R, 1)
+    c_w = torch.arange(C, dtype=torch.float32, device=device).view(1, 1, C)
+    W = (
+        torch.sin(0.031 * r_w * c_w + 0.13 * r_w + 0.29 * c_w + 0.7 * g_w) * 0.35
+        + torch.cos(0.047 * r_w * c_w - 0.19 * r_w + 0.37 * c_w - 0.5 * g_w) * 0.25
+    )
+    t_x = torch.arange(1024, dtype=torch.float32, device=device).view(1, 1024, 1)
+    X_s = torch.sin(0.013 * t_x * c_w + 0.17 * t_x + 0.23 * c_w + 1.1 * g_w)
     H_big = torch.bmm(X_s.transpose(-1, -2), X_s) / 1024.0 + 0.05 * torch.eye(C, device=device).unsqueeze(0)
 
     rad512 = build_sc2d_rademacher_signs_gpu(C, 512, True, device)
@@ -2044,7 +2051,7 @@ def verify_gpu_math_against_c11(codec: ScarCodecLib, device: torch.device) -> No
     W_rot = fwht_lastdim(ruiz["W_eq"] * rad512.view(1, 1, C), 512)
     cs_rad = ruiz["col_scale"] * rad512.view(1, C)
     H_rot = apply_block_fwht_to_hessian(H_big * cs_rad.unsqueeze(-1) * cs_rad.unsqueeze(-2), 512)
-    shared_ldlq = block8_cholesky_ldlq_factors_batched(H_rot, damp_frac=0.01)
+    shared_ldlq = block8_cholesky_ldlq_factors_batched(H_rot, damp_frac=0.15)
 
     snrs = {}
     subf = SCAR_SCI2D_SUBFLAG_BILATERAL_DEQ | SCAR_SCI2D_SUBFLAG_FP16_SCALES | SCAR_SCI2D_SUBFLAG_FWHT_WIDE
