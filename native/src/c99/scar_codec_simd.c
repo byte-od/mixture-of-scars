@@ -60,6 +60,7 @@
  * ============================================================================ */
 
 SCAR_ALIGN32 static float g_scar_e8_lut[256][8];
+SCAR_ALIGN32 static uint16_t g_scar_e8h_orbits_u16[256];
 SCAR_ALIGN32 static float g_scar_tern_lut4[256][4];
 SCAR_ALIGN32 static float g_scar_d4_lut256[256][4];
 SCAR_ALIGN32 static float g_scar_d4_half_n2[256];
@@ -74,6 +75,9 @@ void scar_ensure_global_luts(void) {
     int expected = 0;
     if (__atomic_compare_exchange_n(&g_scar_luts_state, &expected, 1, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
         scar_build_canonical_e8_lut256(g_scar_e8_lut);
+        for (uint32_t oi = 0u; oi < 256u; ++oi) {
+            g_scar_e8h_orbits_u16[oi] = (uint16_t)scar_core_e8h_orbit_pack_u16(oi);
+        }
         for (int pk = 0; pk < 256; ++pk) {
             for (int k = 0; k < 4; ++k) {
                 uint8_t c = (uint8_t)((pk >> (k * 2)) & 3u);
@@ -142,6 +146,11 @@ void scar_ensure_global_luts(void) {
 const float (*scar_get_canonical_e8_lut(void))[8] {
     scar_ensure_global_luts();
     return (const float (*)[8])g_scar_e8_lut;
+}
+
+const uint16_t* scar_get_canonical_e8h_orbits_u16(void) {
+    scar_ensure_global_luts();
+    return g_scar_e8h_orbits_u16;
 }
 
 const float (*scar_get_d4_lut256(void))[4] {

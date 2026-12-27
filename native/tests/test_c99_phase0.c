@@ -17586,8 +17586,22 @@ static int test_gate39_wave2j4_calibrated_sc2d_and_qw4cal_c99(void) {
         CHECK_TRUE(scar_core_qw4_sgm_row_mw_mul_f32(SCAR_SCI2D_CODEC_INT4_BLK64, 0u) == 8.0f &&
                    scar_core_qw4_sgm_row_mw_mul_f32(SCAR_SCI2D_CODEC_GOSSET_E8, 0u) == 2.0f &&
                    scar_core_qw4_sgm_row_mw_mul_f32(SCAR_SCI2D_CODEC_GOSSET_E8, SCAR_SCI2D_SUBFLAG_E8_MULTISHELL) == 2.0f * SCAR_E8_MS_SHELL3_F32 &&
-                   scar_core_qw4_sgm_row_mw_mul_f32(SCAR_SCI2D_CODEC_D4_VQ4, 0u) == 2.5f,
-                   "Gate 39a: scar_core_qw4_sgm_row_mw_mul_f32 bounds");
+                   scar_core_qw4_sgm_row_mw_mul_f32(SCAR_SCI2D_CODEC_D4_VQ4, 0u) == 2.5f &&
+                   scar_core_qw4_sgm_row_mw_mul_f32(SCAR_SCI2D_CODEC_TWISTED_DUAL_E8, 0u) == 3.625f &&
+                   scar_core_qw4_sgm_row_mw_mul_f32(SCAR_SCI2D_CODEC_RACE4_TWISTED_E8, 0u) == 3.625f &&
+                   scar_core_qw4_sgm_row_mw_mul_f32(SCAR_SCI2D_CODEC_TWISTED_TRIPLE_E8, 0u) == 4.5f &&
+                   scar_core_qw4_sgm_row_mw_mul_f32(SCAR_SCI2D_CODEC_JOINT_RACE4_E8, 0u) == 4.0f &&
+                   scar_core_qw4_sgm_row_mw_mul_f32(SCAR_SCI2D_CODEC_E8H_12B, 0u) == 2.5f &&
+                   scar_core_qw4_sgm_row_mw_mul_f32(SCAR_SCI2D_CODEC_HOLO4_E8H_14B, 0u) == 3.5f,
+                   "Gate 39a: scar_core_qw4_sgm_row_mw_mul_f32 bounds (0..8)");
+        CHECK_TRUE(scar_core_qw4_sgm_holder_fail_f32(0.0f, SCAR_QW4_SGM_MAX_XROT_ABS_F32, 0.0f) == 0 &&
+                   scar_core_qw4_sgm_holder_fail_f32(0.0f, SCAR_QW4_SGM_MAX_XROT_ABS_F32, 1.0e-8f) == 1 &&
+                   scar_core_qw4_sgm_holder_fail_f32(1.0f, SCAR_QW4_SGM_MAX_XROT_ABS_F32, 1.0e-9f) == 0 &&
+                   scar_core_qw4_sgm_holder_fail_f32(1.0f, SCAR_QW4_SGM_MAX_XROT_ABS_F32, 1.0e-4f) == 1 &&
+                   scar_core_qw4_sgm_holder_fail_f32(1.0f, SCAR_QW4_SGM_MAX_XROT_ABS_F32, -1.0e-42f) == 1 &&
+                   scar_core_qw4_sgm_holder_fail_f32(NAN,  SCAR_QW4_SGM_MAX_XROT_ABS_F32, 0.0f) == 1 &&
+                   scar_core_qw4_sgm_holder_fail_f32(1.0f, SCAR_QW4_SGM_MAX_XROT_ABS_F32, INFINITY) == 1,
+                   "Gate 39a: scar_core_qw4_sgm_holder_fail_f32(MAX_XROT_ABS) Law-7 extremes");
 
         float d4[256][4];
         scar_sci_build_default_d4_lut(d4);
@@ -20752,6 +20766,277 @@ static int test_gate49_wave_u2a_full_zc_and_hc_int4(void) {
     return 0;
 }
 
+/* ============================================================================
+ * Gate 50 (Wave U2B): JOINT_RACE4_E8 (6) + Construction-A E8H_12B (7) + HOLO4_E8H_14B (8)
+ *   50a: Exhaustive Construction-A [8,4,4] & 255-orbit + 0x00 vacuum invariants + C11 table export
+ *   50b: Encode -> Decode -> CPU block_gemv parity (FWHT-64, FWHT_WIDE + SCALE_TILE512, INT4_SCAR + COL_SPIKE_FP16)
+ *   50c: Law-1 adversarial forged blobs + JOINT_RACE4 (c1!=0, c2==0, m!=0) non-drop & E8H oi>240 acceptance
+ * ============================================================================ */
+static int test_gate50_wave_u2b_joint_race4_and_e8h(void) {
+    /* 50a: Construction-A [8,4,4] Extended Hamming & 255-orbit exact 2*E8 invariants */
+    {
+        const uint16_t* orbs = scar_get_canonical_e8h_orbits_u16();
+        CHECK_TRUE(orbs != NULL && orbs[0] == 0xFFFFu && orbs[1] == 0x0000u,
+                   "Gate 50a: canonical E8H orbit table export vacuum & (+1)^8 check");
+        for (uint32_t h = 0u; h < 16u; ++h) {
+            uint32_t m  = scar_core_e8h_hamming84_mask(h);
+            uint32_t ma = scar_core_e8h_hamming84_mask(h ^ 15u);
+            uint32_t pop = 0u;
+            for (uint32_t b = 0u; b < 8u; ++b) pop += (m >> b) & 1u;
+            CHECK_TRUE((pop == 0u || pop == 4u || pop == 8u) && (ma == (m ^ 0xFFu)),
+                       "Gate 50a: H8_CODE doubly-even & antipodal invariant");
+        }
+        float v_vac[8];
+        for (int k = 0; k < 8; ++k) v_vac[k] = 99.0f;
+        scar_core_e8h_decode_octad_f32(0u, 7u, 2u, v_vac);
+        for (int k = 0; k < 8; ++k) CHECK_TRUE(v_vac[k] == 0.0f, "Gate 50a: oi=0 decodes strictly to vacuum");
+        uint32_t c5_axis[8] = {0}, v2_axis[8] = {0};
+        for (uint32_t oi = 0u; oi < 256u; ++oi) {
+            uint32_t pk = scar_core_e8h_orbit_pack_u16(oi);
+            CHECK_TRUE(pk == (uint32_t)orbs[oi], "Gate 50a: exported E8H table == core switch");
+            for (uint32_t prev = 0u; prev < oi; ++prev) {
+                CHECK_TRUE(pk != (uint32_t)orbs[prev], "Gate 50a: all 256 E8H orbits pairwise distinct");
+            }
+            if (oi == 0u) continue;
+            uint32_t n2 = 0u;
+            for (uint32_t k = 0u; k < 8u; ++k) {
+                uint32_t d = (pk >> (k * 2u)) & 3u;
+                CHECK_TRUE(d <= 2u, "Gate 50a: non-vacuum orbit uses strictly digits {0,1,2}");
+                int s = scar_core_e8h_digit_to_signed_i32(d);
+                uint32_t sq = (uint32_t)(s * s);
+                n2 += sq;
+                v2_axis[k] += sq;
+                if (s == 5) c5_axis[k]++;
+            }
+            CHECK_TRUE(n2 <= 48u && (n2 & 7u) == 0u, "Gate 50a: orbit n2 <= 48 and multiple of 8");
+            for (uint32_t h = 0u; h < 16u; ++h) {
+                uint32_t hm = scar_core_e8h_hamming84_mask(h);
+                int sum = 0;
+                for (uint32_t k = 0u; k < 8u; ++k) {
+                    int s = scar_core_e8h_digit_to_signed_i32((pk >> (k * 2u)) & 3u);
+                    if (((hm >> k) & 1u) != 0u) s = -s;
+                    sum += s;
+                }
+                CHECK_TRUE((sum & 3) == 0, "Gate 50a: Construction-A sum % 4 == 0 (strict 2*E8 lattice)");
+            }
+        }
+        {
+            uint32_t vmin = v2_axis[0], vmax = v2_axis[0];
+            for (uint32_t k = 0u; k < 8u; ++k) {
+                CHECK_TRUE(c5_axis[k] == 11u, "Gate 50a: exact |v_k|==5 coordinate isotropy (11 per axis)");
+                if (v2_axis[k] < vmin) vmin = v2_axis[k];
+                if (v2_axis[k] > vmax) vmax = v2_axis[k];
+            }
+            CHECK_TRUE(vmax - vmin <= 8u, "Gate 50a: combinatorial-minimum E8H coordinate variance anisotropy (<0.7%)");
+        }
+        CHECK_TRUE(scar_core_sci2d_code_stride(SCAR_SCI2D_CODEC_JOINT_RACE4_E8) == 16u &&
+                   scar_core_sci2d_code_stride(SCAR_SCI2D_CODEC_E8H_12B) == 12u &&
+                   scar_core_sci2d_code_stride(SCAR_SCI2D_CODEC_HOLO4_E8H_14B) == 12u &&
+                   scar_core_sci2d_is_twisted_e8(SCAR_SCI2D_CODEC_JOINT_RACE4_E8) == 1 &&
+                   scar_core_sci2d_is_twisted_e8(SCAR_SCI2D_CODEC_E8H_12B) == 0 &&
+                   scar_core_sci2d_is_e8h(SCAR_SCI2D_CODEC_E8H_12B) == 1 &&
+                   scar_core_sci2d_is_e8h(SCAR_SCI2D_CODEC_HOLO4_E8H_14B) == 1 &&
+                   scar_core_sci2d_twisted_extra_planes(SCAR_SCI2D_CODEC_JOINT_RACE4_E8) == 4u &&
+                   scar_core_sci2d_twisted_extra_planes(SCAR_SCI2D_CODEC_E8H_12B) == 0u &&
+                   scar_core_sci2d_twisted_extra_planes(SCAR_SCI2D_CODEC_HOLO4_E8H_14B) == 3u &&
+                   scar_core_sci2d_has_aux_u16(SCAR_SCI2D_CODEC_JOINT_RACE4_E8, 0u) == 1 &&
+                   scar_core_sci2d_has_aux_u16(SCAR_SCI2D_CODEC_E8H_12B, 0u) == 0 &&
+                   scar_core_sci2d_has_aux_u16(SCAR_SCI2D_CODEC_HOLO4_E8H_14B, 0u) == 1 &&
+                   scar_core_sci2d_twisted_rot_active(SCAR_SCI2D_CODEC_RACE4_TWISTED_E8, 1u, 0u) == 0 &&
+                   scar_core_sci2d_twisted_rot_active(SCAR_SCI2D_CODEC_RACE4_TWISTED_E8, 0u, 1u) == 1 &&
+                   scar_core_sci2d_twisted_rot_active(SCAR_SCI2D_CODEC_JOINT_RACE4_E8, 1u, 0u) == 1 &&
+                   scar_core_sci2d_twisted_rot_active(SCAR_SCI2D_CODEC_JOINT_RACE4_E8, 0u, 0u) == 0 &&
+                   scar_core_e8h_unpack_h4(0xA5u, 0u) == 5u &&
+                   scar_core_e8h_unpack_h4(0xA5u, 1u) == 10u,
+                   "Gate 50a: single-source codec predicates for modes 6, 7, 8");
+    }
+
+    /* 50b: Encode -> Decode -> CPU block_gemv parity + SNR ordering (FWHT-64 & FWHT_WIDE + INT4_SCAR + COL_SPIKE) */
+    {
+        const uint32_t dims[2][2] = { { 96u, 128u }, { 64u, 512u } };
+        const uint32_t modes[3] = {
+            SCAR_SCI2D_CODEC_E8H_12B,
+            SCAR_SCI2D_CODEC_HOLO4_E8H_14B,
+            SCAR_SCI2D_CODEC_JOINT_RACE4_E8
+        };
+        for (int di = 0; di < 2; ++di) {
+            const uint32_t R = dims[di][0], C = dims[di][1];
+            const int wide = (C >= 512u) ? 1 : 0;
+            float* W      = (float*)malloc((size_t)R * C * sizeof(float));
+            float* dec    = (float*)malloc((size_t)R * C * sizeof(float));
+            float* x      = (float*)malloc((size_t)C * sizeof(float));
+            float* y_gemv = (float*)malloc((size_t)R * sizeof(float));
+            CHECK_TRUE(W && dec && x && y_gemv, "Gate 50b: alloc");
+            scar_test_qw4_fill_harmonic(W, R, C, 5000u + (uint32_t)di, 0.35f);
+            scar_test_qw4_fill_harmonic(x, 1u, C, 5050u + (uint32_t)di, 0.75f);
+
+            double cos_v[3] = {0};
+            for (int mi = 0; mi < 3; ++mi) {
+                ScarSci2DExtConfig ec;
+                scar_sci2d_default_ext_config(&ec, modes[mi]);
+                ec.use_fp16_scales = 1u;
+                ec.use_fwht_wide   = (uint32_t)wide;
+                if (wide) {
+                    ec.scar_rank           = 4u;
+                    ec.use_int4_scar       = 1u;
+                    ec.coupled_scar_passes = 2u;
+                    ec.num_col_spikes      = 2u;
+                }
+                size_t need = scar_sci2d_encode_extended_to_buf(W, R, C, &ec, NULL, 0u);
+                uint8_t* blob = (need > 0u) ? (uint8_t*)malloc(need) : NULL;
+                CHECK_TRUE(blob != NULL && scar_sci2d_encode_extended_to_buf(W, R, C, &ec, blob, need) == need,
+                           "Gate 50b: encode Wave U2B codec blob");
+                uint32_t dr = 0u, dc = 0u;
+                CHECK_TRUE(scar_sci2d_decode_from_buf(blob, need, NULL, dec, (size_t)R * C, &dr, &dc) == (size_t)R * C &&
+                           dr == R && dc == C, "Gate 50b: decode Wave U2B codec blob");
+                cos_v[mi] = scar_test_cos_strict_f64(W, dec, (size_t)R * C);
+
+                ScarBlockViewV6 bv;
+                CHECK_TRUE(scar_block_view_v6_bind(blob, need, 1, &bv) == 0 &&
+                           scar_qw4_cpu_block_gemv_f32(&bv, x, y_gemv) == 0,
+                           "Gate 50b: bind & CPU block_gemv Wave U2B codec");
+                double max_e = 0.0;
+                for (uint32_t r = 0u; r < R; ++r) {
+                    double ref = 0.0;
+                    for (uint32_t c = 0u; c < C; ++c) ref += (double)dec[(size_t)r * C + c] * (double)x[c];
+                    double e = fabs((double)y_gemv[r] - ref);
+                    if (e > max_e) max_e = e;
+                }
+                CHECK_TRUE(max_e < 1.0e-4, "Gate 50b: CPU block_gemv == materialized decode (< 1e-4)");
+
+                float x_ext[512];
+                memcpy(x_ext, x, (size_t)C * sizeof(float));
+                x_ext[0] = FLT_MAX; x_ext[1] = -FLT_MAX; x_ext[2] = 1.0e-42f; x_ext[3] = -0.0f; x_ext[4] = NAN;
+                CHECK_TRUE(scar_qw4_cpu_block_gemv_f32(&bv, x_ext, y_gemv) == 0, "Gate 50b: extreme x ok");
+                for (uint32_t r = 0u; r < R; ++r) CHECK_TRUE(scar_isfinite_f32(y_gemv[r]), "Gate 50b: extreme x finite");
+                free(blob);
+            }
+            CHECK_TRUE(cos_v[0] > 0.85 && cos_v[1] > cos_v[0] && cos_v[2] > cos_v[1],
+                       "Gate 50b: monotonic quality ordering JOINT_RACE4_E8 > HOLO4_E8H_14B > E8H_12B");
+            free(W); free(dec); free(x); free(y_gemv);
+        }
+    }
+
+    /* 50c: Law-1 precomputed SCALE_TILE512 + JOINT_RACE4 (c1!=0,c2==0,m!=0) non-drop + E8H oi=255 + forged rejects */
+    {
+        const uint32_t R = 16u, C = 512u, bpr = 8u, nb = R * bpr;
+        uint16_t rm[16], cm[512], sc[16];
+        int16_t  re[16], ce[512];
+        for (uint32_t i = 0u; i < R; ++i) { rm[i] = SCAR_FP16_ONE_BITS; re[i] = 0; sc[i] = SCAR_FP16_ONE_BITS; }
+        for (uint32_t i = 0u; i < C; ++i) { cm[i] = SCAR_FP16_ONE_BITS; ce[i] = 0; }
+        const uint32_t sf512 = SCAR_SCI2D_SUBFLAG_BILATERAL_DEQ | SCAR_SCI2D_SUBFLAG_FP16_SCALES |
+                               SCAR_SCI2D_SUBFLAG_FWHT_WIDE | SCAR_SCI2D_SUBFLAG_SCALE_TILE512;
+        const uint32_t sf_off = (uint32_t)sizeof(ScarContainerHeaderV6) + (uint32_t)offsetof(ScarV6Scar2DHeader, reserved);
+
+        /* JOINT_RACE4: octad 0 has (c1=17, c2=0, m=2) -> valid AND must rotate c1 by Q1! */
+        uint8_t*  j_codes = (uint8_t*)calloc((size_t)nb * 16u, 1u);
+        uint16_t* j_rots  = (uint16_t*)calloc((size_t)nb, sizeof(uint16_t));
+        CHECK_TRUE(j_codes && j_rots, "Gate 50c: alloc joint");
+        j_codes[0] = 17u; j_codes[8] = 0u; j_rots[0] = 2u; /* m=2 -> P_2 = Q1 on c1=17, c2=0 */
+        j_codes[1] = 0u;  j_codes[9] = 33u; j_rots[0] |= (uint16_t)(3u << 2u); /* c1=0, c2=33, m=3 */
+        ScarSci2DPrecomputedSpec sp = {0};
+        sp.rows = R; sp.cols = C; sp.codec_mode = SCAR_SCI2D_CODEC_JOINT_RACE4_E8; sp.subflags2d = sf512;
+        sp.row_m_f16 = rm; sp.row_exp2 = re; sp.col_m_f16 = cm; sp.col_exp2 = ce;
+        sp.codes_u8 = j_codes; sp.e8_shells_u16 = j_rots; sp.block_scales = sc;
+        size_t jneed = scar_sci2d_pack_precomputed_to_buf(&sp, NULL, 0u);
+        uint8_t* jblob = (jneed > 0u) ? (uint8_t*)malloc(jneed) : NULL;
+        ScarBlockViewV6 jbv;
+        CHECK_TRUE(jblob && scar_sci2d_pack_precomputed_to_buf(&sp, jblob, jneed) == jneed &&
+                   scar_block_view_v6_bind(jblob, jneed, 1, &jbv) == 0,
+                   "Gate 50c: JOINT_RACE4 valid (c1!=0,c2==0,m!=0) + SCALE_TILE512 accepted");
+        /* Verify decoded octad 0 equals Q1 * e8_lut[17] (NOT unrotated e8_lut[17]) */
+        float dec_j[16u * 512u];
+        CHECK_TRUE(scar_sci2d_decode_from_buf(jblob, jneed, NULL, dec_j, 16u * 512u, NULL, NULL) == 16u * 512u,
+                   "Gate 50c: JOINT_RACE4 decode ok");
+        float row0_rot[512];
+        for (uint32_t c = 0u; c < 512u; ++c) row0_rot[c] = dec_j[c] * scar_core_rademacher0_sign(c);
+        CHECK_TRUE(scar_fwht_wide_inplace_f32(row0_rot, 512u) == 0, "Gate 50c: fwht512 ok");
+        float exp_q1[8];
+        memcpy(exp_q1, scar_get_canonical_e8_lut()[17], sizeof(exp_q1));
+        scar_core_twisted_e8_butterfly_inplace_f32(1u, 0, exp_q1);
+        double d_rot = 0.0, d_unrot = 0.0;
+        for (int k = 0; k < 8; ++k) {
+            d_rot   += fabs((double)row0_rot[k] - (double)exp_q1[k]);
+            d_unrot += fabs((double)row0_rot[k] - (double)scar_get_canonical_e8_lut()[17][k]);
+        }
+        CHECK_TRUE(d_rot < 1.0e-5 && d_unrot > 0.5,
+                   "Gate 50c: JOINT_RACE4 (c1!=0,c2==0,m=2) preserves outer Q1 rotation");
+
+        /* Forge JOINT_RACE4: (c1==0, c2==0, m=1) -> REJECT; code 241 -> REJECT */
+        uint8_t* fbuf = (uint8_t*)malloc(jneed);
+        CHECK_TRUE(fbuf != NULL, "Gate 50c: alloc fbuf");
+        ScarContainerHeaderV6 fh;
+        ScarBlockViewV6 fbv;
+        memcpy(fbuf, jblob, jneed);
+        uint16_t bad_r = (uint16_t)(j_rots[0] | (1u << 4u)); /* octad 2 is (0,0) with m=1 */
+        scar_st_le16(fbuf + jbv.hdr.codes_offset + SCAR_ALIGN64_U64((uint64_t)nb * 16ULL), bad_r);
+        memcpy(&fh, fbuf, sizeof(fh));
+        scar_seal_header64_crc32(fbuf, jneed, &fh, &fh.payload_crc32, &fh.hdr_crc32);
+        CHECK_TRUE(scar_block_view_v6_bind(fbuf, jneed, 1, &fbv) != 0,
+                   "Gate 50c: Law-1 rejects JOINT_RACE4 (c1==0,c2==0,m!=0)");
+        memcpy(fbuf, jblob, jneed);
+        fbuf[jbv.hdr.codes_offset] = 241u;
+        memcpy(&fh, fbuf, sizeof(fh));
+        scar_seal_header64_crc32(fbuf, jneed, &fh, &fh.payload_crc32, &fh.hdr_crc32);
+        CHECK_TRUE(scar_block_view_v6_bind(fbuf, jneed, 1, &fbv) != 0,
+                   "Gate 50c: Law-1 rejects JOINT_RACE4 code=241");
+        free(fbuf); free(jblob); free(j_codes); free(j_rots);
+
+        /* E8H_12B & HOLO4_E8H_14B: valid oi=255 & h_nibs=0xFF accepted; forged vacuum h4!=0 / m!=0 / subflags rejected */
+        for (int is_h4 = 0; is_h4 < 2; ++is_h4) {
+            uint32_t cmode = is_h4 ? SCAR_SCI2D_CODEC_HOLO4_E8H_14B : SCAR_SCI2D_CODEC_E8H_12B;
+            uint8_t*  ec = (uint8_t*)calloc((size_t)nb * 12u, 1u);
+            uint16_t* er = is_h4 ? (uint16_t*)calloc((size_t)nb, sizeof(uint16_t)) : NULL;
+            CHECK_TRUE(ec != NULL && (!is_h4 || er != NULL), "Gate 50c: alloc e8h");
+            ec[0] = 255u; ec[1] = 245u; ec[8] = 0xFFu; /* oi > 240 & h_nibs == 0xFF strictly valid! */
+            if (is_h4) er[0] = (uint16_t)(3u | (2u << 2u));
+            ScarSci2DPrecomputedSpec esp = {0};
+            esp.rows = R; esp.cols = C; esp.codec_mode = cmode; esp.subflags2d = sf512;
+            esp.row_m_f16 = rm; esp.row_exp2 = re; esp.col_m_f16 = cm; esp.col_exp2 = ce;
+            esp.codes_u8 = ec; esp.e8_shells_u16 = er; esp.block_scales = sc;
+            size_t eneed = scar_sci2d_pack_precomputed_to_buf(&esp, NULL, 0u);
+            uint8_t* eblob = (eneed > 0u) ? (uint8_t*)malloc(eneed) : NULL;
+            ScarBlockViewV6 ebv;
+            CHECK_TRUE(eblob && scar_sci2d_pack_precomputed_to_buf(&esp, eblob, eneed) == eneed &&
+                       scar_block_view_v6_bind(eblob, eneed, 1, &ebv) == 0,
+                       "Gate 50c: E8H valid oi=255 (>240) + SCALE_TILE512 accepted");
+            uint8_t* ef = (uint8_t*)malloc(eneed);
+            CHECK_TRUE(ef != NULL, "Gate 50c: alloc ef");
+
+            /* Forge (oi=0, h4!=0) at octad 2 -> REJECT */
+            memcpy(ef, eblob, eneed);
+            ef[ebv.hdr.codes_offset + 9u] = 0x03u;
+            memcpy(&fh, ef, sizeof(fh));
+            scar_seal_header64_crc32(ef, eneed, &fh, &fh.payload_crc32, &fh.hdr_crc32);
+            CHECK_TRUE(scar_block_view_v6_bind(ef, eneed, 1, &fbv) != 0,
+                       "Gate 50c: Law-1 rejects E8H vacuum (oi==0, h4!=0)");
+
+            /* Forge forbidden RAW_BYPASS / E8_MULTISHELL -> REJECT */
+            memcpy(ef, eblob, eneed);
+            scar_st_le32(ef + sf_off, scar_ld_le32(ef + sf_off) | SCAR_SCI2D_SUBFLAG_RAW_BYPASS);
+            memcpy(&fh, ef, sizeof(fh));
+            scar_seal_header64_crc32(ef, eneed, &fh, &fh.payload_crc32, &fh.hdr_crc32);
+            CHECK_TRUE(scar_block_view_v6_bind(ef, eneed, 1, &fbv) != 0,
+                       "Gate 50c: Law-1 rejects RAW_BYPASS on E8H");
+
+            if (is_h4) {
+                /* Forge (oi=0, h4=0, m!=0) at octad 2 -> REJECT */
+                memcpy(ef, eblob, eneed);
+                uint16_t br = (uint16_t)(er[0] | (1u << 4u));
+                scar_st_le16(ef + ebv.hdr.codes_offset + SCAR_ALIGN64_U64((uint64_t)nb * 12ULL), br);
+                memcpy(&fh, ef, sizeof(fh));
+                scar_seal_header64_crc32(ef, eneed, &fh, &fh.payload_crc32, &fh.hdr_crc32);
+                CHECK_TRUE(scar_block_view_v6_bind(ef, eneed, 1, &fbv) != 0,
+                           "Gate 50c: Law-1 rejects HOLO4_E8H vacuum (oi==0, m!=0)");
+            }
+            free(ef); free(eblob); free(ec); free(er);
+        }
+    }
+
+    printf("[PASS] Gate 50: Wave U2B (JOINT_RACE4_E8 + Construction-A E8H_12B & HOLO4_E8H_14B C99 + Law-1 + TILE512)\n");
+    return 0;
+}
+
 int main(void) {
     printf("=== Sovereign Native C99/C11 Phase 0 & Phase 4 Verification Suite ===\n");
     if (test_gate1_math_2e_and_tsallis() != 0) return 1;
@@ -20803,6 +21088,7 @@ int main(void) {
     if (test_gate47_apex_twisted_e8_and_coupled2_int4_scar() != 0) return 1;
     if (test_gate48_wave_u1_tsallis_active_set_twisted_fixes_and_tile512() != 0) return 1;
     if (test_gate49_wave_u2a_full_zc_and_hc_int4() != 0) return 1;
-    printf("=== ALL 49 SOVEREIGN C99 PHASE 0 & PHASE 4 GATES PASSED 100%% ===\n");
+    if (test_gate50_wave_u2b_joint_race4_and_e8h() != 0) return 1;
+    printf("=== ALL 50 SOVEREIGN C99 PHASE 0 & PHASE 4 GATES PASSED 100%% ===\n");
     return 0;
 }

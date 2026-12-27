@@ -3,8 +3,8 @@
  *
  * Pure-C11 8-Gate Adversarial Verification Suite for Route-1 NVIDIA CUDA Engine
  * (libscar_qw4_cuda.so / scar-qw4-infer_cuda / scar-qw4-serve_cuda):
- *   C1: Standalone Block-GEMV CPU-vs-CUDA parity (E8/E8-MS/D4/INT4-B64, FWHT-64/512,
- *       2-bit & INT4_SCAR, COL_SPIKE_FP16, IEEE-754 extremes).
+ *   C1: Standalone Block-GEMV CPU-vs-CUDA parity (modes 0..8: D4/E8/E8-MS/INT4-B64/Twisted-E8/
+ *       JOINT_RACE4/E8H_12B/HOLO4_E8H, FWHT-64/512, SCALE_TILE512, 2-bit & INT4_SCAR, COL_SPIKE_FP16, IEEE-754 extremes).
  *   C2: End-to-End CPU-vs-CUDA parity (FINAL_NORM, FINAL_HC + Tier-2 RAW_FP16,
  *       adversarial open rejection on non-allowlisted RAW_FP16 & FP16 qNaN).
  *   C3: Sovereign readout contracts (epistemic vacuum 0xFFFFFFFFu, anti-loop repulsion,
@@ -73,6 +73,9 @@ static void test_gate_c1_block_gemv(void) {
         {  96u, 128u, SCAR_SCI2D_CODEC_TWISTED_DUAL_E8,   0u, 0u, 1, 0, 0, 0 },
         {  96u, 512u, SCAR_SCI2D_CODEC_RACE4_TWISTED_E8,  0u, 0u, 1, 0, 0, 1 },
         { 128u, 128u, SCAR_SCI2D_CODEC_TWISTED_TRIPLE_E8, 4u, 2u, 1, 0, 1, 0 },
+        {  96u, 512u, SCAR_SCI2D_CODEC_JOINT_RACE4_E8,    4u, 2u, 1, 0, 1, 1 },
+        {  96u, 128u, SCAR_SCI2D_CODEC_E8H_12B,           0u, 0u, 1, 0, 0, 0 },
+        {  96u, 512u, SCAR_SCI2D_CODEC_HOLO4_E8H_14B,     4u, 2u, 1, 0, 1, 1 },
     };
     const size_t n_cases = sizeof(cases) / sizeof(cases[0]);
     for (size_t ci = 0u; ci < n_cases; ++ci) {
@@ -116,10 +119,77 @@ static void test_gate_c1_block_gemv(void) {
         free(y_gpu);
         free(blob);
     }
+
+    /* Precomputed SCALE_TILE512 + JOINT_RACE4 (c1!=0,c2==0,m=2) + E8H oi=255 parity for Wave U2B modes 6, 7, 8 */
+    {
+        const uint32_t R = 64u, C = 512u, bpr = 8u, nb = R * bpr;
+        const uint32_t u2b_modes[3] = {
+            SCAR_SCI2D_CODEC_JOINT_RACE4_E8,
+            SCAR_SCI2D_CODEC_E8H_12B,
+            SCAR_SCI2D_CODEC_HOLO4_E8H_14B
+        };
+        uint16_t rm[64], cm[512], sc_t512[64];
+        int16_t  re[64], ce[512];
+        float    x[512], y_cpu[64], y_gpu[64];
+        for (uint32_t i = 0u; i < 64u; ++i) { rm[i] = SCAR_FP16_ONE_BITS; re[i] = 0; sc_t512[i] = scar_core_f32_to_f16_bits(0.25f + 0.05f * (float)(i & 7u)); }
+        for (uint32_t i = 0u; i < 512u; ++i) { cm[i] = SCAR_FP16_ONE_BITS; ce[i] = 0; }
+        scar_test_qw4_fill_harmonic(x, 1u, C, 991u, 0.85f);
+        for (int mi = 0; mi < 3; ++mi) {
+            uint32_t cmode  = u2b_modes[mi];
+            uint32_t stride = scar_core_sci2d_code_stride(cmode);
+            int has_rot     = scar_core_sci2d_has_rot_sel_u16(cmode);
+            uint8_t*  codes = (uint8_t*)calloc((size_t)nb * stride, 1u);
+            uint16_t* rots  = has_rot ? (uint16_t*)calloc(nb, sizeof(uint16_t)) : NULL;
+            C_CHECK(codes != NULL && (!has_rot || rots != NULL), "C1-U2B: alloc");
+            if (codes && (!has_rot || rots)) {
+                for (uint32_t b = 0u; b < nb; ++b) {
+                    uint16_t r16 = 0u;
+                    if (scar_core_sci2d_is_e8h(cmode) != 0) {
+                        for (uint32_t g = 0u; g < 8u; ++g) {
+                            uint8_t oi = (b == 1u && g == 3u) ? 0u : (uint8_t)(1u + ((b * 29u + g * 37u + 240u) % 255u));
+                            uint8_t h4 = (oi == 0u) ? 0u : (uint8_t)((b * 5u + g * 7u + 1u) & 15u);
+                            codes[(size_t)b * 12u + g] = oi;
+                            codes[(size_t)b * 12u + 8u + (g >> 1)] |= (uint8_t)((g & 1u) ? (h4 << 4u) : h4);
+                            if (has_rot && oi != 0u) r16 |= (uint16_t)(((b + g) & 3u) << (2u * g));
+                        }
+                    } else {
+                        for (uint32_t g = 0u; g < 8u; ++g) {
+                            uint8_t c1 = (uint8_t)(1u + ((b * 11u + g * 17u) % 240u));
+                            uint8_t c2 = (g == 0u) ? 0u : (uint8_t)(1u + ((b * 23u + g * 13u) % 240u));
+                            codes[(size_t)b * stride + g]      = c1;
+                            codes[(size_t)b * stride + 8u + g] = c2;
+                            uint32_t mv = (g == 0u) ? 2u : ((b + g) & 3u);
+                            r16 |= (uint16_t)(mv << (2u * g));
+                        }
+                    }
+                    if (rots) rots[b] = r16;
+                }
+                ScarSci2DPrecomputedSpec sp;
+                memset(&sp, 0, sizeof(sp));
+                sp.rows = R; sp.cols = C; sp.codec_mode = cmode;
+                sp.subflags2d = SCAR_SCI2D_SUBFLAG_BILATERAL_DEQ | SCAR_SCI2D_SUBFLAG_FP16_SCALES |
+                                SCAR_SCI2D_SUBFLAG_FWHT_WIDE | SCAR_SCI2D_SUBFLAG_SCALE_TILE512;
+                sp.row_m_f16 = rm; sp.row_exp2 = re; sp.col_m_f16 = cm; sp.col_exp2 = ce;
+                sp.codes_u8 = codes; sp.e8_shells_u16 = rots; sp.block_scales = sc_t512;
+                size_t need = scar_sci2d_pack_precomputed_to_buf(&sp, NULL, 0u);
+                uint8_t* blob = (need > 0u) ? (uint8_t*)malloc(need) : NULL;
+                ScarBlockViewV6 bv;
+                C_CHECK(blob != NULL && scar_sci2d_pack_precomputed_to_buf(&sp, blob, need) == need &&
+                        scar_block_view_v6_bind(blob, need, 1, &bv) == 0 &&
+                        scar_qw4_cpu_block_gemv_f32(&bv, x, y_cpu) == 0 &&
+                        scar_qw4_cuda_block_gemv_f32(&bv, x, y_gpu) == 0 &&
+                        max_abs_diff_f32(y_cpu, y_gpu, R) < 5.0e-4f,
+                        "C1-U2B: precomputed SCALE_TILE512 + (c1!=0,c2==0,m=2) + oi=255 CPU vs CUDA parity");
+                free(blob);
+            }
+            free(codes);
+            free(rots);
+        }
+    }
 }
 
 static void test_gate_c2_to_c7_e2e(void) {
-    char p_m1[256], p_m2[256], p_m3[256], p_m3t[256], p_m3e[256], p_m3h[256], p_bad1[256], p_bad2[256], p_bad3[256];
+    char p_m1[256], p_m2[256], p_m3[256], p_m3t[256], p_m3e[256], p_m3h[256], p_m3u[256], p_bad1[256], p_bad2[256], p_bad3[256];
     char p_eng[256], p_bpe[256], p_usc[256], p_snap[256];
     unsigned pid = (unsigned)getpid();
     snprintf(p_m1,   sizeof(p_m1),   "/tmp/scar_tqw4cu_%u_m1.qw4.scar", pid);
@@ -128,6 +198,7 @@ static void test_gate_c2_to_c7_e2e(void) {
     snprintf(p_m3t,  sizeof(p_m3t),  "/tmp/scar_tqw4cu_%u_m3t.qw4.scar", pid);
     snprintf(p_m3e,  sizeof(p_m3e),  "/tmp/scar_tqw4cu_%u_m3e.qw4.scar", pid);
     snprintf(p_m3h,  sizeof(p_m3h),  "/tmp/scar_tqw4cu_%u_m3h.qw4.scar", pid);
+    snprintf(p_m3u,  sizeof(p_m3u),  "/tmp/scar_tqw4cu_%u_m3u.qw4.scar", pid);
     snprintf(p_bad1, sizeof(p_bad1), "/tmp/scar_tqw4cu_%u_bad1.qw4.scar", pid);
     snprintf(p_bad2, sizeof(p_bad2), "/tmp/scar_tqw4cu_%u_bad2.qw4.scar", pid);
     snprintf(p_bad3, sizeof(p_bad3), "/tmp/scar_tqw4cu_%u_bad3.qw4.scar", pid);
@@ -157,6 +228,9 @@ static void test_gate_c2_to_c7_e2e(void) {
                                                 SCAR_TEST_QW4_FIX_APEX_HEADS_F16 | SCAR_TEST_QW4_FIX_TWISTED_E8_MOE |
                                                 SCAR_TEST_QW4_FIX_HC_INT4) == 0,
             "C2: build Apex Twisted-E8 + HC-INT4 fixture");
+    C_CHECK(scar_test_qw4_build_full_fixture_ex(p_m3u, NULL, NULL, NULL, NULL,
+                                                SCAR_TEST_QW4_FIX_WAVE_U2B_CODECS) == 0,
+            "C2: build Wave U2B (JOINT_RACE4/E8H_12B/HOLO4_E8H) embed+dense+MoE fixture");
     C_CHECK(scar_test_qw4_build_full_fixture_ex(p_bad1, NULL, NULL, NULL, NULL,
                                                 SCAR_TEST_QW4_FIX_BAD_RAW_F16_QKV) == 0,
             "C2: build adversarial BAD_RAW_F16_QKV fixture");
@@ -185,14 +259,14 @@ static void test_gate_c2_to_c7_e2e(void) {
                 "C2: reject FP16 qNaN RAW_FP16 embed_tokens");
     }
 
-    /* Apex RAW_FP16 heads (separate & tied) + Twisted-E8 embed_tokens & MoE + HC-INT4 step/prefill parity */
+    /* Apex RAW_FP16 heads + Twisted-E8 + HC-INT4 + Wave U2B (6/7/8) embed_tokens & MoE step/prefill parity */
     {
-        const char* apex_paths[4] = { p_m3, p_m3t, p_m3e, p_m3h };
-        for (int ai = 0; ai < 4; ++ai) {
+        const char* apex_paths[5] = { p_m3, p_m3t, p_m3e, p_m3h, p_m3u };
+        for (int ai = 0; ai < 5; ++ai) {
             ScarQw4CpuEngine*  ca = NULL;
             ScarQw4CudaEngine* ga = NULL;
-            C_CHECK(scar_qw4_cpu_open(apex_paths[ai], p_eng, p_bpe, NULL, &cfg, &ca) == 0, "C2: open CPU Apex Twisted-E8");
-            C_CHECK(scar_qw4_cuda_open(apex_paths[ai], p_eng, p_bpe, NULL, &cfg, &ga) == 0, "C2: open CUDA Apex Twisted-E8");
+            C_CHECK(scar_qw4_cpu_open(apex_paths[ai], p_eng, p_bpe, NULL, &cfg, &ca) == 0, "C2: open CPU Apex/U2B fixture");
+            C_CHECK(scar_qw4_cuda_open(apex_paths[ai], p_eng, p_bpe, NULL, &cfg, &ga) == 0, "C2: open CUDA Apex/U2B fixture");
             if (ca && ga) {
                 uint32_t atoks[15];
                 for (uint32_t i = 0u; i < 15u; ++i) atoks[i] = (i * 11u + 3u) % 128u;
@@ -200,13 +274,13 @@ static void test_gate_c2_to_c7_e2e(void) {
                 ScarQw4StepMetrics mc, mg;
                 C_CHECK(scar_qw4_cpu_prefill_tokens(ca, atoks, 15u, 0u, lc, &mc) == 0 &&
                         scar_qw4_cuda_prefill_tokens(ga, atoks, 15u, 0u, lg, &mg) == 0,
-                        "C2: Apex Twisted-E8 batched prefill");
+                        "C2: Apex/U2B batched prefill");
                 C_CHECK(max_abs_diff_f32(lc, lg, 128u) < 2.0e-3f && mg.delta_bytes == 0,
-                        "C2: Apex Twisted-E8 prefill parity < 2e-3 & O(1)");
+                        "C2: Apex/U2B prefill parity < 2e-3 & O(1)");
                 C_CHECK(scar_qw4_cpu_step_token(ca, 29u, lc, &mc) == 0 &&
                         scar_qw4_cuda_step_token(ga, 29u, lg, &mg) == 0 &&
                         max_abs_diff_f32(lc, lg, 128u) < 2.0e-3f && mg.delta_bytes == 0,
-                        "C2: Apex Twisted-E8 decode step parity < 2e-3 & O(1)");
+                        "C2: Apex/U2B decode step parity < 2e-3 & O(1)");
             }
             scar_qw4_cpu_close(ca);
             scar_qw4_cuda_close(ga);
@@ -481,7 +555,7 @@ static void test_gate_c2_to_c7_e2e(void) {
         if (c3_cpu) scar_qw4_cpu_close(c3_cpu);
     }
 
-    unlink(p_m1); unlink(p_m2); unlink(p_m3); unlink(p_m3t); unlink(p_m3e); unlink(p_m3h);
+    unlink(p_m1); unlink(p_m2); unlink(p_m3); unlink(p_m3t); unlink(p_m3e); unlink(p_m3h); unlink(p_m3u);
     unlink(p_bad1); unlink(p_bad2); unlink(p_bad3);
     unlink(p_eng); unlink(p_bpe); unlink(p_usc); unlink(p_snap);
 }

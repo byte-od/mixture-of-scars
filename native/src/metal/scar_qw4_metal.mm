@@ -982,7 +982,7 @@ static_assert((1u << SCAR_QW4_MOE_SORT_EID_SHIFT) == SCAR_QW4_MOE_MAX_ASSIGN,
 static_assert(2u * SCAR_QW4_SC_PRE_BLK <= SCAR_QW4_PREFILL_MAX_BATCH,
               "d_work_d must hold both Q_rot and K_rot for chunked SCache (2 * SCAR_QW4_SC_PRE_BLK <= PREFILL_MAX_BATCH)");
 static_assert(SCAR_TWISTED_E8_XROT_TOTAL_PLANES * SCAR_MOE_MAX_TOPK <= SCAR_QW4_PREFILL_MAX_BATCH,
-              "d_x_rot (B_max * max_padded_cols) unconditionally fits all Twisted-E8 Q_m^T x GEMV planes (5 * K <= B_max)");
+              "d_x_rot (B_max * max_padded_cols) unconditionally fits all Twisted-E8 / HOLO4_E8H Q_m^T x GEMV planes (5 * K <= B_max)");
 
 static inline bool qw4_drain_cb(__strong id<MTLCommandBuffer>& cb_ref) {
     if (cb_ref == nil) return true;
@@ -998,9 +998,8 @@ static inline bool qw4_drain_cb(__strong id<MTLCommandBuffer>& cb_ref) {
 
 static inline bool qw4_gp_can_use_prep_blk64(const ScarGpuBlockGemvParams& gp) {
     return ((gp.subflags2d & SCAR_SCI2D_SUBFLAG_FWHT_WIDE) == 0u) &&
-           ((gp.codec_mode == SCAR_SCI2D_CODEC_INT4_BLK64) ||
-            (gp.codec_mode == SCAR_SCI2D_CODEC_GOSSET_E8)  ||
-            (gp.codec_mode == SCAR_SCI2D_CODEC_D4_VQ4)) &&
+           (scar_core_sci2d_code_stride(gp.codec_mode) != 0u) &&
+           (scar_core_sci2d_twisted_extra_planes(gp.codec_mode) == 0u) &&
            (scar_core_qw4_gemv_tile_w(gp.subflags2d, gp.fwht_width) == 64u);
 }
 
@@ -1016,13 +1015,11 @@ static inline bool qw4_gp_needs_x_col(
     return (eff_tg == 0u) || (tile_w > eff_tg * 4u);
 }
 
-/* Stage 2F-2 / Wave 2J-4: Single-source Apple7+ simdgroup_matrix eligibility for SC2DSCAR v2
- * (INT4_BLK64, GOSSET_E8 [+E8-MS], D4_VQ4, FWHT_WIDE, COL_SPIKE_FP16, and 2-bit/INT4_SCAR r <= 64;
- *  requires rows >= 16 and blocks_per_row >= 4 [padded_cols >= 256] so K-loop amortizes 64x64 SRAM barriers). */
+/* Stage 2F-2 / Wave 2J-4 / Wave U2B: Single-source Apple7+ simdgroup_matrix eligibility for SC2DSCAR v2
+ * (ALL codecs 0..8: D4_VQ4, GOSSET_E8 [+E8-MS], INT4_BLK64, Twisted-E8 [3..6], E8H [7..8], FWHT_WIDE,
+ *  COL_SPIKE_FP16, and 2-bit/INT4_SCAR r <= 64; requires rows >= 16 and blocks_per_row >= 4). */
 static inline bool qw4_gp_can_use_i4_sgm(const ScarGpuBlockGemvParams& gp) {
-    return ((gp.codec_mode == SCAR_SCI2D_CODEC_INT4_BLK64) ||
-            (gp.codec_mode == SCAR_SCI2D_CODEC_GOSSET_E8) ||
-            (gp.codec_mode == SCAR_SCI2D_CODEC_D4_VQ4)) &&
+    return (scar_core_sci2d_code_stride(gp.codec_mode) != 0u) &&
            ((gp.subflags2d & SCAR_SCI2D_SUBFLAG_FP16_SCALES) != 0u) &&
            (gp.scar_rank <= 64u) &&
            (gp.rows >= SCAR_QW4_SGM_BLOCK_MIN_ROWS) && (gp.cols > 0u) &&
@@ -1140,7 +1137,7 @@ static inline bool qw4_prep_blk64_params(
 }
 
 /* Single-source prep-tiles dispatch shared across block GEMV, block GEMM, MoE slot GEMV & MoE grouped GEMM.
- * Automatically selects zero-SRAM 1-SIMDgroup/tile k_qw4_gemv_prep_tiles_blk64 for INT4_BLK64, GOSSET_E8 & D4_VQ4 non-FWHT-wide matrices. */
+ * Automatically selects zero-SRAM 1-SIMDgroup/tile k_qw4_gemv_prep_tiles_blk64 for INT4_BLK64, GOSSET_E8, D4_VQ4 & E8H_12B non-FWHT-wide matrices. */
 static void qw4_encode_prep_tiles_dispatch(
     ScarQw4MetalEngine* eng,
     id<MTLComputeCommandEncoder> enc,
@@ -1221,7 +1218,7 @@ static void qw4_encode_block_gemv(
     ep.mode      = 0u;
     ep.beta      = 1.0f;
 
-    /* 1. Prep tiles (zero-SRAM blk64 for INT4_BLK64/GOSSET_E8/D4_VQ4 non-FWHT-wide; 64T/256T + Twisted-E8 Q_m^T x fallback) */
+    /* 1. Prep tiles (zero-SRAM blk64 for INT4_BLK64/GOSSET_E8/D4_VQ4/E8H_12B non-FWHT-wide; 64T/256T + Twisted-E8/HOLO4_E8H Q_m^T x fallback) */
     uint32_t tile_w = scar_core_qw4_gemv_tile_w(mat.gp.subflags2d, mat.gp.fwht_width);
     qw4_encode_prep_tiles_dispatch(
         eng, enc, mat.gp, mat.buf, mat.rel_off,

@@ -61,9 +61,13 @@
 #define SCAR_SCI2D_CODEC_TWISTED_DUAL_E8      3u /* 16 B/blk64 codes [c1[8],c2[8]] + 2 B FP16 scale = 18 B (2.25 bpw) */
 #define SCAR_SCI2D_CODEC_RACE4_TWISTED_E8     4u /* 16 B/blk64 codes + 2 B shells_offset rot_sel_u16 + 2 B scale = 20 B (2.50 bpw, 16B/4B-aligned) */
 #define SCAR_SCI2D_CODEC_TWISTED_TRIPLE_E8    5u /* 24 B/blk64 codes [c1[8],c2[8],c3[8]] + 2 B FP16 scale = 26 B (3.25 bpw) */
+#define SCAR_SCI2D_CODEC_JOINT_RACE4_E8       6u /* 16 B/blk64 codes [c1[8],c2[8]] + 2 B shells_offset rot_sel_u16 + 2 B scale (4 co-rotated planes (I,Q0)..(Q2,Q3)) */
+#define SCAR_SCI2D_CODEC_E8H_12B              7u /* 12 B/blk64 split-planar [oi[8],h4_pack[4]] + 2 B scale (Construction-A [8,4,4] E8H, 1.531 bpw w/ TILE512) */
+#define SCAR_SCI2D_CODEC_HOLO4_E8H_14B        8u /* 12 B/blk64 [oi[8],h4_pack[4]] + 2 B shells_offset rot_sel_u16 + 2 B scale (4 orientations I,Q0..Q2, 1.781 bpw w/ TILE512) */
 #define SCAR_TWISTED_E8_RHO1_F32              0.5625f /* Exact dyadic 9/16 (2^-1 + 2^-4) for Leaf-2 twisted residual */
 #define SCAR_TWISTED_E8_RHO2_F32              0.3125f /* Exact dyadic 5/16 (2^-2 + 2^-4) for Leaf-3 twisted residual */
-#define SCAR_TWISTED_E8_MAX_EXTRA_PLANES      4u      /* Max orthogonal Q_m^T x planes (RACE4_TWISTED_E8: m in 0..3) */
+#define SCAR_TWISTED_E8_NUM_ORIENTS           4u      /* Discrete orientation choices m in {0..3} for RACE4 / JOINT_RACE4 / HOLO4_E8H */
+#define SCAR_TWISTED_E8_MAX_EXTRA_PLANES      4u      /* Max unscaled orthogonal Q_m^T x planes ({Q_0..Q_3}, shared by all Twisted-E8 & HOLO4_E8H) */
 #define SCAR_TWISTED_E8_XROT_TOTAL_PLANES     (1u + SCAR_TWISTED_E8_MAX_EXTRA_PLANES) /* 1 base + 4 rotated planes = 5 */
 #define SCAR_SCI2D_G0_SCALE_SENTINEL          (-1.0f)
 #define SCAR_SCI2D_G0_SCALE_F16_SENTINEL      0xBC00u /* -1.0 in IEEE-754 binary16 */
@@ -2749,8 +2753,9 @@ SCAR_M2E_FN SCAR_M2E_U32 scar_core_total_order_to_f32_bits(SCAR_M2E_U32 k) {
  * ============================================================================ */
 
 /* Returns byte stride per Block-64 code block (0u on unknown codec_mode -> fail-closed).
- * Note: RACE4_TWISTED_E8 stores 16 B/blk64 [c1[8],c2[8]] (16B/4B-aligned) in codes_offset and
- * co-locates 2 B/blk64 rot_sel_u16 at shells_offset (align64(num_blocks * 16)) -> 20 B/blk64 with FP16 scale. */
+ * Note: RACE4/JOINT_RACE4 store 16 B/blk64 [c1[8],c2[8]] (16B/4B-aligned), E8H/HOLO4_E8H store 12 B/blk64
+ * split-planar [oi[8],h4_pack[4]] (4B-aligned, never 8B-cast), and rot_sel_u16 codecs co-locate 2 B/blk64
+ * at shells_offset (align64(num_blocks * code_stride)). */
 SCAR_M2E_FN SCAR_M2E_U32 scar_core_sci2d_code_stride(SCAR_M2E_U32 codec_mode) {
     if (codec_mode == (SCAR_M2E_U32)SCAR_SCI2D_CODEC_D4_VQ4)           return (SCAR_M2E_U32)16u;
     if (codec_mode == (SCAR_M2E_U32)SCAR_SCI2D_CODEC_GOSSET_E8)        return (SCAR_M2E_U32)8u;
@@ -2758,38 +2763,70 @@ SCAR_M2E_FN SCAR_M2E_U32 scar_core_sci2d_code_stride(SCAR_M2E_U32 codec_mode) {
     if (codec_mode == (SCAR_M2E_U32)SCAR_SCI2D_CODEC_TWISTED_DUAL_E8)  return (SCAR_M2E_U32)16u;
     if (codec_mode == (SCAR_M2E_U32)SCAR_SCI2D_CODEC_RACE4_TWISTED_E8) return (SCAR_M2E_U32)16u;
     if (codec_mode == (SCAR_M2E_U32)SCAR_SCI2D_CODEC_TWISTED_TRIPLE_E8)return (SCAR_M2E_U32)24u;
+    if (codec_mode == (SCAR_M2E_U32)SCAR_SCI2D_CODEC_JOINT_RACE4_E8)   return (SCAR_M2E_U32)16u;
+    if (codec_mode == (SCAR_M2E_U32)SCAR_SCI2D_CODEC_E8H_12B)          return (SCAR_M2E_U32)12u;
+    if (codec_mode == (SCAR_M2E_U32)SCAR_SCI2D_CODEC_HOLO4_E8H_14B)    return (SCAR_M2E_U32)12u;
     return (SCAR_M2E_U32)0u;
 }
 
+/* Composite Gosset-E8 root codecs whose code bytes are strictly <= 240 (excludes E8H where oi in 0..255). */
 SCAR_M2E_FN int scar_core_sci2d_is_twisted_e8(SCAR_M2E_U32 codec_mode) {
     return (codec_mode == (SCAR_M2E_U32)SCAR_SCI2D_CODEC_TWISTED_DUAL_E8 ||
             codec_mode == (SCAR_M2E_U32)SCAR_SCI2D_CODEC_RACE4_TWISTED_E8 ||
-            codec_mode == (SCAR_M2E_U32)SCAR_SCI2D_CODEC_TWISTED_TRIPLE_E8) ? 1 : 0;
+            codec_mode == (SCAR_M2E_U32)SCAR_SCI2D_CODEC_TWISTED_TRIPLE_E8 ||
+            codec_mode == (SCAR_M2E_U32)SCAR_SCI2D_CODEC_JOINT_RACE4_E8) ? 1 : 0;
+}
+
+/* Construction-A Extended Hamming [8,4,4] odd-orbit codecs (12 B/blk64 split-planar [oi[8],h4_pack[4]]). */
+SCAR_M2E_FN int scar_core_sci2d_is_e8h(SCAR_M2E_U32 codec_mode) {
+    return (codec_mode == (SCAR_M2E_U32)SCAR_SCI2D_CODEC_E8H_12B ||
+            codec_mode == (SCAR_M2E_U32)SCAR_SCI2D_CODEC_HOLO4_E8H_14B) ? 1 : 0;
+}
+
+/* Single-source predicate for 2-bit per-octad rotation selector sidecar at shells_offset (RACE4/JOINT_RACE4/HOLO4_E8H). */
+SCAR_M2E_FN int scar_core_sci2d_has_rot_sel_u16(SCAR_M2E_U32 codec_mode) {
+    return (codec_mode == (SCAR_M2E_U32)SCAR_SCI2D_CODEC_RACE4_TWISTED_E8 ||
+            codec_mode == (SCAR_M2E_U32)SCAR_SCI2D_CODEC_JOINT_RACE4_E8 ||
+            codec_mode == (SCAR_M2E_U32)SCAR_SCI2D_CODEC_HOLO4_E8H_14B) ? 1 : 0;
 }
 
 /* Single-source predicate for co-located uint16_t[num_blocks] sidecar at codes_offset + align64(raw_codes_bytes):
- *   - GOSSET_E8 + E8_MULTISHELL : 2-bit radial shell index per octad
- *   - RACE4_TWISTED_E8          : 2-bit orthogonal twist orientation m in {0..3} per octad */
+ *   - GOSSET_E8 + E8_MULTISHELL            : 2-bit radial shell index per octad
+ *   - RACE4 / JOINT_RACE4 / HOLO4_E8H_14B  : 2-bit orthogonal orientation m in {0..3} per octad */
 SCAR_M2E_FN int scar_core_sci2d_has_aux_u16(SCAR_M2E_U32 codec_mode, SCAR_M2E_U32 subflags2d) {
     if (codec_mode == (SCAR_M2E_U32)SCAR_SCI2D_CODEC_GOSSET_E8 &&
         (subflags2d & (SCAR_M2E_U32)SCAR_SCI2D_SUBFLAG_E8_MULTISHELL) != (SCAR_M2E_U32)0u) {
         return 1;
     }
-    return (codec_mode == (SCAR_M2E_U32)SCAR_SCI2D_CODEC_RACE4_TWISTED_E8) ? 1 : 0;
+    return scar_core_sci2d_has_rot_sel_u16(codec_mode);
 }
 
-/* Number of pre-rotated Q_m^T x planes needed in B=1 Block-GEMV orthogonal duality (Dual=1, Triple=2, Race4=4). */
+/* Single-source predicate: returns 1 iff rot_sel_u16 orientation applies to octad/sub4 codes (c1, c2):
+ *   - RACE4_TWISTED_E8 : active iff c2 != 0
+ *   - JOINT_RACE4_E8   : active iff (c1 | c2) != 0 */
+SCAR_M2E_FN int scar_core_sci2d_twisted_rot_active(
+    SCAR_M2E_U32 codec_mode,
+    SCAR_M2E_U32 c1,
+    SCAR_M2E_U32 c2
+) {
+    if (codec_mode == (SCAR_M2E_U32)SCAR_SCI2D_CODEC_RACE4_TWISTED_E8) {
+        return (c2 != (SCAR_M2E_U32)0u) ? 1 : 0;
+    }
+    if (codec_mode == (SCAR_M2E_U32)SCAR_SCI2D_CODEC_JOINT_RACE4_E8) {
+        return ((c1 | c2) != (SCAR_M2E_U32)0u) ? 1 : 0;
+    }
+    return 0;
+}
+
+/* Number of unscaled pre-rotated Q_pl^T x planes needed in B=1 Block-GEMV orthogonal duality:
+ * Dual=1 (Q0), Triple=2 (Q0..Q1), Holo4_E8H=3 (Q0..Q2), Race4/JointRace4=4 (Q0..Q3), E8H_12B/INT4/E8/D4=0. */
 SCAR_M2E_FN SCAR_M2E_U32 scar_core_sci2d_twisted_extra_planes(SCAR_M2E_U32 codec_mode) {
     if (codec_mode == (SCAR_M2E_U32)SCAR_SCI2D_CODEC_TWISTED_DUAL_E8)   return (SCAR_M2E_U32)1u;
     if (codec_mode == (SCAR_M2E_U32)SCAR_SCI2D_CODEC_TWISTED_TRIPLE_E8) return (SCAR_M2E_U32)2u;
-    if (codec_mode == (SCAR_M2E_U32)SCAR_SCI2D_CODEC_RACE4_TWISTED_E8)  return (SCAR_M2E_U32)SCAR_TWISTED_E8_MAX_EXTRA_PLANES;
+    if (codec_mode == (SCAR_M2E_U32)SCAR_SCI2D_CODEC_HOLO4_E8H_14B)     return (SCAR_M2E_U32)3u;
+    if (codec_mode == (SCAR_M2E_U32)SCAR_SCI2D_CODEC_RACE4_TWISTED_E8 ||
+        codec_mode == (SCAR_M2E_U32)SCAR_SCI2D_CODEC_JOINT_RACE4_E8)    return (SCAR_M2E_U32)SCAR_TWISTED_E8_MAX_EXTRA_PLANES;
     return (SCAR_M2E_U32)0u;
-}
-
-/* Single-source plane dyadic multiplier rho for Twisted-E8 pre-rotated Q_m^T x planes (Triple plane 1 -> RHO2, else RHO1). */
-SCAR_M2E_FN float scar_core_twisted_e8_plane_rho_f32(SCAR_M2E_U32 codec_mode, SCAR_M2E_U32 plane_idx) {
-    return (codec_mode == (SCAR_M2E_U32)SCAR_SCI2D_CODEC_TWISTED_TRIPLE_E8 && plane_idx == (SCAR_M2E_U32)1u)
-        ? SCAR_TWISTED_E8_RHO2_F32 : SCAR_TWISTED_E8_RHO1_F32;
 }
 
 /* Deterministic FWHT_WIDE transform width: 1024 if cols%1024==0, 512 if cols%512==0, else 0 (invalid). */
@@ -3121,8 +3158,8 @@ SCAR_M2E_FN SCAR_M2E_U32 scar_core_qw4_row_tgs_u32(
     if (tgs > (SCAR_M2E_U32)SCAR_QW4_MAX_ROW_TGS) tgs = (SCAR_M2E_U32)SCAR_QW4_MAX_ROW_TGS;
     return tgs;
 }
-/* Stage 2F-2 / Wave 2J-2 / Wave 2J-4: Apple7+ simdgroup_matrix<half,8,8> SRAM-tiled prefill GEMM constants.
- * i4_sgm: 64x64 unified INT4_BLK64/GOSSET_E8/D4_VQ4 + low-rank scar (4 SGs x 32x32 when t_cnt>32, 4x1 16x32 half-skip when t_cnt<=32, 21,360 B <= 21,840 B -> 3 TGs/core).
+/* Stage 2F-2 / Wave 2J-2 / Wave 2J-4 / Wave U2B: Apple7+ simdgroup_matrix<half,8,8> SRAM-tiled prefill GEMM constants.
+ * i4_sgm: 64x64 unified SC2DSCAR v2 (all codecs 0..8) + low-rank scar (4 SGs x 32x32 when t_cnt>32, 4x1 16x32 half-skip when t_cnt<=32, 21,616 B <= 21,840 B -> 3 TGs/core).
  * raw_f16_sgm: 32x32 x K_STEP=64 (4 SGs x 16x16, ~9.5 KiB <= 16 KiB, preserving 32 TGs on hc_down [256x8192]). */
 #define SCAR_QW4_SGM_TM                  64u
 #define SCAR_QW4_SGM_ROWS_PER_TG         64u
@@ -3149,6 +3186,7 @@ SCAR_M2E_FN SCAR_M2E_U32 scar_core_qw4_row_tgs_u32(
 #define SCAR_QW4_SGM_F16_SCALE_EXP_MAX  26u /* 2^+11 (<2^12): guarantees |8*bs| < 32768 < 65504 (zero FP16 overflow) */
 #define SCAR_QW4_SGM_HOLDER_REL_TOL_F32  5.0e-4f    /* ~2^-11 FP16 half-ULP: < 1e-3 Gate 27x bound, catches [2^-10, 260.5*2^-33] */
 #define SCAR_QW4_SGM_HOLDER_MIN_ABS_BITS 0x08800000u /* 2^-110: tol * 2^-110 > 2^-121 >> 2^-126 (100% AGX FTZ-immune) */
+#define SCAR_QW4_SGM_MAX_XROT_ABS_F32    32.0f      /* sqrt(1024): exact Cauchy-Schwarz |x_rot| upper bound across FWHT-64/512/1024 & INT4 */
 #define SCAR_QW4_SGM_POST_SCAR_CANCEL_RATIO_F32 0.00390625f /* 2^-8: >=8-bit scar/spike cancellation delegates cell to exact 2^E Step C (~0.06% zero-crossings; 2^-8*2^-110=2^-118 >> 2^-126 FTZ-immune) */
 /* Stage 2F-3 / Wave 2I-3: Cross-microbatch MoE grouping & double-buffered LayerMoESlab streaming thresholds. */
 #define SCAR_QW4_MOE_GROUP_MAX_BATCH   2048u
@@ -5056,14 +5094,25 @@ SCAR_M2E_FN float scar_core_d4_canon_inv_shell_mul_f32(SCAR_M2E_U32 code) {
     return SCAR_D4_CANON_SQRT2_F32;
 }
 
-/* Wave 2J-4 DRY: Exact per-codec Law-7 L_inf lattice upper-bound multiplier for SGM Holder sub-half guard
- * (precondition: SGM-eligible codec_mode in {INT4_BLK64, D4_VQ4, GOSSET_E8}):
- *   - INT4_BLK64 : max |q| = 8.0f
- *   - D4_VQ4     : max |d4| = 5 * 0.5f = 2.5f
- *   - GOSSET_E8  : D_8 roots (codes 1..112) have |u_k| = 2.0f => 2.0f * 1.625f = 3.25f under E8_MULTISHELL, else 2.0f. */
+/* Wave 2J-4 / U2B DRY: Exact per-codec Law-7 L_inf lattice upper-bound multiplier for SGM Holder sub-half guard
+ * (all codecs 0..8 strictly <= 8.0f, preserving SCAR_QW4_SGM_F16_SCALE_EXP_MAX = 26u with 0 FP16 overflow):
+ *   - INT4_BLK64       : max |q| = 8.0f
+ *   - D4_VQ4           : max |d4| = 5 * 0.5f = 2.5f
+ *   - GOSSET_E8        : 2.0f * 1.625f = 3.25f under E8_MULTISHELL, else 2.0f
+ *   - TWISTED_DUAL/R4  : exact max 3.500756 -> 3.625f
+ *   - TWISTED_TRIPLE   : exact max 4.213287 -> 4.5f
+ *   - JOINT_RACE4_E8   : exact max 3.952717 (4-plane) -> 4.0f
+ *   - E8H_12B          : exact max 5 * 0.5f = 2.5f
+ *   - HOLO4_E8H_14B    : exact max 3.290442 (<= sqrt(12)) -> 3.5f */
 SCAR_M2E_FN float scar_core_qw4_sgm_row_mw_mul_f32(SCAR_M2E_U32 codec_mode, SCAR_M2E_U32 subflags2d) {
-    if (codec_mode == (SCAR_M2E_U32)SCAR_SCI2D_CODEC_INT4_BLK64) return 8.0f;
-    if (codec_mode == (SCAR_M2E_U32)SCAR_SCI2D_CODEC_D4_VQ4)     return 2.5f;
+    if (codec_mode == (SCAR_M2E_U32)SCAR_SCI2D_CODEC_INT4_BLK64)       return 8.0f;
+    if (codec_mode == (SCAR_M2E_U32)SCAR_SCI2D_CODEC_D4_VQ4)           return 2.5f;
+    if (codec_mode == (SCAR_M2E_U32)SCAR_SCI2D_CODEC_TWISTED_DUAL_E8 ||
+        codec_mode == (SCAR_M2E_U32)SCAR_SCI2D_CODEC_RACE4_TWISTED_E8) return 3.625f;
+    if (codec_mode == (SCAR_M2E_U32)SCAR_SCI2D_CODEC_TWISTED_TRIPLE_E8)return 4.5f;
+    if (codec_mode == (SCAR_M2E_U32)SCAR_SCI2D_CODEC_JOINT_RACE4_E8)   return 4.0f;
+    if (codec_mode == (SCAR_M2E_U32)SCAR_SCI2D_CODEC_E8H_12B)          return 2.5f;
+    if (codec_mode == (SCAR_M2E_U32)SCAR_SCI2D_CODEC_HOLO4_E8H_14B)    return 3.5f;
     if ((subflags2d & (SCAR_M2E_U32)SCAR_SCI2D_SUBFLAG_E8_MULTISHELL) != (SCAR_M2E_U32)0u) {
         return 2.0f * SCAR_E8_MS_SHELL3_F32;
     }
@@ -5172,16 +5221,143 @@ SCAR_M2E_FN void scar_core_twisted_e8_butterfly_inplace_f32(
     }
 }
 
-/* Lean accumulator of one canonical Gosset E8 residual plane into an octad: io_w8[k] += rho * (Q_m * u)[k].
- * Precondition: u is a canonical E8 LUT root (|u[k]| <= 2.0f), rho is exact dyadic RHO1/RHO2, io_w8 is finite. */
+/* Lean in-place accumulator of one canonical Gosset E8 residual plane into an octad:
+ * io_u is rotated in-place (io_u <- Q_m * io_u) and accumulated io_w8[k] += rho * io_u[k] (-8 GPRs vs copying v[8]). */
 SCAR_M2E_FN void scar_core_twisted_e8_add_plane_f32(
     SCAR_M2E_U32 m,
     float rho,
-    SCAR_M2E_THR_PTR(const float) u,
+    SCAR_M2E_THR_PTR(float) io_u,
     SCAR_M2E_THR_PTR(float) io_w8
 ) {
-    float v[8];
-    for (int k = 0; k < 8; ++k) v[k] = u[k];
-    scar_core_twisted_e8_butterfly_inplace_f32(m, 0, v);
-    for (int k = 0; k < 8; ++k) io_w8[k] += rho * v[k];
+    scar_core_twisted_e8_butterfly_inplace_f32(m, 0, io_u);
+    for (int k = 0; k < 8; ++k) io_w8[k] += rho * io_u[k];
+}
+
+/* ============================================================================
+ * 13. Construction-A Extended Hamming [8,4,4] E8H Single-Source Lattice Core
+ *     (C11, C++20, CUDA & Metal MSL; 0 static arrays, 0 #ifdef, 0 .local spill)
+ * ============================================================================ */
+
+/* Single-source split-planar E8H 4-bit Hamming nibble unpacker (even octad = low nibble, odd octad = high nibble). */
+SCAR_M2E_FN SCAR_M2E_U32 scar_core_e8h_unpack_h4(SCAR_M2E_U32 h_pair_byte, SCAR_M2E_U32 octad_idx) {
+    return ((octad_idx & (SCAR_M2E_U32)1u) != (SCAR_M2E_U32)0u)
+        ? ((h_pair_byte >> (SCAR_M2E_U32)4u) & (SCAR_M2E_U32)0x0Fu)
+        : (h_pair_byte & (SCAR_M2E_U32)0x0Fu);
+}
+
+/* Branchless 4-XOR RM(1,3) [8,4,4] Extended Hamming codeword bitmask (weights {0,4,8}, 100% antipodal). */
+SCAR_M2E_FN SCAR_M2E_U32 scar_core_e8h_hamming84_mask(SCAR_M2E_U32 h4) {
+    return (((h4 & (SCAR_M2E_U32)1u) != (SCAR_M2E_U32)0u) ? (SCAR_M2E_U32)0x1Eu : (SCAR_M2E_U32)0u) ^
+           (((h4 & (SCAR_M2E_U32)2u) != (SCAR_M2E_U32)0u) ? (SCAR_M2E_U32)0x2Du : (SCAR_M2E_U32)0u) ^
+           (((h4 & (SCAR_M2E_U32)4u) != (SCAR_M2E_U32)0u) ? (SCAR_M2E_U32)0x4Bu : (SCAR_M2E_U32)0u) ^
+           (((h4 & (SCAR_M2E_U32)8u) != (SCAR_M2E_U32)0u) ? (SCAR_M2E_U32)0x87u : (SCAR_M2E_U32)0u);
+}
+
+/* 2-bit E8H orbit digit -> Construction-A h=0 signed coordinate in 2*E8 (every non-zero coord == +1 mod 4):
+ *   0 -> +1, 1 -> -3, 2 -> +5, 3 -> 0 (vacuum sentinel 0xFFFFu). */
+SCAR_M2E_FN int scar_core_e8h_digit_to_signed_i32(SCAR_M2E_U32 d2) {
+    SCAR_M2E_U32 d = d2 & (SCAR_M2E_U32)3u;
+    if (d == (SCAR_M2E_U32)0u) return  1;
+    if (d == (SCAR_M2E_U32)1u) return -3;
+    if (d == (SCAR_M2E_U32)2u) return  5;
+    return 0;
+}
+
+/* Exact 255 minimum-norm odd orbits in {1,3,5}^8 (n2 <= 48) + oi=0 exact vacuum (0xFFFFu -> digit 3 = 0).
+ * Stateless switch compiles cleanly with 0 #ifdefs, 0 -Wunused-const-variable, 0 MSL constant errors & 0 CUDA .local spills;
+ * hot GPU kernels call it once per TG/CTA into existing 2 KiB Qw4LatLutSmem.e8_2x (Metal) / 512 B SMEM (CUDA). */
+SCAR_M2E_FN SCAR_M2E_U32 scar_core_e8h_orbit_pack_u16(SCAR_M2E_U32 oi) {
+    switch (oi & (SCAR_M2E_U32)0xFFu) {
+        case   0u: return (SCAR_M2E_U32)0xFFFFu; case   1u: return (SCAR_M2E_U32)0x0000u; case   2u: return (SCAR_M2E_U32)0x4000u; case   3u: return (SCAR_M2E_U32)0x1000u;
+        case   4u: return (SCAR_M2E_U32)0x0400u; case   5u: return (SCAR_M2E_U32)0x0100u; case   6u: return (SCAR_M2E_U32)0x0040u; case   7u: return (SCAR_M2E_U32)0x0010u;
+        case   8u: return (SCAR_M2E_U32)0x0004u; case   9u: return (SCAR_M2E_U32)0x0001u; case  10u: return (SCAR_M2E_U32)0x5000u; case  11u: return (SCAR_M2E_U32)0x4400u;
+        case  12u: return (SCAR_M2E_U32)0x1400u; case  13u: return (SCAR_M2E_U32)0x4100u; case  14u: return (SCAR_M2E_U32)0x1100u; case  15u: return (SCAR_M2E_U32)0x0500u;
+        case  16u: return (SCAR_M2E_U32)0x4040u; case  17u: return (SCAR_M2E_U32)0x1040u; case  18u: return (SCAR_M2E_U32)0x0440u; case  19u: return (SCAR_M2E_U32)0x0140u;
+        case  20u: return (SCAR_M2E_U32)0x4010u; case  21u: return (SCAR_M2E_U32)0x1010u; case  22u: return (SCAR_M2E_U32)0x0410u; case  23u: return (SCAR_M2E_U32)0x0110u;
+        case  24u: return (SCAR_M2E_U32)0x0050u; case  25u: return (SCAR_M2E_U32)0x4004u; case  26u: return (SCAR_M2E_U32)0x1004u; case  27u: return (SCAR_M2E_U32)0x0404u;
+        case  28u: return (SCAR_M2E_U32)0x0104u; case  29u: return (SCAR_M2E_U32)0x0044u; case  30u: return (SCAR_M2E_U32)0x0014u; case  31u: return (SCAR_M2E_U32)0x4001u;
+        case  32u: return (SCAR_M2E_U32)0x1001u; case  33u: return (SCAR_M2E_U32)0x0401u; case  34u: return (SCAR_M2E_U32)0x0101u; case  35u: return (SCAR_M2E_U32)0x0041u;
+        case  36u: return (SCAR_M2E_U32)0x0011u; case  37u: return (SCAR_M2E_U32)0x0005u; case  38u: return (SCAR_M2E_U32)0x8000u; case  39u: return (SCAR_M2E_U32)0x2000u;
+        case  40u: return (SCAR_M2E_U32)0x5400u; case  41u: return (SCAR_M2E_U32)0x0800u; case  42u: return (SCAR_M2E_U32)0x5100u; case  43u: return (SCAR_M2E_U32)0x4500u;
+        case  44u: return (SCAR_M2E_U32)0x1500u; case  45u: return (SCAR_M2E_U32)0x0200u; case  46u: return (SCAR_M2E_U32)0x5040u; case  47u: return (SCAR_M2E_U32)0x4440u;
+        case  48u: return (SCAR_M2E_U32)0x1440u; case  49u: return (SCAR_M2E_U32)0x4140u; case  50u: return (SCAR_M2E_U32)0x1140u; case  51u: return (SCAR_M2E_U32)0x0540u;
+        case  52u: return (SCAR_M2E_U32)0x0080u; case  53u: return (SCAR_M2E_U32)0x5010u; case  54u: return (SCAR_M2E_U32)0x4410u; case  55u: return (SCAR_M2E_U32)0x1410u;
+        case  56u: return (SCAR_M2E_U32)0x4110u; case  57u: return (SCAR_M2E_U32)0x1110u; case  58u: return (SCAR_M2E_U32)0x0510u; case  59u: return (SCAR_M2E_U32)0x4050u;
+        case  60u: return (SCAR_M2E_U32)0x1050u; case  61u: return (SCAR_M2E_U32)0x0450u; case  62u: return (SCAR_M2E_U32)0x0150u; case  63u: return (SCAR_M2E_U32)0x0020u;
+        case  64u: return (SCAR_M2E_U32)0x5004u; case  65u: return (SCAR_M2E_U32)0x4404u; case  66u: return (SCAR_M2E_U32)0x1404u; case  67u: return (SCAR_M2E_U32)0x4104u;
+        case  68u: return (SCAR_M2E_U32)0x1104u; case  69u: return (SCAR_M2E_U32)0x0504u; case  70u: return (SCAR_M2E_U32)0x4044u; case  71u: return (SCAR_M2E_U32)0x1044u;
+        case  72u: return (SCAR_M2E_U32)0x0444u; case  73u: return (SCAR_M2E_U32)0x0144u; case  74u: return (SCAR_M2E_U32)0x4014u; case  75u: return (SCAR_M2E_U32)0x1014u;
+        case  76u: return (SCAR_M2E_U32)0x0414u; case  77u: return (SCAR_M2E_U32)0x0114u; case  78u: return (SCAR_M2E_U32)0x0054u; case  79u: return (SCAR_M2E_U32)0x0008u;
+        case  80u: return (SCAR_M2E_U32)0x5001u; case  81u: return (SCAR_M2E_U32)0x4401u; case  82u: return (SCAR_M2E_U32)0x1401u; case  83u: return (SCAR_M2E_U32)0x4101u;
+        case  84u: return (SCAR_M2E_U32)0x1101u; case  85u: return (SCAR_M2E_U32)0x0501u; case  86u: return (SCAR_M2E_U32)0x4041u; case  87u: return (SCAR_M2E_U32)0x1041u;
+        case  88u: return (SCAR_M2E_U32)0x0441u; case  89u: return (SCAR_M2E_U32)0x0141u; case  90u: return (SCAR_M2E_U32)0x4011u; case  91u: return (SCAR_M2E_U32)0x1011u;
+        case  92u: return (SCAR_M2E_U32)0x0411u; case  93u: return (SCAR_M2E_U32)0x0111u; case  94u: return (SCAR_M2E_U32)0x0051u; case  95u: return (SCAR_M2E_U32)0x4005u;
+        case  96u: return (SCAR_M2E_U32)0x1005u; case  97u: return (SCAR_M2E_U32)0x0405u; case  98u: return (SCAR_M2E_U32)0x0105u; case  99u: return (SCAR_M2E_U32)0x0045u;
+        case 100u: return (SCAR_M2E_U32)0x0015u; case 101u: return (SCAR_M2E_U32)0x0002u; case 102u: return (SCAR_M2E_U32)0x9000u; case 103u: return (SCAR_M2E_U32)0x6000u;
+        case 104u: return (SCAR_M2E_U32)0x8400u; case 105u: return (SCAR_M2E_U32)0x2400u; case 106u: return (SCAR_M2E_U32)0x4800u; case 107u: return (SCAR_M2E_U32)0x1800u;
+        case 108u: return (SCAR_M2E_U32)0x8100u; case 109u: return (SCAR_M2E_U32)0x2100u; case 110u: return (SCAR_M2E_U32)0x5500u; case 111u: return (SCAR_M2E_U32)0x0900u;
+        case 112u: return (SCAR_M2E_U32)0x4200u; case 113u: return (SCAR_M2E_U32)0x1200u; case 114u: return (SCAR_M2E_U32)0x0600u; case 115u: return (SCAR_M2E_U32)0x8040u;
+        case 116u: return (SCAR_M2E_U32)0x2040u; case 117u: return (SCAR_M2E_U32)0x5440u; case 118u: return (SCAR_M2E_U32)0x0840u; case 119u: return (SCAR_M2E_U32)0x5140u;
+        case 120u: return (SCAR_M2E_U32)0x4540u; case 121u: return (SCAR_M2E_U32)0x1540u; case 122u: return (SCAR_M2E_U32)0x0240u; case 123u: return (SCAR_M2E_U32)0x4080u;
+        case 124u: return (SCAR_M2E_U32)0x1080u; case 125u: return (SCAR_M2E_U32)0x0480u; case 126u: return (SCAR_M2E_U32)0x0180u; case 127u: return (SCAR_M2E_U32)0x8010u;
+        case 128u: return (SCAR_M2E_U32)0x2010u; case 129u: return (SCAR_M2E_U32)0x5410u; case 130u: return (SCAR_M2E_U32)0x0810u; case 131u: return (SCAR_M2E_U32)0x5110u;
+        case 132u: return (SCAR_M2E_U32)0x4510u; case 133u: return (SCAR_M2E_U32)0x1510u; case 134u: return (SCAR_M2E_U32)0x0210u; case 135u: return (SCAR_M2E_U32)0x5050u;
+        case 136u: return (SCAR_M2E_U32)0x4450u; case 137u: return (SCAR_M2E_U32)0x1450u; case 138u: return (SCAR_M2E_U32)0x4150u; case 139u: return (SCAR_M2E_U32)0x1150u;
+        case 140u: return (SCAR_M2E_U32)0x0550u; case 141u: return (SCAR_M2E_U32)0x0090u; case 142u: return (SCAR_M2E_U32)0x4020u; case 143u: return (SCAR_M2E_U32)0x1020u;
+        case 144u: return (SCAR_M2E_U32)0x0420u; case 145u: return (SCAR_M2E_U32)0x0120u; case 146u: return (SCAR_M2E_U32)0x0060u; case 147u: return (SCAR_M2E_U32)0x8004u;
+        case 148u: return (SCAR_M2E_U32)0x2004u; case 149u: return (SCAR_M2E_U32)0x5404u; case 150u: return (SCAR_M2E_U32)0x0804u; case 151u: return (SCAR_M2E_U32)0x5104u;
+        case 152u: return (SCAR_M2E_U32)0x4504u; case 153u: return (SCAR_M2E_U32)0x1504u; case 154u: return (SCAR_M2E_U32)0x0204u; case 155u: return (SCAR_M2E_U32)0x5044u;
+        case 156u: return (SCAR_M2E_U32)0x4444u; case 157u: return (SCAR_M2E_U32)0x1444u; case 158u: return (SCAR_M2E_U32)0x4144u; case 159u: return (SCAR_M2E_U32)0x1144u;
+        case 160u: return (SCAR_M2E_U32)0x0544u; case 161u: return (SCAR_M2E_U32)0x0084u; case 162u: return (SCAR_M2E_U32)0x5014u; case 163u: return (SCAR_M2E_U32)0x4414u;
+        case 164u: return (SCAR_M2E_U32)0x1414u; case 165u: return (SCAR_M2E_U32)0x4114u; case 166u: return (SCAR_M2E_U32)0x1114u; case 167u: return (SCAR_M2E_U32)0x0514u;
+        case 168u: return (SCAR_M2E_U32)0x4054u; case 169u: return (SCAR_M2E_U32)0x1054u; case 170u: return (SCAR_M2E_U32)0x0454u; case 171u: return (SCAR_M2E_U32)0x0154u;
+        case 172u: return (SCAR_M2E_U32)0x0024u; case 173u: return (SCAR_M2E_U32)0x4008u; case 174u: return (SCAR_M2E_U32)0x1008u; case 175u: return (SCAR_M2E_U32)0x0408u;
+        case 176u: return (SCAR_M2E_U32)0x0108u; case 177u: return (SCAR_M2E_U32)0x0048u; case 178u: return (SCAR_M2E_U32)0x0018u; case 179u: return (SCAR_M2E_U32)0x8001u;
+        case 180u: return (SCAR_M2E_U32)0x2001u; case 181u: return (SCAR_M2E_U32)0x5401u; case 182u: return (SCAR_M2E_U32)0x0801u; case 183u: return (SCAR_M2E_U32)0x5101u;
+        case 184u: return (SCAR_M2E_U32)0x4501u; case 185u: return (SCAR_M2E_U32)0x1501u; case 186u: return (SCAR_M2E_U32)0x0201u; case 187u: return (SCAR_M2E_U32)0x5041u;
+        case 188u: return (SCAR_M2E_U32)0x4441u; case 189u: return (SCAR_M2E_U32)0x1441u; case 190u: return (SCAR_M2E_U32)0x4141u; case 191u: return (SCAR_M2E_U32)0x1141u;
+        case 192u: return (SCAR_M2E_U32)0x0541u; case 193u: return (SCAR_M2E_U32)0x0081u; case 194u: return (SCAR_M2E_U32)0x5011u; case 195u: return (SCAR_M2E_U32)0x4411u;
+        case 196u: return (SCAR_M2E_U32)0x1411u; case 197u: return (SCAR_M2E_U32)0x4111u; case 198u: return (SCAR_M2E_U32)0x1111u; case 199u: return (SCAR_M2E_U32)0x0511u;
+        case 200u: return (SCAR_M2E_U32)0x4051u; case 201u: return (SCAR_M2E_U32)0x1051u; case 202u: return (SCAR_M2E_U32)0x0451u; case 203u: return (SCAR_M2E_U32)0x0151u;
+        case 204u: return (SCAR_M2E_U32)0x0021u; case 205u: return (SCAR_M2E_U32)0x5005u; case 206u: return (SCAR_M2E_U32)0x4405u; case 207u: return (SCAR_M2E_U32)0x1405u;
+        case 208u: return (SCAR_M2E_U32)0x4105u; case 209u: return (SCAR_M2E_U32)0x1105u; case 210u: return (SCAR_M2E_U32)0x0505u; case 211u: return (SCAR_M2E_U32)0x4045u;
+        case 212u: return (SCAR_M2E_U32)0x1045u; case 213u: return (SCAR_M2E_U32)0x0445u; case 214u: return (SCAR_M2E_U32)0x0145u; case 215u: return (SCAR_M2E_U32)0x4015u;
+        case 216u: return (SCAR_M2E_U32)0x1015u; case 217u: return (SCAR_M2E_U32)0x0415u; case 218u: return (SCAR_M2E_U32)0x0115u; case 219u: return (SCAR_M2E_U32)0x0055u;
+        case 220u: return (SCAR_M2E_U32)0x0009u; case 221u: return (SCAR_M2E_U32)0x4002u; case 222u: return (SCAR_M2E_U32)0x1002u; case 223u: return (SCAR_M2E_U32)0x0402u;
+        case 224u: return (SCAR_M2E_U32)0x0102u; case 225u: return (SCAR_M2E_U32)0x0042u; case 226u: return (SCAR_M2E_U32)0x0012u; case 227u: return (SCAR_M2E_U32)0x0006u;
+        /* 28 cyclic-balanced n2=48 orbits (24 of (1^5,(-3)^2,5) + 4 of (1^3,(-3)^5)): exact |v_k|=5 isotropy & 0.693% min variance anisotropy. */
+        case 228u: return (SCAR_M2E_U32)0x0016u; case 229u: return (SCAR_M2E_U32)0x0058u; case 230u: return (SCAR_M2E_U32)0x0160u; case 231u: return (SCAR_M2E_U32)0x0580u;
+        case 232u: return (SCAR_M2E_U32)0x1600u; case 233u: return (SCAR_M2E_U32)0x5800u; case 234u: return (SCAR_M2E_U32)0x6001u; case 235u: return (SCAR_M2E_U32)0x8005u;
+        case 236u: return (SCAR_M2E_U32)0x0046u; case 237u: return (SCAR_M2E_U32)0x0118u; case 238u: return (SCAR_M2E_U32)0x0460u; case 239u: return (SCAR_M2E_U32)0x1180u;
+        case 240u: return (SCAR_M2E_U32)0x4600u; case 241u: return (SCAR_M2E_U32)0x1801u; case 242u: return (SCAR_M2E_U32)0x6004u; case 243u: return (SCAR_M2E_U32)0x8011u;
+        case 244u: return (SCAR_M2E_U32)0x0412u; case 245u: return (SCAR_M2E_U32)0x1048u; case 246u: return (SCAR_M2E_U32)0x4120u; case 247u: return (SCAR_M2E_U32)0x0481u;
+        case 248u: return (SCAR_M2E_U32)0x1204u; case 249u: return (SCAR_M2E_U32)0x4810u; case 250u: return (SCAR_M2E_U32)0x2041u; case 251u: return (SCAR_M2E_U32)0x8104u;
+        case 252u: return (SCAR_M2E_U32)0x5450u; case 253u: return (SCAR_M2E_U32)0x5141u; case 254u: return (SCAR_M2E_U32)0x4505u; case 255u: return (SCAR_M2E_U32)0x1514u;
+        default:   return (SCAR_M2E_U32)0xFFFFu;
+    }
+}
+
+/* Single-source Construction-A E8H octad decode at canonical 0.5f scale (RMS ~ 1.0) with optional outer P_m (0=I, 1..3=Q_{0..2}). */
+SCAR_M2E_FN void scar_core_e8h_decode_octad_f32(
+    SCAR_M2E_U32 oi,
+    SCAR_M2E_U32 h4,
+    SCAR_M2E_U32 rot_m,
+    SCAR_M2E_THR_PTR(float) out8
+) {
+    SCAR_M2E_U32 idx = oi & (SCAR_M2E_U32)0xFFu;
+    if (idx == (SCAR_M2E_U32)0u) {
+        for (int k = 0; k < 8; ++k) out8[k] = 0.0f;
+        return;
+    }
+    SCAR_M2E_U32 pk = scar_core_e8h_orbit_pack_u16(idx);
+    SCAR_M2E_U32 hm = scar_core_e8h_hamming84_mask(h4);
+    for (int k = 0; k < 8; ++k) {
+        int s = scar_core_e8h_digit_to_signed_i32((pk >> (SCAR_M2E_U32)(k * 2)) & (SCAR_M2E_U32)3u);
+        if (((hm >> (SCAR_M2E_U32)k) & (SCAR_M2E_U32)1u) != (SCAR_M2E_U32)0u) s = -s;
+        out8[k] = (float)s * 0.5f;
+    }
+    SCAR_M2E_U32 rm = rot_m & (SCAR_M2E_U32)3u;
+    if (rm != (SCAR_M2E_U32)0u) {
+        scar_core_twisted_e8_butterfly_inplace_f32(rm - (SCAR_M2E_U32)1u, 0, out8);
+    }
 }

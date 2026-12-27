@@ -1,6 +1,6 @@
 # Categoria F2 — `SCARQW41`, `SCARENG1` (`ScarEngramReader`), `SCARBPE1`, `SCARQW4S/P/C` & `SGM`
 
-> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `F2`** · **`204` Estado 1 + `8` Estado 2 = `212` símbolos (`0` Estado 3)**
+> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `F2`** · **`205` Estado 1 + `8` Estado 2 = `213` símbolos (`0` Estado 3)**
 
 ## Categoria F2 — `SCARQW41`, `SCARENG1` (`ScarEngramReader`), `SCARBPE1`, `SCARQW4S/P/C` & `SGM`
 
@@ -23,7 +23,8 @@
 | `SCAR_QW4_SGM_RAW_ROWS_PER_TG` | `native/include/scar_math_2e_core.inc` | All | Largura `32u` linhas/TG (`4` SGs × `16x16`, `<= 16 KiB` SRAM) de `k_qw4_raw_f16_gemm_sgm` preservando `32` TGs em `hc_down [256×8192]` |
 | `SCAR_QW4_SGM_HOLDER_REL_TOL_F32` | `native/include/scar_math_2e_core.inc` | All | Tolerância relativa `5.0e-4f` (~meio-ULP FP16 `< 1e-3`) da guarda Hölder por célula (`scar_core_qw4_sgm_holder_fail_f32`) |
 | `SCAR_QW4_SGM_HOLDER_MIN_ABS_BITS` | `native/include/scar_math_2e_core.inc` | All | Piso `0x08800000u` (`2^-110`, FTZ-imune em Apple AGX) de `\|raw_v\|` na guarda Hölder por célula (`scar_core_qw4_sgm_holder_fail_f32`) |
-| `scar_core_qw4_sgm_holder_fail_f32` | `native/include/scar_math_2e_core.inc` | All | Guarda Hölder Law-7 por célula bit-level FTZ-imune (NaN/Inf/negativo/`±0.0`/subnormal/overflow) |
+| `SCAR_QW4_SGM_MAX_XROT_ABS_F32` | `native/include/scar_math_2e_core.inc` | All | Limitante exato `32.0f` (`sqrt(1024)`) de `\|x_rot\|` passado a `scar_core_qw4_sgm_holder_fail_f32` contra flush subnormal FP16 de pesos rotacionados `W` |
+| `scar_core_qw4_sgm_holder_fail_f32` | `native/include/scar_math_2e_core.inc` | All | Guarda Hölder Law-7 por célula bit-level FTZ-imune (NaN/Inf/negativo/`±0.0`/subnormal/overflow; cobre também `row_wsub` via `SCAR_QW4_SGM_MAX_XROT_ABS_F32`) |
 | `SCAR_QW4_MOE_MAX_ASSIGN` | `native/include/scar_math_2e_core.inc` | All | Capacidade fixa `1024u` (`128 * 8`) de atribuições MoE por lote |
 | `SCAR_QW4_MOE_SORT_EID_SHIFT` | `native/include/scar_math_2e_core.inc` | All | Deslocamento `10u` (`log2(SCAR_QW4_MOE_MAX_ASSIGN)`) para empacotamento `(eid << 10) \| (b << 3) \| k` em `k_qw4_moe_group_sort` + `static_assert` em `scar_qw4_metal.mm` |
 | `SCAR_QW4_MOE_IND_PREP_GU` | `native/include/scar_math_2e_core.inc` | All | Índice indireto `0u` de `k_qw4_gemv_prep_tiles` MoE `gate_up` |

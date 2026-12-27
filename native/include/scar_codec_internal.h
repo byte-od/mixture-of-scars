@@ -532,6 +532,7 @@ void scar_atomic_file_abort(ScarAtomicFile* af);
 
 void scar_ensure_global_luts(void);
 const float (*scar_get_canonical_e8_lut(void))[8];
+const uint16_t* scar_get_canonical_e8h_orbits_u16(void);
 const float (*scar_get_d4_lut256(void))[4];
 const float*  scar_get_canonical_signs64(void);
 const float (*scar_sci_get_default_d4_lut(void))[4];

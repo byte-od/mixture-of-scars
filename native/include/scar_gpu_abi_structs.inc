@@ -388,14 +388,14 @@ typedef struct ScarGpuBlockGemvParams {
     SCAR_ABI_U32 rows;
     SCAR_ABI_U32 cols;
     SCAR_ABI_U32 blocks_per_row;   /* padded_cols == blocks_per_row << 6 */
-    SCAR_ABI_U32 codec_mode;       /* 0=D4_VQ4, 1=GOSSET_E8, 2=INT4_BLK64, 3=TWISTED_DUAL_E8, 4=RACE4_TWISTED_E8, 5=TWISTED_TRIPLE_E8 */
+    SCAR_ABI_U32 codec_mode;       /* 0=D4_VQ4, 1=GOSSET_E8, 2=INT4_BLK64, 3=TWISTED_DUAL_E8, 4=RACE4_TWISTED_E8, 5=TWISTED_TRIPLE_E8, 6=JOINT_RACE4_E8, 7=E8H_12B, 8=HOLO4_E8H_14B */
     SCAR_ABI_U32 subflags2d;       /* SCAR_SCI2D_SUBFLAG_* */
     SCAR_ABI_U32 scar_rank;        /* 0..64 */
     SCAR_ABI_U32 fwht_width;       /* 64, 512, or 1024 */
     SCAR_ABI_U32 num_col_spikes;   /* K (0 if !COL_SPIKE_FP16) */
     SCAR_ABI_U32 deq_offset;
     SCAR_ABI_U32 codes_offset;
-    SCAR_ABI_U32 shells_offset;    /* 0 if !E8_MULTISHELL && !RACE4_TWISTED_E8 (E8-MS shells_u16 or RACE4 rot_sel_u16) */
+    SCAR_ABI_U32 shells_offset;    /* 0 if !has_aux_u16 (E8-MS shells_u16 or RACE4/JOINT_RACE4/HOLO4_E8H rot_sel_u16) */
     SCAR_ABI_U32 scales_offset;
     SCAR_ABI_U32 gamma_offset;     /* 0 if scar_rank == 0 */
     SCAR_ABI_U32 ta_offset;

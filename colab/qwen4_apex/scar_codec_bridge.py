@@ -40,11 +40,26 @@ SCAR_SCI2D_CODEC_INT4_BLK64        = 2
 SCAR_SCI2D_CODEC_TWISTED_DUAL_E8   = 3
 SCAR_SCI2D_CODEC_RACE4_TWISTED_E8  = 4
 SCAR_SCI2D_CODEC_TWISTED_TRIPLE_E8 = 5
+SCAR_SCI2D_CODEC_JOINT_RACE4_E8    = 6
+SCAR_SCI2D_CODEC_E8H_12B           = 7
+SCAR_SCI2D_CODEC_HOLO4_E8H_14B     = 8
 
+# Keep TWISTED_E8_CODEC_MODES scoped to {3,4,5} until Wave U2C updates twisted_e8_gpu.py!
 TWISTED_E8_CODEC_MODES = frozenset({
     SCAR_SCI2D_CODEC_TWISTED_DUAL_E8,
     SCAR_SCI2D_CODEC_RACE4_TWISTED_E8,
     SCAR_SCI2D_CODEC_TWISTED_TRIPLE_E8,
+})
+
+E8H_CODEC_MODES = frozenset({
+    SCAR_SCI2D_CODEC_E8H_12B,
+    SCAR_SCI2D_CODEC_HOLO4_E8H_14B,
+})
+
+ROT_SEL_CODEC_MODES = frozenset({
+    SCAR_SCI2D_CODEC_RACE4_TWISTED_E8,
+    SCAR_SCI2D_CODEC_JOINT_RACE4_E8,
+    SCAR_SCI2D_CODEC_HOLO4_E8H_14B,
 })
 
 SCAR_SCI2D_SUBFLAG_BILATERAL_DEQ   = 0x0002
@@ -174,6 +189,7 @@ APEX_DENSE_SC2D_SUBS = frozenset({
     SCAR_QW4_SUB_PLE_VALUE_PROJ,
 })
 
+# Keep CODEC_NAME_TO_MODE scoped to modes implemented by twisted_e8_gpu.py until Wave U2C adds modes {6,7,8}!
 CODEC_NAME_TO_MODE = {
     "int4":      SCAR_SCI2D_CODEC_INT4_BLK64,
     "dual-e8":   SCAR_SCI2D_CODEC_TWISTED_DUAL_E8,
@@ -314,10 +330,28 @@ def scar_sci2d_code_stride(codec_mode: int) -> int:
         SCAR_SCI2D_CODEC_TWISTED_DUAL_E8: 16,
         SCAR_SCI2D_CODEC_RACE4_TWISTED_E8: 16,
         SCAR_SCI2D_CODEC_TWISTED_TRIPLE_E8: 24,
+        SCAR_SCI2D_CODEC_JOINT_RACE4_E8: 16,
+        SCAR_SCI2D_CODEC_E8H_12B: 12,
+        SCAR_SCI2D_CODEC_HOLO4_E8H_14B: 12,
     }
     if codec_mode not in strides:
         raise ValueError(f"Unknown codec_mode={codec_mode}")
     return strides[codec_mode]
+
+
+def scar_sci2d_has_aux_u16(codec_mode: int, subflags2d: int) -> bool:
+    if codec_mode == SCAR_SCI2D_CODEC_GOSSET_E8 and (subflags2d & SCAR_SCI2D_SUBFLAG_E8_MULTISHELL) != 0:
+        return True
+    return codec_mode in ROT_SEL_CODEC_MODES
+
+
+def scar_e8h_hamming84_mask(h4: int) -> int:
+    return (
+        (0x1E if (h4 & 1) else 0)
+        ^ (0x2D if (h4 & 2) else 0)
+        ^ (0x4B if (h4 & 4) else 0)
+        ^ (0x87 if (h4 & 8) else 0)
+    )
 
 
 def scar_sci2d_fwht_wide_width(cols: int) -> int:
@@ -1084,6 +1118,14 @@ class ScarCodecLib:
         lib.scar_qw4_writer_abort.argtypes = [ctypes.POINTER(ScarQw4StreamWriter)]
         lib.scar_qw4_writer_abort.restype = None
 
+        lib.scar_get_canonical_e8h_orbits_u16.argtypes = []
+        lib.scar_get_canonical_e8h_orbits_u16.restype = ctypes.POINTER(ctypes.c_uint16)
+
+    def extract_canonical_e8h_orbits_u16(self) -> List[int]:
+        """Pull the exact single-source 256-entry Construction-A E8H orbit table from libscar_codec (0=0xFFFF vacuum)."""
+        ptr = self.lib.scar_get_canonical_e8h_orbits_u16()
+        return [int(ptr[i]) for i in range(256)]
+
     def validate_raw_tensor_bytes(self, data: Any, rows: int, cols: int, kind: int, nbytes: Optional[int] = None) -> None:
         """Fail-closed C11 Law-1 raw-tensor IEEE-754 finiteness + byte-length check (DRY via `_buf_nbytes`)."""
         actual = _buf_nbytes(data)
@@ -1190,6 +1232,11 @@ class ScarCodecLib:
             ("codes_u8", codes_u8, nb * c_stride),
             ("block_scales", block_scales, n_scales * sc_elem),
         ]
+        has_aux = scar_sci2d_has_aux_u16(codec_mode, subflags2d)
+        if has_aux and e8_shells_u16 is None:
+            raise ValueError(f"pack_precomputed_sc2d codec_mode={codec_mode} requires e8_shells_u16")
+        if (not has_aux) and e8_shells_u16 is not None:
+            raise ValueError(f"pack_precomputed_sc2d codec_mode={codec_mode} forbids e8_shells_u16")
         if e8_shells_u16 is not None:
             checks.append(("e8_shells_u16", e8_shells_u16, nb * 2))
         if scar_rank > 0:
@@ -1462,8 +1509,9 @@ class ScarCodecLib:
     def parse_sc2d_header(self, blob: BytesLike, verify_law1: bool = True) -> Dict[str, Any]:
         """
         Parse and C11 Law-1-validate an SC2DSCAR v2 blob (runs full C11 `scar_sci2d_decode_from_buf(..., None, 0)`
-        which invokes `scar_block_view_v6_bind(..., verify_crc=1)`, checking CRCs, span bounds, `codes <= 240`,
-        `c2==0 => rot==0`, valid FP16 deq scales/exps, and exact block counts!).
+        which invokes `scar_block_view_v6_bind(..., verify_crc=1)`, checking CRCs, span bounds, codec-specific
+        invariants (Twisted-E8 `codes <= 240` & active-rot rules; E8H `oi==0 => h4==0 & rot==0`), valid FP16
+        deq scales/exps, and exact block counts!).
         """
         blen = _buf_nbytes(blob)
         if blen is None or blen < SCAR_SCI2D_HDR_BYTES:
@@ -1490,10 +1538,7 @@ class ScarCodecLib:
         bpr = (int(h2.cols) + 63) >> 6
         c_stride = scar_sci2d_code_stride(int(h1.codec_mode))
         code_bytes = int(h1.num_blocks) * c_stride
-        has_aux = (
-            int(h1.codec_mode) == SCAR_SCI2D_CODEC_RACE4_TWISTED_E8
-            or (int(h1.codec_mode) == SCAR_SCI2D_CODEC_GOSSET_E8 and (subflags & SCAR_SCI2D_SUBFLAG_E8_MULTISHELL) != 0)
-        )
+        has_aux = scar_sci2d_has_aux_u16(int(h1.codec_mode), subflags)
         shells_off = int(h1.codes_offset) + align64(code_bytes) if has_aux else 0
         return {
             "rows": int(h2.rows),
@@ -1921,6 +1966,7 @@ def run_bridge_self_test(lib_path: Optional[str] = None) -> None:
         (SCAR_SCI2D_CODEC_TWISTED_DUAL_E8, 16, False),
         (SCAR_SCI2D_CODEC_RACE4_TWISTED_E8, 16, True),
         (SCAR_SCI2D_CODEC_TWISTED_TRIPLE_E8, 24, False),
+        (SCAR_SCI2D_CODEC_JOINT_RACE4_E8, 16, True),
     ):
         codes = bytearray(rows * bpr * stride)
         rots = array.array("H", [0] * (rows * bpr)) if has_rot else None
@@ -1931,7 +1977,8 @@ def run_bridge_self_test(lib_path: Optional[str] = None) -> None:
                 c1 = 1 + ((r * 17 + g * 13) % 240)
                 c2 = 0 if (r == 3 and g == 7) else (1 + ((r * 29 + g * 31) % 240))
                 c3 = 1 + ((r * 43 + g * 7) % 240) if mode == SCAR_SCI2D_CODEC_TWISTED_TRIPLE_E8 else 0
-                m2 = ((r + g) & 3) if (has_rot and c2 != 0) else 0
+                is_joint = (mode == SCAR_SCI2D_CODEC_JOINT_RACE4_E8)
+                m2 = ((r + g) & 3) if (has_rot and ((c1 | c2) != 0 if is_joint else c2 != 0)) else 0
                 base = r * stride
                 codes[base + g] = c1
                 codes[base + 8 + g] = c2
@@ -1940,6 +1987,8 @@ def run_bridge_self_test(lib_path: Optional[str] = None) -> None:
                 if has_rot:
                     rot16 |= (m2 << (2 * g))
                 w8 = list(e8_lut[c1])
+                if is_joint and m2 > 0:
+                    w8 = _py_apply_twisted_q(m2 - 1, w8)
                 if c2 != 0:
                     q2 = _py_apply_twisted_q(m2, e8_lut[c2])
                     for k in range(8):
@@ -1978,6 +2027,60 @@ def run_bridge_self_test(lib_path: Optional[str] = None) -> None:
         assert (dr, dc) == (rows, cols)
         max_diff = max(abs(dec[i] - expected[i]) for i in range(rows * cols))
         assert max_diff < 2e-6, f"Twisted-E8 mode={mode} decode parity mismatch: max_diff={max_diff}"
+
+    # 1a2. Verify Construction-A E8H_12B (7) and HOLO4_E8H_14B (8) via C11 canonical orbit export
+    e8h_orbs = codec.extract_canonical_e8h_orbits_u16()
+    assert len(e8h_orbs) == 256 and e8h_orbs[0] == 0xFFFF and e8h_orbs[1] == 0x0000
+    d2s = (1, -3, 5, 0)
+    for mode in sorted(E8H_CODEC_MODES):
+        is_holo4 = mode in ROT_SEL_CODEC_MODES
+        codes = bytearray(rows * bpr * 12)
+        rots = array.array("H", [0] * (rows * bpr)) if is_holo4 else None
+        expected = [0.0] * (rows * cols)
+        for r in range(rows):
+            rot16 = 0
+            for g in range(8):
+                oi = 0 if (r == 2 and g == 5) else (1 + ((r * 37 + g * 29 + 240) % 255))
+                h4 = 0 if oi == 0 else ((r * 5 + g * 3 + 1) & 15)
+                rm = 0 if (oi == 0 or not is_holo4) else ((r + g) & 3)
+                base = r * 12
+                codes[base + g] = oi
+                if (g & 1) == 0:
+                    codes[base + 8 + (g >> 1)] |= (h4 & 0xF)
+                else:
+                    codes[base + 8 + (g >> 1)] |= ((h4 & 0xF) << 4)
+                if is_holo4:
+                    rot16 |= (rm << (2 * g))
+                w8 = [0.0] * 8
+                if oi != 0:
+                    pk = e8h_orbs[oi]
+                    hm = scar_e8h_hamming84_mask(h4)
+                    for k in range(8):
+                        sv = d2s[(pk >> (k * 2)) & 3]
+                        if (hm >> k) & 1:
+                            sv = -sv
+                        w8[k] = 0.5 * float(sv)
+                    if rm > 0:
+                        w8 = _py_apply_twisted_q(rm - 1, w8)
+                for k in range(8):
+                    expected[r * 64 + g * 8 + k] = w8[k]
+            if rots is not None:
+                rots[r] = rot16
+            fw = _py_fwht64(expected[r * 64:(r + 1) * 64])
+            expected[r * 64:(r + 1) * 64] = [fw[k] * s64[k] for k in range(64)]
+        subf = SCAR_SCI2D_SUBFLAG_BILATERAL_DEQ | SCAR_SCI2D_SUBFLAG_FP16_SCALES
+        blob = codec.pack_precomputed_sc2d(
+            rows=rows, cols=cols, codec_mode=mode, subflags2d=subf,
+            row_m_f16=row_m, row_exp2=row_e, col_m_f16=col_m, col_exp2=col_e,
+            codes_u8=codes, block_scales=scales, e8_shells_u16=rots,
+        )
+        hdr = codec.parse_sc2d_header(memoryview(blob).toreadonly(), verify_law1=True)
+        assert hdr["codec_mode"] == mode and hdr["code_stride"] == 12
+        assert (hdr["shells_offset"] > 0) == is_holo4
+        dec, dr, dc = codec.decode_sc2d(memoryview(blob).toreadonly())
+        assert (dr, dc) == (rows, cols)
+        max_diff = max(abs(dec[i] - expected[i]) for i in range(rows * cols))
+        assert max_diff < 2e-6, f"E8H mode={mode} decode parity mismatch: max_diff={max_diff}"
 
     # 1b. Verify FWHT_WIDE (512) + rademacher0_sign exact parity on RACE4_TWISTED_E8
     w_rows, w_cols = 2, 512

@@ -191,7 +191,8 @@ static inline int scar_test_qw4_append_mat_t2(
  *   bit 7 (128): emit tied RAW_FP16 EMBED_TOKENS without separate LM_HEAD
  *   bit 8 (256): encode dense/MoE/embed projections with Twisted-E8 (Dual/Race4/Triple)
  *   bit 9 (512): adversarial — poison RAW_FP16 EMBED_TOKENS with 0x7E00 (qNaN, must be rejected!)
- *   bit 10 (1024): encode all 6 HC {DOWN,UP} matrices as INT4_BLK64 SC2D_BLOB (HC-INT4) */
+ *   bit 10 (1024): encode all 6 HC {DOWN,UP} matrices as INT4_BLK64 SC2D_BLOB (HC-INT4)
+ *   bit 11 (2048): encode embed/dense/MoE with Wave U2B codecs (JOINT_RACE4_E8, E8H_12B, HOLO4_E8H_14B) */
 #define SCAR_TEST_QW4_FIX_FINAL_HC        1
 #define SCAR_TEST_QW4_FIX_RAW_F16_T2      2
 #define SCAR_TEST_QW4_FIX_BAD_RAW_F16_QKV 4
@@ -203,6 +204,7 @@ static inline int scar_test_qw4_append_mat_t2(
 #define SCAR_TEST_QW4_FIX_TWISTED_E8_MOE  256
 #define SCAR_TEST_QW4_FIX_BAD_NAN_EMBED   512
 #define SCAR_TEST_QW4_FIX_HC_INT4         1024
+#define SCAR_TEST_QW4_FIX_WAVE_U2B_CODECS 2048
 
 static inline int scar_test_qw4_build_full_fixture_custom(
     const char* p_model,
@@ -226,6 +228,7 @@ static inline int scar_test_qw4_build_full_fixture_custom(
     const int flag_twisted   = (use_final_hc_only & SCAR_TEST_QW4_FIX_TWISTED_E8_MOE) != 0;
     const int flag_bad_emb   = (use_final_hc_only & SCAR_TEST_QW4_FIX_BAD_NAN_EMBED) != 0;
     const int flag_hc_int4   = (use_final_hc_only & SCAR_TEST_QW4_FIX_HC_INT4) != 0;
+    const int flag_u2b       = (use_final_hc_only & SCAR_TEST_QW4_FIX_WAVE_U2B_CODECS) != 0;
     const uint32_t D = 64u, V = 128u, HC = flag_no_hcn ? 1u : 4u, HC_LR = 16u;
     const uint32_t E = include_moe ? 4u : 0u;
     const uint32_t K = include_moe ? ((top_k_override > 0u && top_k_override <= 4u) ? top_k_override : 2u) : 0u;
@@ -259,9 +262,11 @@ static inline int scar_test_qw4_build_full_fixture_custom(
             lm_rc = scar_test_qw4_append_f16(&wr, 0xFFFFFFFFu, SCAR_QW4_SUB_LM_HEAD, V, D, 12u, 0.25f);
         }
     } else {
+        uint32_t emb_cm = flag_u2b ? SCAR_SCI2D_CODEC_HOLO4_E8H_14B
+                        : (flag_twisted ? SCAR_SCI2D_CODEC_RACE4_TWISTED_E8 : SCAR_SCI2D_CODEC_GOSSET_E8);
         emb_rc = scar_test_qw4_append_mat(&wr, 0xFFFFFFFFu, SCAR_QW4_SUB_EMBED_TOKENS, V, D,
-                                          flag_twisted ? SCAR_SCI2D_CODEC_RACE4_TWISTED_E8 : SCAR_SCI2D_CODEC_GOSSET_E8,
-                                          flag_twisted ? 0 : 1, 0u, 0, 0u, 11u, 0.35f);
+                                          emb_cm, (emb_cm == SCAR_SCI2D_CODEC_GOSSET_E8) ? 1 : 0,
+                                          0u, 0, 0u, 11u, 0.35f);
         lm_rc  = scar_test_qw4_append_mat(&wr, 0xFFFFFFFFu, SCAR_QW4_SUB_LM_HEAD, V, D, SCAR_SCI2D_CODEC_INT4_BLK64, 0, 4u, 1, 2u, 12u, 0.25f);
     }
     if (emb_rc != 0 || lm_rc != 0) {
@@ -301,8 +306,9 @@ static inline int scar_test_qw4_build_full_fixture_custom(
         (flag_bad_qkv
             ? scar_test_qw4_append_f16(&wr, 0u, SCAR_QW4_SUB_DN_IN_QKV, 2u * D, D, 21u, 0.2f)
             : scar_test_qw4_append_mat_t2(&wr, 0u, SCAR_QW4_SUB_DN_IN_QKV, 2u * D, D,
-                                          flag_twisted ? SCAR_SCI2D_CODEC_TWISTED_TRIPLE_E8 : SCAR_SCI2D_CODEC_GOSSET_E8,
-                                          flag_twisted ? 0 : 1, 2u, 0, 0u, 21u, 0.2f, flag_raw_t2)) != 0 ||
+                                          flag_u2b ? SCAR_SCI2D_CODEC_JOINT_RACE4_E8
+                                          : (flag_twisted ? SCAR_SCI2D_CODEC_TWISTED_TRIPLE_E8 : SCAR_SCI2D_CODEC_GOSSET_E8),
+                                          (flag_u2b || flag_twisted) ? 0 : 1, 2u, 0, 0u, 21u, 0.2f, flag_raw_t2)) != 0 ||
         scar_test_qw4_append_mat_t2(&wr, 0u, SCAR_QW4_SUB_DN_IN_Z, D, D, SCAR_SCI2D_CODEC_GOSSET_E8, 0, 0u, 0, 0u, 22u, 0.2f, flag_raw_t2) != 0 ||
         dn_a_rc != 0 ||
         scar_test_qw4_append_mat_t2(&wr, 0u, SCAR_QW4_SUB_DN_IN_B, 2u, D, SCAR_SCI2D_CODEC_D4_VQ4, 0, 0u, 0, 0u, 24u, 0.1f, flag_raw_t2) != 0 ||
@@ -338,8 +344,9 @@ static inline int scar_test_qw4_build_full_fixture_custom(
                                       (const uint8_t*)ple_hvoc, sizeof(ple_hvoc)) != 0 ||
         /* Asymmetric GQA QSA matching Qwen4-35B ratio: o_in=2*D (128), kv_out=D/2 (32), hd=16 -> n_q=8, n_kv=2 (4:1 GQA), has_q_gate=1 */
         scar_test_qw4_append_mat_t2(&wr, 1u, SCAR_QW4_SUB_QSA_Q_PROJ, 4u * D, D,
-                                    flag_twisted ? SCAR_SCI2D_CODEC_RACE4_TWISTED_E8 : SCAR_SCI2D_CODEC_GOSSET_E8,
-                                    flag_twisted ? 0 : 1, 2u, 1, 0u, 33u, 0.2f, flag_raw_t2) != 0 ||
+                                    flag_u2b ? SCAR_SCI2D_CODEC_E8H_12B
+                                    : (flag_twisted ? SCAR_SCI2D_CODEC_RACE4_TWISTED_E8 : SCAR_SCI2D_CODEC_GOSSET_E8),
+                                    (flag_u2b || flag_twisted) ? 0 : 1, 2u, 1, 0u, 33u, 0.2f, flag_raw_t2) != 0 ||
         scar_test_qw4_append_mat_t2(&wr, 1u, SCAR_QW4_SUB_QSA_K_PROJ, D / 2u, D, SCAR_SCI2D_CODEC_GOSSET_E8, 1, 0u, 0, 0u, 34u, 0.2f, flag_raw_t2) != 0 ||
         scar_test_qw4_append_mat_t2(&wr, 1u, SCAR_QW4_SUB_QSA_V_PROJ, D / 2u, D, SCAR_SCI2D_CODEC_GOSSET_E8, 1, 0u, 0, 0u, 35u, 0.2f, flag_raw_t2) != 0 ||
         scar_test_qw4_append_mat_t2(&wr, 1u, SCAR_QW4_SUB_QSA_O_PROJ, D, 2u * D, SCAR_SCI2D_CODEC_GOSSET_E8, 1, 2u, 0, 1u, 36u, 0.2f, flag_raw_t2) != 0 ||
@@ -385,16 +392,20 @@ static inline int scar_test_qw4_build_full_fixture_custom(
         for (uint32_t step = 0u; e_ok && step < 2u * E; ++step) {
             const uint32_t e  = flag_split_moe ? (step % E) : (step >> 1);
             const uint32_t pk = flag_split_moe ? (step / E) : (step & 1u);
-            const uint32_t cm = flag_twisted
-                ? ((e == 0u) ? SCAR_SCI2D_CODEC_TWISTED_DUAL_E8 :
-                   (e == 1u) ? SCAR_SCI2D_CODEC_RACE4_TWISTED_E8 : SCAR_SCI2D_CODEC_TWISTED_TRIPLE_E8)
-                : ((e == 0u) ? SCAR_SCI2D_CODEC_GOSSET_E8 : ((e == 1u) ? SCAR_SCI2D_CODEC_D4_VQ4 : SCAR_SCI2D_CODEC_INT4_BLK64));
-            const uint32_t sr_gu = flag_twisted ? ((e == 3u) ? 2u : 0u) : ((e & 1u) ? 2u : 0u);
-            const uint32_t sp_gu = (flag_twisted && e == 3u) ? 1u : 0u;
+            const uint32_t cm = flag_u2b
+                ? ((e == 0u) ? SCAR_SCI2D_CODEC_JOINT_RACE4_E8 :
+                   (e == 1u) ? SCAR_SCI2D_CODEC_E8H_12B : SCAR_SCI2D_CODEC_HOLO4_E8H_14B)
+                : (flag_twisted
+                    ? ((e == 0u) ? SCAR_SCI2D_CODEC_TWISTED_DUAL_E8 :
+                       (e == 1u) ? SCAR_SCI2D_CODEC_RACE4_TWISTED_E8 : SCAR_SCI2D_CODEC_TWISTED_TRIPLE_E8)
+                    : ((e == 0u) ? SCAR_SCI2D_CODEC_GOSSET_E8 : ((e == 1u) ? SCAR_SCI2D_CODEC_D4_VQ4 : SCAR_SCI2D_CODEC_INT4_BLK64)));
+            const int use_ms_e   = (cm == SCAR_SCI2D_CODEC_GOSSET_E8) ? 1 : 0;
+            const uint32_t sr_gu = (flag_u2b || flag_twisted) ? ((e == 3u) ? 2u : 0u) : ((e & 1u) ? 2u : 0u);
+            const uint32_t sp_gu = ((flag_u2b || flag_twisted) && e == 3u) ? 1u : 0u;
             if (pk == 0u) {
-                eblobs[idx] = scar_test_qw4_encode_mat(2u * INTER, D, cm, 1, flag_twisted ? 0 : 1, sr_gu, (e == 3u) ? 1 : 0, 0, sp_gu, 600u + l * 100u + e * 2u, 0.15f, &elens[idx]);
+                eblobs[idx] = scar_test_qw4_encode_mat(2u * INTER, D, cm, 1, use_ms_e, sr_gu, (e == 3u) ? 1 : 0, 0, sp_gu, 600u + l * 100u + e * 2u, 0.15f, &elens[idx]);
             } else {
-                eblobs[idx] = scar_test_qw4_encode_mat(D, INTER, cm, 1, flag_twisted ? 0 : 1, 0u, 0, 0, 0u, 601u + l * 100u + e * 2u, 0.15f, &elens[idx]);
+                eblobs[idx] = scar_test_qw4_encode_mat(D, INTER, cm, 1, use_ms_e, 0u, 0, 0, 0u, 601u + l * 100u + e * 2u, 0.15f, &elens[idx]);
             }
             if (!eblobs[idx]) { e_ok = 0; break; }
             ents[idx].expert_id = e; ents[idx].proj_kind = pk; ents[idx].blob = eblobs[idx]; ents[idx].byte_len = (uint32_t)elens[idx];

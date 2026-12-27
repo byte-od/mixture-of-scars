@@ -69,6 +69,9 @@ static int cmd_info(const char* path) {
                                : (h.codec_mode == SCAR_SCI2D_CODEC_TWISTED_DUAL_E8) ? "TWISTED_DUAL_E8"
                                : (h.codec_mode == SCAR_SCI2D_CODEC_RACE4_TWISTED_E8) ? "RACE4_TWISTED_E8"
                                : (h.codec_mode == SCAR_SCI2D_CODEC_TWISTED_TRIPLE_E8) ? "TWISTED_TRIPLE_E8"
+                               : (h.codec_mode == SCAR_SCI2D_CODEC_JOINT_RACE4_E8) ? "JOINT_RACE4_E8"
+                               : (h.codec_mode == SCAR_SCI2D_CODEC_E8H_12B) ? "E8H_12B"
+                               : (h.codec_mode == SCAR_SCI2D_CODEC_HOLO4_E8H_14B) ? "HOLO4_E8H_14B"
                                : "UNKNOWN";
         if ((h.flags & SCAR_V6_FLAG_2D_SCAR) != 0u && mv.byte_len >= 128u) {
             ScarV6Scar2DHeader h2d;
