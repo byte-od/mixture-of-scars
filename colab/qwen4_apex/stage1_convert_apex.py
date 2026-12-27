@@ -399,15 +399,17 @@ def build_calibration_batches(
     hf_dataset: str = "auto",
 ) -> List[torch.Tensor]:
     """
-    Build deterministic [batch_size, seq_len] calibration batches totaling ~total_tokens:
-      - Interleaves multi-domain seed snippets cleanly with WikiText-103 across the first 80% of batches,
-        and reserves the final 20% strictly for distinct unseen WikiText-103 documents (when online).
+    Build deterministic [batch_size, seq_len] multi-domain calibration batches totaling ~total_tokens:
+      - Interleaves multi-domain prose (WikiText-103), math reasoning (GSM8K), code instructions
+        (Python/C/Rust/SQL/JSON), and PT/EN `<|im_start|>` chat across the first 80% of batches,
+        and reserves the final 20% strictly for distinct unseen WikiText-103 documents (when online)
+        so Stage-2A's held-out gate stays 100% disjoint!
     """
     stride = batch_size * seq_len
     need_tokens = max(total_tokens, stride)
 
     seed_tokens: List[int] = []
-    seed_cap = min(need_tokens // 10, 24576)
+    seed_cap = min(max(stride, int(need_tokens * 0.15)), 32768)
     idx = 0
     while len(seed_tokens) < seed_cap:
         doc = _CALIB_SEED_DOCUMENTS[idx % len(_CALIB_SEED_DOCUMENTS)]
@@ -422,12 +424,13 @@ def build_calibration_batches(
         idx += 1
 
     wiki_tokens: List[int] = []
+    extra_streams: List[List[int]] = []
     if hf_dataset != "offline":
         try:
             from datasets import load_dataset
             for ds_name, ds_cfg, split, col in (
-                ("wikitext", "wikitext-103-raw-v1", "train", "text"),
                 ("Salesforce/wikitext", "wikitext-103-raw-v1", "train", "text"),
+                ("wikitext", "wikitext-103-raw-v1", "train", "text"),
             ):
                 if len(wiki_tokens) >= need_tokens:
                     break
@@ -453,31 +456,100 @@ def build_calibration_batches(
                     break
                 except Exception as exc:
                     print(f"[Calib] Optional dataset {ds_name} skipped ({exc}); trying fallback...")
+
+            # Stream open ungated Math (GSM8K) + Code instructions so Hessians cover non-WikiText subspaces!
+            mc_quota = int(need_tokens * 0.15)
+            for label, ds_name, ds_cfg, split, fmt_fn in (
+                (
+                    "GSM8K-math", "openai/gsm8k", "main", "train",
+                    lambda r: (
+                        f"<|im_start|>user\n{r.get('question', '')}<|im_end|>\n"
+                        f"<|im_start|>assistant\n<think>Solving step by step.</think>\n{r.get('answer', '')}<|im_end|>\n"
+                    ),
+                ),
+                (
+                    "Python-code", "iamtarun/python_code_instructions_18k_alpaca", None, "train",
+                    lambda r: (
+                        f"<|im_start|>user\n{r.get('instruction', '')}\n{r.get('input', '')}<|im_end|>\n"
+                        f"<|im_start|>assistant\n<think>Writing clean code.</think>\n{r.get('output', '')}<|im_end|>\n"
+                    ),
+                ),
+            ):
+                ds_toks: List[int] = []
+                try:
+                    ds = (
+                        load_dataset(ds_name, ds_cfg, split=split, streaming=True)
+                        if ds_cfg is not None else load_dataset(ds_name, split=split, streaming=True)
+                    )
+                    buf = []
+                    for row in ds:
+                        txt = fmt_fn(row)
+                        if len(txt) >= 60:
+                            buf.append(txt)
+                            if len(buf) >= 16:
+                                ids = tokenizer.encode("".join(buf), add_special_tokens=False)
+                                if ids:
+                                    ds_toks.extend(ids)
+                                buf.clear()
+                                if len(ds_toks) >= mc_quota:
+                                    break
+                    if buf and len(ds_toks) < mc_quota:
+                        ids = tokenizer.encode("".join(buf), add_special_tokens=False)
+                        if ids:
+                            ds_toks.extend(ids)
+                    if ds_toks:
+                        extra_streams.append(ds_toks)
+                    print(f"[Calib] Streamed {len(ds_toks):,} {label} tokens using {ds_name}")
+                except Exception as exc:
+                    print(f"[Calib] Optional {label} dataset {ds_name} skipped ({exc}); continuing.")
         except ImportError:
             print("[Calib] `datasets` unavailable; using built-in deterministic multi-domain corpus.")
 
+    # Round-robin interleave seed (C/Rust/SQL/PT/JSON) + Math (GSM8K) + Code in 256-tok slices so every batch is balanced!
+    all_dom_streams = [s for s in ([seed_tokens] + extra_streams) if s]
+    domain_tokens: List[int] = []
+    stream_pos = [0] * len(all_dom_streams)
+    while any(stream_pos[i] < len(all_dom_streams[i]) for i in range(len(all_dom_streams))):
+        for i, st in enumerate(all_dom_streams):
+            p = stream_pos[i]
+            if p < len(st):
+                domain_tokens.extend(st[p:p + 256])
+                stream_pos[i] = p + 256
     token_pool: List[int] = []
-    if len(wiki_tokens) >= need_tokens - len(seed_tokens):
-        train_target = int(need_tokens * 0.8)
-        s_pos = 0
+    train_target = int(need_tokens * 0.8)
+    n_tr_batches = train_target // stride
+    train_pool_cap = (n_tr_batches * stride) if n_tr_batches > 0 else train_target
+    chunk_d = (
+        min(int(stride * 0.45), max(256, len(domain_tokens) // max(1, n_tr_batches)))
+        if (domain_tokens and n_tr_batches > 0) else 0
+    )
+    chunk_w = max(1, stride - chunk_d)
+    est_dom_used = min(len(domain_tokens), max(1, n_tr_batches) * chunk_d) if chunk_d > 0 else 0
+    need_wiki_for_disjoint_tail = max(stride, need_tokens - est_dom_used)
+
+    if len(wiki_tokens) >= need_wiki_for_disjoint_tail:
+        d_pos = 0
         w_pos = 0
-        chunk_s = max(256, len(seed_tokens) // max(1, (train_target // stride)))
-        chunk_w = max(512, stride - chunk_s)
-        while len(token_pool) < train_target:
-            if s_pos < len(seed_tokens):
-                token_pool.extend(seed_tokens[s_pos:s_pos + chunk_s])
-                s_pos += chunk_s
-            if w_pos < len(wiki_tokens):
-                token_pool.extend(wiki_tokens[w_pos:w_pos + chunk_w])
-                w_pos += chunk_w
-            else:
+        while len(token_pool) < train_pool_cap:
+            rem_tr = train_pool_cap - len(token_pool)
+            if chunk_d > 0 and d_pos < len(domain_tokens):
+                take_d = min(chunk_d, rem_tr, len(domain_tokens) - d_pos)
+                token_pool.extend(domain_tokens[d_pos:d_pos + take_d])
+                d_pos += take_d
+                rem_tr -= take_d
+            if rem_tr > 0 and w_pos < len(wiki_tokens):
+                take_w = min(chunk_w, rem_tr, len(wiki_tokens) - w_pos)
+                token_pool.extend(wiki_tokens[w_pos:w_pos + take_w])
+                w_pos += take_w
+            elif rem_tr > 0:
                 break
+        # Strictly unseen disjoint WikiText-103 tail starting on an exact batch boundary!
         rem = need_tokens - len(token_pool)
         if rem > 0 and w_pos < len(wiki_tokens):
             token_pool.extend(wiki_tokens[w_pos:w_pos + rem])
     else:
         token_pool.extend(wiki_tokens)
-        token_pool.extend(seed_tokens)
+        token_pool.extend(domain_tokens)
 
     v_idx = 0
     while len(token_pool) < need_tokens:
@@ -1214,6 +1286,7 @@ def _pack_single_layer_apex(
     prev_write_fut: Optional[Future],
     device: torch.device,
     preloaded_experts: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
+    max_fb_energy: float = 0.50,
 ) -> Future:
     """
     Single-source per-layer Apex packing with 3-way pipeline overlap:
@@ -1335,6 +1408,8 @@ def _pack_single_layer_apex(
 
     snr_sig_gpu = torch.zeros((), dtype=torch.float64, device=device)
     snr_noi_gpu = {c: torch.zeros((), dtype=torch.float64, device=device) for c in codec_names}
+    wsnr_sig_gpu = torch.zeros((), dtype=torch.float64, device=device)
+    wsnr_noi_gpu = {c: torch.zeros((), dtype=torch.float64, device=device) for c in codec_names}
     any_twisted = any(CODEC_NAME_TO_MODE[c] != SCAR_SCI2D_CODEC_INT4_BLK64 for c in codec_names)
     slab_futs_by_codec: Dict[str, List[Tuple[int, int, Any]]] = {c: [] for c in codec_names}
 
@@ -1423,10 +1498,26 @@ def _pack_single_layer_apex(
                 h_dn_rot = apply_block_fwht_to_hessian(h_dn_norm, fw_dn if fw_dn > 0 else 64)
                 del h_dn_sm, h_dn_norm, h_dn_scale, cs_dn
 
-                shared_ldlq_gu = block8_cholesky_ldlq_factors_batched(h_gu_rot, damp_frac=damp_frac)
+                # Condition-controlled Ledoit-Wolf LDLQ (unified ridge units across H_gu & H_dn!):
+                #   - H_gu (d_model=2048 outlier manifold): strong damping >= 0.25 + hard feedback ceiling!
+                #   - H_dn (per-expert 512x512): exact Ledoit-Wolf ridge alpha/(1-alpha) == C/cnt, floored by damp_frac,
+                #     pure isotropic (1e6 -> L=I) for cold experts (< 64 tokens) + hard feedback ceiling max_fb_energy!
+                damp_gu_eff = max(float(damp_frac), 0.25)
+                shared_ldlq_gu = block8_cholesky_ldlq_factors_batched(
+                    h_gu_rot, damp_frac=damp_gu_eff, max_fb_energy=max_fb_energy
+                )
                 del h_gu_rot
-                shared_ldlq_dn = block8_cholesky_ldlq_factors_batched(h_dn_rot, damp_frac=damp_frac)
+                cnt_b = exp_tok_cnt_l[e0:e1].to(device=device, dtype=torch.float32)
+                lw_ridge_dn = torch.maximum(
+                    torch.full_like(cnt_b, float(damp_frac)),
+                    float(dn_c) / cnt_b.clamp_min(1.0),
+                )
+                damp_dn_vec = torch.where(cnt_b < 64.0, 1.0e6, lw_ridge_dn)
+                shared_ldlq_dn = block8_cholesky_ldlq_factors_batched(
+                    h_dn_rot, damp_frac=damp_dn_vec, max_fb_energy=max_fb_energy
+                )
                 snr_sig_gpu.add_((torch.bmm(w_dn_rot, h_dn_rot) * w_dn_rot).sum(dtype=torch.float64))
+                wsnr_sig_gpu.add_((w_dn_rot * w_dn_rot).sum(dtype=torch.float64))
 
                 gpu_results: List[Tuple[str, int, Dict[str, Any], Dict[str, Any]]] = []
                 for cname in codec_names:
@@ -1443,6 +1534,7 @@ def _pack_single_layer_apex(
                     )
                     e_dn_rot = w_dn_rot - q_dn["W_hat_rot"]
                     snr_noi_gpu[cname].add_((torch.bmm(e_dn_rot, h_dn_rot) * e_dn_rot).sum(dtype=torch.float64))
+                    wsnr_noi_gpu[cname].add_((e_dn_rot * e_dn_rot).sum(dtype=torch.float64))
                     del q_dn["W_hat_rot"], e_dn_rot
                     gpu_results.append((cname, cmode, q_gu, q_dn))
 
@@ -1495,10 +1587,16 @@ def _pack_single_layer_apex(
 
     sig_val = float(snr_sig_gpu.item())
     noi_vals = {cn: float(snr_noi_gpu[cn].item()) for cn in codec_names}
+    wsig_val = float(wsnr_sig_gpu.item())
+    wnoi_vals = {cn: float(wsnr_noi_gpu[cn].item()) for cn in codec_names}
     snr_str = " | ".join(
         f"{cn}=int4"
         if CODEC_NAME_TO_MODE[cn] == SCAR_SCI2D_CODEC_INT4_BLK64
-        else (f"{cn}={10.0 * math.log10(sig_val / max(noi_vals[cn], 1e-30)):.2f}dB" if sig_val > 0.0 else f"{cn}=n/a")
+        else (
+            f"{cn}=H:{10.0 * math.log10(sig_val / max(noi_vals[cn], 1e-30)):.2f}dB/"
+            f"W:{10.0 * math.log10(wsig_val / max(wnoi_vals[cn], 1e-30)):.2f}dB"
+            if (sig_val > 0.0 and wsig_val > 0.0) else f"{cn}=n/a"
+        )
         for cn in codec_names
     )
 
@@ -1610,6 +1708,7 @@ def run_stage1_full_mode(
     anchor_tokens_per_layer: int = 4096,
     distill_logit_positions: int = 4096,
     align_routers: bool = False,
+    max_fb_energy: float = 0.50,
 ) -> Dict[str, str]:
     from transformers import AutoConfig, AutoModelForCausalLM, AutoTokenizer
 
@@ -1882,6 +1981,7 @@ def run_stage1_full_mode(
                     anchors_x_cat[l], anchors_tids_cat[l], anchors_tw_cat[l],
                     align_routers and layer_saw_teacher_gate[l],
                     expert_batch, beam_k, damp_frac, dense_pool, pack_pool, write_pool, prev_wf, gpu_dev,
+                    max_fb_energy=max_fb_energy,
                 )
                 del H_gu_l, H_gd_l, H_dn_triu_l
             if prev_wf is not None:
@@ -2091,6 +2191,7 @@ def run_stage1_streaming_mode(
     anchor_tokens_per_layer: int = 4096,
     distill_logit_positions: int = 4096,
     align_routers: bool = False,
+    max_fb_energy: float = 0.50,
 ) -> Dict[str, str]:
     """Zero-OOM 1-Layer-at-a-Time Streaming Pipeline for A100 40 GB High-RAM (83.5 GiB RAM)."""
     from transformers import AutoConfig, AutoModelForCausalLM, AutoTokenizer
@@ -2366,7 +2467,7 @@ def run_stage1_streaming_mode(
                     dense_rms_l, shared_rms_l, H_gu_n, H_gd_n, H_dn_n, exp_cnt_cpu,
                     x_cat, tids_cat, tw_cat, align_routers and layer_saw_teacher_gate[l],
                     expert_batch, beam_k, damp_frac, dense_pool, pack_pool, write_pool, prev_wf, gpu_dev,
-                    preloaded_experts=preloaded_exp,
+                    preloaded_experts=preloaded_exp, max_fb_energy=max_fb_energy,
                 )
                 del preloaded_exp, H_gu_n, H_gd_n, H_dn_n
                 reader.clear_handles()
@@ -2567,7 +2668,8 @@ def main() -> None:
     ap.add_argument("--anchor-tokens-per-layer", type=int, default=4096, help="Uniformly sampled anchors per layer for Stage 2A")
     ap.add_argument("--align-routers", action="store_true", help="Opt-in margin-guarded Top-K Tsallis-1.5 router alignment")
     ap.add_argument("--beam-k", type=int, default=16)
-    ap.add_argument("--damp-frac", type=float, default=0.01)
+    ap.add_argument("--damp-frac", type=float, default=0.15, help="Baseline Ledoit-Wolf LDLQ damping (default 0.15)")
+    ap.add_argument("--max-fb-energy", type=float, default=0.50, help="Hard ceiling on max_j ||L_{>j,j}||_2^2 (0=off)")
     ap.add_argument("--hf-dataset", default="auto", choices=["auto", "offline"])
     ap.add_argument("--lib-path", default=None)
     args = ap.parse_args()
@@ -2604,6 +2706,8 @@ def main() -> None:
         raise ValueError(f"--anchor-tokens-per-layer must be >= 0, got {args.anchor_tokens_per_layer}")
     if not math.isfinite(args.damp_frac) or args.damp_frac <= 0.0:
         raise ValueError(f"--damp-frac must be finite and > 0, got {args.damp_frac}")
+    if not math.isfinite(args.max_fb_energy) or args.max_fb_energy < 0.0:
+        raise ValueError(f"--max-fb-energy must be finite and >= 0, got {args.max_fb_energy}")
 
     gpu_name, vram_gib, ram_gib, disk_gib = detect_hardware_gb()
     mode = resolve_execution_mode(args.mode, vram_gib, ram_gib)
@@ -2614,7 +2718,8 @@ def main() -> None:
         f"[Stage 1] Hardware: GPU={gpu_name} ({vram_gib:.1f} GiB VRAM) | "
         f"RAM={ram_gib:.1f} GiB | Free Disk={disk_gib:.1f} GiB | Mode={mode} | "
         f"codecs={codec_names} | calib_tokens={calib_tokens:,} (seq_len={seq_len}) | "
-        f"expert_batch={expert_batch} | SCAR_NUM_THREADS={os.environ.get('SCAR_NUM_THREADS')}"
+        f"expert_batch={expert_batch} | damp_frac={args.damp_frac} | max_fb_energy={args.max_fb_energy} | "
+        f"SCAR_NUM_THREADS={os.environ.get('SCAR_NUM_THREADS')}"
     )
     min_out_gib = 18.0 * len(codec_names)
     if disk_gib < min_out_gib:
@@ -2638,14 +2743,14 @@ def main() -> None:
             codec, args.model_id, args.out_dir, args.cache_dir, codec_names,
             calib_tokens, seq_len, args.batch_size, expert_batch, args.beam_k, args.damp_frac,
             args.hf_dataset, anchor_tokens_per_layer=args.anchor_tokens_per_layer,
-            align_routers=args.align_routers,
+            align_routers=args.align_routers, max_fb_energy=args.max_fb_energy,
         )
     else:
         out_paths = run_stage1_streaming_mode(
             codec, args.model_id, args.out_dir, args.cache_dir, codec_names,
             calib_tokens, seq_len, args.batch_size, expert_batch, args.beam_k, args.damp_frac,
             args.hf_dataset, anchor_tokens_per_layer=args.anchor_tokens_per_layer,
-            align_routers=args.align_routers,
+            align_routers=args.align_routers, max_fb_energy=args.max_fb_energy,
         )
 
     if args.purge_hf_cache:

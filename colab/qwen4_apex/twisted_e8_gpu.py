@@ -28,7 +28,7 @@ Strictly isolated outside `native/`.
 from __future__ import annotations
 
 import math
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Dict, Optional, Tuple, Union
 
 import torch
 
@@ -1146,18 +1146,22 @@ def weighted_bilateral_ruiz_gpu(
 
 @torch.no_grad()
 def block8_cholesky_ldlq_factors_batched(
-    H: torch.Tensor,           # [G, C, C] or [C, C]
-    damp_frac: float = 0.01,
+    H: torch.Tensor,                              # [G, C, C] or [C, C]
+    damp_frac: Union[float, torch.Tensor] = 0.15, # scalar or [G] per-expert damping (Ledoit-Wolf)
+    max_fb_energy: float = 0.50,                  # hard ceiling on max_j ||L_{>j, j}||_2^2 (0=disable)
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """
     Exact scale-normalized Batched Block-8 LDL^T decomposition of symmetric PSD H [G, C, C]:
-        (H[g] / s_g) + damp_frac * I = L[g] @ D[g] @ L[g]^T  (LDLQ is scale-invariant in H!)
-      - Accepts valid PSD Hessians down to `1e-30` (never discards valid low-energy experts!).
-      - Runs fast FP32 `cholesky_ex` + `solve_triangular` on the unit-normalized damped batch
-        (halves peak VRAM 10 -> 4 GiB and speeds up G4 Blackwell 1:64 FP64 by ~10x!).
-      - Automatically escalates any `info != 0` or non-finite `L`/`C_diag` index to exact FP64
-        with escalating damping `(1x, 3x, 10x, 30x, 100x)` -> fallback to `I` if still non-finite!
+        (H[g] / s_g) + damp_g * I = L[g] @ D[g] @ L[g]^T  (LDLQ is scale-invariant in H!)
+      - Supports scalar OR per-expert `[G]` Ledoit-Wolf `damp_frac` (`>= 1e5` -> pure isotropic `I`).
+      - Runs fast FP32 `cholesky_ex` + `solve_triangular` on the unit-normalized damped batch.
+      - Enforces a hard spectral feedback-energy ceiling `max_j ||L_{>j, j}||_2^2 <= max_fb_energy`
+        (when `max_fb_energy > 0`): automatically escalates per-expert damping in FP64 `(1x..512x)`
+        whenever a rank-deficient/outlier Hessian would amplify LDLQ null-space noise, falling back
+        cleanly to `I` if still above ceiling!
     """
+    if not math.isfinite(float(max_fb_energy)) or float(max_fb_energy) < 0.0:
+        raise ValueError(f"max_fb_energy must be finite and >= 0, got {max_fb_energy}")
     squeeze = (H.ndim == 2)
     Hb = H.unsqueeze(0) if squeeze else H
     G, C_dim, C_dim2 = Hb.shape
@@ -1165,15 +1169,34 @@ def block8_cholesky_ldlq_factors_batched(
     B = C_dim // 8
     dev = Hb.device
 
+    if isinstance(damp_frac, torch.Tensor):
+        dv = damp_frac.to(device=dev, dtype=torch.float32).reshape(-1)
+        if dv.numel() == 1:
+            dv = dv.expand(G).clone()
+        elif dv.numel() != G:
+            raise ValueError(f"damp_frac tensor length {dv.numel()} != G={G}")
+        pos_inf = torch.isposinf(dv)
+        valid_pos = torch.isfinite(dv) & (dv > 0.0)
+        damp_vec = torch.where(pos_inf, 1.0e6, torch.where(valid_pos, dv, 0.15)).clamp(1.0e-4, 1.0e6)
+    else:
+        df_raw = float(damp_frac)
+        if math.isinf(df_raw) and df_raw > 0.0:
+            df_s = 1.0e6
+        elif math.isfinite(df_raw) and df_raw > 0.0:
+            df_s = min(max(df_raw, 1.0e-4), 1.0e6)
+        else:
+            df_s = 0.15
+        damp_vec = torch.full((G,), df_s, dtype=torch.float32, device=dev)
+
     H32 = torch.nan_to_num(Hb.to(torch.float32), nan=0.0, posinf=0.0, neginf=0.0)
     H32 = (H32 + H32.transpose(-1, -2)).mul_(0.5)
 
     diag_mean = torch.diagonal(H32, dim1=-2, dim2=-1).to(torch.float64).mean(dim=-1)
-    valid = torch.isfinite(diag_mean) & (diag_mean > 1.0e-30)
+    valid = torch.isfinite(diag_mean) & (diag_mean > 1.0e-30) & (damp_vec < 1.0e5)
 
     scale32 = torch.where(valid, diag_mean, 1.0).to(torch.float32)
     H32.div_(scale32.view(G, 1, 1))
-    lam = torch.where(valid, float(damp_frac), 0.0)
+    lam = torch.where(valid, damp_vec, 0.0)
 
     if not bool(valid.all().item()):
         eye32 = torch.eye(C_dim, dtype=torch.float32, device=dev)
@@ -1192,23 +1215,37 @@ def block8_cholesky_ldlq_factors_batched(
     L = sol32.permute(0, 3, 1, 2).reshape(G, C_dim, C_dim).contiguous()
     del sol32
 
+    mask_upper = torch.triu(torch.ones((B, B), dtype=torch.bool, device=dev), diagonal=1)
+    eye8_1 = torch.eye(8, dtype=torch.float32, device=dev)
+    L_blk = L.reshape(G, B, 8, B, 8)
+    L_blk.masked_fill_(mask_upper.view(1, B, 1, B, 1), 0.0)
+    L_blk.diagonal(dim1=1, dim2=3).copy_(eye8_1.view(1, 8, 8, 1))
+
     bad_mask = (
         (info32 != 0)
         | (~torch.isfinite(C_diag_f32).all(dim=(-1, -2, -3)))
         | (~torch.isfinite(L).all(dim=(-1, -2)))
     )
+    if max_fb_energy > 0.0:
+        L_off = L.clone()
+        L_off.reshape(G, B, 8, B, 8).diagonal(dim1=1, dim2=3).zero_()
+        fb_energy = (L_off * L_off).sum(dim=-2).amax(dim=-1)
+        del L_off
+        bad_mask = bad_mask | (valid & ((~torch.isfinite(fb_energy)) | (fb_energy > float(max_fb_energy))))
+
     bad_ids = bad_mask.nonzero(as_tuple=False).flatten().tolist()
     if bad_ids:
         eye64 = torch.eye(C_dim, dtype=torch.float64, device=dev)
         eye32 = torch.eye(C_dim, dtype=torch.float32, device=dev)
-        eye8 = torch.eye(8, dtype=torch.float32, device=dev).unsqueeze(0).expand(B, 8, 8)
+        eye8 = eye8_1.unsqueeze(0).expand(B, 8, 8)
         for gi in bad_ids:
             ok = False
             if bool(valid[gi].item()):
                 h64 = torch.nan_to_num(Hb[gi].to(torch.float64), nan=0.0, posinf=0.0, neginf=0.0)
                 h64 = (h64 + h64.transpose(-1, -2)).mul_(0.5).div_(float(diag_mean[gi].item()))
-                for mult in (1.0, 3.0, 10.0, 30.0, 100.0):
-                    c_try, inf_try = torch.linalg.cholesky_ex(h64 + (damp_frac * mult) * eye64)
+                base_d = float(damp_vec[gi].item())
+                for mult in (1.0, 2.0, 4.0, 8.0, 16.0, 32.0, 64.0, 128.0, 512.0):
+                    c_try, inf_try = torch.linalg.cholesky_ex(h64 + (base_d * mult) * eye64)
                     if int(inf_try.item()) == 0:
                         cd64 = c_try.reshape(B, 8, B, 8).diagonal(dim1=0, dim2=2).permute(2, 0, 1).contiguous()
                         rhs64 = c_try.reshape(C_dim, B, 8).permute(1, 2, 0)
@@ -1216,6 +1253,16 @@ def block8_cholesky_ldlq_factors_batched(
                         lg = s64.permute(2, 0, 1).reshape(C_dim, C_dim).to(torch.float32)
                         cdg = cd64.to(torch.float32)
                         if bool(torch.isfinite(lg).all().item()) and bool(torch.isfinite(cdg).all().item()):
+                            lg_b = lg.reshape(B, 8, B, 8)
+                            lg_b.masked_fill_(mask_upper.view(B, 1, B, 1), 0.0)
+                            lg_b.diagonal(dim1=0, dim2=2).copy_(eye8_1.view(8, 8, 1))
+                            if max_fb_energy > 0.0:
+                                lg_off = lg.clone()
+                                lg_off.reshape(B, 8, B, 8).diagonal(dim1=0, dim2=2).zero_()
+                                fb_g = float((lg_off * lg_off).sum(dim=0).amax().item())
+                                del lg_off
+                                if not math.isfinite(fb_g) or fb_g > float(max_fb_energy):
+                                    continue
                             L[gi].copy_(lg)
                             C_diag_f32[gi].copy_(cdg)
                             ok = True
@@ -1223,11 +1270,6 @@ def block8_cholesky_ldlq_factors_batched(
             if not ok:
                 L[gi].copy_(eye32)
                 C_diag_f32[gi].copy_(eye8)
-
-    L_blk = L.reshape(G, B, 8, B, 8)
-    mask_upper = torch.triu(torch.ones((B, B), dtype=torch.bool, device=dev), diagonal=1)
-    L_blk.masked_fill_(mask_upper.view(1, B, 1, B, 1), 0.0)
-    L_blk.diagonal(dim1=1, dim2=3).copy_(torch.eye(8, dtype=torch.float32, device=dev).view(1, 8, 8, 1))
 
     if squeeze:
         return L[0], C_diag_f32[0]
@@ -1966,7 +2008,7 @@ def verify_gpu_math_against_c11(codec: ScarCodecLib, device: torch.device) -> No
     C_dim = 128
     A = torch.sin(torch.arange(2 * C_dim * C_dim, dtype=torch.float32, device=device).reshape(2, C_dim, C_dim) * 0.11)
     H = torch.bmm(A.transpose(-1, -2), A) / C_dim + 0.1 * torch.eye(C_dim, device=device).unsqueeze(0)
-    L, C_diag = block8_cholesky_ldlq_factors_batched(H, damp_frac=0.01)
+    L, C_diag = block8_cholesky_ldlq_factors_batched(H, damp_frac=0.01, max_fb_energy=0.0)
     for g in range(2):
         D_full = torch.zeros((C_dim, C_dim), dtype=torch.float32, device=device)
         for b in range(C_dim // 8):
@@ -2082,6 +2124,28 @@ def verify_gpu_math_against_c11(codec: ScarCodecLib, device: torch.device) -> No
     tw_adv[0].zero_()
     W_adv_out, _, _ = align_moe_gate_topk_tsallis15_gpu(W_r256, X_adv, tid256, tw_adv, steps=10)
     assert bool(torch.isfinite(W_adv_out).all().item()) and float(W_adv_out.abs().max().item()) > 1.0e-3
+
+    # 5d. Verify Rank-Deficient / Extreme-Condition LDLQ Feedback-Energy Guard (prevents null-space W-SNR collapse!)
+    U_rd = torch.sin(torch.arange(2 * 128 * 24, dtype=torch.float32, device=device).reshape(2, 128, 24) * 0.23)
+    H_rd = torch.bmm(U_rd, U_rd.transpose(-1, -2)) / 24.0
+    dv_rd = torch.tensor([0.15, 1.0e6], dtype=torch.float32, device=device)
+    L_rd, Cd_rd = block8_cholesky_ldlq_factors_batched(H_rd, damp_frac=dv_rd, max_fb_energy=0.50)
+    L_rd_off = L_rd.clone()
+    L_rd_off.reshape(2, 16, 8, 16, 8).diagonal(dim1=1, dim2=3).zero_()
+    fb_rd = (L_rd_off * L_rd_off).sum(dim=-2).amax(dim=-1)
+    assert float(fb_rd[0].item()) <= 0.50 + 1e-4 and float(fb_rd[1].item()) < 1e-6, f"LDLQ fb_energy exceeded ceiling: {fb_rd}"
+    k_rd = torch.arange(2 * 32 * 128, dtype=torch.float64, device=device)
+    W_rd = fwht_lastdim(torch.sin(k_rd * k_rd * 0.13 + k_rd * 0.31).to(torch.float32).reshape(2, 32, 128), 64)
+    for cm_rd, min_wsnr in ((SCAR_SCI2D_CODEC_TWISTED_TRIPLE_E8, 14.0), (SCAR_SCI2D_CODEC_RACE4_TWISTED_E8, 10.0)):
+        q_rd = quantize_twisted_e8_ldlq_batched_gpu(W_rd, (L_rd, Cd_rd), cm_rd, e8_lut, U2_raw, U3_raw, beam_k=16, return_w_hat=True)
+        snrs_g = []
+        for gi in range(2):
+            w_sig = float((W_rd[gi] * W_rd[gi]).sum(dtype=torch.float64).item())
+            w_noi = float(((W_rd[gi] - q_rd["W_hat_rot"][gi]) ** 2).sum(dtype=torch.float64).item())
+            snrs_g.append(10.0 * math.log10(max(w_sig, 1e-30) / max(w_noi, 1e-30)))
+        assert snrs_g[0] >= min_wsnr and snrs_g[0] >= snrs_g[1] - 0.6, (
+            f"Rank-deficient LDLQ W-SNR collapsed for mode={cm_rd}: guarded={snrs_g[0]:.2f}dB vs iso={snrs_g[1]:.2f}dB"
+        )
 
     # 5b. Verify LDLQ zero-scale exact Schur error (must NOT falsely wipe non-zero blocks or under-report 0.0!)
     W_tiny = torch.full((1, 4, 64), 1.0e-9, dtype=torch.float32, device=device)

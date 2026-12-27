@@ -63,7 +63,7 @@ python3 /content/mixture-of-scars/colab/qwen4_apex/stage2a_distill_apex.py --sel
 > **O que roda em 1 única passagem do professor:**
 > 1. `embed_tokens` + `lm_head` em `RAW_FP16` finito exato (`0 B` wired RAM para `embed_tokens` no Mac 16 GB LRU, salvando `+581` slots S3-FIFO!).
 > 2. 40 camadas densas em `INT4_BLK64 + FWHT_WIDE + coupled-2 INT4_SCAR r=8 + col_spikes=8` ponderadas por $\sqrt{\operatorname{diag}(H)}$ (codificação C11 sobreposta em paralelo à GPU).
-> 3. 10.240 experts roteados em `r=0, sp=0` (`fast_only`): `SwiGLU D_e` `0.0-ULP` ($H_{\text{dn}}' = D_e H_{\text{dn}} D_e$) + Ruiz bilateral ponderado FP64 + Rademacher + Kronecker `FWHT_WIDE` + **Block-8 Hessian LDLQ compartilhado (Triton Tensor-Core `tf32x3` register-fused)**.
+> 3. 10.240 experts roteados em `r=0, sp=0` (`fast_only`): `SwiGLU D_e` `0.0-ULP` ($H_{\text{dn}}' = D_e H_{\text{dn}} D_e$) + Ruiz bilateral ponderado FP64 + Rademacher + Kronecker `FWHT_WIDE` + **Block-8 Ledoit–Wolf LDLQ com trava espectral (`--damp-frac 0.15 --max-fb-energy 0.50`, zero explosão no espaço nulo, log duplo `H-SNR / W-SNR` por camada)** sobre calibração multi-domínio (`WikiText-103 + GSM8K Math + Python Code + PT/C/Rust/JSON`).
 > 4. Coleta uniforme de **`4.096` âncoras/camada** ao longo de todos os batches (com cauda 20% 100% disjunta WikiText-103 para a validação *held-out* do Estágio 2A).
 > 5. Validação `scar_qw4_view_bind(..., verify_crc=1)` automática -> `--purge-hf-cache` libera os `~106 GiB` de cache HF **antes** do backup no Google Drive (`HF_XET_CHUNK_CACHE_SIZE_BYTES=0` evita duplicar o cache Xet durante o download!).
 >
