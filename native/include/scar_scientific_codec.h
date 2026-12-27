@@ -188,7 +188,7 @@ typedef struct {
     const uint8_t*             tb_2bit;            /* [rows, (scar_rank+3)>>2] */
     const uint8_t*             codes_u8;           /* E8 [8B], D4/TwistedDual/Race4 [16B], TwistedTriple [24B], INT4_BLK64 [32B] per blk64 */
     const uint8_t*             e8_shells_u16;      /* Optional uint16_t[num_blocks] co-located after codes_u8 (E8_MULTISHELL or RACE4 rot_sel) */
-    const uint8_t*             block_scales;       /* float[num_blocks] or uint16_t[num_blocks] when FP16_SCALES */
+    const uint8_t*             block_scales;       /* float[num_blocks], uint16_t[num_blocks] if FP16_SCALES, or uint16_t[num_blocks>>3] if SCALE_TILE512 */
     const uint8_t*             d4_lut256;          /* Optional adaptive float[256][4] or NULL */
     const uint8_t*             block_means_f16;    /* Optional uint16_t[num_blocks] inside scales_offset or NULL */
     const uint8_t*             zmask_dir_u64;      /* uint64_t[(num_blocks+63)/64] */
@@ -223,12 +223,13 @@ static inline float scar_bv6_gamma_rank(const ScarBlockViewV6* v, uint32_t k) {
 static inline float scar_bv6_block_scale(const ScarBlockViewV6* v, uint32_t blk) {
     float x = 0.0f;
     if (v != NULL && v->block_scales != NULL && blk < v->hdr.num_blocks) {
+        const uint32_t sidx = scar_core_sci2d_scale_idx(blk, v->subflags2d);
         if ((v->subflags2d & SCAR_SCI2D_SUBFLAG_FP16_SCALES) != 0u) {
             uint16_t h = 0u;
-            memcpy(&h, v->block_scales + (size_t)blk * sizeof(uint16_t), sizeof(uint16_t));
+            memcpy(&h, v->block_scales + (size_t)sidx * sizeof(uint16_t), sizeof(uint16_t));
             x = scar_core_f16_bits_to_f32((uint32_t)h);
         } else {
-            memcpy(&x, v->block_scales + (size_t)blk * sizeof(float), sizeof(float));
+            memcpy(&x, v->block_scales + (size_t)sidx * sizeof(float), sizeof(float));
         }
     }
     return x;
@@ -375,6 +376,13 @@ static inline int scar_sci2d_build_block_gemv_params(
         fwht_w = scar_core_sci2d_fwht_wide_width(view->cols);
         if (fwht_w == 0u) return -1;
     }
+    const int has_tile512 = ((view->subflags2d & SCAR_SCI2D_SUBFLAG_SCALE_TILE512) != 0u) ? 1 : 0;
+    if (has_tile512) {
+        if ((view->subflags2d & SCAR_SCI2D_SUBFLAG_FP16_SCALES) == 0u ||
+            scar_core_sci2d_fwht_wide_width(view->cols) == 0u) {
+            return -1;
+        }
+    }
     uint32_t deq_off    = scar_bv6_u8_offset_or(view, view->row_m_f16, 0u);
     uint32_t codes_off  = scar_bv6_u8_offset_or(view, view->codes_u8, 0u);
     uint32_t scales_off = scar_bv6_u8_offset_or(view, view->block_scales, 0u);
@@ -386,7 +394,8 @@ static inline int scar_sci2d_build_block_gemv_params(
     const uint64_t deq_bytes  = ((uint64_t)view->rows + (uint64_t)view->cols) * 4ULL;
     const uint64_t code_bytes = (uint64_t)view->hdr.num_blocks * c_stride;
     const uint64_t sc_elem    = ((view->subflags2d & SCAR_SCI2D_SUBFLAG_FP16_SCALES) != 0u) ? 2ULL : 4ULL;
-    const uint64_t sc_bytes   = (uint64_t)view->hdr.num_blocks * sc_elem;
+    const uint64_t num_scales = scar_core_sci2d_num_scales_u64((uint64_t)view->hdr.num_blocks, view->subflags2d);
+    const uint64_t sc_bytes   = num_scales * sc_elem;
     if ((uint64_t)deq_off > vlen64 || deq_bytes > vlen64 - (uint64_t)deq_off ||
         (uint64_t)codes_off > vlen64 || code_bytes > vlen64 - (uint64_t)codes_off ||
         (uint64_t)scales_off > vlen64 || sc_bytes > vlen64 - (uint64_t)scales_off) {
@@ -452,9 +461,10 @@ static inline int scar_sci2d_build_block_gemv_params(
             if (cid >= view->cols) return -1;
         }
     }
-    /* Reject negative Gate G0 blocks combined with scar/col-spike (preserves exact block-zeroing contract) */
-    if (sr > 0u || num_sp > 0u) {
-        for (uint32_t b = 0u; b < view->hdr.num_blocks; ++b) {
+    /* Reject negative Gate G0 blocks combined with scar/col-spike/SCALE_TILE512 (exact block-zeroing contract) */
+    if (sr > 0u || num_sp > 0u || has_tile512) {
+        const uint32_t step = has_tile512 ? 8u : 1u;
+        for (uint32_t b = 0u; b < view->hdr.num_blocks; b += step) {
             if (scar_bv6_block_scale(view, b) < 0.0f) return -1;
         }
     }
@@ -629,7 +639,7 @@ static inline int scar_sci2d_validate_block_means_view(const ScarBlockViewV6* vi
         return -1;
     }
     if ((view->subflags2d & SCAR_SCI2D_SUBFLAG_BLOCK_MEAN_F16) == 0u) return 0;
-    if ((view->subflags2d & (SCAR_SCI2D_SUBFLAG_RAW_BYPASS | SCAR_SCI2D_SUBFLAG_FP16_SCALES)) != 0u) return -1;
+    if ((view->subflags2d & (SCAR_SCI2D_SUBFLAG_RAW_BYPASS | SCAR_SCI2D_SUBFLAG_FP16_SCALES | SCAR_SCI2D_SUBFLAG_SCALE_TILE512)) != 0u) return -1;
     if (view->block_means_f16 == NULL) return -1;
     uintptr_t base_u = (uintptr_t)view->base_ptr;
     uintptr_t bm_u   = (uintptr_t)view->block_means_f16;
@@ -698,7 +708,7 @@ typedef struct {
     uint32_t        rows;
     uint32_t        cols;
     uint32_t        codec_mode;          /* D4_VQ4(0), GOSSET_E8(1), INT4_BLK64(2), TWISTED_DUAL_E8(3), RACE4_TWISTED_E8(4), TWISTED_TRIPLE_E8(5) */
-    uint32_t        subflags2d;          /* BILATERAL_DEQ + optional FP16_SCALES/E8_MULTISHELL/INT4_SCAR/FWHT_WIDE/COL_SPIKE_FP16 */
+    uint32_t        subflags2d;          /* BILATERAL_DEQ + optional FP16_SCALES/E8_MULTISHELL/INT4_SCAR/FWHT_WIDE/COL_SPIKE_FP16/SCALE_TILE512 */
     uint32_t        scar_rank;           /* 0..64 */
     const uint16_t* row_m_f16;           /* [rows] */
     const int16_t*  row_exp2;            /* [rows] */
@@ -706,7 +716,7 @@ typedef struct {
     const int16_t*  col_exp2;            /* [cols] */
     const uint8_t*  codes_u8;            /* [num_blocks * code_stride] */
     const uint16_t* e8_shells_u16;       /* [num_blocks] iff E8_MULTISHELL or RACE4_TWISTED_E8 */
-    const void*     block_scales;        /* uint16_t[num_blocks] if FP16_SCALES, else float[num_blocks] */
+    const void*     block_scales;        /* uint16_t[num_blocks>>3] if SCALE_TILE512, uint16_t[num_blocks] if FP16_SCALES, else float[num_blocks] */
     const float*    gamma_ranks;         /* [scar_rank] iff scar_rank > 0 */
     const uint8_t*  ta_slab;             /* 2-bit [r, (cols+3)>>2] or INT4-B64 slab [r, cols] iff scar_rank > 0 */
     const uint8_t*  tb_slab;             /* 2-bit [rows, (r+3)>>2] or INT4-B64 slab [r, rows] iff scar_rank > 0 */

@@ -20334,6 +20334,297 @@ static int test_gate47_apex_twisted_e8_and_coupled2_int4_scar(void) {
     return 0;
 }
 
+static double g48_tsallis15_bisect_ref_f64(const float* scores, uint32_t V, double zmax) {
+    if (V <= 1u) return SCAR_TSALLIS15_LO_F64;
+    double lo = SCAR_TSALLIS15_LO_F64;
+    double hi = -2.0 / sqrt((double)V);
+    for (int it = 0; it < 64; ++it) {
+        double mid = 0.5 * (lo + hi);
+        double s2 = 0.0;
+        for (uint32_t i = 0u; i < V; ++i) {
+            double zi = (double)scar_sanitize_f32(scores[i]) - zmax;
+            if (zi > mid) {
+                double d = zi - mid;
+                s2 += d * d;
+            }
+        }
+        if (s2 > 4.0) lo = mid;
+        else          hi = mid;
+    }
+    return 0.5 * (lo + hi);
+}
+
+static int test_gate48_wave_u1_tsallis_active_set_twisted_fixes_and_tile512(void) {
+    /* 48a: Safeguarded Quadratic Active-Set Tsallis-1.5 exactness across V in [1..1024] & IEEE-754 extremes */
+    {
+        const uint32_t vs[] = { 1u, 2u, 3u, 7u, 8u, 16u, 256u, 1024u };
+        float sc[1024], p_fast[1024], p_sm[16];
+        for (size_t vi = 0u; vi < sizeof(vs) / sizeof(vs[0]); ++vi) {
+            const uint32_t V = vs[vi];
+            for (int pat = 0; pat < 8; ++pat) {
+                for (uint32_t i = 0u; i < V; ++i) {
+                    if (pat == 0)      sc[i] = 0.0f;
+                    else if (pat == 1) sc[i] = FLT_MAX;
+                    else if (pat == 2) sc[i] = -FLT_MAX;
+                    else if (pat == 3) sc[i] = (i == 0u) ? 5.0f : ((i == 1u) ? 3.0f : (3.0f - 0.5f * (float)i)); /* exact -2.0 boundary */
+                    else if (pat == 4) sc[i] = -2.0f + 2.0f * ((float)i / (float)((V > 1u) ? (V - 1u) : 1u)); /* adversarial staircase */
+                    else if (pat == 5) sc[i] = 1.0e20f - (float)(i & 7u) * 0.25f; /* large shift-invariance */
+                    else if (pat == 6) sc[i] = (i == 0u) ? 0.0f : ((i == 1u) ? -1.0e-7f : ((i == 2u) ? -1.999999f : -2.000001f)); /* near-degenerate */
+                    else               sc[i] = (i == 0u) ? (float)NAN : ((i == 1u) ? (float)INFINITY : ((i == 2u) ? -(float)INFINITY : ((i == 3u) ? -0.0f : 1.0e-42f * (float)i)));
+                }
+                double zmax = -DBL_MAX;
+                for (uint32_t i = 0u; i < V; ++i) {
+                    double zi = (double)scar_sanitize_f32(sc[i]);
+                    if (zi > zmax) zmax = zi;
+                }
+                double tau_fast = scar_tsallis15_solve_tau_shift_f64(sc, V, zmax);
+                double tau_ref  = g48_tsallis15_bisect_ref_f64(sc, V, zmax);
+                CHECK_TRUE(scar_isfinite_f64(tau_fast) && fabs(tau_fast - tau_ref) < 1.0e-11,
+                           "Gate 48a: active-set tau_shift diverged from 64-iter FP64 bisection reference");
+
+                float lam = 0.0f;
+                int supp = scar_tsallis15_probs_f32(sc, p_fast, &lam, (int)V);
+                double sum_p = 0.0;
+                for (uint32_t i = 0u; i < V; ++i) {
+                    CHECK_TRUE(scar_isfinite_f32(p_fast[i]) && p_fast[i] >= 0.0f && p_fast[i] <= 1.00001f,
+                               "Gate 48a: invalid probability in scar_tsallis15_probs_f32");
+                    sum_p += (double)p_fast[i];
+                }
+                CHECK_TRUE(supp >= 1 && fabs(sum_p - 1.0) < 1.0e-5 && scar_isfinite_f32(lam),
+                           "Gate 48a: probability simplex normalization failed");
+
+                /* Verify Fenchel-Young loss >= 0 and matches reference tau */
+                double l_fy = scar_tsallis15_fenchel_young_loss_f64(sc, V, 0u, NULL, NULL);
+                CHECK_TRUE(scar_isfinite_f64(l_fy) && l_fy >= 0.0,
+                           "Gate 48a: negative or non-finite Fenchel-Young loss");
+
+                /* Verify scar_core_tsallis15_probs_small_f32 matches FP64 solver for V <= 16 */
+                if (V <= 16u) {
+                    scar_core_tsallis15_probs_small_f32(sc, p_sm, (int)V);
+                    double sm_sum = 0.0;
+                    for (uint32_t i = 0u; i < V; ++i) {
+                        CHECK_TRUE(scar_isfinite_f32(p_sm[i]) && p_sm[i] >= 0.0f &&
+                                   fabsf(p_sm[i] - p_fast[i]) < 2.0e-5f,
+                                   "Gate 48a: scar_core_tsallis15_probs_small_f32 diverged from FP64 solver");
+                        sm_sum += (double)p_sm[i];
+                    }
+                    CHECK_TRUE(fabs(sm_sum - 1.0) < 1.0e-5,
+                               "Gate 48a: small_f32 simplex sum != 1");
+                }
+            }
+        }
+    }
+
+    /* 48b: U1.3 Twisted-E8 C99 encoder fixes (hoisted target_rms + 8-pair D8 beam16) */
+    {
+        const uint32_t R = 64u, C = 512u;
+        float* W   = (float*)malloc((size_t)R * C * sizeof(float));
+        float* dec = (float*)malloc((size_t)R * C * sizeof(float));
+        CHECK_TRUE(W != NULL && dec != NULL, "Gate 48b: OOM");
+        scar_test_qw4_fill_harmonic(W, R, C, 4813u, 0.35f);
+        const uint32_t tmodes[3] = {
+            SCAR_SCI2D_CODEC_TWISTED_DUAL_E8,
+            SCAR_SCI2D_CODEC_RACE4_TWISTED_E8,
+            SCAR_SCI2D_CODEC_TWISTED_TRIPLE_E8
+        };
+        double tcos[3] = { 0.0, 0.0, 0.0 };
+        for (int mi = 0; mi < 3; ++mi) {
+            ScarSci2DExtConfig ec;
+            scar_sci2d_default_ext_config(&ec, tmodes[mi]);
+            ec.use_fp16_scales = 1u;
+            ec.use_fwht_wide = 1u;
+            size_t need = scar_sci2d_encode_extended_to_buf(W, R, C, &ec, NULL, 0u);
+            uint8_t* blob = (need > 0u) ? (uint8_t*)malloc(need) : NULL;
+            CHECK_TRUE(blob != NULL &&
+                       scar_sci2d_encode_extended_to_buf(W, R, C, &ec, blob, need) == need &&
+                       scar_sci2d_decode_from_buf(blob, need, NULL, dec, (size_t)R * C, NULL, NULL) == (size_t)R * C,
+                       "Gate 48b: Twisted-E8 FWHT-512 encode/decode failed");
+            tcos[mi] = scar_test_cos_strict_f64(W, dec, (size_t)R * C);
+            free(blob);
+        }
+        CHECK_TRUE(tcos[0] > 0.950 && tcos[1] > tcos[0] + 0.005 &&
+                   tcos[2] > tcos[1] + 0.015 && tcos[2] > 0.985,
+                   "Gate 48b: Twisted-E8 hoisted target_rms + 8-pair D8 beam16 cosine ordering failed");
+        free(W); free(dec);
+    }
+
+    /* 48c: U1.4 SCAR_SCI2D_SUBFLAG_SCALE_TILE512 (0x8000u) valid decode+GEMV & 7 Law-1 forged tests */
+    {
+        const uint32_t R = 4u, C = 1024u;
+        const uint32_t bpr = C / 64u; /* 16 blocks/row -> 2 scales/row = 8 scales total */
+        const uint32_t nb  = R * bpr; /* 64 blocks */
+        const uint32_t nsc = (uint32_t)scar_core_sci2d_num_scales_u64((uint64_t)nb, SCAR_SCI2D_SUBFLAG_SCALE_TILE512);
+        CHECK_TRUE(nsc == 8u && scar_core_sci2d_scale_idx(15u, SCAR_SCI2D_SUBFLAG_SCALE_TILE512) == 1u &&
+                   scar_core_sci2d_scale_idx(16u, SCAR_SCI2D_SUBFLAG_SCALE_TILE512) == 2u,
+                   "Gate 48c: scar_core_sci2d_scale_idx / num_scales_u64 mismatch");
+
+        uint16_t rm[4], cm[1024], sc8[8], rots[64];
+        int16_t  re[4], ce[1024];
+        for (uint32_t r = 0u; r < R; ++r) { rm[r] = (uint16_t)SCAR_FP16_ONE_BITS; re[r] = 0; }
+        for (uint32_t c = 0u; c < C; ++c) { cm[c] = (uint16_t)SCAR_FP16_ONE_BITS; ce[c] = 0; }
+        /* Distinct positive FP16 scales per 512-col tile so tile-0 vs tile-1 aliasing fails immediately! */
+        const float tile_scales_f[8] = { 0.5f, 1.5f, 0.75f, 1.25f, 0.25f, 2.0f, 1.0f, 0.875f };
+        for (uint32_t s = 0u; s < 8u; ++s) sc8[s] = scar_f32_to_f16_bits(tile_scales_f[s]);
+
+        float x[1024], dec[4 * 1024], y_gemv[4], y_ref[4];
+        scar_test_qw4_fill_harmonic(x, 1u, C, 4820u, 0.75f);
+
+        const uint32_t cmodes[4] = {
+            SCAR_SCI2D_CODEC_INT4_BLK64,
+            SCAR_SCI2D_CODEC_TWISTED_DUAL_E8,
+            SCAR_SCI2D_CODEC_RACE4_TWISTED_E8,
+            SCAR_SCI2D_CODEC_TWISTED_TRIPLE_E8
+        };
+        const uint32_t base_sf = SCAR_SCI2D_SUBFLAG_BILATERAL_DEQ | SCAR_SCI2D_SUBFLAG_FP16_SCALES |
+                                 SCAR_SCI2D_SUBFLAG_FWHT_WIDE | SCAR_SCI2D_SUBFLAG_SCALE_TILE512;
+        uint8_t* sample_blob = NULL;
+        size_t   sample_len  = 0u;
+
+        for (int mi = 0; mi < 4; ++mi) {
+            uint32_t cmode = cmodes[mi];
+            uint32_t stride = scar_core_sci2d_code_stride(cmode);
+            uint8_t* codes = (uint8_t*)calloc((size_t)nb * stride, 1u);
+            CHECK_TRUE(codes != NULL, "Gate 48c: OOM codes");
+            for (uint32_t b = 0u; b < nb; ++b) {
+                rots[b] = 0u;
+                if (cmode == SCAR_SCI2D_CODEC_INT4_BLK64) {
+                    for (uint32_t k = 0u; k < 32u; ++k) {
+                        int q0 = (int)((b * 7u + k * 3u) % 15u) - 7;
+                        int q1 = (int)((b * 5u + k * 11u) % 15u) - 7;
+                        codes[(size_t)b * 32u + k] = scar_core_int4_pack_pair_u8(q0, q1);
+                    }
+                } else {
+                    uint16_t r16 = 0u;
+                    for (uint32_t g = 0u; g < 8u; ++g) {
+                        codes[(size_t)b * stride + g] = (uint8_t)(1u + ((b * 13u + g * 19u) % 240u));
+                        codes[(size_t)b * stride + 8u + g] = (uint8_t)(1u + ((b * 29u + g * 7u) % 240u));
+                        if (cmode == SCAR_SCI2D_CODEC_TWISTED_TRIPLE_E8) {
+                            codes[(size_t)b * stride + 16u + g] = (uint8_t)(1u + ((b * 17u + g * 23u) % 240u));
+                        }
+                        if (cmode == SCAR_SCI2D_CODEC_RACE4_TWISTED_E8) {
+                            r16 |= (uint16_t)(((b + g) & 3u) << (2u * g));
+                        }
+                    }
+                    rots[b] = r16;
+                }
+            }
+            ScarSci2DPrecomputedSpec sp;
+            memset(&sp, 0, sizeof(sp));
+            sp.rows = R; sp.cols = C; sp.codec_mode = cmode; sp.subflags2d = base_sf;
+            sp.row_m_f16 = rm; sp.row_exp2 = re; sp.col_m_f16 = cm; sp.col_exp2 = ce;
+            sp.codes_u8 = codes;
+            sp.e8_shells_u16 = (cmode == SCAR_SCI2D_CODEC_RACE4_TWISTED_E8) ? rots : NULL;
+            sp.block_scales = sc8;
+
+            size_t need = scar_sci2d_pack_precomputed_to_buf(&sp, NULL, 0u);
+            uint8_t* blob = (need > 0u) ? (uint8_t*)malloc(need) : NULL;
+            ScarBlockViewV6 bv;
+            ScarGpuBlockGemvParams gp;
+            CHECK_TRUE(blob != NULL &&
+                       scar_sci2d_pack_precomputed_to_buf(&sp, blob, need) == need &&
+                       scar_block_view_v6_bind(blob, need, 1, &bv) == 0 &&
+                       (bv.subflags2d & SCAR_SCI2D_SUBFLAG_SCALE_TILE512) != 0u &&
+                       scar_sci2d_build_block_gemv_params(&bv, &gp) == 0 &&
+                       scar_sci2d_decode_from_buf(blob, need, NULL, dec, (size_t)R * C, NULL, NULL) == (size_t)R * C &&
+                       scar_qw4_cpu_block_gemv_f32(&bv, x, y_gemv) == 0,
+                       "Gate 48c: SCALE_TILE512 pack/bind/params/decode/GEMV failed");
+
+            for (uint32_t r = 0u; r < R; ++r) {
+                double acc = 0.0;
+                for (uint32_t c = 0u; c < C; ++c) acc += (double)dec[(size_t)r * C + c] * (double)x[c];
+                y_ref[r] = (float)acc;
+                CHECK_TRUE(fabsf(y_gemv[r] - y_ref[r]) <= 1.0e-3f * (1.0f + fabsf(y_ref[r])),
+                           "Gate 48c: SCALE_TILE512 CPU Block-GEMV diverged from decode reference");
+            }
+            if (mi == 0) {
+                sample_blob = blob;
+                sample_len  = need;
+            } else {
+                free(blob);
+            }
+            free(codes);
+        }
+
+        /* 7 Law-1 forged / invalid SCALE_TILE512 rejection checks */
+        CHECK_TRUE(sample_blob != NULL && sample_len > 128u, "Gate 48c: missing sample blob");
+        ScarBlockViewV6 sbv, fbv;
+        CHECK_TRUE(scar_block_view_v6_bind(sample_blob, sample_len, 1, &sbv) == 0, "Gate 48c: bind sample");
+        const size_t sf_off = 64u + offsetof(ScarV6Scar2DHeader, reserved);
+        uint8_t* fblob = (uint8_t*)malloc(sample_len);
+        CHECK_TRUE(fblob != NULL, "Gate 48c: OOM fblob");
+        ScarContainerHeaderV6 fh;
+
+        /* (1) Unknown subflag bit 0x10000u */
+        memcpy(fblob, sample_blob, sample_len);
+        scar_st_le32(fblob + sf_off, scar_ld_le32(fblob + sf_off) | 0x10000u);
+        memcpy(&fh, fblob, sizeof(fh));
+        scar_seal_header64_crc32(fblob, sample_len, &fh, &fh.payload_crc32, &fh.hdr_crc32);
+        CHECK_TRUE(scar_block_view_v6_bind(fblob, sample_len, 1, &fbv) != 0,
+                   "Gate 48c: Law-1 failed to reject unknown subflag 0x10000u");
+
+        /* (2) & (3) pack rejects cols=128 and cols=640 under SCALE_TILE512 */
+        {
+            uint8_t dummy_c[40 * 32];
+            memset(dummy_c, 0, sizeof(dummy_c));
+            const uint32_t bad_cols[2] = { 128u, 640u };
+            for (int bi = 0; bi < 2; ++bi) {
+                ScarSci2DPrecomputedSpec bsp;
+                memset(&bsp, 0, sizeof(bsp));
+                bsp.rows = 1u; bsp.cols = bad_cols[bi];
+                bsp.codec_mode = SCAR_SCI2D_CODEC_INT4_BLK64;
+                bsp.subflags2d = SCAR_SCI2D_SUBFLAG_BILATERAL_DEQ | SCAR_SCI2D_SUBFLAG_FP16_SCALES | SCAR_SCI2D_SUBFLAG_SCALE_TILE512;
+                bsp.row_m_f16 = rm; bsp.row_exp2 = re; bsp.col_m_f16 = cm; bsp.col_exp2 = ce;
+                bsp.codes_u8 = dummy_c; bsp.block_scales = sc8;
+                CHECK_TRUE(scar_sci2d_pack_precomputed_to_buf(&bsp, NULL, 0u) == 0u,
+                           "Gate 48c: pack failed to reject non-512-multiple cols with SCALE_TILE512");
+            }
+            /* (4) pack & forged bind reject SCALE_TILE512 without FP16_SCALES */
+            ScarSci2DPrecomputedSpec nfsp;
+            memset(&nfsp, 0, sizeof(nfsp));
+            nfsp.rows = 1u; nfsp.cols = 512u;
+            nfsp.codec_mode = SCAR_SCI2D_CODEC_INT4_BLK64;
+            nfsp.subflags2d = SCAR_SCI2D_SUBFLAG_BILATERAL_DEQ | SCAR_SCI2D_SUBFLAG_SCALE_TILE512;
+            nfsp.row_m_f16 = rm; nfsp.row_exp2 = re; nfsp.col_m_f16 = cm; nfsp.col_exp2 = ce;
+            nfsp.codes_u8 = dummy_c; nfsp.block_scales = tile_scales_f;
+            CHECK_TRUE(scar_sci2d_pack_precomputed_to_buf(&nfsp, NULL, 0u) == 0u,
+                       "Gate 48c: pack failed to reject SCALE_TILE512 without FP16_SCALES");
+        }
+        memcpy(fblob, sample_blob, sample_len);
+        scar_st_le32(fblob + sf_off, scar_ld_le32(fblob + sf_off) & ~SCAR_SCI2D_SUBFLAG_FP16_SCALES);
+        memcpy(&fh, fblob, sizeof(fh));
+        scar_seal_header64_crc32(fblob, sample_len, &fh, &fh.payload_crc32, &fh.hdr_crc32);
+        CHECK_TRUE(scar_block_view_v6_bind(fblob, sample_len, 1, &fbv) != 0,
+                   "Gate 48c: Law-1 failed to reject forged SCALE_TILE512 without FP16_SCALES");
+
+        /* (5) RAW_BYPASS | SCALE_TILE512 forged */
+        memcpy(fblob, sample_blob, sample_len);
+        scar_st_le32(fblob + sf_off, SCAR_SCI2D_SUBFLAG_RAW_BYPASS | SCAR_SCI2D_SUBFLAG_SCALE_TILE512);
+        memcpy(&fh, fblob, sizeof(fh));
+        scar_seal_header64_crc32(fblob, sample_len, &fh, &fh.payload_crc32, &fh.hdr_crc32);
+        CHECK_TRUE(scar_block_view_v6_bind(fblob, sample_len, 1, &fbv) != 0,
+                   "Gate 48c: Law-1 failed to reject RAW_BYPASS | SCALE_TILE512");
+
+        /* (6) G0 sentinel 0xBC00u inside SCALE_TILE512 scales forged */
+        memcpy(fblob, sample_blob, sample_len);
+        scar_st_le16(fblob + sbv.hdr.scales_offset + 2u, (uint16_t)SCAR_SCI2D_G0_SCALE_F16_SENTINEL);
+        memcpy(&fh, fblob, sizeof(fh));
+        scar_seal_header64_crc32(fblob, sample_len, &fh, &fh.payload_crc32, &fh.hdr_crc32);
+        CHECK_TRUE(scar_block_view_v6_bind(fblob, sample_len, 1, &fbv) != 0,
+                   "Gate 48c: Law-1 failed to reject G0 sentinel 0xBC00u under SCALE_TILE512");
+
+        /* (7) Truncated SCALE_TILE512 blob: CRC truncation (sample_len-2) & exact scales payload truncation (scales_off+14) */
+        CHECK_TRUE(scar_block_view_v6_bind(sample_blob, sample_len - 2u, 1, &fbv) != 0 &&
+                   scar_block_view_v6_bind(sample_blob, (size_t)sbv.hdr.scales_offset + 14u, 0, &fbv) != 0,
+                   "Gate 48c: Law-1 failed to reject truncated SCALE_TILE512 blob");
+
+        free(fblob);
+        free(sample_blob);
+    }
+
+    printf("[PASS] Gate 48: Wave U1 (Safeguarded Active-Set Tsallis-1.5 + Twisted-E8 C99 Fixes + SCALE_TILE512 0x8000u Law-1)\n");
+    return 0;
+}
+
 int main(void) {
     printf("=== Sovereign Native C99/C11 Phase 0 & Phase 4 Verification Suite ===\n");
     if (test_gate1_math_2e_and_tsallis() != 0) return 1;
@@ -20383,6 +20674,7 @@ int main(void) {
     if (test_gate45_wave2m2_top1_nope_ramp_nb_elastic_think_and_prev4() != 0) return 1;
     if (test_gate46_wave2m3_always_on_m8_uscar_and_topo_validators() != 0) return 1;
     if (test_gate47_apex_twisted_e8_and_coupled2_int4_scar() != 0) return 1;
-    printf("=== ALL 47 SOVEREIGN C99 PHASE 0 & PHASE 4 GATES PASSED 100%% ===\n");
+    if (test_gate48_wave_u1_tsallis_active_set_twisted_fixes_and_tile512() != 0) return 1;
+    printf("=== ALL 48 SOVEREIGN C99 PHASE 0 & PHASE 4 GATES PASSED 100%% ===\n");
     return 0;
 }

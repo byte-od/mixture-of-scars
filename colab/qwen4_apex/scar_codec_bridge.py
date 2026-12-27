@@ -53,6 +53,7 @@ SCAR_SCI2D_SUBFLAG_FP16_SCALES     = 0x0400
 SCAR_SCI2D_SUBFLAG_E8_MULTISHELL   = 0x0800
 SCAR_SCI2D_SUBFLAG_INT4_SCAR       = 0x1000
 SCAR_SCI2D_SUBFLAG_FWHT_WIDE       = 0x2000
+SCAR_SCI2D_SUBFLAG_SCALE_TILE512   = 0x8000
 
 TWISTED_E8_ALLOWED_SUBFLAGS = (
     SCAR_SCI2D_SUBFLAG_BILATERAL_DEQ
@@ -1176,13 +1177,18 @@ class ScarCodecLib:
         nb = rows * bpr
         c_stride = scar_sci2d_code_stride(codec_mode)
         sc_elem = 2 if (subflags2d & SCAR_SCI2D_SUBFLAG_FP16_SCALES) else 4
+        has_tile512 = (subflags2d & SCAR_SCI2D_SUBFLAG_SCALE_TILE512) != 0
+        if has_tile512:
+            if (cols < 512) or ((cols & 511) != 0) or ((subflags2d & SCAR_SCI2D_SUBFLAG_FP16_SCALES) == 0):
+                raise ValueError(f"pack_precomputed_sc2d SCALE_TILE512 requires cols>=512, cols%512==0 and FP16_SCALES (got cols={cols})")
+        n_scales = (nb // 8) if has_tile512 else nb
         checks = [
             ("row_m_f16", row_m_f16, rows * 2),
             ("row_exp2", row_exp2, rows * 2),
             ("col_m_f16", col_m_f16, cols * 2),
             ("col_exp2", col_exp2, cols * 2),
             ("codes_u8", codes_u8, nb * c_stride),
-            ("block_scales", block_scales, nb * sc_elem),
+            ("block_scales", block_scales, n_scales * sc_elem),
         ]
         if e8_shells_u16 is not None:
             checks.append(("e8_shells_u16", e8_shells_u16, nb * 2))
@@ -2013,6 +2019,36 @@ def run_bridge_self_test(lib_path: Optional[str] = None) -> None:
     w_dec, wdr, wdc = codec.decode_sc2d(w_blob)
     assert (wdr, wdc) == (w_rows, w_cols)
     assert max(abs(w_dec[i] - w_exp[i]) for i in range(w_rows * w_cols)) < 2e-6
+
+    # 1c. Verify SCALE_TILE512 (0x8000): 1 shared FP16 scale per 8 Block-64s (cols=512) + fail-closed cols=128
+    t512_scales = array.array("H", [float_to_f16_finite_u16(0.5), float_to_f16_finite_u16(1.5)])
+    t512_exp = [w_exp[i] * (0.5 if (i // w_cols) == 0 else 1.5) for i in range(w_rows * w_cols)]
+    t512_blob = codec.pack_precomputed_sc2d(
+        rows=w_rows, cols=w_cols, codec_mode=SCAR_SCI2D_CODEC_RACE4_TWISTED_E8,
+        subflags2d=(SCAR_SCI2D_SUBFLAG_BILATERAL_DEQ | SCAR_SCI2D_SUBFLAG_FP16_SCALES
+                    | SCAR_SCI2D_SUBFLAG_FWHT_WIDE | SCAR_SCI2D_SUBFLAG_SCALE_TILE512),
+        row_m_f16=array.array("H", [SCAR_FP16_ONE_BITS] * w_rows), row_exp2=array.array("h", [0] * w_rows),
+        col_m_f16=array.array("H", [SCAR_FP16_ONE_BITS] * w_cols), col_exp2=array.array("h", [0] * w_cols),
+        codes_u8=w_codes, block_scales=t512_scales, e8_shells_u16=w_rots,
+    )
+    t512_hdr = codec.parse_sc2d_header(t512_blob, verify_law1=True)
+    assert (t512_hdr["subflags2d"] & SCAR_SCI2D_SUBFLAG_SCALE_TILE512) != 0
+    t512_dec, t512_r, t512_c = codec.decode_sc2d(t512_blob)
+    assert (t512_r, t512_c) == (w_rows, w_cols)
+    assert max(abs(t512_dec[i] - t512_exp[i]) for i in range(w_rows * w_cols)) < 2e-6
+    t512_bad_cols_rej = False
+    try:
+        codec.pack_precomputed_sc2d(
+            rows=2, cols=128, codec_mode=SCAR_SCI2D_CODEC_TWISTED_DUAL_E8,
+            subflags2d=(SCAR_SCI2D_SUBFLAG_BILATERAL_DEQ | SCAR_SCI2D_SUBFLAG_FP16_SCALES
+                        | SCAR_SCI2D_SUBFLAG_SCALE_TILE512),
+            row_m_f16=array.array("H", [SCAR_FP16_ONE_BITS] * 2), row_exp2=array.array("h", [0] * 2),
+            col_m_f16=array.array("H", [SCAR_FP16_ONE_BITS] * 128), col_exp2=array.array("h", [0] * 128),
+            codes_u8=bytearray(4 * 16), block_scales=array.array("H", [SCAR_FP16_ONE_BITS]),
+        )
+    except ValueError:
+        t512_bad_cols_rej = True
+    assert t512_bad_cols_rej, "pack_precomputed_sc2d failed to reject SCALE_TILE512 with cols=128!"
 
     # 2. Verify encode_extended_sc2d + LayerMoESlab + SCARQW41 writer + NaN reject + tracked memoryview_at
     dense_r, dense_c = 64, 512

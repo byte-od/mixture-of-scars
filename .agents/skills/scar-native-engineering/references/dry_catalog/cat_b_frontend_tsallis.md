@@ -1,6 +1,6 @@
 # Categoria B — `ByteShockFrontEnd`, `F2 CSR`, `HEAD_SCALARS`, `Tsallis-1.5` & `Gate G0/S1/S2`
 
-> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `B`** · **`79` Estado 1 + `17` Estado 2 = `96` símbolos (`0` Estado 3)**
+> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `B`** · **`80` Estado 1 + `17` Estado 2 = `97` símbolos (`0` Estado 3)**
 
 ## Categoria B — `ByteShockFrontEnd`, `F2 CSR`, `HEAD_SCALARS`, `Tsallis-1.5` & `Gate G0/S1/S2`
 
@@ -65,8 +65,9 @@
 | `scar_top8_cap_margin_zmax_f32` | `native/include/scar_math_2e.h` | C/C++/CUDA | Margem FP64 overflow-safe `m_8` top-1 vs top-8 com saída opcional `zmax` |
 | `scar_top8_cap_margin_f32` | `native/include/scar_math_2e.h` | C/C++/CUDA | Margem `m_8` top-1 vs top-8 para ganho adaptativo |
 | `scar_adaptive_cap_temp_f64` | `native/include/scar_math_2e.h` | C/C++/CUDA | Temperatura adaptativa `T_eff` + derivadas exatas em FP64 |
-| `scar_tsallis15_probs_f32` | `native/include/scar_math_2e.h` | C/C++/CUDA | Projeção `Tsallis-1.5` shift-invariante com fallback uniforme em empate |
-| `scar_tsallis15_fenchel_young_loss_f64` | `native/include/scar_math_2e.h` | C/C++/CUDA | Perda canônica Fenchel–Young `Tsallis-1.5` (52 iterações FP64) |
+| `scar_tsallis15_solve_tau_shift_f64` | `native/include/scar_math_2e.h` | C/C++/CUDA | Solver quadrático active-set salvaguardado FP64 (Welford + certificado KKT + bisseção anti-stall) de `tau = lambda* - zmax` `Tsallis-1.5` |
+| `scar_tsallis15_probs_f32` | `native/include/scar_math_2e.h` | C/C++/CUDA | Projeção `Tsallis-1.5` shift-invariante delegando a `scar_tsallis15_solve_tau_shift_f64` |
+| `scar_tsallis15_fenchel_young_loss_f64` | `native/include/scar_math_2e.h` | C/C++/CUDA | Perda canônica Fenchel–Young `Tsallis-1.5` delegando a `scar_tsallis15_solve_tau_shift_f64` |
 | `scar_causal_byte_at` | `native/include/scar_codec_internal.h` | C/C++ | Lookback causal único sobre janela atual + `recent_bytes[<=64]` |
 | `scar_add_rolled64_f32` | `native/include/scar_codec_internal.h` | C/C++ | Acumulação SIMD/C99 de onda rotacionada em bloco-64 |
 | `scar_frontend_wave_rep_morpheme_step_f32` | `native/include/scar_codec_internal.h` | C/C++ | Passo único causal `ByteShockFrontEnd` 7-tap + `rep1..3` + morfema |
@@ -92,7 +93,7 @@
 | :--- | :--- | :--- |
 | `SCAR_F2_FIR_DECAY_F32` | `native/include/scar_math_2e_core.inc` | `1×` interno em `scar_core_f2_boundary_step_f32`; promover no 2º uso direto |
 | `SCAR_TSALLIS15_BISECT_ITERS_F64` | `native/include/scar_math_2e_core.inc` | `36` iterações; `1×` em `scar_dev_coop_tsallis15_bisect_fn_f64` |
-| `SCAR_TSALLIS15_BISECT_ITERS_EVAL` | `native/include/scar_math_2e_core.inc` | `52` iterações; `1×` em `scar_tsallis15_fenchel_young_loss_f64` |
+| `SCAR_TSALLIS15_BISECT_ITERS_EVAL` | `native/include/scar_math_2e_core.inc` | `52` iterações máx.; `1×` em `scar_tsallis15_solve_tau_shift_f64` |
 | `scar_core_adaptive_cap_temp_f32` | `native/include/scar_math_2e_core.inc` | `1×` em `scar_infer_shaders.metal`; promover no 2º uso direto |
 | `scar_head_scalar_default_v9` | `native/include/scar_model_layout.h` | `1×` em `scar_container.c`; promover no 2º construtor v9 |
 | `SCAR_SCOUTS_VALUE_SHOCK_W_F32` | `native/include/scar_math_2e_core.inc` | Núcleo aberto (`<=1` uso externo pós-separação Titan B2B) |

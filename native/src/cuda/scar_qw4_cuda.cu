@@ -137,11 +137,12 @@ SCAR_DEV float qw4_cu_unscale_row_2e_f32(float val_m, int val_e, uint16_t rm_h, 
 }
 
 SCAR_DEV uint32_t qw4_cu_block_scale_bits(const uint8_t* blob, ScarGpuBlockGemvParams gp, uint32_t blk) {
+    uint32_t sidx = scar_core_sci2d_scale_idx(blk, gp.subflags2d);
     if ((gp.subflags2d & SCAR_SCI2D_SUBFLAG_FP16_SCALES) != 0u) {
-        uint16_t sh = qw4_cu_ld_u16(blob, (size_t)gp.scales_offset + (size_t)blk * 2u);
+        uint16_t sh = qw4_cu_ld_u16(blob, (size_t)gp.scales_offset + (size_t)sidx * 2u);
         return __float_as_uint(qw4_cu_f16_to_f32_finite(sh));
     }
-    return qw4_cu_ld_u32(blob, (size_t)gp.scales_offset + (size_t)blk * 4u);
+    return qw4_cu_ld_u32(blob, (size_t)gp.scales_offset + (size_t)sidx * 4u);
 }
 
 SCAR_DEV float qw4_cu_dot4(float4 a, float4 b) {

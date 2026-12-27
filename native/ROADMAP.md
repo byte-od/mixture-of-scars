@@ -617,6 +617,35 @@
 - Não paralelizar `Papers 4/5/6/7` antes de fechar `Paper 2b`, `Paper 1b` e `Paper 2a` (Titan Soberano);
 - Manter `SCARFD11` em struct fixo `64 B` (zero metadados JSON dinâmicos).
 
+---
+
+## 32. Onda Unificada U1 (Concluída — `4/4 CLEAN_ZERO_BUGS` Pré & Pós) & Fusão U1 → U2 (`Compact v3`) → U3 (Titan + `ScarCodec`)
+
+> **Fusão Estratégica:** Combina os achados arquiteturais da Seção 31 com a pesquisa `Compact v3` (`100%` VRAM residente no Mac M2 16 GB, `0` SSD misses, `0` swaps) em 3 ondas sequenciais (**U1** fundação comum, **U2** `Compact v3` + congelamento `Paper 2b`, **U3** Titan Soberano `Paper 2a` + `ScarCodec` `Paper 1b`), todas sob gate cego de 4 papéis (`Pair Reviewer DRY-First`, `Adversarial Challenger`, `Sovereign Auditor`, `Unnecessary Complexity Analyst`) antes e depois de cada onda.
+
+### 32.1 Onda U1 — Fundação Comum & Higiene de Velocidade (CERTIFICADA)
+1. **U1.1 — Build Incremental Segregado (`native/Makefile`):**
+   - 4 árvores de objetos segregadas por flags (`build/obj/cpu/*.o`, `build/obj/metal/*.o` `.c`/`.mm`, `build/obj/cuda/*.o`), `-MMD -MP` auto-descoberto por `$(wildcard $(OBJ_DIR)/*/*.d ...)` sob guarda `ifeq (,$(filter clean,$(MAKECMDGOALS)))` (100% seguro no macOS GNU Make 3.81 em `make clean all test_c99`), separação estrita de flags de compilação vs link (zero `-Wunused-command-line-argument`) e zero vazamento de diretórios CUDA no Darwin. Rebuild limpo paralelo (`-j8`): `17,7 s`; rebuild incremental de 1 TU: `< 1–4 s`.
+2. **U1.2 — Solver Quadrático Active-Set `Tsallis-1.5` (`scar_math_2e.h`, `scar_math_2e_core.inc`):**
+   - Novo `scar_tsallis15_solve_tau_shift_f64` (Estado 1 DRY) unificando `scar_tsallis15_probs_f32` e `scar_tsallis15_fenchel_young_loss_f64`, mais `scar_core_tsallis15_probs_small_f32` (`V <= 16`, C99/CUDA/Metal MSL): variância centrada de Welford sobre o conjunto ativo, corte exato `zi > -2.0`, certificado analítico KKT (`max_inact <= tau_q <= min_act`, `<= 2.2e-15` vs Decimal 50 dígitos e `<= 2.5 ULP` em 50.000 testes FP32), e fallback bisseção anti-stall (`non_halving < 2`, `pad = 0.05 * new_w`).
+3. **U1.3 — 2 Correções Gratuitas no Encoder C99 `Twisted-E8` (`scar_scientific_2d.c`):**
+   - Substituição dos 2 slots desperdiçados no Beam-16 (`scar_ext_twisted_beam16_cands`) pelos pares positivos `{ord[0],ord[4]}` e `{ord[0],ord[5]}` (`16/16` raízes únicas em `0..240`);
+   - Hoist de `target_rms = sqrt(1 + rho1^2 [+ rho2^2])` e `base_sc = (amax * rms_u) / target_rms` em `scar_ext_quant_twisted_e8_blk64` alinhado 1:1 a `twisted_e8_gpu.py`.
+4. **U1.4 — `SCAR_SCI2D_SUBFLAG_SCALE_TILE512` (`0x8000u`) Multi-Backend com Zero Churn de ABI:**
+   - Fonte única em `scar_math_2e_core.inc`: `SCAR_SCI2D_SUBFLAG_SCALE_TILE512 = 0x8000u`, `KNOWN_MASK = 0xFFFFu`, `GEMV_SUPPORTED_MASK = 0xFC86u`, `scar_core_sci2d_scale_idx(blk, subflags2d)` (`blk >> 3`) e `scar_core_sci2d_num_scales_u64(num_blocks, subflags2d)` (`num_blocks >> 3`); exige `FP16_SCALES` + `cols % 512 == 0` (`scar_core_sci2d_fwht_wide_width(cols) != 0`), proíbe sentinela G0 e mantém `ScarSci2DExtConfig`/`ScarBlockViewV6`/`ScarGpuBlockGemvParams` 100% congelados;
+   - Conectado em C99 (`scar_scientific_codec.h`, `scar_scientific_2d.c`), Metal (`msl_qw4_block_scale_bits` + carga direta em `k_qw4_block_gemm_i4_sgm:10906`), CUDA (`qw4_cu_block_scale_bits`), `scar_qw4_convert.c` (`qw4_sc2d_blob_matches_cfg` rejeita `SCALE_TILE512 | BIORTH_DUAL`), e `colab/qwen4_apex/scar_codec_bridge.py` (`SCALE_TILE512` fora de `TWISTED_E8_ALLOWED_SUBFLAGS` para fallback C11 seguro em `stage2a_distill_apex.py`).
+5. **Verificação & Zero-Regressão (`4/4 CLEAN_ZERO_BUGS`):**
+   - `verify_native_gates.sh --quick` 100% PASS (`19` headers C11/C++20, CUDA `sm_80/sm_89/sm_120` Law-6 LLVM IR `0` hazards, Catálogo DRY `13` shards / `1.980 E1 + 381 E2 = 2.361` símbolos / `0 E3`, `test_c99_phase0` `48/48` incl. `Gate 48`, `test_metal_phase1` incl. `Gate 27as` nos 4 shaders Metal, `scar_codec_bridge --self-test` PASS);
+   - Probe ao vivo no `qwen4_35b_apex_triple_e8_distilled.qw4.scar` (`15,74 GiB`) no Mac M2 16 GB: **`FullCos = 0,867824`**, **`Top1000 = 0,958633`**, **`4/4 Top1`**, `peak_rss = 4,81 GiB`, `delta = 0` (regressão `0,000000`).
+
+### 32.2 Próximas Ondas Planejadas
+- **Onda U2 (`Compact v3` — `Vitória #1 ~9,63 GiB` & `Vitória #2B ~8,92 GiB`, `26–34 tok/s` `B=1` / `45–60 tok/s` `sd8` 100% VRAM no Mac M2 16 GB, `0` SSD misses):**
+  - *U2A (Sistemas Mac 16 GB + Runtime Zero-Swap):* desacoplar `embed_host_pread` de `use_moe_lru`, `rwss = 87,5%`, `B_super <= 1024`, `--moe-lru-mb`, `HC-INT4` (`~9,63 GiB` pronto para o modelo `Triple-E8` / `Race-4` + `Compact v3`);
+  - *U2B (Codecs Soberanos `SC2DSCAR v2` + Extensão SGM):* `JOINT Race-4` (`codec_mode=6`), `Holo4-E8H-14b` / `E8H-12b` (`codec_mode=7/8`, Construction-A `[8,4,4]` sobre a mesma LUT `2 KiB` de `Gosset E8`), extensão de `k_qw4_block_gemm_i4_sgm` para `Twisted-E8`/`E8H`;
+  - *U2C (Colab A100-80GB 1-Pass + Certificação Mac 16 GB + Congelamento `Paper 2b`):* `Reverse Water-Filling` + `Closed-Loop X_quant` + `Ledoit–Wolf` + `post_attn_norm` smoothing -> geração + validação ao vivo no Mac M2 16 GB + congelamento de `Paper 2b`.
+- **Onda U3 (Titan Soberano `Paper 2a` + Scientific `ScarCodec` `Paper 1b`):**
+  - Desacoplamento físico `libscar_qw4*`, `SCARFD11` (`64 B` c/ 8º eixo `E8H-12b -> Holo4-E8H -> JOINT Race-4 -> Triple-E8`), `scar_lean_cpu` MH4 + `M-B2.1/2/6`, `V1` Effective-Rank / `MoS` Primal-Dual / `Cayley 2-RHS`, backport `SGM`/`S3-FIFO`/`.uscar` CRC fix para `scar_metal_infer.mm`, desbloqueio `Twisted-E8/E8H` + aceleração Metal `8–15×` Sci2D + `FWHT`-SVD em `SCARNDv1`.
+
 
 
 

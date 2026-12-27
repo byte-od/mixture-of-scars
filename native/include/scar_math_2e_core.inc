@@ -82,9 +82,10 @@
 #define SCAR_SCI2D_SUBFLAG_INT4_SCAR          0x1000u /* INT4-B64 symmetric scars + co-located FP16 scales in TA/TB */
 #define SCAR_SCI2D_SUBFLAG_FWHT_WIDE          0x2000u /* Wide FWHT-1024 (cols%1024==0) or FWHT-512 (cols%512==0) */
 #define SCAR_SCI2D_SUBFLAG_COL_SPIKE_FP16     0x4000u /* Exact sparse FP16 columns (mutually exclusive with ROW_SPIKE_CSR) */
+#define SCAR_SCI2D_SUBFLAG_SCALE_TILE512      0x8000u /* 1 FP16 scale per 512-col tile (8 Block-64s -> blk >> 3; requires FP16_SCALES & cols%512==0) */
 #define SCAR_SCI2D_SUBFLAG_LEGACY_MASK        0x03FFu /* Subflags supported by legacy scientific GPU decode/gather */
-#define SCAR_SCI2D_SUBFLAG_KNOWN_MASK         0x7FFFu
-#define SCAR_SCI2D_SUBFLAG_GEMV_SUPPORTED_MASK 0x7C86u /* BILATERAL_DEQ|PER_RANK_GAMMA|BIORTH_DUAL|FP16_SCALES|E8_MULTISHELL|INT4_SCAR|FWHT_WIDE|COL_SPIKE_FP16 */
+#define SCAR_SCI2D_SUBFLAG_KNOWN_MASK         0xFFFFu
+#define SCAR_SCI2D_SUBFLAG_GEMV_SUPPORTED_MASK 0xFC86u /* BILATERAL_DEQ|PER_RANK_GAMMA|BIORTH_DUAL|FP16_SCALES|E8_MULTISHELL|INT4_SCAR|FWHT_WIDE|COL_SPIKE_FP16|SCALE_TILE512 */
 /* Single-source Q8 scale-invariant auto-gate for BLOCK_MEAN_F16 (15% avg per-block DC energy:
  * dc_sum_q8 * 100ULL > active_cnt * 3840ULL; zero uint32 overflow up to 16.7M blocks). */
 #define SCAR_SCI2D_BLKMEAN_Q8_SCALE           256u
@@ -1424,8 +1425,9 @@ SCAR_M2E_FN float scar_core_mos_dual_cone_gate_and_deriv(
     return gam * g_raw;
 }
 
-/* Wave 6A (V2.3): Single-source thread-local Tsallis-1.5 (Entmax-1.5) exact solver for small V <= 16
- * (Zero SMEM, zero FP64, zero barriers — shared identically across C99, CUDA & Apple Metal MSL!). */
+/* Wave 6A (V2.3) + Wave U1.2: Single-source thread-local Safeguarded Quadratic Active-Set Tsallis-1.5 solver
+ * for small V <= 16 (Welford centered variance + exact KKT active-set certificate + anti-stall bisection;
+ * zero SMEM, zero FP64, zero barriers — shared identically across C99, CUDA & Apple Metal MSL!). */
 SCAR_M2E_FN void scar_core_tsallis15_probs_small_f32(
     SCAR_M2E_THR_PTR(const float) scores,
     SCAR_M2E_THR_PTR(float) probs,
@@ -1433,6 +1435,10 @@ SCAR_M2E_FN void scar_core_tsallis15_probs_small_f32(
 ) {
     if (V <= 0) return;
     if (V > 16) V = 16;
+    if (V == 1) {
+        probs[0] = 1.0f;
+        return;
+    }
     float z[16];
     float zmax = -SCAR_M2E_FLT_MAX;
     for (int i = 0; i < V; ++i) {
@@ -1448,20 +1454,63 @@ SCAR_M2E_FN void scar_core_tsallis15_probs_small_f32(
     }
     float lo = SCAR_TSALLIS15_LO_F32;
     float hi = scar_core_tsallis15_hi_f32((SCAR_M2E_U32)V);
-    for (int it = 0; it < 30; ++it) {
-        float mid = 0.5f * (lo + hi);
-        float sum_p = 0.0f;
+    float tau = 0.5f * (lo + hi);
+    int non_halving = 0;
+    int converged = 0;
+    for (int it = 0; it < SCAR_TSALLIS15_BISECT_ITERS_F32; ++it) {
+        int k = 0;
+        float mu = 0.0f;
+        float m2 = 0.0f;
+        float s2 = 0.0f;
+        float min_act = 1.0f;
+        float max_inact = SCAR_TSALLIS15_LO_F32;
         for (int i = 0; i < V; ++i) {
-            float diff = dz[i] - mid;
-            if (diff > 0.0f) {
-                float u = 0.5f * diff;
-                sum_p += u * u;
+            float zi = dz[i];
+            if (zi > SCAR_TSALLIS15_LO_F32) {
+                if (zi > tau) {
+                    ++k;
+                    float delta = zi - mu;
+                    mu += delta / (float)k;
+                    m2 += delta * (zi - mu);
+                    float diff = zi - tau;
+                    s2 += diff * diff;
+                    if (zi < min_act) min_act = zi;
+                } else if (zi > max_inact) {
+                    max_inact = zi;
+                }
             }
         }
-        if (sum_p > 1.0f) lo = mid;
-        else              hi = mid;
+        float old_w = hi - lo;
+        if (s2 > 4.0f) lo = tau;
+        else           hi = tau;
+        float new_w = hi - lo;
+
+        float tau_q = 0.0f;
+        if (k > 0 && m2 < 4.0f) {
+            tau_q = mu - SCAR_M2E_SQRTF((4.0f - m2) / (float)k);
+            if (scar_core_isfinite_f32(tau_q) && tau_q < 0.0f && max_inact <= tau_q && tau_q <= min_act) {
+                tau = tau_q;
+                converged = 1;
+                break;
+            }
+        }
+        float mid = 0.5f * (lo + hi);
+        if (new_w <= 1.0e-7f || mid <= lo || mid >= hi) {
+            tau = mid;
+            converged = 1;
+            break;
+        }
+        if (new_w > 0.5f * old_w) ++non_halving;
+        else                      non_halving = 0;
+        float pad = 0.05f * new_w;
+        if (non_halving < 2 && tau_q >= lo + pad && tau_q <= hi - pad) {
+            tau = tau_q;
+        } else {
+            tau = mid;
+            non_halving = 0;
+        }
     }
-    float tau = 0.5f * (lo + hi);
+    if (!converged) tau = 0.5f * (lo + hi);
     float sum_p = 0.0f;
     for (int i = 0; i < V; ++i) {
         float diff = dz[i] - tau;
@@ -2748,6 +2797,19 @@ SCAR_M2E_FN SCAR_M2E_U32 scar_core_sci2d_fwht_wide_width(SCAR_M2E_U32 cols) {
     if (cols >= (SCAR_M2E_U32)1024u && (cols & (SCAR_M2E_U32)1023u) == (SCAR_M2E_U32)0u) return (SCAR_M2E_U32)1024u;
     if (cols >= (SCAR_M2E_U32)512u  && (cols & (SCAR_M2E_U32)511u)  == (SCAR_M2E_U32)0u) return (SCAR_M2E_U32)512u;
     return (SCAR_M2E_U32)0u;
+}
+
+/* Single-source Block-64 -> scale-array index & scale count for SCALE_TILE512 (0x8000u):
+ * 1 shared FP16 scale per 512-col tile (8 consecutive Block-64s -> blk >> 3; exact bijection
+ * because SCALE_TILE512 requires FP16_SCALES and cols >= 512 && cols % 512 == 0). */
+SCAR_M2E_FN SCAR_M2E_U32 scar_core_sci2d_scale_idx(SCAR_M2E_U32 blk, SCAR_M2E_U32 subflags2d) {
+    return ((subflags2d & (SCAR_M2E_U32)SCAR_SCI2D_SUBFLAG_SCALE_TILE512) != (SCAR_M2E_U32)0u)
+        ? (blk >> (SCAR_M2E_U32)3u) : blk;
+}
+
+SCAR_M2E_FN SCAR_M2E_U64 scar_core_sci2d_num_scales_u64(SCAR_M2E_U64 num_blocks, SCAR_M2E_U32 subflags2d) {
+    return ((subflags2d & (SCAR_M2E_U32)SCAR_SCI2D_SUBFLAG_SCALE_TILE512) != (SCAR_M2E_U32)0u)
+        ? (num_blocks >> 3u) : num_blocks;
 }
 
 /* Symmetric signed INT4 [-7..+7] 4-bit two's-complement pack/unpack (LSB-first: even=lo, odd=hi;

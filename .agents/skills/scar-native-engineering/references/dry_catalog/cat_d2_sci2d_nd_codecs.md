@@ -1,6 +1,6 @@
 # Categoria D2 — `SC2DSCAR v2/v3`, `SCARNDv1`, `SZR6 v2`, `Ruiz` Bilateral & Codecs Científicos
 
-> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `D2`** · **`116` Estado 1 + `8` Estado 2 = `124` símbolos (`0` Estado 3)**
+> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `D2`** · **`120` Estado 1 + `7` Estado 2 = `127` símbolos (`0` Estado 3)**
 
 ## Categoria D2 — `SC2DSCAR v2/v3`, `SCARNDv1`, `SZR6 v2`, `Ruiz` Bilateral & Codecs Científicos
 
@@ -17,6 +17,7 @@
 | `SCAR_SCI2D_SUBFLAG_NEG_ZERO_MASK` | `native/include/scar_math_2e_core.inc` | All | Subflag `0x0010u` de preservação de `-0.0f` em `SC2DSCAR v2` |
 | `SCAR_SCI2D_SUBFLAG_ROW_SPIKE_CSR` | `native/include/scar_math_2e_core.inc` | All | Subflag `0x0020u` de patches CSR por linha em `SC2DSCAR v2` |
 | `SCAR_SCI2D_SUBFLAG_ADAPTIVE_D4` | `native/include/scar_math_2e_core.inc` | All | Subflag `0x0040u` de codec adaptativo `D4 VQ4` em `SC2DSCAR v2` |
+| `SCAR_SCI2D_SUBFLAG_BIORTH_DUAL` | `native/include/scar_math_2e_core.inc` | All | Subflag `0x0080u` de projeção biortogonal dual em `SC2DSCAR v2` |
 | `SCAR_SCI2D_SUBFLAG_POPCNT_NANMASK` | `native/include/scar_math_2e_core.inc` | All | Subflag `0x0100u` de máscara POPCNT lossless de `NaN`/`sNaN` em `SC2DSCAR v2` |
 | `SCAR_SCI2D_SUBFLAG_BLOCK_MEAN_F16` | `native/include/scar_math_2e_core.inc` | All | Subflag `0x0200u` de média DC por bloco `fp16` auto-gatilhada em `SC2DSCAR v2` |
 | `SCAR_SCI2D_BLKMEAN_Q8_SCALE` | `native/include/scar_math_2e_core.inc` | All | Escala Q8 (`256u`) do auto-gate invariante a escala de `BLOCK_MEAN_F16` |
@@ -76,6 +77,9 @@
 | `SCAR_SCI2D_SUBFLAG_INT4_SCAR` | `native/include/scar_math_2e_core.inc` | All | Subflag `0x1000u` de cicatrizes residuais `INT4-B64` (`TA` + `TB` transposto) em `SC2DSCAR v2` |
 | `SCAR_SCI2D_SUBFLAG_FWHT_WIDE` | `native/include/scar_math_2e_core.inc` | All | Subflag `0x2000u` de rotação `FWHT-512`/`FWHT-1024` pré-quantização em `SC2DSCAR v2` |
 | `SCAR_SCI2D_SUBFLAG_COL_SPIKE_FP16` | `native/include/scar_math_2e_core.inc` | All | Subflag `0x4000u` de correções esparsas por coluna em `FP16` (`ids` estritamente crescentes) |
+| `SCAR_SCI2D_SUBFLAG_SCALE_TILE512` | `native/include/scar_math_2e_core.inc` | All | Subflag `0x8000u` de 1 escala `FP16` compartilhada por tile 512-col (`8` Block-64 -> `blk >> 3`, exige `FP16_SCALES` e `cols%512==0`) |
+| `scar_core_sci2d_scale_idx` | `native/include/scar_math_2e_core.inc` | All | Mapeador canônico de índice de escala por Block-64 (`blk >> 3` sob `SCALE_TILE512`, senão `blk`) |
+| `scar_core_sci2d_num_scales_u64` | `native/include/scar_math_2e_core.inc` | All | Contagem canônica 64-bit de escalas de bloco (`num_blocks >> 3` sob `SCALE_TILE512`, senão `num_blocks`) |
 | `scar_core_sci2d_code_stride` | `native/include/scar_math_2e_core.inc` | All | Stride único de bytes de código por Block-64 (`D4=16`, `E8=8`, `INT4_BLK64=32`, `TWISTED_DUAL_E8=16`, `RACE4_TWISTED_E8=16`, `TWISTED_TRIPLE_E8=24`) |
 | `scar_core_int4_blk64_slab_bytes` | `native/include/scar_math_2e_core.inc` | All | Tamanho co-localizado de slab `INT4-B64` (`align64(blks*32) + blks*2` escalas `FP16`) |
 | `ScarSci2DPrecomputedSpec` | `native/include/scar_scientific_codec.h` | C/C++ | Especificação de empacotamento estendido `SC2DSCAR v2` (`E8-MS`/`INT4-B64`/`FWHT-Wide`/`COL_SPIKE`) |
@@ -114,7 +118,7 @@
 | `SCAR_TWISTED_E8_RHO2_F32` | `native/include/scar_math_2e_core.inc` | All | Fator diádico exato `0.3125f` (`5/16`) do plano residual `Leaf-3` `Twisted-E8` |
 | `SCAR_TWISTED_E8_MAX_EXTRA_PLANES` | `native/include/scar_math_2e_core.inc` | All | Teto canônico `4u` de planos ortogonais extras `Q_m^T x` (`Race-4×Rot`) |
 | `SCAR_TWISTED_E8_XROT_TOTAL_PLANES` | `native/include/scar_math_2e_core.inc` | All | Total canônico `5u` (`1 + 4`) de planos `x_rot` (base `FWHT` + até `4` planos `Twisted-E8`) |
-| `SCAR_SCI2D_SUBFLAG_GEMV_SUPPORTED_MASK` | `native/include/scar_math_2e_core.inc` | All | Máscara `0x7C86u` de subflags suportados por Block-GEMV (validada em `scar_sci2d_build_block_gemv_params` e `scar_scientific_2d.c`) |
+| `SCAR_SCI2D_SUBFLAG_GEMV_SUPPORTED_MASK` | `native/include/scar_math_2e_core.inc` | All | Máscara `0xFC86u` de subflags suportados por Block-GEMV (validada em `scar_sci2d_build_block_gemv_params` e `scar_scientific_2d.c`) |
 | `scar_core_sci2d_is_twisted_e8` | `native/include/scar_math_2e_core.inc` | All | Predicado único de pertencimento à família `Twisted-E8` (`codec_mode ∈ {3, 4, 5}`) |
 | `scar_core_sci2d_has_aux_u16` | `native/include/scar_math_2e_core.inc` | All | Predicado único de presença do plano auxiliar `uint16` por bloco (`E8-MS` `shells_u16` ou `RACE4` `rot_sel_u16`) |
 | `scar_core_sci2d_twisted_extra_planes` | `native/include/scar_math_2e_core.inc` | All | Contagem de planos ortogonais pré-rotacionados `Q_m^T x` exigidos por modo `Twisted-E8` (`1`, `4` ou `2`) |
@@ -131,8 +135,7 @@
 | `scar_cuda_gram_sym_f32_async` | `native/include/scar_scientific_codec.h` | API pública CUDA de Gram simétrico `Dekker-WMMA`; overlay `scar_b2b` |
 | `scar_cuda_zarr3_nd_decode_contig_async` | `native/include/scar_scientific_codec.h` | API pública CUDA de decode contíguo 14-dtype `SZR6 v2`; overlay `scar_b2b` |
 | `scar_zarr3_nd_validate_gpu_decode_args` | `native/include/scar_scientific_codec.h` | Validador Lei 1 de `SZR6 v2`, `1×` interno em `scar_zarr3_nd_prepare_gpu_plan` |
-| `SCAR_SCI2D_SUBFLAG_BIORTH_DUAL` | `native/include/scar_math_2e_core.inc` | Subflag `0x0080u` de `SC2DSCAR v2`; `1×` em `scar_scientific_2d.c` |
-| `SCAR_SCI2D_SUBFLAG_KNOWN_MASK` | `native/include/scar_math_2e_core.inc` | Máscara `0x7FFFu` de validação `SC2DSCAR v2`; `scar_scientific_2d.c` |
+| `SCAR_SCI2D_SUBFLAG_KNOWN_MASK` | `native/include/scar_math_2e_core.inc` | Máscara `0xFFFFu` de validação `SC2DSCAR v2`; `scar_scientific_2d.c` |
 | `SCAR_SCI2D_SUBFLAG_LEGACY_MASK` | `native/include/scar_math_2e_core.inc` | Máscara `0x03FFu` de subflags legados para guarda fail-closed GPU; `scar_scientific_codec.h` |
 | `scar_core_sci2d_blkmean_eval_dc_f32` | `native/include/scar_math_2e_core.inc` | Avaliador FP32 de energia DC por bloco + Q8 `[0..256]`; `1×` em `scar_infer_shaders.metal` |
 

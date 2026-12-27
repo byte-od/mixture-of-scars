@@ -983,13 +983,89 @@ SCAR_HD void scar_fwht64_inplace(float v[64]) {
     }
 }
 
+/* Single-source Safeguarded Quadratic Active-Set FP64 solver for max-shifted Tsallis-1.5 tau = (lambda* - zmax).
+ * Uses Welford centered variance strictly over active elements (zi > tau) with exact -2.0 cutoff,
+ * analytic KKT optimality certificate (max_inact <= tau_q <= min_act), and anti-stall bracket bisection fallback. */
+SCAR_HD double scar_tsallis15_solve_tau_shift_f64(const float* scores, uint32_t V, double zmax) {
+    if (scores == NULL || V <= 1u) {
+        return SCAR_TSALLIS15_LO_F64;
+    }
+    double lo = SCAR_TSALLIS15_LO_F64;
+    double hi = -2.0 / sqrt((double)V);
+    double tau = 0.5 * (lo + hi);
+    int non_halving = 0;
+#ifdef __CUDA_ARCH__
+    #pragma unroll 1
+#endif
+    for (int it = 0; it < SCAR_TSALLIS15_BISECT_ITERS_EVAL; ++it) {
+        uint32_t k = 0u;
+        double mu = 0.0;
+        double m2 = 0.0;
+        double s2 = 0.0;
+        double min_act = 1.0;
+        double max_inact = SCAR_TSALLIS15_LO_F64;
+#ifdef __CUDA_ARCH__
+        #pragma unroll 1
+#endif
+        for (uint32_t i = 0u; i < V; ++i) {
+            double zi = (double)scar_sanitize_f32(scores[i]) - zmax;
+            if (zi > SCAR_TSALLIS15_LO_F64) {
+                if (zi > tau) {
+                    ++k;
+                    double delta = zi - mu;
+                    mu += delta / (double)k;
+                    m2 += delta * (zi - mu);
+                    double diff = zi - tau;
+                    s2 += diff * diff;
+                    if (zi < min_act) min_act = zi;
+                } else if (zi > max_inact) {
+                    max_inact = zi;
+                }
+            }
+        }
+        double old_w = hi - lo;
+        if (s2 > 4.0) lo = tau;
+        else          hi = tau;
+        double new_w = hi - lo;
+
+        double tau_q = 0.0;
+        if (k > 0u && m2 < 4.0) {
+            tau_q = mu - sqrt((4.0 - m2) / (double)k);
+            /* Exact KKT active-set certificate: S(tau_q) == S(tau) => analytic 0-1 ULP root! */
+            if (scar_isfinite_f64(tau_q) && tau_q < 0.0 && max_inact <= tau_q && tau_q <= min_act) {
+                return tau_q;
+            }
+        }
+        double mid = 0.5 * (lo + hi);
+        if (new_w <= 1.0e-15 || mid <= lo || mid >= hi) {
+            return mid;
+        }
+        if (new_w > 0.5 * old_w) ++non_halving;
+        else                     non_halving = 0;
+        double pad = 0.05 * new_w;
+        if (non_halving < 2 && tau_q >= lo + pad && tau_q <= hi - pad) {
+            tau = tau_q;
+        } else {
+            tau = mid;
+            non_halving = 0;
+        }
+    }
+    return 0.5 * (lo + hi);
+}
+
 /* Exact Tsallis-1.5 (Entmax-1.5) spherical cap projection for arbitrary V (Zero-Softmax!)
  * Uses max-shifted tau = (lambda* - zmax) in [-2.0, -2.0/sqrt(V)] so even tied +-FLT_MAX / 1e20f
  * inputs never suffer IEEE-754 float/double absorption and always satisfy sum(probs) == 1.0f! */
 SCAR_HD int scar_tsallis15_probs_f32(const float* scores, float* probs, float* out_lambda, int V) {
-    if (V <= 0) {
+    if (scores == NULL || probs == NULL || V <= 0) {
         if (out_lambda) *out_lambda = 0.0f;
         return 0;
+    }
+    if (V == 1) {
+        double z0 = (double)scar_sanitize_f32(scores[0]);
+        probs[0] = 1.0f;
+        if (out_lambda) *out_lambda = scar_clamp_f64_to_f32(z0 + SCAR_TSALLIS15_LO_F64);
+        return 1;
     }
     double zmax = -1e300;
 #ifdef __CUDA_ARCH__
@@ -1000,31 +1076,7 @@ SCAR_HD int scar_tsallis15_probs_f32(const float* scores, float* probs, float* o
         if (z > zmax) zmax = z;
     }
     /* Shift z_i' = z_i - zmax <= 0. Solve sum_i [0.5 * (z_i' - tau)]_+^2 = 1 for tau in [-2.0, -2.0/sqrt(V)] */
-    double lo = SCAR_TSALLIS15_LO_F64;
-    double hi = -2.0 / sqrt((double)V);
-#ifdef __CUDA_ARCH__
-    #pragma unroll 1
-#endif
-    for (int it = 0; it < 32; ++it) {
-        double mid = 0.5 * (lo + hi);
-        double s = 0.0;
-#ifdef __CUDA_ARCH__
-        #pragma unroll 1
-#endif
-        for (int i = 0; i < V; ++i) {
-            double zi = (double)scar_sanitize_f32(scores[i]) - zmax;
-            if (zi > -4.0) {
-                double d = 0.5 * (zi - mid);
-                if (d > 0.0) s += d * d;
-            }
-        }
-        if (s > 1.0) {
-            lo = mid;
-        } else {
-            hi = mid;
-        }
-    }
-    double tau = 0.5 * (lo + hi);
+    double tau = scar_tsallis15_solve_tau_shift_f64(scores, (uint32_t)V, zmax);
     if (out_lambda) {
         double lam_d = zmax + tau;
         *out_lambda = scar_clamp_f64_to_f32(lam_d);
@@ -1078,7 +1130,7 @@ SCAR_HD int scar_tsallis15_probs_f32(const float* scores, float* probs, float* o
 /* Exact Canonical Tsallis-1.5 Fenchel-Young Loss (AGENTS.md §4.3, Zero-Softmax!):
  *   L_FY(z, y) = lambda* + (2/3) * sum_i p_i^{3/2} - z_y + 4/3
  *              = (lambda* - zmax) + (2/3) * sum_i p_i^{3/2} - (z_y - zmax) + 4/3 >= 0.
- * Shift-invariant & IEEE-754 extreme safe (52-iteration FP64 bisection on tau = lambda* - zmax).
+ * Shift-invariant & IEEE-754 extreme safe (delegates to scar_tsallis15_solve_tau_shift_f64).
  * Exact identities: one-hot p = e_y => 0.0; uniform V = 256 => 1.2500. */
 SCAR_HD double scar_tsallis15_fenchel_young_loss_f64(
     const float* scores,
@@ -1107,26 +1159,7 @@ SCAR_HD double scar_tsallis15_fenchel_young_loss_f64(
         double z = (double)scar_sanitize_f32(scores[i]);
         if (z > zmax) zmax = z;
     }
-    double lo = SCAR_TSALLIS15_LO_F64;
-    double hi = -2.0 / sqrt((double)V);
-#ifdef __CUDA_ARCH__
-    #pragma unroll 1
-#endif
-    for (int it = 0; it < SCAR_TSALLIS15_BISECT_ITERS_EVAL; ++it) {
-        double mid = 0.5 * (lo + hi);
-        double s = 0.0;
-#ifdef __CUDA_ARCH__
-        #pragma unroll 1
-#endif
-        for (uint32_t i = 0u; i < V; ++i) {
-            double zi = (double)scar_sanitize_f32(scores[i]) - zmax;
-            double d = 0.5 * (zi - mid);
-            if (d > 0.0) s += d * d;
-        }
-        if (s > 1.0) lo = mid;
-        else         hi = mid;
-    }
-    double tau = 0.5 * (lo + hi);
+    double tau = scar_tsallis15_solve_tau_shift_f64(scores, V, zmax);
     double sum_u2 = 0.0;
     double sum_u3 = 0.0;
     uint32_t sup_cnt = 0u;

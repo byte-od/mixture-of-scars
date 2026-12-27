@@ -1958,17 +1958,19 @@ size_t scar_sci2d_pack_precomputed_to_buf(
     if ((subflags & ~SCAR_SCI2D_SUBFLAG_GEMV_SUPPORTED_MASK) != 0u) return 0u;
     if ((subflags & SCAR_SCI2D_SUBFLAG_BILATERAL_DEQ) == 0u) return 0u;
 
-    int has_f16_sc  = ((subflags & SCAR_SCI2D_SUBFLAG_FP16_SCALES) != 0u) ? 1 : 0;
-    int has_e8_ms   = ((subflags & SCAR_SCI2D_SUBFLAG_E8_MULTISHELL) != 0u) ? 1 : 0;
-    int has_aux_u16 = scar_core_sci2d_has_aux_u16(spec->codec_mode, subflags);
-    int has_i4_scar = ((subflags & SCAR_SCI2D_SUBFLAG_INT4_SCAR) != 0u) ? 1 : 0;
-    int has_fwht_w  = ((subflags & SCAR_SCI2D_SUBFLAG_FWHT_WIDE) != 0u) ? 1 : 0;
-    int has_col_sp  = ((subflags & SCAR_SCI2D_SUBFLAG_COL_SPIKE_FP16) != 0u) ? 1 : 0;
+    int has_f16_sc   = ((subflags & SCAR_SCI2D_SUBFLAG_FP16_SCALES) != 0u) ? 1 : 0;
+    int has_e8_ms    = ((subflags & SCAR_SCI2D_SUBFLAG_E8_MULTISHELL) != 0u) ? 1 : 0;
+    int has_aux_u16  = scar_core_sci2d_has_aux_u16(spec->codec_mode, subflags);
+    int has_i4_scar  = ((subflags & SCAR_SCI2D_SUBFLAG_INT4_SCAR) != 0u) ? 1 : 0;
+    int has_fwht_w   = ((subflags & SCAR_SCI2D_SUBFLAG_FWHT_WIDE) != 0u) ? 1 : 0;
+    int has_col_sp   = ((subflags & SCAR_SCI2D_SUBFLAG_COL_SPIKE_FP16) != 0u) ? 1 : 0;
+    int has_tile512  = ((subflags & SCAR_SCI2D_SUBFLAG_SCALE_TILE512) != 0u) ? 1 : 0;
 
     if (((subflags & SCAR_SCI2D_SUBFLAG_PER_RANK_GAMMA) != 0u) != (spec->scar_rank > 0u)) return 0u;
     if (has_i4_scar && spec->scar_rank == 0u) return 0u;
     if (has_e8_ms && spec->codec_mode != SCAR_SCI2D_CODEC_GOSSET_E8) return 0u;
     if (has_fwht_w && scar_core_sci2d_fwht_wide_width(spec->cols) == 0u) return 0u;
+    if (has_tile512 && (!has_f16_sc || scar_core_sci2d_fwht_wide_width(spec->cols) == 0u)) return 0u;
     if (has_col_sp && (spec->num_col_spikes == 0u || spec->num_col_spikes > spec->cols)) return 0u;
     if (!has_col_sp && spec->num_col_spikes != 0u) return 0u;
 
@@ -2020,7 +2022,8 @@ size_t scar_sci2d_pack_precomputed_to_buf(
     off64 += SCAR_ALIGN64_U64(codes_sec64);
 
     uint64_t scales_off64 = off64;
-    uint64_t scales_bytes64 = num_blocks64 * (has_f16_sc ? 2ULL : 4ULL);
+    uint64_t num_scales64 = scar_core_sci2d_num_scales_u64(num_blocks64, subflags);
+    uint64_t scales_bytes64 = num_scales64 * (has_f16_sc ? 2ULL : 4ULL);
     off64 += SCAR_ALIGN64_U64(scales_bytes64);
 
     uint64_t spikes_off64 = 0ULL;
@@ -2275,23 +2278,15 @@ static inline void scar_ext_twisted_beam16_cands(const double x[8], uint8_t out_
         ord[j + 1] = key;
     }
 
-    /* 6 distinct D8 roots from top-4 magnitudes + 2 distinct sign-flipped variants of top pair (all pairwise distinct in 1..112) */
-    static const int k_pairs[6][2] = { {0,1}, {0,2}, {0,3}, {1,2}, {1,3}, {2,3} };
-    for (int pi = 0; pi < 6; ++pi) {
+    /* 8 distinct D8 roots from top magnitudes (all pairwise distinct in 1..112, strictly positive dot products) */
+    static const int k_pairs[8][2] = { {0,1}, {0,2}, {0,3}, {1,2}, {1,3}, {2,3}, {0,4}, {0,5} };
+    for (int pi = 0; pi < 8; ++pi) {
         int i1 = ord[k_pairs[pi][0]];
         int i2 = ord[k_pairs[pi][1]];
         int ia = (i1 < i2) ? i1 : i2;
         int ib = (i1 < i2) ? i2 : i1;
         int pair_idx = (ia * (15 - ia)) / 2 + (ib - ia - 1);
         int s_bits = ((x[ia] < 0.0) ? 2 : 0) | ((x[ib] < 0.0) ? 1 : 0);
-        out_cands[cnt++] = (uint8_t)(1 + 4 * pair_idx + s_bits);
-    }
-    for (int fl = 0; fl < 2; ++fl) {
-        int i1 = ord[0], i2 = ord[1];
-        int ia = (i1 < i2) ? i1 : i2;
-        int ib = (i1 < i2) ? i2 : i1;
-        int pair_idx = (ia * (15 - ia)) / 2 + (ib - ia - 1);
-        int s_bits = (((x[ia] < 0.0) ? 2 : 0) | ((x[ib] < 0.0) ? 1 : 0)) ^ ((fl == 0) ? 1 : 2);
         out_cands[cnt++] = (uint8_t)(1 + 4 * pair_idx + s_bits);
     }
 
@@ -2377,6 +2372,8 @@ static void scar_ext_quant_twisted_e8_blk64(
         scar_ext_twisted_beam16_cands(u_norm + (size_t)g * 8u, beams[g]);
     }
 
+    const double target_rms = sqrt(1.0 + rho1 * rho1 + (is_triple ? (rho2 * rho2) : 0.0));
+    const double base_sc = (amax * rms_u) / target_rms;
     static const double k_sc_mults[5] = { 0.78, 0.92, 1.06, 1.22, 1.40 };
     int      found       = 0;
     double   best_mse    = 0.0;
@@ -2387,7 +2384,7 @@ static void scar_ext_quant_twisted_e8_blk64(
     uint16_t best_rot16  = 0u;
 
     for (int si = 0; si < 5; ++si) {
-        double sc_d = amax * rms_u * k_sc_mults[si];
+        double sc_d = base_sc * k_sc_mults[si];
         float sc_eff = scar_clamp_f64_to_f32(sc_d);
         uint16_t sc_h = 0u;
         if (use_fp16_sc) {
@@ -3601,6 +3598,7 @@ int scar_block_view_v6_bind(
     int has_fwht_wide = ((subflags & SCAR_SCI2D_SUBFLAG_FWHT_WIDE) != 0u) ? 1 : 0;
     int has_adapt_d4  = ((subflags & SCAR_SCI2D_SUBFLAG_ADAPTIVE_D4) != 0u) ? 1 : 0;
     int has_blk_mean  = ((subflags & SCAR_SCI2D_SUBFLAG_BLOCK_MEAN_F16) != 0u) ? 1 : 0;
+    int has_tile512   = ((subflags & SCAR_SCI2D_SUBFLAG_SCALE_TILE512) != 0u) ? 1 : 0;
 
     if ((subflags & SCAR_SCI2D_SUBFLAG_BILATERAL_DEQ) == 0u) return -1;
     if (((subflags & SCAR_SCI2D_SUBFLAG_PER_RANK_GAMMA) != 0u) != (h2.scar_rank > 0u)) return -1;
@@ -3614,6 +3612,12 @@ int scar_block_view_v6_bind(
     if (has_e8_ms && (hdr.codec_mode != SCAR_SCI2D_CODEC_GOSSET_E8 || has_adapt_d4)) return -1;
     if (is_twisted && (subflags & ~SCAR_SCI2D_SUBFLAG_GEMV_SUPPORTED_MASK) != 0u) {
         return -1;
+    }
+    if (has_tile512) {
+        if (!has_f16_sc || (subflags & ~SCAR_SCI2D_SUBFLAG_GEMV_SUPPORTED_MASK) != 0u ||
+            scar_core_sci2d_fwht_wide_width(h2.cols) == 0u) {
+            return -1;
+        }
     }
     if (has_i4_scar && h2.scar_rank == 0u) return -1;
     if (has_fwht_wide) {
@@ -3661,7 +3665,8 @@ int scar_block_view_v6_bind(
     uint64_t shells_rel_off  = SCAR_ALIGN64_U64(raw_codes_bytes);
     uint64_t codes_bytes     = has_aux_u16 ? (shells_rel_off + (uint64_t)hdr.num_blocks * 2ULL) : raw_codes_bytes;
     uint64_t scale_elem_sz   = has_f16_sc ? 2ULL : 4ULL;
-    uint64_t bm_rel_off = (uint64_t)hdr.num_blocks * scale_elem_sz + (has_adapt_d4 ? (256ULL * 16ULL) : 0ULL);
+    uint64_t num_scales64    = scar_core_sci2d_num_scales_u64((uint64_t)hdr.num_blocks, subflags);
+    uint64_t bm_rel_off = num_scales64 * scale_elem_sz + (has_adapt_d4 ? (256ULL * 16ULL) : 0ULL);
     uint64_t scales_bytes = bm_rel_off + (has_blk_mean ? ((uint64_t)hdr.num_blocks * 2ULL) : 0ULL);
     if ((hdr.codes_offset & 63u) != 0u || (hdr.scales_offset & 63u) != 0u) return -1;
     if (has_aux_u16 && ((uint64_t)hdr.codes_offset + shells_rel_off > (uint64_t)UINT32_MAX)) return -1;
@@ -3774,19 +3779,22 @@ int scar_block_view_v6_bind(
     }
     for (uint32_t b = 0u; b < hdr.num_blocks; ++b) {
         int is_g0 = 0;
-        if (has_f16_sc) {
-            uint16_t sh = scar_ld_u16(base + hdr.scales_offset + (size_t)b * 2u);
-            if ((sh & 0x7C00u) == 0x7C00u) return -1; /* Reject NaN / +-Inf */
-            if ((sh & 0x8000u) != 0u) {
-                if (sh != SCAR_SCI2D_G0_SCALE_F16_SENTINEL) return -1;
-                is_g0 = 1;
+        if (!has_tile512 || (b & 7u) == 0u) {
+            const uint32_t sidx = scar_core_sci2d_scale_idx(b, subflags);
+            if (has_f16_sc) {
+                uint16_t sh = scar_ld_u16(base + hdr.scales_offset + (size_t)sidx * 2u);
+                if ((sh & SCAR_FP16_EXP_MASK) == SCAR_FP16_EXP_MASK) return -1; /* Reject NaN / +-Inf */
+                if ((sh & SCAR_FP16_SIGN_MASK) != 0u) {
+                    if (sh != SCAR_SCI2D_G0_SCALE_F16_SENTINEL) return -1;
+                    is_g0 = 1;
+                }
+            } else {
+                float s = scar_ld_f32(base + hdr.scales_offset + (size_t)sidx * 4u);
+                if (!scar_isfinite_f32(s) || (s < 0.0f && s != SCAR_SCI2D_G0_SCALE_SENTINEL)) return -1;
+                if (s < 0.0f) is_g0 = 1;
             }
-        } else {
-            float s = scar_ld_f32(base + hdr.scales_offset + (size_t)b * 4u);
-            if (!scar_isfinite_f32(s) || (s < 0.0f && s != SCAR_SCI2D_G0_SCALE_SENTINEL)) return -1;
-            if (s < 0.0f) is_g0 = 1;
+            if (is_g0 && (has_fwht_wide || has_tile512)) return -1; /* Coupled-block modes forbid G0 short-circuit */
         }
-        if (is_g0 && has_fwht_wide) return -1; /* FWHT_WIDE tiles couple blocks; G0 short-circuit is forbidden */
         if (has_e8_ms) {
             uint16_t sh16 = scar_ld_u16(out_view->e8_shells_u16 + (size_t)b * 2u);
             const uint8_t* c8 = out_view->codes_u8 + (size_t)b * 8u;

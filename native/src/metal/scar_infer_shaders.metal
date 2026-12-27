@@ -8070,11 +8070,12 @@ inline uint msl_qw4_block_scale_bits(
     ScarGpuBlockGemvParams gp,
     uint blk
 ) {
+    uint sidx = scar_core_sci2d_scale_idx(blk, gp.subflags2d);
     if ((gp.subflags2d & SCAR_SCI2D_SUBFLAG_FP16_SCALES) != 0u) {
-        ushort sh = *(reinterpret_cast<device const ushort*>(blob + ulong(gp.scales_offset) + ulong(blk) * 2UL));
+        ushort sh = *(reinterpret_cast<device const ushort*>(blob + ulong(gp.scales_offset) + ulong(sidx) * 2UL));
         return as_type<uint>(msl_qw4_f16_to_f32_finite(sh));
     }
-    return *(reinterpret_cast<device const uint*>(blob + ulong(gp.scales_offset) + ulong(blk) * 4UL));
+    return *(reinterpret_cast<device const uint*>(blob + ulong(gp.scales_offset) + ulong(sidx) * 4UL));
 }
 
 /* Wave B2: Single-source FWHT power-of-two normalization factor shared by msl_qw4_fwht_pow2_tg & k_qw4_gemv_prep_tiles. */
@@ -10901,7 +10902,8 @@ kernel void k_qw4_block_gemm_i4_sgm(
                         bool w_valid = false;
                         if (gr < gp.rows) {
                             uint blk = gr * bpr + cb;
-                            ushort sh = msl_qw4_ld_u16(blob, ulong(gp.scales_offset) + ulong(blk) * 2UL);
+                            uint sidx = scar_core_sci2d_scale_idx(blk, gp.subflags2d);
+                            ushort sh = msl_qw4_ld_u16(blob, ulong(gp.scales_offset) + ulong(sidx) * 2UL);
                             bool pos_fin = ((sh & 0x8000u) == 0u) && ((sh & 0x7FFFu) != 0u) && ((sh & 0x7C00u) != 0x7C00u);
                             uint bexp = (sh >> 10) & 0x1Fu;
                             bool p_safe = (!pos_fin) || (bexp >= min_bexp && bexp <= SCAR_QW4_SGM_F16_SCALE_EXP_MAX);

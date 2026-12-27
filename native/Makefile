@@ -63,9 +63,16 @@ QW4_CUDA_SRCS := \
     src/cuda/scar_qw4_cuda.cu
 
 C99_HDRS   := $(wildcard include/*.h include/*.inc)
-TEST_HDRS  := $(C99_HDRS) tests/scar_test_common.h tests/scar_qw4_test_fixture.h
-METAL_HDRS := $(C99_HDRS) src/metal/scar_metal_loader.h
 CUDA_HDRS  := $(C99_HDRS) src/cuda/scar_cuda_common.cuh
+
+OBJ_DIR := $(BUILD)/obj
+C99_OBJS := $(patsubst %.c,$(OBJ_DIR)/cpu/%.o,$(C99_SRCS))
+
+METAL_SRCS := \
+    src/metal/scar_metal_infer.mm \
+    src/metal/scar_scientific_metal.mm \
+    src/metal/scar_qw4_metal.mm
+METAL_OBJS := $(patsubst %.mm,$(OBJ_DIR)/metal/%.o,$(METAL_SRCS))
 
 C99_TARGETS := \
     $(BUILD)/libscar_codec.$(SHARED_EXT) \
@@ -116,51 +123,60 @@ endif
 $(BUILD):
 	mkdir -p $(BUILD)
 
-$(BUILD)/libscar_codec.$(SHARED_EXT): $(C99_SRCS) $(C99_HDRS) | $(BUILD)
-	$(CC) $(CFLAGS_BASE) $(SHARED_LDFLAGS) $(C99_SRCS) -o $@ $(HOST_LIBS)
+# Incremental flag-segregated object rules (-MMD -MP tracks exact transitive header deps per TU)
+$(OBJ_DIR)/cpu/%.o: %.c | $(BUILD)
+	@mkdir -p $(@D)
+	$(CC) $(CFLAGS_BASE) -MMD -MP -MF $(@:.o=.d) -c $< -o $@
 
-$(BUILD)/scar-cli: src/cli/scar_cli.c $(C99_HDRS) $(BUILD)/libscar_codec.$(SHARED_EXT) | $(BUILD)
-	$(CC) $(CFLAGS_BASE) src/cli/scar_cli.c $(BUILD)/libscar_codec.$(SHARED_EXT) $(RPATH_FLAG) -o $@ $(HOST_LIBS)
+$(OBJ_DIR)/cuda/%.o: %.c | $(BUILD)
+	@mkdir -p $(@D)
+	$(CC) $(CFLAGS_BASE) -DSCAR_HAS_CUDA=1 -MMD -MP -MF $(@:.o=.d) -c $< -o $@
 
-$(BUILD)/scar_lean_cpu: src/cli/scar_lean_main.c $(C99_HDRS) $(BUILD)/libscar_codec.$(SHARED_EXT) | $(BUILD)
-	$(CC) $(CFLAGS_BASE) src/cli/scar_lean_main.c $(BUILD)/libscar_codec.$(SHARED_EXT) $(RPATH_FLAG) -o $@ $(HOST_LIBS)
+$(BUILD)/libscar_codec.$(SHARED_EXT): $(C99_OBJS) | $(BUILD)
+	$(CC) $(SHARED_LDFLAGS) $(C99_OBJS) -o $@ $(HOST_LIBS)
 
-$(BUILD)/scar_expand_isometric: tools/scar_expand_isometric.c $(C99_HDRS) $(BUILD)/libscar_codec.$(SHARED_EXT) | $(BUILD)
-	$(CC) $(CFLAGS_BASE) tools/scar_expand_isometric.c $(BUILD)/libscar_codec.$(SHARED_EXT) $(RPATH_FLAG) -o $@ $(HOST_LIBS)
+$(BUILD)/scar-cli: $(OBJ_DIR)/cpu/src/cli/scar_cli.o $(BUILD)/libscar_codec.$(SHARED_EXT) | $(BUILD)
+	$(CC) $< $(BUILD)/libscar_codec.$(SHARED_EXT) $(RPATH_FLAG) -o $@ $(HOST_LIBS)
 
-$(BUILD)/scar-qw4-convert: tools/scar_qw4_convert.c $(C99_HDRS) $(BUILD)/libscar_codec.$(SHARED_EXT) | $(BUILD)
-	$(CC) $(CFLAGS_BASE) tools/scar_qw4_convert.c $(BUILD)/libscar_codec.$(SHARED_EXT) $(RPATH_FLAG) -o $@ $(HOST_LIBS)
+$(BUILD)/scar_lean_cpu: $(OBJ_DIR)/cpu/src/cli/scar_lean_main.o $(BUILD)/libscar_codec.$(SHARED_EXT) | $(BUILD)
+	$(CC) $< $(BUILD)/libscar_codec.$(SHARED_EXT) $(RPATH_FLAG) -o $@ $(HOST_LIBS)
 
-$(BUILD)/test_c99_phase0: tests/test_c99_phase0.c $(TEST_HDRS) $(BUILD)/libscar_codec.$(SHARED_EXT) | $(BUILD)
-	$(CC) $(CFLAGS_BASE) tests/test_c99_phase0.c $(BUILD)/libscar_codec.$(SHARED_EXT) $(RPATH_FLAG) -o $@ $(HOST_LIBS)
+$(BUILD)/scar_expand_isometric: $(OBJ_DIR)/cpu/tools/scar_expand_isometric.o $(BUILD)/libscar_codec.$(SHARED_EXT) | $(BUILD)
+	$(CC) $< $(BUILD)/libscar_codec.$(SHARED_EXT) $(RPATH_FLAG) -o $@ $(HOST_LIBS)
 
-$(BUILD)/test_scar_lean_native: tests/test_scar_lean_native.c $(TEST_HDRS) $(BUILD)/libscar_codec.$(SHARED_EXT) | $(BUILD)
-	$(CC) $(CFLAGS_BASE) tests/test_scar_lean_native.c $(BUILD)/libscar_codec.$(SHARED_EXT) $(RPATH_FLAG) -o $@ $(HOST_LIBS)
+$(BUILD)/scar-qw4-convert: $(OBJ_DIR)/cpu/tools/scar_qw4_convert.o $(BUILD)/libscar_codec.$(SHARED_EXT) | $(BUILD)
+	$(CC) $< $(BUILD)/libscar_codec.$(SHARED_EXT) $(RPATH_FLAG) -o $@ $(HOST_LIBS)
+
+$(BUILD)/test_c99_phase0: $(OBJ_DIR)/cpu/tests/test_c99_phase0.o $(BUILD)/libscar_codec.$(SHARED_EXT) | $(BUILD)
+	$(CC) $< $(BUILD)/libscar_codec.$(SHARED_EXT) $(RPATH_FLAG) -o $@ $(HOST_LIBS)
+
+$(BUILD)/test_scar_lean_native: $(OBJ_DIR)/cpu/tests/test_scar_lean_native.o $(BUILD)/libscar_codec.$(SHARED_EXT) | $(BUILD)
+	$(CC) $< $(BUILD)/libscar_codec.$(SHARED_EXT) $(RPATH_FLAG) -o $@ $(HOST_LIBS)
 
 ifeq ($(UNAME_S),Darwin)
-$(BUILD)/scar-physics-bench_cpu: tools/scar_physics_bench.c $(C99_HDRS) $(BUILD)/libscar_codec.$(SHARED_EXT) | $(BUILD)
-	$(CC) $(CFLAGS_BASE) tools/scar_physics_bench.c $(BUILD)/libscar_codec.$(SHARED_EXT) $(RPATH_FLAG) -o $@ $(HOST_LIBS)
+$(BUILD)/scar-physics-bench_cpu: $(OBJ_DIR)/cpu/tools/scar_physics_bench.o $(BUILD)/libscar_codec.$(SHARED_EXT) | $(BUILD)
+	$(CC) $< $(BUILD)/libscar_codec.$(SHARED_EXT) $(RPATH_FLAG) -o $@ $(HOST_LIBS)
 
-$(BUILD)/scar-qw4-infer_cpu: tools/scar_qw4_infer.c tools/scar_qw4_tool_common.h $(C99_HDRS) $(BUILD)/libscar_codec.$(SHARED_EXT) | $(BUILD)
-	$(CC) $(CFLAGS_BASE) tools/scar_qw4_infer.c $(BUILD)/libscar_codec.$(SHARED_EXT) $(RPATH_FLAG) -o $@ $(HOST_LIBS)
+$(BUILD)/scar-qw4-infer_cpu: $(OBJ_DIR)/cpu/tools/scar_qw4_infer.o $(BUILD)/libscar_codec.$(SHARED_EXT) | $(BUILD)
+	$(CC) $< $(BUILD)/libscar_codec.$(SHARED_EXT) $(RPATH_FLAG) -o $@ $(HOST_LIBS)
 
-$(BUILD)/scar-qw4-serve_cpu: tools/scar_qw4_serve.c tools/scar_qw4_tool_common.h $(C99_HDRS) $(BUILD)/libscar_codec.$(SHARED_EXT) | $(BUILD)
-	$(CC) $(CFLAGS_BASE) tools/scar_qw4_serve.c $(BUILD)/libscar_codec.$(SHARED_EXT) $(RPATH_FLAG) -o $@ $(HOST_LIBS)
+$(BUILD)/scar-qw4-serve_cpu: $(OBJ_DIR)/cpu/tools/scar_qw4_serve.o $(BUILD)/libscar_codec.$(SHARED_EXT) | $(BUILD)
+	$(CC) $< $(BUILD)/libscar_codec.$(SHARED_EXT) $(RPATH_FLAG) -o $@ $(HOST_LIBS)
 
-$(BUILD)/test_scar_scientific_adversarial_cpu: tests/test_scar_scientific_adversarial.c $(TEST_HDRS) $(BUILD)/libscar_codec.$(SHARED_EXT) | $(BUILD)
-	$(CC) $(CFLAGS_BASE) tests/test_scar_scientific_adversarial.c $(BUILD)/libscar_codec.$(SHARED_EXT) $(RPATH_FLAG) -o $@ $(HOST_LIBS)
+$(BUILD)/test_scar_scientific_adversarial_cpu: $(OBJ_DIR)/cpu/tests/test_scar_scientific_adversarial.o $(BUILD)/libscar_codec.$(SHARED_EXT) | $(BUILD)
+	$(CC) $< $(BUILD)/libscar_codec.$(SHARED_EXT) $(RPATH_FLAG) -o $@ $(HOST_LIBS)
 else
-$(BUILD)/scar-physics-bench: tools/scar_physics_bench.c $(C99_HDRS) $(BUILD)/libscar_codec.$(SHARED_EXT) | $(BUILD)
-	$(CC) $(CFLAGS_BASE) tools/scar_physics_bench.c $(BUILD)/libscar_codec.$(SHARED_EXT) $(RPATH_FLAG) -o $@ $(HOST_LIBS)
+$(BUILD)/scar-physics-bench: $(OBJ_DIR)/cpu/tools/scar_physics_bench.o $(BUILD)/libscar_codec.$(SHARED_EXT) | $(BUILD)
+	$(CC) $< $(BUILD)/libscar_codec.$(SHARED_EXT) $(RPATH_FLAG) -o $@ $(HOST_LIBS)
 
-$(BUILD)/scar-qw4-infer: tools/scar_qw4_infer.c tools/scar_qw4_tool_common.h $(C99_HDRS) $(BUILD)/libscar_codec.$(SHARED_EXT) | $(BUILD)
-	$(CC) $(CFLAGS_BASE) tools/scar_qw4_infer.c $(BUILD)/libscar_codec.$(SHARED_EXT) $(RPATH_FLAG) -o $@ $(HOST_LIBS)
+$(BUILD)/scar-qw4-infer: $(OBJ_DIR)/cpu/tools/scar_qw4_infer.o $(BUILD)/libscar_codec.$(SHARED_EXT) | $(BUILD)
+	$(CC) $< $(BUILD)/libscar_codec.$(SHARED_EXT) $(RPATH_FLAG) -o $@ $(HOST_LIBS)
 
-$(BUILD)/scar-qw4-serve: tools/scar_qw4_serve.c tools/scar_qw4_tool_common.h $(C99_HDRS) $(BUILD)/libscar_codec.$(SHARED_EXT) | $(BUILD)
-	$(CC) $(CFLAGS_BASE) tools/scar_qw4_serve.c $(BUILD)/libscar_codec.$(SHARED_EXT) $(RPATH_FLAG) -o $@ $(HOST_LIBS)
+$(BUILD)/scar-qw4-serve: $(OBJ_DIR)/cpu/tools/scar_qw4_serve.o $(BUILD)/libscar_codec.$(SHARED_EXT) | $(BUILD)
+	$(CC) $< $(BUILD)/libscar_codec.$(SHARED_EXT) $(RPATH_FLAG) -o $@ $(HOST_LIBS)
 
-$(BUILD)/test_scar_scientific_adversarial: tests/test_scar_scientific_adversarial.c $(TEST_HDRS) $(BUILD)/libscar_codec.$(SHARED_EXT) | $(BUILD)
-	$(CC) $(CFLAGS_BASE) tests/test_scar_scientific_adversarial.c $(BUILD)/libscar_codec.$(SHARED_EXT) $(RPATH_FLAG) -o $@ $(HOST_LIBS)
+$(BUILD)/test_scar_scientific_adversarial: $(OBJ_DIR)/cpu/tests/test_scar_scientific_adversarial.o $(BUILD)/libscar_codec.$(SHARED_EXT) | $(BUILD)
+	$(CC) $< $(BUILD)/libscar_codec.$(SHARED_EXT) $(RPATH_FLAG) -o $@ $(HOST_LIBS)
 endif
 
 c99: $(C99_TARGETS)
@@ -173,30 +189,38 @@ ifeq ($(UNAME_S),Darwin)
 endif
 
 ifeq ($(UNAME_S),Darwin)
+$(OBJ_DIR)/metal/%.o: %.c | $(BUILD)
+	@mkdir -p $(@D)
+	$(CC) $(CFLAGS_BASE) -DSCAR_HAS_METAL=1 -MMD -MP -MF $(@:.o=.d) -c $< -o $@
+
+$(OBJ_DIR)/metal/%.o: %.mm | $(BUILD)
+	@mkdir -p $(@D)
+	$(CXX) $(CXXFLAGS_BASE) -fobjc-arc -MMD -MP -MF $(@:.o=.d) -c $< -o $@
+
 $(BUILD)/scar.metallib: src/metal/scar_infer_shaders.metal $(C99_HDRS) | $(BUILD)
 	xcrun -sdk macosx metal -fno-fast-math $(INCLUDES) -c src/metal/scar_infer_shaders.metal -o $(BUILD)/scar.air
 	xcrun -sdk macosx metallib $(BUILD)/scar.air -o $@
 
-$(BUILD)/libscar_metal_infer.dylib: src/metal/scar_metal_infer.mm src/metal/scar_scientific_metal.mm src/metal/scar_qw4_metal.mm $(METAL_HDRS) $(BUILD)/libscar_codec.dylib $(if $(METAL_COMPILER),$(BUILD)/scar.metallib,) | $(BUILD)
-	$(CXX) $(CXXFLAGS_BASE) -fobjc-arc $(METAL_DYLIB_FLAGS) src/metal/scar_metal_infer.mm src/metal/scar_scientific_metal.mm src/metal/scar_qw4_metal.mm $(BUILD)/libscar_codec.dylib -Wl,-rpath,@loader_path -framework Metal -framework Foundation -o $@
+$(BUILD)/libscar_metal_infer.dylib: $(METAL_OBJS) $(BUILD)/libscar_codec.dylib $(if $(METAL_COMPILER),$(BUILD)/scar.metallib,) | $(BUILD)
+	$(CXX) $(METAL_DYLIB_FLAGS) $(METAL_OBJS) $(BUILD)/libscar_codec.dylib -Wl,-rpath,@loader_path -framework Metal -framework Foundation -o $@
 
-$(BUILD)/scar_lean_metal: src/cli/scar_lean_main.c $(C99_HDRS) $(BUILD)/libscar_metal_infer.dylib $(BUILD)/libscar_codec.dylib | $(BUILD)
-	$(CC) $(CFLAGS_BASE) -DSCAR_HAS_METAL=1 src/cli/scar_lean_main.c $(BUILD)/libscar_metal_infer.dylib $(BUILD)/libscar_codec.dylib $(RPATH_FLAG) -framework Metal -framework Foundation -o $@ $(HOST_LIBS)
+$(BUILD)/scar_lean_metal: $(OBJ_DIR)/metal/src/cli/scar_lean_main.o $(BUILD)/libscar_metal_infer.dylib $(BUILD)/libscar_codec.dylib | $(BUILD)
+	$(CC) $< $(BUILD)/libscar_metal_infer.dylib $(BUILD)/libscar_codec.dylib $(RPATH_FLAG) -framework Metal -framework Foundation -o $@ $(HOST_LIBS)
 
-$(BUILD)/test_metal_phase1: tests/test_metal_phase1.mm $(TEST_HDRS) $(BUILD)/libscar_metal_infer.dylib $(BUILD)/libscar_codec.dylib | $(BUILD)
-	$(CXX) $(CXXFLAGS_BASE) -fobjc-arc tests/test_metal_phase1.mm $(BUILD)/libscar_metal_infer.dylib $(BUILD)/libscar_codec.dylib -Wl,-rpath,@loader_path -framework Metal -framework Foundation -o $@
+$(BUILD)/test_metal_phase1: $(OBJ_DIR)/metal/tests/test_metal_phase1.o $(BUILD)/libscar_metal_infer.dylib $(BUILD)/libscar_codec.dylib | $(BUILD)
+	$(CXX) $< $(BUILD)/libscar_metal_infer.dylib $(BUILD)/libscar_codec.dylib -Wl,-rpath,@loader_path -framework Metal -framework Foundation -o $@
 
-$(BUILD)/scar-physics-bench_metal: tools/scar_physics_bench.c $(C99_HDRS) $(BUILD)/libscar_metal_infer.dylib $(BUILD)/libscar_codec.dylib | $(BUILD)
-	$(CC) $(CFLAGS_BASE) -DSCAR_HAS_METAL=1 tools/scar_physics_bench.c $(BUILD)/libscar_metal_infer.dylib $(BUILD)/libscar_codec.dylib $(RPATH_FLAG) -framework Metal -framework Foundation -o $@ $(HOST_LIBS)
+$(BUILD)/scar-physics-bench_metal: $(OBJ_DIR)/metal/tools/scar_physics_bench.o $(BUILD)/libscar_metal_infer.dylib $(BUILD)/libscar_codec.dylib | $(BUILD)
+	$(CC) $< $(BUILD)/libscar_metal_infer.dylib $(BUILD)/libscar_codec.dylib $(RPATH_FLAG) -framework Metal -framework Foundation -o $@ $(HOST_LIBS)
 
-$(BUILD)/scar-qw4-infer_metal: tools/scar_qw4_infer.c tools/scar_qw4_tool_common.h $(C99_HDRS) $(BUILD)/libscar_metal_infer.dylib $(BUILD)/libscar_codec.dylib | $(BUILD)
-	$(CC) $(CFLAGS_BASE) -DSCAR_HAS_METAL=1 tools/scar_qw4_infer.c $(BUILD)/libscar_metal_infer.dylib $(BUILD)/libscar_codec.dylib $(RPATH_FLAG) -framework Metal -framework Foundation -o $@ $(HOST_LIBS)
+$(BUILD)/scar-qw4-infer_metal: $(OBJ_DIR)/metal/tools/scar_qw4_infer.o $(BUILD)/libscar_metal_infer.dylib $(BUILD)/libscar_codec.dylib | $(BUILD)
+	$(CC) $< $(BUILD)/libscar_metal_infer.dylib $(BUILD)/libscar_codec.dylib $(RPATH_FLAG) -framework Metal -framework Foundation -o $@ $(HOST_LIBS)
 
-$(BUILD)/scar-qw4-serve_metal: tools/scar_qw4_serve.c tools/scar_qw4_tool_common.h $(C99_HDRS) $(BUILD)/libscar_metal_infer.dylib $(BUILD)/libscar_codec.dylib | $(BUILD)
-	$(CC) $(CFLAGS_BASE) -DSCAR_HAS_METAL=1 tools/scar_qw4_serve.c $(BUILD)/libscar_metal_infer.dylib $(BUILD)/libscar_codec.dylib $(RPATH_FLAG) -framework Metal -framework Foundation -o $@ $(HOST_LIBS)
+$(BUILD)/scar-qw4-serve_metal: $(OBJ_DIR)/metal/tools/scar_qw4_serve.o $(BUILD)/libscar_metal_infer.dylib $(BUILD)/libscar_codec.dylib | $(BUILD)
+	$(CC) $< $(BUILD)/libscar_metal_infer.dylib $(BUILD)/libscar_codec.dylib $(RPATH_FLAG) -framework Metal -framework Foundation -o $@ $(HOST_LIBS)
 
-$(BUILD)/test_scar_scientific_adversarial_metal: tests/test_scar_scientific_adversarial.c $(TEST_HDRS) $(BUILD)/libscar_metal_infer.dylib $(BUILD)/libscar_codec.dylib | $(BUILD)
-	$(CC) $(CFLAGS_BASE) -DSCAR_HAS_METAL=1 tests/test_scar_scientific_adversarial.c $(BUILD)/libscar_metal_infer.dylib $(BUILD)/libscar_codec.dylib $(RPATH_FLAG) -framework Metal -framework Foundation -o $@ $(HOST_LIBS)
+$(BUILD)/test_scar_scientific_adversarial_metal: $(OBJ_DIR)/metal/tests/test_scar_scientific_adversarial.o $(BUILD)/libscar_metal_infer.dylib $(BUILD)/libscar_codec.dylib | $(BUILD)
+	$(CC) $< $(BUILD)/libscar_metal_infer.dylib $(BUILD)/libscar_codec.dylib $(RPATH_FLAG) -framework Metal -framework Foundation -o $@ $(HOST_LIBS)
 endif
 
 metal: $(C99_TARGETS) $(METAL_TARGETS)
@@ -217,14 +241,14 @@ $(BUILD)/libscar_scientific_cuda.so: $(CUDA_SRCS) $(CUDA_HDRS) $(BUILD)/libscar_
 $(BUILD)/libscar_qw4_cuda.so: $(QW4_CUDA_SRCS) $(CUDA_HDRS) $(BUILD)/libscar_codec.$(SHARED_EXT) | $(BUILD)
 	$(NVCC) $(NVCCFLAGS) --compiler-options '-fPIC -ffp-contract=off' -shared $(QW4_CUDA_SRCS) -L$(BUILD) -lscar_codec -Xlinker -soname -Xlinker libscar_qw4_cuda.so -Xlinker -rpath -Xlinker '$$ORIGIN' -o $@
 
-$(BUILD)/scar-qw4-infer_cuda: tools/scar_qw4_infer.c tools/scar_qw4_tool_common.h $(C99_HDRS) $(BUILD)/libscar_qw4_cuda.so $(BUILD)/libscar_codec.$(SHARED_EXT) | $(BUILD)
-	$(CC) $(CFLAGS_BASE) -DSCAR_HAS_CUDA=1 tools/scar_qw4_infer.c $(BUILD)/libscar_qw4_cuda.so $(BUILD)/libscar_codec.$(SHARED_EXT) $(RPATH_FLAG) -o $@ $(HOST_LIBS)
+$(BUILD)/scar-qw4-infer_cuda: $(OBJ_DIR)/cuda/tools/scar_qw4_infer.o $(BUILD)/libscar_qw4_cuda.so $(BUILD)/libscar_codec.$(SHARED_EXT) | $(BUILD)
+	$(CC) $< $(BUILD)/libscar_qw4_cuda.so $(BUILD)/libscar_codec.$(SHARED_EXT) $(RPATH_FLAG) -o $@ $(HOST_LIBS)
 
-$(BUILD)/scar-qw4-serve_cuda: tools/scar_qw4_serve.c tools/scar_qw4_tool_common.h $(C99_HDRS) $(BUILD)/libscar_qw4_cuda.so $(BUILD)/libscar_codec.$(SHARED_EXT) | $(BUILD)
-	$(CC) $(CFLAGS_BASE) -DSCAR_HAS_CUDA=1 tools/scar_qw4_serve.c $(BUILD)/libscar_qw4_cuda.so $(BUILD)/libscar_codec.$(SHARED_EXT) $(RPATH_FLAG) -o $@ $(HOST_LIBS)
+$(BUILD)/scar-qw4-serve_cuda: $(OBJ_DIR)/cuda/tools/scar_qw4_serve.o $(BUILD)/libscar_qw4_cuda.so $(BUILD)/libscar_codec.$(SHARED_EXT) | $(BUILD)
+	$(CC) $< $(BUILD)/libscar_qw4_cuda.so $(BUILD)/libscar_codec.$(SHARED_EXT) $(RPATH_FLAG) -o $@ $(HOST_LIBS)
 
-$(BUILD)/test_qw4_cuda: tests/test_qw4_cuda.c $(TEST_HDRS) $(BUILD)/libscar_qw4_cuda.so $(BUILD)/libscar_codec.$(SHARED_EXT) | $(BUILD)
-	$(CC) $(CFLAGS_BASE) -DSCAR_HAS_CUDA=1 tests/test_qw4_cuda.c $(BUILD)/libscar_qw4_cuda.so $(BUILD)/libscar_codec.$(SHARED_EXT) $(RPATH_FLAG) -o $@ $(HOST_LIBS)
+$(BUILD)/test_qw4_cuda: $(OBJ_DIR)/cuda/tests/test_qw4_cuda.o $(BUILD)/libscar_qw4_cuda.so $(BUILD)/libscar_codec.$(SHARED_EXT) | $(BUILD)
+	$(CC) $< $(BUILD)/libscar_qw4_cuda.so $(BUILD)/libscar_codec.$(SHARED_EXT) $(RPATH_FLAG) -o $@ $(HOST_LIBS)
 
 qw4-cuda: $(BUILD)/libscar_codec.$(SHARED_EXT) $(QW4_CUDA_TARGETS)
 
@@ -258,3 +282,7 @@ test_cuda: cuda test_qw4_cuda
 
 clean:
 	rm -rf $(BUILD)
+
+ifeq (,$(filter clean,$(MAKECMDGOALS)))
+-include $(wildcard $(OBJ_DIR)/*/*.d $(OBJ_DIR)/*/*/*.d $(OBJ_DIR)/*/*/*/*.d $(OBJ_DIR)/*/*/*/*/*.d)
+endif

@@ -1013,7 +1013,7 @@ static int qw4_sc2d_blob_matches_cfg(
     if (scar_block_view_v6_bind(blob, len, 1, &bv) != 0) return 0;
     if (scar_sci2d_build_block_gemv_params(&bv, &gp) != 0) return 0;
     if (gp.rows != exp_rows || gp.cols != exp_cols) return 0;
-    if ((gp.subflags2d & SCAR_SCI2D_SUBFLAG_RAW_BYPASS) != 0u) return 0;
+    if ((gp.subflags2d & (SCAR_SCI2D_SUBFLAG_RAW_BYPASS | SCAR_SCI2D_SUBFLAG_SCALE_TILE512 | SCAR_SCI2D_SUBFLAG_BIORTH_DUAL)) != 0u) return 0;
     if (gp.codec_mode != cfg->codec_mode) return 0;
     if ((((gp.subflags2d & SCAR_SCI2D_SUBFLAG_FP16_SCALES) != 0u) ? 1u : 0u) != (cfg->use_fp16_scales ? 1u : 0u)) return 0;
     if ((((gp.subflags2d & SCAR_SCI2D_SUBFLAG_E8_MULTISHELL) != 0u) ? 1u : 0u) != (cfg->use_e8_multishell ? 1u : 0u)) return 0;
