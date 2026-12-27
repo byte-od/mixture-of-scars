@@ -8759,16 +8759,17 @@ inline float msl_qw4_int4_dot16_u2(uint2 w2, float4 x0, float4 x1, float4 x2, fl
     return acc;
 }
 
-/* Single-source 2^E alpha-scaling & C^1 activation epilogue shared by k_qw4_raw_f16_gemv & k_qw4_raw_f16_gemm. */
+/* Single-source 2^E alpha-scaling & C^1 activation epilogue shared by k_qw4_raw_f16_gemv, k_qw4_raw_f16_gemm & k_qw4_elem_op (RAW_ACT). */
 inline float msl_qw4_raw_f16_epilogue(float sum_s, int row_max_e, uint use_alpha, float alpha, uint mode) {
     float sum = 0.0f;
-    if (row_max_e > SCAR_QW4_EMPTY_EXP_SENTINEL && sum_s != 0.0f) {
+    uint su = as_type<uint>(sum_s);
+    if (row_max_e > SCAR_QW4_EMPTY_EXP_SENTINEL && msl_qw4_bits_is_nonzero_finite(su)) {
         if (use_alpha != 0u) {
             uint au = as_type<uint>(msl_sanitize_f32(alpha));
             if ((au & 0x7FFFFFFFu) != 0u) {
                 int ae = 0, se = 0;
                 float am = msl_frexp_ieee_bits(au, ae);
-                float sm = msl_frexp_ieee_bits(as_type<uint>(sum_s), se);
+                float sm = msl_frexp_ieee_bits(su, se);
                 if (sm != 0.0f) {
                     sum = msl_ldexp_2e_ftz_safe(sm * am, row_max_e + se + ae);
                 }
@@ -16426,8 +16427,8 @@ kernel void k_qw4_engram_fuse(
     }
 }
 
-/* Kernel QW4-8: Unified Elementwise / Grouped 2^E RMS / C^1 Gate-Mul / Residual / MoE Accum / SCache Finish / HC Contract / QSA De-interleave / SO(2) Q-Prep.
- * Supports both B == 1 (tg_pos.y == 0) and batched prefill B <= SCAR_QW4_PREFILL_MAX_BATCH (tg_pos.y == b) across all 11 modes (0..10)! */
+/* Kernel QW4-8: Unified Elementwise / Grouped 2^E RMS / C^1 Gate-Mul / Residual / MoE Accum / SCache Finish / HC Contract / QSA De-interleave / SO(2) Q-Prep / Raw Act.
+ * Supports both B == 1 (tg_pos.y == 0) and batched prefill B <= SCAR_QW4_PREFILL_MAX_BATCH (tg_pos.y == b) across all 14 modes (0..13)! */
 kernel void k_qw4_elem_op(
     constant ScarGpuQw4ElemParams& ep [[buffer(0)]],
     device const float* buf_a   [[buffer(1)]],
@@ -16799,6 +16800,14 @@ kernel void k_qw4_elem_op(
             }
             uint run = lo - lb;
             cnt_p[e] = (ep.aux0 == 0u) ? run : (cnt_p[e] + run);
+        }
+    } else if (ep.mode == SCAR_QW4_ELEM_MODE_RAW_ACT) {
+        /* Wave U2A.2: In-place 2^E alpha-scaled SCAR_QW4_RAW_ACT_* epilogue (reuses msl_qw4_raw_f16_epilogue; Grid=(ceil(dim/tg), B, 1)). */
+        uint b = tg_pos.y;
+        uint i = tg_pos.x * tg_size + tid;
+        if (i < ep.dim) {
+            ulong idx = ulong(b) * ulong(ep.dim) + ulong(i);
+            buf_out[idx] = msl_qw4_raw_f16_epilogue(msl_sanitize_f32(buf_a[idx]), 0, ep.aux0, ep.alpha, ep.aux1);
         }
     }
 }

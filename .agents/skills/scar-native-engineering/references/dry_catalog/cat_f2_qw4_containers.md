@@ -1,6 +1,6 @@
 # Categoria F2 — `SCARQW41`, `SCARENG1` (`ScarEngramReader`), `SCARBPE1`, `SCARQW4S/P/C` & `SGM`
 
-> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `F2`** · **`202` Estado 1 + `8` Estado 2 = `210` símbolos (`0` Estado 3)**
+> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `F2`** · **`204` Estado 1 + `8` Estado 2 = `212` símbolos (`0` Estado 3)**
 
 ## Categoria F2 — `SCARQW41`, `SCARENG1` (`ScarEngramReader`), `SCARBPE1`, `SCARQW4S/P/C` & `SGM`
 
@@ -80,7 +80,8 @@
 | `scar_bpe_token_bytes` | `native/include/scar_qw4_containers.h` | C/C++ | Consulta O(1) de bytes por `token_id` em `ScarBpeView` |
 | `scar_safetensors_dtype_bytes` | `native/include/scar_qw4_containers.h` | C/C++ | Largura em bytes dos dtypes `safetensors` |
 | `scar_qw4_make_tensor_id` | `native/include/scar_qw4_containers.h` | C/C++ | Mapeamento bijetivo não-nulo `(layer_idx, sub_id) -> uint32_t tensor_id` |
-| `scar_qw4_sub_allows_raw_f16_mat` | `native/include/scar_qw4_containers.h` | C/C++ | Allowlist canônica fail-closed dos 6 `sub_id` (`DN_IN_{A,B}`, `QSA_{K,V}_PROJ`, `EMBED_TOKENS`, `LM_HEAD`) elegíveis a `RAW_FP16` dual (`scar-qw4-convert` + C99 + Metal + CUDA + testes) |
+| `scar_qw4_sub_is_hc_mat` | `native/include/scar_qw4_containers.h` | C/C++ | Predicado canônico dos 6 `sub_id` matriciais de Hyper-Connections (`{FINAL,ATTN,MLP}_HC_{DOWN,UP}`, excluindo `HC_*_INJECT`) |
+| `scar_qw4_sub_allows_raw_f16_mat` | `native/include/scar_qw4_containers.h` | C/C++ | Allowlist canônica fail-closed dos 12 `sub_id` (`DN_IN_{A,B}`, `QSA_{K,V}_PROJ`, `EMBED_TOKENS`, `LM_HEAD`, `{FINAL,ATTN,MLP}_HC_{DOWN,UP}`) elegíveis a `RAW_FP16` dual (`scar-qw4-convert` + C99 + Metal + CUDA + testes) |
 | `ScarMoeSlabEntryInput` | `native/include/scar_qw4_containers.h` | C/C++ | Entrada de blob `SC2DSCAR v2` para empacotamento em `LayerMoESlab` contíguo |
 | `scar_qw4_pack_moe_slab_to_buf` | `native/include/scar_qw4_containers.h` | C/C++ | Empacotador `< 2 GiB` 64B-alinhado + auto-validador de `LayerMoESlab` |
 | `ScarEngramStreamWriter` | `native/include/scar_qw4_containers.h` | C/C++ | Escritor streaming atômico 64-bit `SCARENG1` (`O_EXCL`/`O_NOFOLLOW` + CRC32 incremental + `fsync` + `rename`) |
@@ -177,6 +178,7 @@
 | `SCAR_QW4_SGM_MOE_MIN_BATCH` | `native/include/scar_math_2e_core.inc` | All | Limiar `16u` de tokens em janela MoE agrupada para despacho SGM |
 | `SCAR_QW4_ELEM_MODE_CALIB_ACCUM` | `native/include/scar_math_2e_core.inc` | All | Modo `11u` Zero-Sync `2^E` de acumulação empírica `SCARQW4C` em `k_qw4_elem_op` |
 | `SCAR_QW4_ELEM_MODE_MOE_WARM_COUNT` | `native/include/scar_math_2e_core.inc` | All | Modo `12u` Zero-Atomic de acumulação multi-janela de frequências MoE para warm-up `S3-FIFO` em `k_qw4_elem_op` |
+| `SCAR_QW4_ELEM_MODE_RAW_ACT` | `native/include/scar_math_2e_core.inc` | All | Modo `13u` in-place `2^E` alpha + ativação `SCAR_QW4_RAW_ACT_*` em `k_qw4_elem_op` (reutilizando `msl_qw4_raw_f16_epilogue` / `qw4_cu_raw_f16_epilogue` em HC-INT4) |
 | `SCAR_QW4_MAX_LAYERS` | `native/include/scar_qw4_containers.h` | C/C++ | Teto canônico `1024u` de camadas em containers/ferramentas Qw4 (`SCARQW41`, `SCARQW4S`, `SCARQW4C`, `scar-qw4-convert`) |
 | `SCAR_QW4_MAX_DIM` | `native/include/scar_qw4_containers.h` | C/C++ | Teto canônico `65536u` de `d_model`/linhas raw I64 em containers/ferramentas Qw4 (`SCARQW41`, `SCARQW4S`, `SCARQW4C`) |
 | `SCAR_QW4_MAX_EXPERTS` | `native/include/scar_qw4_containers.h` | C/C++ | Teto canônico `4096u` de especialistas por camada em containers/ferramentas Qw4 (`SCARQW41`, `LayerMoESlab`, `SCARQW4C`) |

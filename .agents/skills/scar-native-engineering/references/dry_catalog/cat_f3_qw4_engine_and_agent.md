@@ -1,6 +1,6 @@
 # Categoria F3 — `scar_qw4_engine.h`, `scar_qw4_internal.h`, `scar_qw4_agent.h` & `PrefixCache`/ChatML
 
-> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `F3`** · **`231` Estado 1 + `6` Estado 2 = `237` símbolos (`0` Estado 3)**
+> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `F3`** · **`235` Estado 1 + `6` Estado 2 = `241` símbolos (`0` Estado 3)**
 
 ## Categoria F3 — `scar_qw4_engine.h`, `scar_qw4_internal.h`, `scar_qw4_agent.h` & `PrefixCache`/ChatML
 
@@ -127,6 +127,10 @@
 | `scar_qw4_calib_sq_to_rms_f32` | `native/include/scar_qw4_internal.h` | C/C++/CUDA | Conversor fail-closed `sqrt(sq_sum * inv_n)` -> `float >= 0` |
 | `scar_qw4_calib_mass_to_f32` | `native/include/scar_qw4_internal.h` | C/C++/CUDA | Conversor fail-closed `mass_d` -> `float >= 0` |
 | `scar_qw4_finalize_calib_2e_host` | `native/include/scar_qw4_internal.h` | C/C++/CUDA | Finalizador alignment-safe `2^E` `(m, e) -> (gu_col_rms, exp_mass)` |
+| `SCAR_QW4_MOE_LRU_FORCE_OFF` | `native/include/scar_qw4_engine.h` | C/C++ | Sentinela `-1` de `ScarQw4EngineConfig.moe_lru_budget_mb` forçando Full-ZC (sobrescreve `SCAR_METAL_MOE_LRU_BUDGET_MB`) |
+| `SCAR_QW4_MOE_LRU_MAX_BUDGET_MB` | `native/include/scar_qw4_engine.h` | C/C++ | Teto canônico `1048576` MiB (`1 TiB`) de `ScarQw4EngineConfig.moe_lru_budget_mb` e `--moe-lru-mb` |
+| `scar_qw4_calc_full_zc_rwss_thresh_bytes` | `native/include/scar_qw4_internal.h` | C/C++ | Limiar overflow-safe `87.5%` RWSS (`(rwss/8)*7`) compartilhado por auto Full-ZC e `scar_qw4_calc_moe_lru_auto_cap_bytes` |
+| `scar_qw4_calc_os_headroom_bytes` | `native/include/scar_qw4_internal.h` | C/C++ | Reserva conservadora de OS/scratch `min(512 MiB, rwss/16)` compartilhada por `scar_qw4_calc_moe_lru_auto_cap_bytes` e `scar_qw4_metal.mm` |
 | `scar_qw4_calc_moe_lru_auto_cap_bytes` | `native/include/scar_qw4_internal.h` | C/C++ | Calculadora única de folga GPU (`70%` RWSS sob `F_NOCACHE`, `55%` fallback, `87.5%` Full-ZC) |
 | `scar_qw4_calc_s3fifo_caps` | `native/include/scar_qw4_internal.h` | C/C++ | Dimensionador único de filas `S3-FIFO-MoE` (`10%` `< 256` slots, `20%` `>= 256` slots, `2x` Ghost) |
 | `scar_qw4_align_4k_dma_slot_stride` | `native/include/scar_qw4_internal.h` | C/C++ | Alinhador overflow-safe a `4 KiB` + folga de `4 KiB` para DMA direto `F_NOCACHE` (`>= 64 KiB`) |

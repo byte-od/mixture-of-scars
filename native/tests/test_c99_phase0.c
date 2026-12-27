@@ -20625,6 +20625,133 @@ static int test_gate48_wave_u1_tsallis_active_set_twisted_fixes_and_tile512(void
     return 0;
 }
 
+static int test_gate49_wave_u2a_full_zc_and_hc_int4(void) {
+    /* 49a: Canonical HC allowlist, Full-ZC 87.5% RWSS threshold & moe_lru_budget_mb validation */
+    {
+        const uint32_t hc_mats[6] = {
+            SCAR_QW4_SUB_FINAL_HC_DOWN, SCAR_QW4_SUB_FINAL_HC_UP,
+            SCAR_QW4_SUB_HC_ATTN_DOWN,  SCAR_QW4_SUB_HC_ATTN_UP,
+            SCAR_QW4_SUB_HC_MLP_DOWN,   SCAR_QW4_SUB_HC_MLP_UP
+        };
+        for (int i = 0; i < 6; ++i) {
+            CHECK_TRUE(scar_qw4_sub_is_hc_mat(hc_mats[i]) == 1 &&
+                       scar_qw4_sub_allows_raw_f16_mat(hc_mats[i]) == 1,
+                       "Gate 49a: HC down/up mat must be allowlisted in both helpers");
+        }
+        CHECK_TRUE(scar_qw4_sub_is_hc_mat(SCAR_QW4_SUB_HC_ATTN_INJECT) == 0 &&
+                   scar_qw4_sub_is_hc_mat(SCAR_QW4_SUB_HC_MLP_INJECT) == 0 &&
+                   scar_qw4_sub_is_hc_mat(SCAR_QW4_SUB_FINAL_HC_NORM) == 0 &&
+                   scar_qw4_sub_is_hc_mat(SCAR_QW4_SUB_DN_IN_A) == 0 &&
+                   scar_qw4_sub_is_hc_mat(SCAR_QW4_SUB_EMBED_TOKENS) == 0 &&
+                   scar_qw4_sub_is_hc_mat(0xFFFFFFFFu) == 0 &&
+                   scar_qw4_sub_allows_raw_f16_mat(SCAR_QW4_SUB_HC_ATTN_INJECT) == 0 &&
+                   scar_qw4_sub_allows_raw_f16_mat(SCAR_QW4_SUB_DN_IN_QKV) == 0,
+                   "Gate 49a: non-HC-mat sub_ids must not match scar_qw4_sub_is_hc_mat");
+
+        CHECK_TRUE(scar_qw4_calc_full_zc_rwss_thresh_bytes(0ULL) == 0ULL &&
+                   scar_qw4_calc_full_zc_rwss_thresh_bytes(8ULL) == 7ULL &&
+                   scar_qw4_calc_full_zc_rwss_thresh_bytes(11453246122ULL) == (11453246122ULL / 8ULL) * 7ULL &&
+                   scar_qw4_calc_full_zc_rwss_thresh_bytes(UINT64_MAX) == (UINT64_MAX / 8ULL) * 7ULL &&
+                   scar_qw4_calc_os_headroom_bytes(0ULL) == 0ULL &&
+                   scar_qw4_calc_os_headroom_bytes(4ULL << 30) == (256ULL << 20) &&
+                   scar_qw4_calc_os_headroom_bytes(16ULL << 30) == (512ULL << 20),
+                   "Gate 49a: scar_qw4_calc_full_zc_rwss_thresh_bytes / os_headroom check failed");
+
+        ScarQw4EngineConfig cfg, out_cfg;
+        scar_qw4_default_engine_config(&cfg);
+        CHECK_TRUE(cfg.moe_lru_budget_mb == 0, "Gate 49a: default moe_lru_budget_mb must be 0 (AUTO)");
+        const int32_t valid_b[5] = { SCAR_QW4_MOE_LRU_FORCE_OFF, 0, 1, 512, SCAR_QW4_MOE_LRU_MAX_BUDGET_MB };
+        for (int i = 0; i < 5; ++i) {
+            cfg.moe_lru_budget_mb = valid_b[i];
+            CHECK_TRUE(scar_qw4_validate_engine_config(&cfg, &out_cfg) == 0 &&
+                       out_cfg.moe_lru_budget_mb == valid_b[i],
+                       "Gate 49a: valid moe_lru_budget_mb rejected");
+        }
+        const int32_t bad_b[4] = { -2, -100, INT32_MIN, SCAR_QW4_MOE_LRU_MAX_BUDGET_MB + 1 };
+        for (int i = 0; i < 4; ++i) {
+            cfg.moe_lru_budget_mb = bad_b[i];
+            CHECK_TRUE(scar_qw4_validate_engine_config(&cfg, &out_cfg) != 0,
+                       "Gate 49a: invalid moe_lru_budget_mb accepted");
+        }
+    }
+
+    /* 49b: HC-INT4 C99 E2E (FINAL_HC lowrank=5*D + layer HC INT4_BLK64, B=1 vs B=17 prefill, geom_hash invariance) */
+    {
+        const char* tmp_dir = scar_resolve_tmpdir();
+        char p_mod[512], p_eng[512], p_bpe[512];
+        int n1 = snprintf(p_mod, sizeof(p_mod), "%s/scar_g49_%ld.qw4.scar", tmp_dir, (long)getpid());
+        int n2 = snprintf(p_eng, sizeof(p_eng), "%s/scar_g49_%ld.eng.scar", tmp_dir, (long)getpid());
+        int n3 = snprintf(p_bpe, sizeof(p_bpe), "%s/scar_g49_%ld.bpe.scar", tmp_dir, (long)getpid());
+        CHECK_TRUE(n1 > 0 && n2 > 0 && n3 > 0, "Gate 49b: tmp path fmt");
+        unlink(p_mod); unlink(p_eng); unlink(p_bpe);
+
+        int fix_flags = SCAR_TEST_QW4_FIX_FINAL_HC | SCAR_TEST_QW4_FIX_RAW_F16_T2 |
+                        SCAR_TEST_QW4_FIX_APEX_HEADS_F16 | SCAR_TEST_QW4_FIX_TWISTED_E8_MOE |
+                        SCAR_TEST_QW4_FIX_HC_INT4;
+        CHECK_TRUE(scar_test_qw4_build_full_fixture_ex(p_mod, p_eng, p_bpe, NULL, NULL, fix_flags) == 0,
+                   "Gate 49b: build HC-INT4 fixture failed");
+
+        ScarQw4EngineConfig c0, c_off, c_mb;
+        scar_qw4_default_engine_config(&c0);
+        c0.ring_len = 16u; c0.sink_len = 2u; c0.biorth_slots = 4u;
+        c_off = c0; c_off.moe_lru_budget_mb = SCAR_QW4_MOE_LRU_FORCE_OFF;
+        c_mb  = c0; c_mb.moe_lru_budget_mb  = 512;
+
+        ScarQw4CpuEngine *e0 = NULL, *e_off = NULL, *e_mb = NULL;
+        CHECK_TRUE(scar_qw4_cpu_open(p_mod, p_eng, p_bpe, NULL, &c0, &e0) == 0 && e0 != NULL &&
+                   scar_qw4_cpu_open(p_mod, p_eng, p_bpe, NULL, &c_off, &e_off) == 0 && e_off != NULL &&
+                   scar_qw4_cpu_open(p_mod, p_eng, p_bpe, NULL, &c_mb, &e_mb) == 0 && e_mb != NULL,
+                   "Gate 49b: open CPU HC-INT4 engines failed");
+
+        uint64_t gh0 = scar_qw4_cpu_state_geom_hash(e0);
+        CHECK_TRUE(gh0 != 0ULL &&
+                   gh0 == scar_qw4_cpu_state_geom_hash(e_off) &&
+                   gh0 == scar_qw4_cpu_state_geom_hash(e_mb),
+                   "Gate 49b: moe_lru_budget_mb must not alter state_geom_hash");
+
+        const uint32_t B = 17u;
+        uint32_t toks[17];
+        for (uint32_t i = 0u; i < B; ++i) toks[i] = 2u + ((i * 11u + 3u) % 120u);
+        float l_seq[128], l_pre[128], l_dec0[128], l_dec1[128];
+        ScarQw4StepMetrics m_seq, m_pre, m_dec0, m_dec1;
+        for (uint32_t i = 0u; i < B; ++i) {
+            uint32_t fl = (i + 1u < B) ? SCAR_QW4_STEP_SKIP_READOUT : 0u;
+            CHECK_TRUE(scar_qw4_cpu_step_token_ex(e0, toks[i], fl, (fl == 0u) ? l_seq : NULL, &m_seq) == 0 &&
+                       m_seq.delta_bytes == 0,
+                       "Gate 49b: HC-INT4 sequential step failed");
+        }
+        CHECK_TRUE(scar_qw4_cpu_prefill_tokens(e_off, toks, B, 0u, l_pre, &m_pre) == 0 &&
+                   m_pre.delta_bytes == 0 && m_pre.chosen_token == m_seq.chosen_token &&
+                   memcmp(l_seq, l_pre, sizeof(l_seq)) == 0,
+                   "Gate 49b: HC-INT4 prefill vs sequential 0-ULP mismatch");
+        for (uint32_t v = 0u; v < 128u; ++v) {
+            CHECK_TRUE(scar_isfinite_f32(l_pre[v]), "Gate 49b: non-finite HC-INT4 logit");
+        }
+        CHECK_TRUE(scar_qw4_cpu_step_token(e0, 29u, l_dec0, &m_dec0) == 0 &&
+                   scar_qw4_cpu_step_token(e_off, 29u, l_dec1, &m_dec1) == 0 &&
+                   memcmp(l_dec0, l_dec1, sizeof(l_dec0)) == 0 && m_dec0.delta_bytes == 0,
+                   "Gate 49b: HC-INT4 post-prefill decode step mismatch");
+
+        /* Snapshot save/load round-trip across engines with different moe_lru_budget_mb */
+        size_t ssz = scar_qw4_cpu_state_snapshot_bytes(e0);
+        uint8_t* snap = (ssz > 0u) ? (uint8_t*)malloc(ssz) : NULL;
+        size_t wr = 0u;
+        CHECK_TRUE(snap != NULL &&
+                   scar_qw4_cpu_save_state_mem(e0, snap, ssz, &wr) == 0 && wr == ssz &&
+                   scar_qw4_cpu_load_state_mem(e_mb, snap, wr, 1) == 0,
+                   "Gate 49b: cross-budget snapshot load failed");
+        free(snap);
+
+        scar_qw4_cpu_close(e_mb);
+        scar_qw4_cpu_close(e_off);
+        scar_qw4_cpu_close(e0);
+        unlink(p_mod); unlink(p_eng); unlink(p_bpe);
+    }
+
+    printf("[PASS] Gate 49: Wave U2A (HC-INT4 C99 E2E + Full-ZC 87.5%% RWSS + moe_lru_budget_mb Config & Geom Invariance)\n");
+    return 0;
+}
+
 int main(void) {
     printf("=== Sovereign Native C99/C11 Phase 0 & Phase 4 Verification Suite ===\n");
     if (test_gate1_math_2e_and_tsallis() != 0) return 1;
@@ -20675,6 +20802,7 @@ int main(void) {
     if (test_gate46_wave2m3_always_on_m8_uscar_and_topo_validators() != 0) return 1;
     if (test_gate47_apex_twisted_e8_and_coupled2_int4_scar() != 0) return 1;
     if (test_gate48_wave_u1_tsallis_active_set_twisted_fixes_and_tile512() != 0) return 1;
-    printf("=== ALL 48 SOVEREIGN C99 PHASE 0 & PHASE 4 GATES PASSED 100%% ===\n");
+    if (test_gate49_wave_u2a_full_zc_and_hc_int4() != 0) return 1;
+    printf("=== ALL 49 SOVEREIGN C99 PHASE 0 & PHASE 4 GATES PASSED 100%% ===\n");
     return 0;
 }

@@ -41,7 +41,7 @@
 | `ScarGpuQw4SampleParams` | `native/include/scar_gpu_abi_structs.inc` | All | ABI `48B` amostragem `Tsallis-1.5` + `m_8` auto-temp + reativo + `0xFFFFFFFFu` vácuo + `Noble-8 QMC` |
 | `ScarGpuMoeExpertSlot` | `native/include/scar_gpu_abi_structs.inc` | All | ABI `80B` slot pré-indexado de especialista (`pool_idx` multi-pool `0..3`) em `LayerMoESlab` para despacho GPU-only Zero-Sync |
 | `ScarGpuQw4ScacheParams` | `native/include/scar_gpu_abi_structs.inc` | All | ABI `96B` passo `SCache MH` $\mathcal{O}(1)$ (`W_fast` + `ScarRingBank` + `Pinned Sinks` + `BiorthDualWheel` LOO + fase `SO(2)` + `bank_cfg`) |
-| `ScarGpuQw4ElemParams` | `native/include/scar_gpu_abi_structs.inc` | All | ABI `32B` unificada para `2^E` RMS, porta $C^1$, residual, acumulação MoE, SCache e `CALIB_ACCUM` |
+| `ScarGpuQw4ElemParams` | `native/include/scar_gpu_abi_structs.inc` | All | ABI `32B` unificada para `2^E` RMS, porta $C^1$, residual, acumulação MoE, SCache, `CALIB_ACCUM`, `MOE_WARM_COUNT` e `RAW_ACT` |
 | `ScarGpuMoeGemmChunk` | `native/include/scar_gpu_abi_structs.inc` | All | ABI `16B` descritor de micro-chunk MoE (`slot_idx`, `start_assign`, `t_cnt`, `flags`) emitido por `k_qw4_moe_group_sort` |
 | `ScarGpuMoeGroupSortParams` | `native/include/scar_gpu_abi_structs.inc` | All | ABI `48B` parâmetros de agrupamento bitônico GPU-side + geração de `ScarGpuIndirectArgs[7]` |
 | `SCAR_QW4_ELEM_MODE_RMS_2E` | `native/include/scar_math_2e_core.inc` | All | Modo `0u` de `k_qw4_elem_op` (`2^E` RMS) |

@@ -186,7 +186,12 @@ static inline int scar_test_qw4_append_mat_t2(
  *   bit 2 (4): adversarial — emit non-allowlisted DN_IN_QKV as RAW_FP16 (must be rejected!)
  *   bit 3 (8): adversarial — poison 1 FP16 element of DN_IN_A with 0x7E00 (qNaN, must be rejected!)
  *   bit 4 (16): non-contiguous MOESLAB1 — pack all gate_up blobs before all down blobs (exercises Split-Blob parallel pread!)
- *   bit 5 (32): omit HC + INPUT_NORM + POST_ATTN_NORM on all layers (exercises norm_in == d_batch_h_state @ norm_in_off!) */
+ *   bit 5 (32): omit HC + INPUT_NORM + POST_ATTN_NORM on all layers (exercises norm_in == d_batch_h_state @ norm_in_off!)
+ *   bit 6 (64): emit separate RAW_FP16 EMBED_TOKENS & LM_HEAD (Apex Backbone)
+ *   bit 7 (128): emit tied RAW_FP16 EMBED_TOKENS without separate LM_HEAD
+ *   bit 8 (256): encode dense/MoE/embed projections with Twisted-E8 (Dual/Race4/Triple)
+ *   bit 9 (512): adversarial — poison RAW_FP16 EMBED_TOKENS with 0x7E00 (qNaN, must be rejected!)
+ *   bit 10 (1024): encode all 6 HC {DOWN,UP} matrices as INT4_BLK64 SC2D_BLOB (HC-INT4) */
 #define SCAR_TEST_QW4_FIX_FINAL_HC        1
 #define SCAR_TEST_QW4_FIX_RAW_F16_T2      2
 #define SCAR_TEST_QW4_FIX_BAD_RAW_F16_QKV 4
@@ -197,6 +202,7 @@ static inline int scar_test_qw4_append_mat_t2(
 #define SCAR_TEST_QW4_FIX_APEX_TIED_HEAD  128
 #define SCAR_TEST_QW4_FIX_TWISTED_E8_MOE  256
 #define SCAR_TEST_QW4_FIX_BAD_NAN_EMBED   512
+#define SCAR_TEST_QW4_FIX_HC_INT4         1024
 
 static inline int scar_test_qw4_build_full_fixture_custom(
     const char* p_model,
@@ -219,6 +225,7 @@ static inline int scar_test_qw4_build_full_fixture_custom(
     const int flag_apex_tied = (use_final_hc_only & SCAR_TEST_QW4_FIX_APEX_TIED_HEAD) != 0;
     const int flag_twisted   = (use_final_hc_only & SCAR_TEST_QW4_FIX_TWISTED_E8_MOE) != 0;
     const int flag_bad_emb   = (use_final_hc_only & SCAR_TEST_QW4_FIX_BAD_NAN_EMBED) != 0;
+    const int flag_hc_int4   = (use_final_hc_only & SCAR_TEST_QW4_FIX_HC_INT4) != 0;
     const uint32_t D = 64u, V = 128u, HC = flag_no_hcn ? 1u : 4u, HC_LR = 16u;
     const uint32_t E = include_moe ? 4u : 0u;
     const uint32_t K = include_moe ? ((top_k_override > 0u && top_k_override <= 4u) ? top_k_override : 2u) : 0u;
@@ -263,8 +270,8 @@ static inline int scar_test_qw4_build_full_fixture_custom(
     }
     if (flag_fhc) {
         if (scar_test_qw4_append_f32(&wr, 0xFFFFFFFFu, SCAR_QW4_SUB_FINAL_HC_NORM, HC * D, 0.1f) != 0 ||
-            scar_test_qw4_append_f16(&wr, 0xFFFFFFFFu, SCAR_QW4_SUB_FINAL_HC_DOWN, FINAL_HC_LR, HC * D, 13u, 0.1f) != 0 ||
-            scar_test_qw4_append_f16(&wr, 0xFFFFFFFFu, SCAR_QW4_SUB_FINAL_HC_UP, HC * D, FINAL_HC_LR, 14u, 0.1f) != 0) {
+            scar_test_qw4_append_mat_t2(&wr, 0xFFFFFFFFu, SCAR_QW4_SUB_FINAL_HC_DOWN, FINAL_HC_LR, HC * D, SCAR_SCI2D_CODEC_INT4_BLK64, 0, 0u, 0, 2u, 13u, 0.1f, !flag_hc_int4) != 0 ||
+            scar_test_qw4_append_mat_t2(&wr, 0xFFFFFFFFu, SCAR_QW4_SUB_FINAL_HC_UP, HC * D, FINAL_HC_LR, SCAR_SCI2D_CODEC_INT4_BLK64, 0, 0u, 0, 2u, 14u, 0.1f, !flag_hc_int4) != 0) {
             scar_qw4_writer_abort(&wr);
             return -1;
         }
@@ -346,12 +353,12 @@ static inline int scar_test_qw4_build_full_fixture_custom(
     for (uint32_t l = 0u; l < NUM_LAYERS; ++l) {
         if (!flag_no_hcn &&
             (scar_test_qw4_append_f32(&wr, l, SCAR_QW4_SUB_HC_ATTN_NORM, HC * D, 0.1f) != 0 ||
-             scar_test_qw4_append_f16(&wr, l, SCAR_QW4_SUB_HC_ATTN_DOWN, HC_LR, HC * D, 40u + l * 10u, 0.1f) != 0 ||
-             scar_test_qw4_append_f16(&wr, l, SCAR_QW4_SUB_HC_ATTN_UP, HC * D, HC_LR, 41u + l * 10u, 0.1f) != 0 ||
+             scar_test_qw4_append_mat_t2(&wr, l, SCAR_QW4_SUB_HC_ATTN_DOWN, HC_LR, HC * D, SCAR_SCI2D_CODEC_INT4_BLK64, 0, 0u, 0, 0u, 40u + l * 10u, 0.1f, !flag_hc_int4) != 0 ||
+             scar_test_qw4_append_mat_t2(&wr, l, SCAR_QW4_SUB_HC_ATTN_UP, HC * D, HC_LR, SCAR_SCI2D_CODEC_INT4_BLK64, 0, 0u, 0, 0u, 41u + l * 10u, 0.1f, !flag_hc_int4) != 0 ||
              scar_test_qw4_append_f16(&wr, l, SCAR_QW4_SUB_HC_ATTN_INJECT, HC, HC * D, 42u + l * 10u, 0.1f) != 0 ||
              scar_test_qw4_append_f32(&wr, l, SCAR_QW4_SUB_HC_MLP_NORM, HC * D, 0.1f) != 0 ||
-             scar_test_qw4_append_f16(&wr, l, SCAR_QW4_SUB_HC_MLP_DOWN, HC_LR, HC * D, 43u + l * 10u, 0.1f) != 0 ||
-             scar_test_qw4_append_f16(&wr, l, SCAR_QW4_SUB_HC_MLP_UP, HC * D, HC_LR, 44u + l * 10u, 0.1f) != 0 ||
+             scar_test_qw4_append_mat_t2(&wr, l, SCAR_QW4_SUB_HC_MLP_DOWN, HC_LR, HC * D, SCAR_SCI2D_CODEC_INT4_BLK64, 0, 0u, 0, 0u, 43u + l * 10u, 0.1f, !flag_hc_int4) != 0 ||
+             scar_test_qw4_append_mat_t2(&wr, l, SCAR_QW4_SUB_HC_MLP_UP, HC * D, HC_LR, SCAR_SCI2D_CODEC_INT4_BLK64, 0, 0u, 0, 0u, 44u + l * 10u, 0.1f, !flag_hc_int4) != 0 ||
              scar_test_qw4_append_f16(&wr, l, SCAR_QW4_SUB_HC_MLP_INJECT, HC, HC * D, 45u + l * 10u, 0.1f) != 0)) {
             scar_qw4_writer_abort(&wr);
             return -1;

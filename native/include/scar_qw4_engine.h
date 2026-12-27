@@ -28,6 +28,11 @@ extern "C" {
  * SCAR_QW4_MAX_SINK_LEN (8u), SCAR_QW4_MAX_RING_BANKS (8u), SCAR_QW4_MAX_JOINT_SLOTS (10248u)
  * are defined in scar_math_2e_core.inc (shared across C11 / C++20 / CUDA / Metal MSL). */
 
+/* Wave U2A.1: Metal MoE S3-FIFO LRU budget policy in ScarQw4EngineConfig.moe_lru_budget_mb
+ * (0 = AUTO [zero-init safe], -1 = force Full-ZC, 1..SCAR_QW4_MOE_LRU_MAX_BUDGET_MB = explicit MiB budget). */
+#define SCAR_QW4_MOE_LRU_FORCE_OFF        (-1)
+#define SCAR_QW4_MOE_LRU_MAX_BUDGET_MB    1048576
+
 typedef struct {
     int      verify_crc;     /* 1 = full payload CRC32 at open (default fail-closed), 0 = hdr + Law-1 layout only */
     uint32_t ring_len;       /* SlidingRing capacity in [SCAR_QW4_MIN_RING_LEN..SCAR_QW4_MAX_RING_LEN], default 32 */
@@ -50,6 +55,7 @@ typedef struct {
     int      reactive_anti_loop; /* Wave 2D-3: 0 = off; 1 = reactive exact suffix-cycle repulsion on recent_tokens */
     int      hier_prune;     /* Wave 2D-4: 0 = off (default 0.0-ULP); 1 = 2-Level MasterCtrlRing Cauchy-Schwarz exact pruning */
     int      biorth_fp16;    /* Wave 2H-2: 0 = FP32 Biorth K/V (default 0.0-ULP); 1 = 2^E-equilibrated FP16 Biorth K/V (-50% Biorth RAM/BW) */
+    int32_t  moe_lru_budget_mb; /* Wave U2A.1: 0 = AUTO, -1 (SCAR_QW4_MOE_LRU_FORCE_OFF) = force Full-ZC, >0 = explicit Metal LRU MiB budget */
 } ScarQw4EngineConfig;
 
 typedef struct {
@@ -624,6 +630,10 @@ static inline int scar_qw4_validate_engine_config(
     if (out_cfg->reactive_anti_loop != 0 && out_cfg->reactive_anti_loop != 1) return -1;
     if (out_cfg->hier_prune != 0 && out_cfg->hier_prune != 1) return -1;
     if (out_cfg->biorth_fp16 != 0 && out_cfg->biorth_fp16 != 1) return -1;
+    if (out_cfg->moe_lru_budget_mb < SCAR_QW4_MOE_LRU_FORCE_OFF ||
+        out_cfg->moe_lru_budget_mb > SCAR_QW4_MOE_LRU_MAX_BUDGET_MB) {
+        return -1;
+    }
     /* Wave 2D-0/2D-3: Validate & canonicalize ScarRingBank partition (persisted banks strictly before ephemeral banks). */
     if (out_cfg->num_ring_banks == 0u) {
         memset(out_cfg->ring_banks, 0, sizeof(out_cfg->ring_banks));
@@ -1123,15 +1133,17 @@ int    scar_qw4_cpu_load_state_file(ScarQw4CpuEngine* eng, const char* path, int
 
 /* ============================================================================
  * 3. Apple Metal Engine (macOS Apple Silicon)
- *    - Full Zero-Copy Mode (default when file <= 75% recommendedMaxWorkingSetSize):
- *      1 MTLCommandBuffer/token, 100% Zero-Sync, entire SCARQW41 bytesNoCopy.
- *    - Budgeted MoE Expert LRU/S3-FIFO Mode (auto-enabled when file_len > 75%
- *      recommendedMaxWorkingSetSize, e.g. >9 GiB on 16 GB Macs, or via
- *      SCAR_METAL_MOE_LRU_BUDGET_MB): auto-sizes the GPU pool to 55% RWSS minus
- *      fixed GPU buffers & min(512 MiB, RWSS/16) headroom (capped at 4 x 2 GiB =
- *      8 GiB), keeping dense + shared weights bytesNoCopy while routed Top-K MoE
- *      experts stream through a fixed 64B-aligned pool (zero per-token malloc,
- *      strictly O(1) SCache delta_bytes == 0).
+ *    - Full Zero-Copy Mode (default when effective wired bytes + reserve <=
+ *      87.5% recommendedMaxWorkingSetSize, or --moe-lru-mb 0): 1 MTLCommandBuffer/tok,
+ *      100% Zero-Sync bytesNoCopy for all GPU-attached weights (separate RAW_FP16
+ *      embed_tokens streams via F_NOCACHE host pread with 0 B wired GPU RAM).
+ *    - Budgeted MoE Expert LRU/S3-FIFO Mode (auto-enabled above 87.5% RWSS or via
+ *      cfg.moe_lru_budget_mb / --moe-lru-mb / SCAR_METAL_MOE_LRU_BUDGET_MB):
+ *      auto-sizes the GPU pool to 70% RWSS (F_NOCACHE direct I/O) or 55% RWSS
+ *      (buffered) minus fixed GPU buffers & min(512 MiB, RWSS/16) headroom
+ *      (capped at 4 x 2 GiB = 8 GiB), keeping dense + shared weights bytesNoCopy
+ *      while routed Top-K MoE experts stream through a fixed 64B-aligned pool
+ *      (zero per-token malloc, strictly O(1) SCache delta_bytes == 0).
  * ============================================================================ */
 
 typedef struct ScarQw4MetalEngine ScarQw4MetalEngine;
@@ -1173,7 +1185,8 @@ int  scar_qw4_metal_bank_set_tag(ScarQw4MetalEngine* eng, uint32_t bank, uint32_
 int  scar_qw4_metal_get_info(const ScarQw4MetalEngine* eng, ScarQw4ModelInfo* out_info);
 uint64_t scar_qw4_metal_state_bytes(const ScarQw4MetalEngine* eng);
 size_t   scar_qw4_metal_window_count(const ScarQw4MetalEngine* eng);
-/* Returns 1 iff FULL-model Zero-Copy Mode is active (0 in Budgeted MoE LRU Mode, where dense+shared stay ZC). */
+/* Returns 1 iff FULL-model Zero-Copy Mode is active (dense + all routed MoE slabs ZC; untied RAW_FP16 embed_tokens
+ * still streams via 4 KiB/row F_NOCACHE pread when separate lm_head exists). Returns 0 in Budgeted MoE LRU Mode. */
 int      scar_qw4_metal_is_zero_copy(const ScarQw4MetalEngine* eng);
 int      scar_qw4_metal_get_lru_stats(const ScarQw4MetalEngine* eng, ScarQw4MetalLruStats* out_stats);
 const ScarBpeView* scar_qw4_metal_get_bpe(const ScarQw4MetalEngine* eng);

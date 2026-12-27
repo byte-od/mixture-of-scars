@@ -260,6 +260,24 @@ static inline int scar_qw4_tool_parse_common_opt(
                                        0u, SCAR_QW4_SPEC_MAX_DRAFT, &o->spec_draft) != 0) {
             return -1;
         }
+    } else if (strcmp(a, "--moe-lru-mb") == 0) {
+        if (++(*io_idx) >= argc) {
+            fprintf(stderr, "%s missing value for --moe-lru-mb\n", prog_tag);
+            return -1;
+        }
+        const char* mv = argv[*io_idx];
+        if (strcmp(mv, "auto") == 0) {
+            o->cfg.moe_lru_budget_mb = 0;
+        } else if (strcmp(mv, "off") == 0 || strcmp(mv, "0") == 0) {
+            o->cfg.moe_lru_budget_mb = SCAR_QW4_MOE_LRU_FORCE_OFF;
+        } else {
+            uint32_t mb_u = 0u;
+            if (scar_cli_parse_u32_bounded(prog_tag, "--moe-lru-mb", mv,
+                                           1u, (uint32_t)SCAR_QW4_MOE_LRU_MAX_BUDGET_MB, &mb_u) != 0) {
+                return -1;
+            }
+            o->cfg.moe_lru_budget_mb = (int32_t)mb_u;
+        }
     } else {
         return 0;
     }
@@ -888,6 +906,7 @@ static inline void scar_qw4_tool_print_common_opts(FILE* fp) {
         "  --so2-phase <0|mult64>    Component-5 planar SO(2) phase dim (default: 64)\n"
         "  --ring-beta <f32>         SCache SlidingRing Tsallis-1.5 scale in (0,4] (default: 0.5)\n"
         "  --backend <auto|metal|cuda|cpu> Execution backend (default: auto)\n"
+        "  --moe-lru-mb <auto|0|MB>  Metal MoE S3-FIFO budget (auto=87.5%% RWSS, 0|off=force Full-ZC, >0=MiB)\n"
         "  --verify-crc              Verify full multi-GB payload CRC32 at open (opt-in; Law-1 always on)\n"
         "  --no-verify-crc           Skip full payload CRC32 at open (default; Law-1 checks remain)\n"
         "  --self-test               Run deterministic synthetic end-to-end verification\n"

@@ -1616,10 +1616,11 @@ __global__ void k_qw4_block_gemm(
 
 SCAR_DEV float qw4_cu_raw_f16_epilogue(float s_sum, int emax, uint32_t use_alpha, float alpha, uint32_t act_mode) {
     float val = 0.0f;
-    if (emax > SCAR_QW4_EMPTY_EXP_FLOOR && s_sum != 0.0f && scar_core_isfinite_f32(s_sum)) {
+    uint32_t su = __float_as_uint(s_sum);
+    if (emax > SCAR_QW4_EMPTY_EXP_FLOOR && scar_core_f32_bits_is_nonzero_finite(su)) {
         if (use_alpha != 0u) {
             int se = 0, ae = 0;
-            float sm = qw4_cu_frexp_ieee_bits(__float_as_uint(s_sum), &se);
+            float sm = qw4_cu_frexp_ieee_bits(su, &se);
             float am = qw4_cu_frexp_ieee_bits(__float_as_uint(scar_dev_sanitize(alpha)), &ae);
             val = (sm != 0.0f && am != 0.0f) ? qw4_cu_ldexp_2e_safe(sm * am, emax + se + ae) : 0.0f;
         } else {
@@ -4807,7 +4808,7 @@ __global__ void k_qw4_engram_fuse(
     }
 }
 
-/* Kernel 18: Unified Elementwise Kernel (Modes 0..8, 256 threads). */
+/* Kernel 18: Unified Elementwise Kernel (Modes 0..8, 11, 13; 256 threads). */
 __global__ void k_qw4_elem_op(
     ScarGpuQw4ElemParams ep,
     const float* buf_a,
@@ -5021,6 +5022,14 @@ __global__ void k_qw4_elem_op(
             }
             buf_d[idx] = acc_m;
             exp_e[idx] = (int32_t)acc_e;
+        }
+    } else if (ep.mode == SCAR_QW4_ELEM_MODE_RAW_ACT) {
+        /* Wave U2A.2: In-place 2^E alpha-scaled SCAR_QW4_RAW_ACT_* epilogue (reuses qw4_cu_raw_f16_epilogue; Grid=(ceil(dim/256), B, 1)). */
+        uint32_t b = blockIdx.y;
+        uint32_t i = blockIdx.x * 256u + tid;
+        if (i < ep.dim) {
+            size_t idx = (size_t)b * (size_t)ep.dim + (size_t)i;
+            buf_out[idx] = qw4_cu_raw_f16_epilogue(scar_dev_sanitize(buf_a[idx]), 0, ep.aux0, ep.alpha, ep.aux1);
         }
     }
 }
@@ -5489,10 +5498,12 @@ struct Qw4CudaLayer {
     Qw4CudaRawSlot input_norm;
     Qw4CudaRawSlot post_attn_norm;
 
-    /* Hyper-Connections (4-stream Qwen4MoeTextGatedResidual) */
+    /* Hyper-Connections (4-stream Qwen4MoeTextGatedResidual; down/up accept RAW_FP16 or SC2D_BLOB) */
     bool           has_hc     = false;
-    Qw4CudaRawSlot hc_attn_norm, hc_attn_down, hc_attn_up, hc_attn_inject;
-    Qw4CudaRawSlot hc_mlp_norm,  hc_mlp_down,  hc_mlp_up,  hc_mlp_inject;
+    Qw4CudaRawSlot hc_attn_norm, hc_attn_inject;
+    Qw4CudaMatSlot hc_attn_down, hc_attn_up;
+    Qw4CudaRawSlot hc_mlp_norm,  hc_mlp_inject;
+    Qw4CudaMatSlot hc_mlp_down,  hc_mlp_up;
 
     /* Inherited Gated DeltaNet */
     bool           has_deltanet   = false;
@@ -5612,8 +5623,8 @@ struct ScarQw4CudaEngine {
     Qw4CudaMatSlot        embed_tokens;
     Qw4CudaRawSlot        final_norm;
     Qw4CudaRawSlot        final_hc_norm;
-    Qw4CudaRawSlot        final_hc_down;
-    Qw4CudaRawSlot        final_hc_up;
+    Qw4CudaMatSlot        final_hc_down;
+    Qw4CudaMatSlot        final_hc_up;
     bool                  has_final_hc     = false;
     Qw4CudaMatSlot        lm_head;
 
@@ -5763,11 +5774,10 @@ static inline int qw4_cu_bind_mat(
     Qw4CudaMatSlot* out_slot
 ) {
     if (out_slot == nullptr || out_slot->present || host_base == nullptr || dev_base == nullptr) return -1;
-    if (off > file_len || blen > file_len - off) return -1;
+    if (td_rows == 0u || td_cols == 0u || off > file_len || blen > file_len - off) return -1;
     ScarBlockViewV6 bv;
     if (scar_block_view_v6_bind(host_base + off, blen, verify_crc, &bv) != 0) return -1;
-    if (td_rows > 0u && bv.rows != td_rows) return -1;
-    if (td_cols > 0u && bv.cols != td_cols) return -1;
+    if (bv.rows != td_rows || bv.cols != td_cols) return -1;
     if (expect_rows > 0u && bv.rows != expect_rows) return -1;
     if (expect_cols > 0u && bv.cols != expect_cols) return -1;
     ScarGpuBlockGemvParams gp;
@@ -5793,7 +5803,7 @@ static inline int qw4_cu_bind_mat_or_raw_f16(
     int verify_crc,
     Qw4CudaMatSlot* out_slot
 ) {
-    if (out_slot == nullptr || out_slot->present) return -1;
+    if (out_slot == nullptr || out_slot->present || td.rows == 0u || td.cols == 0u) return -1;
     if (td.kind == SCAR_QW4_TKIND_SC2D_BLOB) {
         return qw4_cu_bind_mat(host_base, dev_base, file_len,
                                (size_t)td.byte_offset, (size_t)td.byte_len,
@@ -5982,8 +5992,8 @@ static void qw4_cu_launch_hc_mix_input(
     ScarQw4CudaEngine* eng,
     const float* d_h,
     const Qw4CudaRawSlot& hc_norm,
-    const Qw4CudaRawSlot& hc_down,
-    const Qw4CudaRawSlot& hc_up,
+    const Qw4CudaMatSlot& hc_down,
+    const Qw4CudaMatSlot& hc_up,
     const Qw4CudaRawSlot* hc_inject_opt,
     float* d_out_mixed,
     float* d_out_inj_opt,
@@ -5991,10 +6001,22 @@ static void qw4_cu_launch_hc_mix_input(
 ) {
     const uint32_t D = eng->info.d_model;
     qw4_cu_launch_rms_2e(eng, d_h, &hc_norm, 4u, D, 1u, 1u, eng->d_h_tmp, batch_size);
-    qw4_cu_launch_raw_f16_gemm(eng, hc_down, eng->d_h_tmp, eng->d_work_a,
-                               batch_size, hc_down.rows, SCAR_QW4_RAW_ACT_C1_X_LOGISTIC, 1u, SCAR_QW4_HC4_MEAN_SCALE_F32);
-    qw4_cu_launch_raw_f16_gemm(eng, hc_up, eng->d_work_a, eng->d_work_c,
-                               batch_size, hc_up.rows, SCAR_QW4_RAW_ACT_NONE, 0u, 1.0f);
+    if (hc_down.is_raw_f16) {
+        qw4_cu_launch_raw_f16_gemm(eng, hc_down.as_raw_slot(), eng->d_h_tmp, eng->d_work_a,
+                                   batch_size, hc_down.rows, SCAR_QW4_RAW_ACT_C1_X_LOGISTIC, 1u, SCAR_QW4_HC4_MEAN_SCALE_F32);
+    } else {
+        qw4_cu_launch_block_gemm(eng, hc_down, eng->d_h_tmp, eng->d_work_a, batch_size, hc_down.rows);
+        ScarGpuQw4ElemParams ep_act = {};
+        ep_act.dim   = hc_down.rows;
+        ep_act.mode  = SCAR_QW4_ELEM_MODE_RAW_ACT;
+        ep_act.aux0  = 1u;
+        ep_act.aux1  = SCAR_QW4_RAW_ACT_C1_X_LOGISTIC;
+        ep_act.alpha = SCAR_QW4_HC4_MEAN_SCALE_F32;
+        uint32_t act_ctas = (hc_down.rows + 255u) / 256u;
+        k_qw4_elem_op<<<dim3(act_ctas, batch_size, 1u), 256u, 0, eng->stream>>>(
+            ep_act, eng->d_work_a, nullptr, nullptr, eng->d_work_a, nullptr, nullptr);
+    }
+    qw4_cu_launch_block_gemm(eng, hc_up, eng->d_work_a, eng->d_work_c, batch_size, hc_up.rows);
     if (hc_inject_opt != nullptr && hc_inject_opt->present && d_out_inj_opt != nullptr) {
         qw4_cu_launch_raw_f16_gemm(eng, *hc_inject_opt, eng->d_h_tmp, d_out_inj_opt,
                                    batch_size, 4u, SCAR_QW4_RAW_ACT_TWO_C1_LOGISTIC, 1u, SCAR_QW4_HC4_MEAN_SCALE_F32);
@@ -7003,13 +7025,13 @@ int scar_qw4_cuda_open(
                         qw4_cu_bind_raw(host_base, eng->d_qw4_blob, qw4_mm.byte_len, off, blen,
                                         td.rows, td.cols, SCAR_QW4_TKIND_RAW_FP32, &eng->final_hc_norm) != 0) goto fail;
                 } else if (td.sub_id == SCAR_QW4_SUB_FINAL_HC_DOWN) {
-                    if (td.kind != SCAR_QW4_TKIND_RAW_FP16 ||
-                        qw4_cu_bind_raw(host_base, eng->d_qw4_blob, qw4_mm.byte_len, off, blen,
-                                        td.rows, td.cols, SCAR_QW4_TKIND_RAW_FP16, &eng->final_hc_down) != 0) goto fail;
+                    if (qw4_cu_bind_mat_or_raw_f16(host_base, eng->d_qw4_blob, qw4_mm.byte_len,
+                                                   td, 0u, 0u, vc, &eng->final_hc_down) != 0) goto fail;
+                    track_mat(eng->final_hc_down);
                 } else if (td.sub_id == SCAR_QW4_SUB_FINAL_HC_UP) {
-                    if (td.kind != SCAR_QW4_TKIND_RAW_FP16 ||
-                        qw4_cu_bind_raw(host_base, eng->d_qw4_blob, qw4_mm.byte_len, off, blen,
-                                        td.rows, td.cols, SCAR_QW4_TKIND_RAW_FP16, &eng->final_hc_up) != 0) goto fail;
+                    if (qw4_cu_bind_mat_or_raw_f16(host_base, eng->d_qw4_blob, qw4_mm.byte_len,
+                                                   td, 0u, 0u, vc, &eng->final_hc_up) != 0) goto fail;
+                    track_mat(eng->final_hc_up);
                 } else if (td.sub_id == SCAR_QW4_SUB_LM_HEAD) {
                     if (qw4_cu_bind_mat_or_raw_f16(host_base, eng->d_qw4_blob, qw4_mm.byte_len,
                                                    td, h->vocab_size, h->d_model, vc, &eng->lm_head) != 0) goto fail;
@@ -7250,15 +7272,13 @@ int scar_qw4_cuda_open(
                                         td.rows, 1u, SCAR_QW4_TKIND_RAW_FP32, &ly.hc_attn_norm) != 0) goto fail;
                     break;
                 case SCAR_QW4_SUB_HC_ATTN_DOWN:
-                    if (td.kind != SCAR_QW4_TKIND_RAW_FP16 ||
-                        qw4_cu_bind_raw(host_base, eng->d_qw4_blob, qw4_mm.byte_len, off, blen,
-                                        td.rows, td.cols, SCAR_QW4_TKIND_RAW_FP16, &ly.hc_attn_down) != 0) goto fail;
-                    break;
+                    if (qw4_cu_bind_mat_or_raw_f16(host_base, eng->d_qw4_blob, qw4_mm.byte_len,
+                                                   td, 0u, 0u, vc, &ly.hc_attn_down) != 0) goto fail;
+                    track_mat(ly.hc_attn_down); break;
                 case SCAR_QW4_SUB_HC_ATTN_UP:
-                    if (td.kind != SCAR_QW4_TKIND_RAW_FP16 ||
-                        qw4_cu_bind_raw(host_base, eng->d_qw4_blob, qw4_mm.byte_len, off, blen,
-                                        td.rows, td.cols, SCAR_QW4_TKIND_RAW_FP16, &ly.hc_attn_up) != 0) goto fail;
-                    break;
+                    if (qw4_cu_bind_mat_or_raw_f16(host_base, eng->d_qw4_blob, qw4_mm.byte_len,
+                                                   td, 0u, 0u, vc, &ly.hc_attn_up) != 0) goto fail;
+                    track_mat(ly.hc_attn_up); break;
                 case SCAR_QW4_SUB_HC_ATTN_INJECT:
                     if (td.kind != SCAR_QW4_TKIND_RAW_FP16 ||
                         qw4_cu_bind_raw(host_base, eng->d_qw4_blob, qw4_mm.byte_len, off, blen,
@@ -7270,15 +7290,13 @@ int scar_qw4_cuda_open(
                                         td.rows, 1u, SCAR_QW4_TKIND_RAW_FP32, &ly.hc_mlp_norm) != 0) goto fail;
                     break;
                 case SCAR_QW4_SUB_HC_MLP_DOWN:
-                    if (td.kind != SCAR_QW4_TKIND_RAW_FP16 ||
-                        qw4_cu_bind_raw(host_base, eng->d_qw4_blob, qw4_mm.byte_len, off, blen,
-                                        td.rows, td.cols, SCAR_QW4_TKIND_RAW_FP16, &ly.hc_mlp_down) != 0) goto fail;
-                    break;
+                    if (qw4_cu_bind_mat_or_raw_f16(host_base, eng->d_qw4_blob, qw4_mm.byte_len,
+                                                   td, 0u, 0u, vc, &ly.hc_mlp_down) != 0) goto fail;
+                    track_mat(ly.hc_mlp_down); break;
                 case SCAR_QW4_SUB_HC_MLP_UP:
-                    if (td.kind != SCAR_QW4_TKIND_RAW_FP16 ||
-                        qw4_cu_bind_raw(host_base, eng->d_qw4_blob, qw4_mm.byte_len, off, blen,
-                                        td.rows, td.cols, SCAR_QW4_TKIND_RAW_FP16, &ly.hc_mlp_up) != 0) goto fail;
-                    break;
+                    if (qw4_cu_bind_mat_or_raw_f16(host_base, eng->d_qw4_blob, qw4_mm.byte_len,
+                                                   td, 0u, 0u, vc, &ly.hc_mlp_up) != 0) goto fail;
+                    track_mat(ly.hc_mlp_up); break;
                 case SCAR_QW4_SUB_HC_MLP_INJECT:
                     if (td.kind != SCAR_QW4_TKIND_RAW_FP16 ||
                         qw4_cu_bind_raw(host_base, eng->d_qw4_blob, qw4_mm.byte_len, off, blen,

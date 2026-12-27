@@ -596,11 +596,13 @@ typedef struct {
     int          has_moe;
     uint32_t     hc_lowrank;
 
-    /* Norms & Hyper-Connections */
+    /* Norms & Hyper-Connections (down/up accept RAW_FP16 or SC2D_BLOB) */
     Qw4RawSlot   input_norm;
     Qw4RawSlot   post_attn_norm;
-    Qw4RawSlot   hc_attn_norm, hc_attn_down, hc_attn_up, hc_attn_inject;
-    Qw4RawSlot   hc_mlp_norm, hc_mlp_down, hc_mlp_up, hc_mlp_inject;
+    Qw4RawSlot   hc_attn_norm, hc_attn_inject;
+    Qw4MatSlot   hc_attn_down, hc_attn_up;
+    Qw4RawSlot   hc_mlp_norm,  hc_mlp_inject;
+    Qw4MatSlot   hc_mlp_down,  hc_mlp_up;
 
     /* DeltaNet */
     Qw4MatSlot   dn_in_qkv, dn_in_z, dn_in_a, dn_in_b, dn_out_proj;
@@ -699,8 +701,8 @@ struct ScarQw4CpuEngine {
     Qw4MatSlot          embed_tokens;
     Qw4RawSlot          final_norm;
     Qw4RawSlot          final_hc_norm;
-    Qw4RawSlot          final_hc_down;
-    Qw4RawSlot          final_hc_up;
+    Qw4MatSlot          final_hc_down;
+    Qw4MatSlot          final_hc_up;
     int                 has_final_hc;
     uint32_t            final_hc_lowrank;
     Qw4MatSlot          lm_head;
@@ -1084,11 +1086,9 @@ int scar_qw4_cpu_open(
                 if (td.kind != SCAR_QW4_TKIND_RAW_FP32 || td.cols != 1u ||
                     qw4_validate_raw_bytes(&eng->qw4_view, &td, 4u, &eng->final_hc_norm) != 0) goto fail;
             } else if (td.sub_id == SCAR_QW4_SUB_FINAL_HC_DOWN) {
-                if (td.kind != SCAR_QW4_TKIND_RAW_FP16 ||
-                    qw4_validate_raw_bytes(&eng->qw4_view, &td, 2u, &eng->final_hc_down) != 0) goto fail;
+                if (qw4_bind_mat_or_raw_f16(&eng->qw4_view, &td, 0u, 0u, vc, &eng->final_hc_down) != 0) goto fail;
             } else if (td.sub_id == SCAR_QW4_SUB_FINAL_HC_UP) {
-                if (td.kind != SCAR_QW4_TKIND_RAW_FP16 ||
-                    qw4_validate_raw_bytes(&eng->qw4_view, &td, 2u, &eng->final_hc_up) != 0) goto fail;
+                if (qw4_bind_mat_or_raw_f16(&eng->qw4_view, &td, 0u, 0u, vc, &eng->final_hc_up) != 0) goto fail;
             } else if (td.sub_id == SCAR_QW4_SUB_LM_HEAD) {
                 if (qw4_bind_mat_or_raw_f16(&eng->qw4_view, &td, h->vocab_size, h->d_model, vc, &eng->lm_head) != 0) goto fail;
             } else {
@@ -1111,10 +1111,10 @@ int scar_qw4_cpu_open(
                 if (td.kind != SCAR_QW4_TKIND_RAW_FP32 || td.cols != 1u || qw4_validate_raw_bytes(&eng->qw4_view, &td, 4u, &ly->hc_attn_norm) != 0) goto fail;
                 break;
             case SCAR_QW4_SUB_HC_ATTN_DOWN:
-                if (td.kind != SCAR_QW4_TKIND_RAW_FP16 || qw4_validate_raw_bytes(&eng->qw4_view, &td, 2u, &ly->hc_attn_down) != 0) goto fail;
+                if (qw4_bind_mat_or_raw_f16(&eng->qw4_view, &td, 0u, 0u, vc, &ly->hc_attn_down) != 0) goto fail;
                 break;
             case SCAR_QW4_SUB_HC_ATTN_UP:
-                if (td.kind != SCAR_QW4_TKIND_RAW_FP16 || qw4_validate_raw_bytes(&eng->qw4_view, &td, 2u, &ly->hc_attn_up) != 0) goto fail;
+                if (qw4_bind_mat_or_raw_f16(&eng->qw4_view, &td, 0u, 0u, vc, &ly->hc_attn_up) != 0) goto fail;
                 break;
             case SCAR_QW4_SUB_HC_ATTN_INJECT:
                 if (td.kind != SCAR_QW4_TKIND_RAW_FP16 || qw4_validate_raw_bytes(&eng->qw4_view, &td, 2u, &ly->hc_attn_inject) != 0) goto fail;
@@ -1123,10 +1123,10 @@ int scar_qw4_cpu_open(
                 if (td.kind != SCAR_QW4_TKIND_RAW_FP32 || td.cols != 1u || qw4_validate_raw_bytes(&eng->qw4_view, &td, 4u, &ly->hc_mlp_norm) != 0) goto fail;
                 break;
             case SCAR_QW4_SUB_HC_MLP_DOWN:
-                if (td.kind != SCAR_QW4_TKIND_RAW_FP16 || qw4_validate_raw_bytes(&eng->qw4_view, &td, 2u, &ly->hc_mlp_down) != 0) goto fail;
+                if (qw4_bind_mat_or_raw_f16(&eng->qw4_view, &td, 0u, 0u, vc, &ly->hc_mlp_down) != 0) goto fail;
                 break;
             case SCAR_QW4_SUB_HC_MLP_UP:
-                if (td.kind != SCAR_QW4_TKIND_RAW_FP16 || qw4_validate_raw_bytes(&eng->qw4_view, &td, 2u, &ly->hc_mlp_up) != 0) goto fail;
+                if (qw4_bind_mat_or_raw_f16(&eng->qw4_view, &td, 0u, 0u, vc, &ly->hc_mlp_up) != 0) goto fail;
                 break;
             case SCAR_QW4_SUB_HC_MLP_INJECT:
                 if (td.kind != SCAR_QW4_TKIND_RAW_FP16 || qw4_validate_raw_bytes(&eng->qw4_view, &td, 2u, &ly->hc_mlp_inject) != 0) goto fail;
@@ -1530,10 +1530,16 @@ int scar_qw4_cpu_open(
     uint32_t max_sr           = 0u;
     uint32_t max_sp           = 0u;
     uint32_t max_twist_planes = 0u;
-    qw4_track_gemv_caps(&eng->embed_tokens, &max_pad_cols, &max_tiles, &max_sr, &max_sp, &max_twist_planes);
-    qw4_track_gemv_caps(&eng->lm_head,      &max_pad_cols, &max_tiles, &max_sr, &max_sp, &max_twist_planes);
+    qw4_track_gemv_caps(&eng->embed_tokens,  &max_pad_cols, &max_tiles, &max_sr, &max_sp, &max_twist_planes);
+    qw4_track_gemv_caps(&eng->lm_head,       &max_pad_cols, &max_tiles, &max_sr, &max_sp, &max_twist_planes);
+    qw4_track_gemv_caps(&eng->final_hc_down, &max_pad_cols, &max_tiles, &max_sr, &max_sp, &max_twist_planes);
+    qw4_track_gemv_caps(&eng->final_hc_up,   &max_pad_cols, &max_tiles, &max_sr, &max_sp, &max_twist_planes);
     for (uint32_t l = 0u; l < h->num_layers; ++l) {
         const Qw4CpuLayer* ly = &eng->layers[l];
+        qw4_track_gemv_caps(&ly->hc_attn_down,   &max_pad_cols, &max_tiles, &max_sr, &max_sp, &max_twist_planes);
+        qw4_track_gemv_caps(&ly->hc_attn_up,     &max_pad_cols, &max_tiles, &max_sr, &max_sp, &max_twist_planes);
+        qw4_track_gemv_caps(&ly->hc_mlp_down,    &max_pad_cols, &max_tiles, &max_sr, &max_sp, &max_twist_planes);
+        qw4_track_gemv_caps(&ly->hc_mlp_up,      &max_pad_cols, &max_tiles, &max_sr, &max_sp, &max_twist_planes);
         qw4_track_gemv_caps(&ly->dn_in_qkv,      &max_pad_cols, &max_tiles, &max_sr, &max_sp, &max_twist_planes);
         qw4_track_gemv_caps(&ly->dn_in_z,        &max_pad_cols, &max_tiles, &max_sr, &max_sp, &max_twist_planes);
         qw4_track_gemv_caps(&ly->dn_in_a,        &max_pad_cols, &max_tiles, &max_sr, &max_sp, &max_twist_planes);
@@ -3406,29 +3412,31 @@ static int qw4_run_ple_engram(ScarQw4CpuEngine* eng, Qw4CpuLayer* ly, const uint
 }
 
 /* Unified Qwen4MoeTextGatedResidual for ALL 81 HC blocks (attn_hc, mlp_hc, and root FINAL_HC).
+ * Supports both RAW_FP16 and SC2D_BLOB (HC-INT4) on hc_down / hc_up.
  * Preserves h_state intact; outputs mixed_input[D] and optional injection_weights[4]. */
-static void qw4_hc_mix_input(
+static int qw4_hc_mix_input(
     ScarQw4CpuEngine* eng,
     const Qw4RawSlot* hc_norm,
-    const Qw4RawSlot* hc_down,
-    const Qw4RawSlot* hc_up,
+    const Qw4MatSlot* hc_down,
+    const Qw4MatSlot* hc_up,
     const Qw4RawSlot* hc_inject_opt,
     uint32_t hc_lowrank,
     float* out_mixed,
     float* out_inj_opt
 ) {
-    if (eng == NULL || hc_norm == NULL || hc_down == NULL || hc_up == NULL || out_mixed == NULL) return;
+    if (eng == NULL || hc_norm == NULL || hc_down == NULL || hc_up == NULL || out_mixed == NULL) return -1;
     const uint32_t D  = eng->info.d_model;
     const uint32_t H4 = 4u * D;
     float* h_norm  = eng->h_tmp;
     float* low     = eng->work_a;
     float* mix_raw = eng->work_c;
     qw4_rms_norm_2e_f32(eng->h_state, (const float*)hc_norm->ptr, 4u, D, 1, 1, h_norm);
-    scar_qw4_raw_f16_matvec(hc_down->ptr, hc_lowrank, H4, h_norm, low);
+    if (qw4_mat_gemv_f32(hc_down, h_norm, low, &eng->gemv_scratch) != 0) return -1;
     for (uint32_t i = 0u; i < hc_lowrank; ++i) {
-        low[i] = scar_core_c1_x_logistic_f32(scar_clamp_f64_to_f32((double)low[i] * (double)SCAR_QW4_HC4_MEAN_SCALE_F32));
+        low[i] = scar_core_c1_x_logistic_f32(
+            scar_clamp_f64_to_f32((double)scar_core_sanitize_f32(low[i]) * (double)SCAR_QW4_HC4_MEAN_SCALE_F32));
     }
-    scar_qw4_raw_f16_matvec(hc_up->ptr, H4, hc_lowrank, low, mix_raw);
+    if (qw4_mat_gemv_f32(hc_up, low, mix_raw, &eng->gemv_scratch) != 0) return -1;
     for (uint32_t c = 0u; c < D; ++c) {
         out_mixed[c] = scar_core_qw4_hc4_contract_2e_f32(
             h_norm[0u * D + c], h_norm[1u * D + c], h_norm[2u * D + c], h_norm[3u * D + c],
@@ -3441,6 +3449,7 @@ static void qw4_hc_mix_input(
             out_inj_opt[s] = 2.0f * scar_core_c1_logistic_f32(scar_clamp_f64_to_f32((double)inj_raw[s] * (double)SCAR_QW4_HC4_MEAN_SCALE_F32));
         }
     }
+    return 0;
 }
 
 /* ============================================================================
@@ -3501,8 +3510,8 @@ int scar_qw4_cpu_step_token_ex(
         /* Attention / Recurrence sublayer */
         if (ly->has_deltanet || ly->has_scache) {
             if (ly->has_hc) {
-                qw4_hc_mix_input(eng, &ly->hc_attn_norm, &ly->hc_attn_down, &ly->hc_attn_up,
-                                 &ly->hc_attn_inject, ly->hc_lowrank, eng->x_in, eng->hc_inj);
+                if (qw4_hc_mix_input(eng, &ly->hc_attn_norm, &ly->hc_attn_down, &ly->hc_attn_up,
+                                     &ly->hc_attn_inject, ly->hc_lowrank, eng->x_in, eng->hc_inj) != 0) return -1;
             } else {
                 memcpy(eng->x_in, eng->h_state, (size_t)D * sizeof(float));
             }
@@ -3533,8 +3542,8 @@ int scar_qw4_cpu_step_token_ex(
         /* MoE sublayer */
         if (ly->has_moe) {
             if (ly->has_hc) {
-                qw4_hc_mix_input(eng, &ly->hc_mlp_norm, &ly->hc_mlp_down, &ly->hc_mlp_up,
-                                 &ly->hc_mlp_inject, ly->hc_lowrank, eng->x_in, eng->hc_inj);
+                if (qw4_hc_mix_input(eng, &ly->hc_mlp_norm, &ly->hc_mlp_down, &ly->hc_mlp_up,
+                                     &ly->hc_mlp_inject, ly->hc_lowrank, eng->x_in, eng->hc_inj) != 0) return -1;
             } else {
                 memcpy(eng->x_in, eng->h_state, (size_t)D * sizeof(float));
             }
@@ -3570,8 +3579,8 @@ int scar_qw4_cpu_step_token_ex(
         /* 3. Root output contraction (hyper_connection_mixer OR HC collapse) + optional final_norm -> lm_head */
         if (eng->has_final_hc) {
             float* dst_out = eng->final_norm.present ? eng->x_in : eng->x_norm;
-            qw4_hc_mix_input(eng, &eng->final_hc_norm, &eng->final_hc_down, &eng->final_hc_up,
-                             NULL, eng->final_hc_lowrank, dst_out, NULL);
+            if (qw4_hc_mix_input(eng, &eng->final_hc_norm, &eng->final_hc_down, &eng->final_hc_up,
+                                 NULL, eng->final_hc_lowrank, dst_out, NULL) != 0) return -1;
             if (eng->final_norm.present) {
                 qw4_rms_norm_2e_f32(eng->x_in, (const float*)eng->final_norm.ptr, 1u, D, 1, 0, eng->x_norm);
             }

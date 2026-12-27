@@ -1,6 +1,6 @@
 # Categoria G — I/O Atômico `O_EXCL`, Alinhamento `64B`, Overflow-Safe, `scar_cli_args.h` & Testes
 
-> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `G`** · **`156` Estado 1 + `9` Estado 2 = `165` símbolos (`0` Estado 3)**
+> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `G`** · **`157` Estado 1 + `9` Estado 2 = `166` símbolos (`0` Estado 3)**
 
 ## Categoria G — I/O Atômico `O_EXCL`, Alinhamento `64B`, Overflow-Safe, `scar_cli_args.h` & Testes
 
@@ -148,6 +148,7 @@
 | `SCAR_TEST_QW4_FIX_APEX_TIED_HEAD` | `native/tests/scar_qw4_test_fixture.h` | C/C++ | Bitmask flag `128`: emite `EMBED_TOKENS` amarrado em `RAW_FP16` sem `LM_HEAD` separado |
 | `SCAR_TEST_QW4_FIX_TWISTED_E8_MOE` | `native/tests/scar_qw4_test_fixture.h` | C/C++ | Bitmask flag `256`: codifica projeções densas e experts MoE nos modos `Twisted-E8` (`Dual`/`Race4`/`Triple`) |
 | `SCAR_TEST_QW4_FIX_BAD_NAN_EMBED` | `native/tests/scar_qw4_test_fixture.h` | C/C++ | Bitmask flag `512` adversarial: injeta `0x7E00` (`qNaN`) em `EMBED_TOKENS` `RAW_FP16` (rejeição fail-closed) |
+| `SCAR_TEST_QW4_FIX_HC_INT4` | `native/tests/scar_qw4_test_fixture.h` | C/C++ | Bitmask flag `1024`: codifica as 6 matrizes HC `{DOWN,UP}` (`FINAL_HC` + `ATTN`/`MLP`) como `INT4_BLK64` `SC2D_BLOB` |
 | `scar_test_qw4_build_full_fixture_custom` | `native/tests/scar_qw4_test_fixture.h` | C/C++ | Construtor parametrizado (`SCAR_TEST_QW4_FIX_*` bitmask, `moe_inter`, `top_k`, `include_moe`) de fixtures Qwen4 |
 | `scar_dst_path_reject_nonreg` | `native/include/scar_codec_internal.h` | C/C++ | Guarda Law-10 `lstat(!S_ISREG \|\| errno != ENOENT)` fail-closed contra symlinks/diretórios/FIFOs/`ELOOP`/`EACCES` antes de escrita atômica (`scar_container.c` + `scar_operator_core.c` + `scar_qw4_containers.c` 4×) |
 | `scar_open_regular_nofollow_at_fd` | `native/include/scar_codec_internal.h` | C/C++ | Abertura segura `fstatat(S_ISREG)` + `openat(O_NOFOLLOW|O_NONBLOCK|O_CLOEXEC)` + `fstat(dev/ino)` + `st_nlink==1` opcional |

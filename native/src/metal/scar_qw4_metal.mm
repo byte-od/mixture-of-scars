@@ -100,11 +100,13 @@ struct Qw4MtlLayer {
     bool     has_moe      = false;
     uint32_t hc_lowrank   = 0u;
 
-    /* Norms & Hyper-Connections */
+    /* Norms & Hyper-Connections (down/up accept RAW_FP16 or SC2D_BLOB) */
     Qw4MtlRawSlot input_norm;
     Qw4MtlRawSlot post_attn_norm;
-    Qw4MtlRawSlot hc_attn_norm, hc_attn_down, hc_attn_up, hc_attn_inject;
-    Qw4MtlRawSlot hc_mlp_norm, hc_mlp_down, hc_mlp_up, hc_mlp_inject;
+    Qw4MtlRawSlot hc_attn_norm, hc_attn_inject;
+    Qw4MtlMatSlot hc_attn_down, hc_attn_up;
+    Qw4MtlRawSlot hc_mlp_norm,  hc_mlp_inject;
+    Qw4MtlMatSlot hc_mlp_down,  hc_mlp_up;
 
     /* DeltaNet */
     Qw4MtlMatSlot dn_in_qkv, dn_in_z, dn_in_a, dn_in_b, dn_out_proj;
@@ -325,7 +327,8 @@ static int qw4_bind_mtl_mat_or_raw_f16(
 
 static constexpr uint32_t kQw4LruEmpty                 = 0xFFFFFFFFu;
 static constexpr uint32_t kQw4PrefillSuperBatchMax     = 8192u;
-static constexpr uint64_t kQw4CompactMacRwssMaxBytes   = 12ULL << 30;
+static constexpr uint64_t kQw4CompactMacRwssMaxBytes     = 12ULL << 30;
+static constexpr uint64_t kQw4FullZcCompactWiredThreshBytes = 15ULL << 29; /* 7.5 GiB wired -> compact Full-ZC B_super/B_moe <= 1024 */
 static constexpr uint64_t kQw4PrefillHStateCapBytes    = 256ULL << 20;
 static constexpr uint64_t kQw4PrefillHStateFloorBytes  = 64ULL << 20;
 static constexpr uint64_t kQw4PrefillEngramCapBytes    = 64ULL << 20;
@@ -786,15 +789,15 @@ struct ScarQw4MetalEngine {
 
     /* Global model tensors */
     Qw4MtlMatSlot         embed_tokens;
-    bool                  embed_host_pread    = false; /* Apex Backbone LRU: streamed RAW_FP16 embed via pread (0 B wired RAM) */
+    bool                  embed_host_pread    = false; /* Apex Backbone (LRU & Full-ZC): streamed RAW_FP16 embed via pread (0 B wired RAM) */
     size_t                embed_file_off      = 0u;
     uint8_t*              embed_pread_stage   = nullptr; /* 16 KiB page-aligned via SCAR_QW4_ENGRAM_IO_PAGE_BYTES */
     size_t                embed_pread_cap     = 0u;
     std::vector<uint32_t> embed_dedup_order;  /* Pre-allocated [prefill_super_batch] for LBA-sorted prefill pread dedup */
     Qw4MtlRawSlot         final_norm;
     Qw4MtlRawSlot         final_hc_norm;
-    Qw4MtlRawSlot         final_hc_down;
-    Qw4MtlRawSlot         final_hc_up;
+    Qw4MtlMatSlot         final_hc_down;
+    Qw4MtlMatSlot         final_hc_up;
     bool                  has_final_hc     = false;
     uint32_t              final_hc_lowrank = 0u;
     Qw4MtlMatSlot         lm_head;
@@ -822,8 +825,8 @@ struct ScarQw4MetalEngine {
     std::vector<Qw4MoeMissJob>  moe_miss_jobs;      /* Pre-allocated once at open() (zero per-call heap alloc!) */
     std::vector<Qw4MoeReadTask> moe_read_tasks;     /* Pre-allocated [2 * W_max] once at open() for split-blob parallel pread */
     std::unique_ptr<Qw4MoeBatchPlan> moe_batch_plan; /* Heap-allocated once at open() when moe_lru_enabled (zero stack pressure!) */
-    int                   moe_io_fd          = -1;  /* Dedicated F_NOCACHE fd in LRU mode (default ON; SCAR_METAL_MOE_DIRECT_IO=0 disables) */
-    bool                  moe_direct_io_active = false; /* True strictly when fcntl(moe_io_fd, F_NOCACHE, 1) succeeded */
+    int                   moe_io_fd          = -1;  /* Dedicated F_NOCACHE fd for MoE LRU & Full-ZC embed_host_pread (SCAR_METAL_MOE_DIRECT_IO=0 disables) */
+    bool                  moe_direct_io_active = false; /* True strictly when MoE LRU is active and fcntl(moe_io_fd, F_NOCACHE, 1) succeeded */
     bool                  moe_slab_stream_enabled = false; /* Stage 2F-3/2H-1: Double-buffered async contiguous LayerMoESlab streaming (S >= SCAR_QW4_SLAB_STREAM_MIN_S) */
     size_t                moe_slab_stream_cap  = 0u;
     id<MTLBuffer>         moe_slab_stream_bufs[2] = {nil, nil}; /* Ping-pong contiguous LayerMoESlab staging (dedicated or tail-aliased!) */
@@ -1981,12 +1984,14 @@ static inline uint32_t qw4_find_next_moe_layer(const ScarQw4MetalEngine* eng, ui
  * that do NOT overlap any attached Zero-Copy bytesNoCopy window (never MADV_DONTNEED/MADV_FREE). */
 static void qw4_madvise_routed_slabs_random(
     const ScarMetalZeroCopyFile* zc,
-    const std::vector<ScarMetalZcSpan>& slab_ranges
+    const ScarMetalZcSpan* slab_ranges,
+    size_t num_ranges
 ) {
-    if (zc == nullptr || zc->mmap_ptr == nullptr || zc->page_sz == 0u) return;
+    if (zc == nullptr || zc->mmap_ptr == nullptr || zc->page_sz == 0u || slab_ranges == nullptr || num_ranges == 0u) return;
     const size_t page_sz = zc->page_sz;
     uint8_t* base_u8 = static_cast<uint8_t*>(zc->mmap_ptr);
-    for (const ScarMetalZcSpan& r : slab_ranges) {
+    for (size_t ri = 0u; ri < num_ranges; ++ri) {
+        const ScarMetalZcSpan& r = slab_ranges[ri];
         if (r.len == 0u || r.off > zc->file_len || r.len > zc->file_len - r.off) continue;
         const size_t raw_end = r.off + r.len;
         if (r.off > SIZE_MAX - (page_sz - 1u)) continue;
@@ -3011,6 +3016,7 @@ static void qw4_encode_rms_2e(
 }
 
 /* Unified Qwen4MoeTextGatedResidual encoder for ALL 81 HC blocks (attn_hc, mlp_hc, and root FINAL_HC).
+ * Supports both RAW_FP16 and SC2D_BLOB (HC-INT4) on hc_down / hc_up.
  * Preserves h_buf intact; outputs out_mixed[B * D] @ out_mixed_off and optional out_inj_opt[B * 4] @ out_inj_off. */
 static void qw4_encode_hc_mix_input(
     ScarQw4MetalEngine* eng,
@@ -3018,8 +3024,8 @@ static void qw4_encode_hc_mix_input(
     id<MTLBuffer> h_buf,
     NSUInteger h_off,
     const Qw4MtlRawSlot& hc_norm,
-    const Qw4MtlRawSlot& hc_down,
-    const Qw4MtlRawSlot& hc_up,
+    const Qw4MtlMatSlot& hc_down,
+    const Qw4MtlMatSlot& hc_up,
     const Qw4MtlRawSlot* hc_inject_opt,
     id<MTLBuffer> out_mixed,
     id<MTLBuffer> out_inj_opt,
@@ -3028,16 +3034,36 @@ static void qw4_encode_hc_mix_input(
     NSUInteger out_inj_off = 0u
 ) {
     uint32_t D = eng->info.d_model;
-    const bool fuse_b1_hc4 = (batch_size == 1u) && (hc_up.rows == 4u * D);
+    const bool fuse_b1_hc4 = (batch_size == 1u) && hc_up.is_raw_f16 && (hc_up.rows == 4u * D);
     qw4_encode_rms_2e(eng, enc, h_buf, &hc_norm, 4u, D, 1u, 1u, eng->d_h_tmp, h_off, batch_size);
-    qw4_encode_raw_f16_gemm(eng, enc, hc_down, eng->d_h_tmp, eng->d_work_a, 0u, batch_size, hc_down.rows,
-                            SCAR_QW4_RAW_ACT_C1_X_LOGISTIC, 1u, SCAR_QW4_HC4_MEAN_SCALE_F32);
+    if (hc_down.is_raw_f16) {
+        qw4_encode_raw_f16_gemm(eng, enc, hc_down.as_raw_slot(), eng->d_h_tmp, eng->d_work_a, 0u, batch_size, hc_down.rows,
+                                SCAR_QW4_RAW_ACT_C1_X_LOGISTIC, 1u, SCAR_QW4_HC4_MEAN_SCALE_F32);
+    } else {
+        qw4_encode_block_gemm(eng, enc, hc_down, eng->d_h_tmp, 0u, eng->d_work_a, 0u, batch_size, hc_down.rows);
+        ScarGpuQw4ElemParams ep_act = {};
+        ep_act.dim   = hc_down.rows;
+        ep_act.mode  = SCAR_QW4_ELEM_MODE_RAW_ACT;
+        ep_act.aux0  = 1u;
+        ep_act.aux1  = SCAR_QW4_RAW_ACT_C1_X_LOGISTIC;
+        ep_act.alpha = SCAR_QW4_HC4_MEAN_SCALE_F32;
+        NSUInteger a_tg = scar_metal_clamped_tg_256(eng->pso_elem_op);
+        [enc setComputePipelineState:eng->pso_elem_op];
+        [enc setBytes:&ep_act length:sizeof(ep_act) atIndex:0];
+        [enc setBuffer:eng->d_work_a offset:0 atIndex:1];
+        [enc setBuffer:eng->d_dummy  offset:0 atIndex:2];
+        [enc setBuffer:eng->d_dummy  offset:0 atIndex:3];
+        [enc setBuffer:eng->d_work_a offset:0 atIndex:4];
+        [enc setBuffer:eng->d_dummy  offset:0 atIndex:5];
+        [enc setBuffer:eng->d_dummy  offset:0 atIndex:6];
+        [enc dispatchThreadgroups:MTLSizeMake(((NSUInteger)hc_down.rows + a_tg - 1u) / a_tg, batch_size, 1)
+            threadsPerThreadgroup:MTLSizeMake(a_tg, 1, 1)];
+    }
     if (fuse_b1_hc4) {
-        qw4_encode_raw_f16_gemv(eng, enc, hc_up, eng->d_work_a, out_mixed, out_mixed_off,
+        qw4_encode_raw_f16_gemv(eng, enc, hc_up.as_raw_slot(), eng->d_work_a, out_mixed, out_mixed_off,
                                 SCAR_QW4_RAW_ACT_HC4_CONTRACT, 0u, 1.0f, 0u, eng->d_h_tmp, 0u);
     } else {
-        qw4_encode_raw_f16_gemm(eng, enc, hc_up, eng->d_work_a, eng->d_work_c, 0u, batch_size, hc_up.rows,
-                                SCAR_QW4_RAW_ACT_NONE, 0u, 1.0f);
+        qw4_encode_block_gemm(eng, enc, hc_up, eng->d_work_a, 0u, eng->d_work_c, 0u, batch_size, hc_up.rows);
     }
     if (hc_inject_opt != nullptr && hc_inject_opt->present && out_inj_opt != nil) {
         qw4_encode_raw_f16_gemm(eng, enc, *hc_inject_opt, eng->d_h_tmp, out_inj_opt, out_inj_off, batch_size, 4u,
@@ -3416,18 +3442,20 @@ int scar_qw4_metal_open(
         for (uint32_t i = 0u; i < h->num_descriptors; ++i) {
             ScarQw4TensorDescV1 td;
             if (scar_qw4_view_get_desc(&eng->qw4_view, i, &td) != 0) goto fail;
+            if (td.tensor_id != scar_qw4_make_tensor_id(td.layer_idx, td.sub_id)) goto fail;
             if (td.byte_len == 0u) continue;
             const size_t off  = (size_t)td.byte_offset;
             const size_t blen = (size_t)td.byte_len;
-            all_spans.push_back({off, blen});
 
             if (td.layer_idx == 0xFFFFFFFFu && td.sub_id == SCAR_QW4_SUB_EMBED_TOKENS) {
+                if (pass1_has_embed) goto fail; /* duplicate EMBED_TOKENS descriptor */
                 pass1_has_embed        = true;
                 pass1_embed_is_raw_f16 = (td.kind == SCAR_QW4_TKIND_RAW_FP16);
                 pass1_embed_off        = off;
                 pass1_embed_len        = blen;
-                continue; /* Defer adding embed_tokens span until use_moe_lru & has_separate_lm_head are known! */
+                continue; /* Defer adding embed_tokens span until use_embed_host_pread is resolved! */
             }
+            all_spans.push_back({off, blen});
             if (td.layer_idx == 0xFFFFFFFFu && td.sub_id == SCAR_QW4_SUB_LM_HEAD) {
                 pass1_has_separate_lm_head = true;
             }
@@ -3507,43 +3535,69 @@ int scar_qw4_metal_open(
             goto fail;
         }
 
+        /* Single-point MoE-LRU budget resolution: explicit cfg.moe_lru_budget_mb overrides env (env still parsed fail-closed). */
+        const bool     has_explicit_budget = (cfg.moe_lru_budget_mb != 0 || budget_rc == 1);
+        const uint64_t eff_budget_mb       = (cfg.moe_lru_budget_mb != 0)
+            ? ((cfg.moe_lru_budget_mb == SCAR_QW4_MOE_LRU_FORCE_OFF) ? 0ULL : (uint64_t)cfg.moe_lru_budget_mb)
+            : ((budget_rc == 1) ? budget_mb : 0ULL);
+
+        /* Wave U2A.1: Decouple Apex RAW_FP16 embed_host_pread from use_moe_lru (saves ~980 MiB wired RAM in Full-ZC too!). */
+        const bool use_embed_host_pread =
+            pass1_has_separate_lm_head && pass1_has_embed && pass1_embed_is_raw_f16;
+        const uint64_t eff_wired_file_bytes =
+            (use_embed_host_pread && (uint64_t)pass1_embed_len <= (uint64_t)eng->qw4_zc.file_len)
+            ? ((uint64_t)eng->qw4_zc.file_len - (uint64_t)pass1_embed_len)
+            : (uint64_t)eng->qw4_zc.file_len;
+
         const bool has_any_moe = (moe_slab_count > 0u && h->num_experts > 0u && h->moe_top_k > 0u);
-        const uint64_t rwss_bytes = (uint64_t)[eng->device recommendedMaxWorkingSetSize];
-        const uint64_t rwss_thresh = (rwss_bytes / 4ULL) * 3ULL; /* overflow-safe 75% working set */
+        const uint64_t rwss_bytes  = (uint64_t)[eng->device recommendedMaxWorkingSetSize];
+        const uint64_t rwss_thresh = scar_qw4_calc_full_zc_rwss_thresh_bytes(rwss_bytes); /* overflow-safe 87.5% RWSS */
+        const uint64_t zc_reserve  = scar_qw4_calc_os_headroom_bytes(rwss_bytes);
+        uint64_t auto_need_bytes   = eff_wired_file_bytes;
+        const bool auto_overflow   = (scar_checked_add_u64(&auto_need_bytes, zc_reserve) != 0);
         bool use_moe_lru = false;
         if (has_any_moe) {
-            if (budget_rc == 1) {
-                use_moe_lru = (budget_mb > 0ULL);
+            if (has_explicit_budget) {
+                use_moe_lru = (eff_budget_mb > 0ULL);
             } else {
-                use_moe_lru = (rwss_bytes > 0ULL && (uint64_t)eng->qw4_zc.file_len > rwss_thresh);
+                use_moe_lru = (rwss_bytes > 0ULL && (auto_overflow || auto_need_bytes > rwss_thresh));
             }
         }
 
-        const bool use_embed_host_pread =
-            use_moe_lru && pass1_has_separate_lm_head && pass1_has_embed && pass1_embed_is_raw_f16;
         if (pass1_has_embed) {
             if (!use_embed_host_pread) {
+                all_spans.push_back({pass1_embed_off, pass1_embed_len});
                 non_routed_spans.push_back({pass1_embed_off, pass1_embed_len});
-            } else {
+            } else if (use_moe_lru) {
                 routed_slab_spans.push_back({pass1_embed_off, pass1_embed_len});
             }
         }
 
         const size_t def_cap = scar_metal_zc_default_window_cap(eng->device, eng->qw4_zc.page_sz);
         const size_t env_win = scar_metal_zc_parse_env_window_bytes(eng->qw4_zc.page_sz, def_cap);
+        const std::vector<ScarMetalZcSpan>& attach_spans = use_moe_lru ? non_routed_spans : all_spans;
+        if (attach_spans.empty()) goto fail;
+        /* SCARQW41 packs tensors contiguously (<=63B pad), so page-rounded adjacent spans have gap==0 while
+         * excluded routed slabs / streamed embed_tokens stay strictly unwired under max_gap==0u. */
+        const size_t attach_max_gap = (use_moe_lru || use_embed_host_pread) ? 0u : SIZE_MAX;
+        if (scar_metal_zc_attach_windows_ex(eng->device, &eng->qw4_zc,
+                                            attach_spans.data(), attach_spans.size(),
+                                            env_win, attach_max_gap) != 0 ||
+            !eng->qw4_zc.verify_zero_copy()) {
+            goto fail;
+        }
         if (use_moe_lru) {
-            /* Selective sparse bytesNoCopy windows with max_gap_bytes=0: zero pure-routed 16 KiB pages wired! */
-            if (scar_metal_zc_attach_windows_ex(eng->device, &eng->qw4_zc,
-                                                non_routed_spans.data(), non_routed_spans.size(),
-                                                env_win, 0u) != 0 ||
-                !eng->qw4_zc.verify_zero_copy()) {
-                goto fail;
-            }
             eng->moe_lru_enabled = true;
             /* Advise MADV_RANDOM on interior non-window routed pages BEFORE e=0 probe in Pass 2 */
-            qw4_madvise_routed_slabs_random(&eng->qw4_zc, routed_slab_spans);
-            /* Configure pread() fd: dedicated F_NOCACHE=1 + F_RDAHEAD=0 fd by default (keeps qw4_zc.fd dense mmap
-             * read-ahead intact and prevents MoE reads from thrashing macOS UBC!). SCAR_METAL_MOE_DIRECT_IO=0 falls back. */
+            qw4_madvise_routed_slabs_random(&eng->qw4_zc, routed_slab_spans.data(), routed_slab_spans.size());
+        } else if (use_embed_host_pread) {
+            /* Full-ZC + streamed embed_tokens: advise ONLY embed_tokens (never wired MoE slabs!) */
+            const ScarMetalZcSpan embed_unwired_span = {pass1_embed_off, pass1_embed_len};
+            qw4_madvise_routed_slabs_random(&eng->qw4_zc, &embed_unwired_span, 1u);
+        }
+        if (use_moe_lru || use_embed_host_pread) {
+            /* Dedicated anti-TOCTOU F_NOCACHE=1 fd keeps qw4_zc.fd read-ahead intact and avoids UBC pollution
+             * for both MoE LRU reads and Full-ZC 4 KiB/row embed_host_pread! */
             if (eng->qw4_zc.fd < 0) goto fail;
             const bool use_direct_io = (direct_io_rc == 1) ? (direct_io_ov != 0ULL) : true;
             if (use_direct_io) {
@@ -3557,21 +3611,16 @@ int scar_qw4_metal_open(
                     ::close(io_fd);
                     goto fail;
                 }
-                eng->moe_direct_io_active = (scar_fd_enable_direct_nocache(io_fd) == 0);
+                const bool direct_ok = (scar_fd_enable_direct_nocache(io_fd) == 0);
+                if (use_moe_lru) eng->moe_direct_io_active = direct_ok;
                 eng->moe_io_fd = io_fd;
-            } else {
+            } else if (use_moe_lru) {
 #ifdef F_RDAHEAD
                 (void)fcntl(eng->qw4_zc.fd, F_RDAHEAD, 0);
 #endif
             }
-            if (max_slot_stride > 0ULL &&
+            if (use_moe_lru && max_slot_stride > 0ULL &&
                 scar_qw4_align_4k_dma_slot_stride(max_slot_stride, eng->moe_direct_io_active ? 1 : 0, &max_slot_stride) != 0) {
-                goto fail;
-            }
-        } else {
-            if (scar_metal_zc_attach_windows(eng->device, &eng->qw4_zc,
-                                             all_spans.data(), all_spans.size(), env_win) != 0 ||
-                !eng->qw4_zc.verify_zero_copy()) {
                 goto fail;
             }
         }
@@ -3770,11 +3819,11 @@ int scar_qw4_metal_open(
                     if (td.kind != SCAR_QW4_TKIND_RAW_FP32 || td.cols != 1u ||
                         qw4_bind_mtl_raw(&eng->qw4_zc, off, blen, td.rows, td.cols, sizeof(float), &eng->final_hc_norm) != 0) goto fail;
                 } else if (td.sub_id == SCAR_QW4_SUB_FINAL_HC_DOWN) {
-                    if (td.kind != SCAR_QW4_TKIND_RAW_FP16 ||
-                        qw4_bind_mtl_raw(&eng->qw4_zc, off, blen, td.rows, td.cols, sizeof(uint16_t), &eng->final_hc_down) != 0) goto fail;
+                    if (qw4_bind_mtl_mat_or_raw_f16(&eng->qw4_zc, td, 0u, 0u, vc, &eng->final_hc_down) != 0) goto fail;
+                    track_mat(eng->final_hc_down);
                 } else if (td.sub_id == SCAR_QW4_SUB_FINAL_HC_UP) {
-                    if (td.kind != SCAR_QW4_TKIND_RAW_FP16 ||
-                        qw4_bind_mtl_raw(&eng->qw4_zc, off, blen, td.rows, td.cols, sizeof(uint16_t), &eng->final_hc_up) != 0) goto fail;
+                    if (qw4_bind_mtl_mat_or_raw_f16(&eng->qw4_zc, td, 0u, 0u, vc, &eng->final_hc_up) != 0) goto fail;
+                    track_mat(eng->final_hc_up);
                 } else if (td.sub_id == SCAR_QW4_SUB_LM_HEAD) {
                     if (qw4_bind_mtl_mat_or_raw_f16(&eng->qw4_zc, td, h->vocab_size, h->d_model, vc, &eng->lm_head) != 0) goto fail;
                     track_gemv_only(eng->lm_head);
@@ -4064,13 +4113,11 @@ int scar_qw4_metal_open(
                         qw4_bind_mtl_raw(&eng->qw4_zc, off, blen, td.rows, 1u, sizeof(float), &ly.hc_attn_norm) != 0) goto fail;
                     break;
                 case SCAR_QW4_SUB_HC_ATTN_DOWN:
-                    if (td.kind != SCAR_QW4_TKIND_RAW_FP16 ||
-                        qw4_bind_mtl_raw(&eng->qw4_zc, off, blen, td.rows, td.cols, 2u, &ly.hc_attn_down) != 0) goto fail;
-                    break;
+                    if (qw4_bind_mtl_mat_or_raw_f16(&eng->qw4_zc, td, 0u, 0u, vc, &ly.hc_attn_down) != 0) goto fail;
+                    track_mat(ly.hc_attn_down); break;
                 case SCAR_QW4_SUB_HC_ATTN_UP:
-                    if (td.kind != SCAR_QW4_TKIND_RAW_FP16 ||
-                        qw4_bind_mtl_raw(&eng->qw4_zc, off, blen, td.rows, td.cols, 2u, &ly.hc_attn_up) != 0) goto fail;
-                    break;
+                    if (qw4_bind_mtl_mat_or_raw_f16(&eng->qw4_zc, td, 0u, 0u, vc, &ly.hc_attn_up) != 0) goto fail;
+                    track_mat(ly.hc_attn_up); break;
                 case SCAR_QW4_SUB_HC_ATTN_INJECT:
                     if (td.kind != SCAR_QW4_TKIND_RAW_FP16 ||
                         qw4_bind_mtl_raw(&eng->qw4_zc, off, blen, td.rows, td.cols, 2u, &ly.hc_attn_inject) != 0) goto fail;
@@ -4080,13 +4127,11 @@ int scar_qw4_metal_open(
                         qw4_bind_mtl_raw(&eng->qw4_zc, off, blen, td.rows, 1u, sizeof(float), &ly.hc_mlp_norm) != 0) goto fail;
                     break;
                 case SCAR_QW4_SUB_HC_MLP_DOWN:
-                    if (td.kind != SCAR_QW4_TKIND_RAW_FP16 ||
-                        qw4_bind_mtl_raw(&eng->qw4_zc, off, blen, td.rows, td.cols, 2u, &ly.hc_mlp_down) != 0) goto fail;
-                    break;
+                    if (qw4_bind_mtl_mat_or_raw_f16(&eng->qw4_zc, td, 0u, 0u, vc, &ly.hc_mlp_down) != 0) goto fail;
+                    track_mat(ly.hc_mlp_down); break;
                 case SCAR_QW4_SUB_HC_MLP_UP:
-                    if (td.kind != SCAR_QW4_TKIND_RAW_FP16 ||
-                        qw4_bind_mtl_raw(&eng->qw4_zc, off, blen, td.rows, td.cols, 2u, &ly.hc_mlp_up) != 0) goto fail;
-                    break;
+                    if (qw4_bind_mtl_mat_or_raw_f16(&eng->qw4_zc, td, 0u, 0u, vc, &ly.hc_mlp_up) != 0) goto fail;
+                    track_mat(ly.hc_mlp_up); break;
                 case SCAR_QW4_SUB_HC_MLP_INJECT:
                     if (td.kind != SCAR_QW4_TKIND_RAW_FP16 ||
                         qw4_bind_mtl_raw(&eng->qw4_zc, off, blen, td.rows, td.cols, 2u, &ly.hc_mlp_inject) != 0) goto fail;
@@ -4399,6 +4444,10 @@ int scar_qw4_metal_open(
             ((slab_stream_rc == 1) ? (slab_stream_ov != 0ULL) : true) &&
             (eng->info.moe_layers > 0u) && (max_slab_bytes > 0ULL) &&
             (max_slab_bytes <= (uint64_t)max_buf_len) && (max_slab_bytes <= (uint64_t)UINT32_MAX);
+        const bool compact_mac = (rwss_bytes > 0ULL && rwss_bytes <= kQw4CompactMacRwssMaxBytes);
+        const bool compact_auto_lru = compact_mac && eng->moe_lru_enabled && !has_explicit_budget;
+        const bool compact_full_zc  = compact_mac && !eng->moe_lru_enabled &&
+            ((uint64_t)eng->qw4_zc.total_window_bytes() > kQw4FullZcCompactWiredThreshBytes);
         uint32_t B_super = B_max;
         if (super_batch_rc == 1) {
             B_super = (uint32_t)super_batch_ov;
@@ -4410,11 +4459,12 @@ int scar_qw4_metal_open(
                 ? std::min<uint64_t>(kQw4PrefillHStateCapBytes, std::max<uint64_t>(kQw4PrefillHStateFloorBytes, rwss_bytes >> 5))
                 : kQw4PrefillHStateCapBytes;
             uint64_t cap = (uint64_t)kQw4PrefillSuperBatchMax;
-            /* Wave 2L-1: On 16 GB Macs (rwss <= 12 GiB) in budgeted MoE-LRU auto-mode, cap B_super <= 2048 to reclaim
-             * ~240 MiB of prefill-only d_batch_h_state/d_engram_cat directly into the decode S3-FIFO expert pool! */
-            if (eng->moe_lru_enabled && budget_rc != 1 && rwss_bytes > 0ULL &&
-                rwss_bytes <= kQw4CompactMacRwssMaxBytes && cap > 2048ULL) {
+            /* Wave 2L-1 / U2A.1: On 16 GB Macs (rwss <= 12 GiB), cap B_super <= 2048 in auto MoE-LRU
+             * (reclaiming ~240 MiB into S3-FIFO) and <= 1024 in dense Full-ZC (> 7.5 GiB wired, auto or forced)! */
+            if (compact_auto_lru && cap > 2048ULL) {
                 cap = 2048ULL;
+            } else if (compact_full_zc && cap > 1024ULL) {
+                cap = 1024ULL;
             }
             if (tok_h_bytes > 0ULL) cap = std::min<uint64_t>(cap, h_cap / tok_h_bytes);
             if (eng->any_ple && tok_e_bytes > 0ULL) cap = std::min<uint64_t>(cap, kQw4PrefillEngramCapBytes / tok_e_bytes);
@@ -4802,7 +4852,7 @@ int scar_qw4_metal_open(
                 total_keys_sz == 0u || total_keys_sz >= (size_t)kQw4LruEmpty || moe_keys_sz == 0u) {
                 goto fail;
             }
-            if (budget_rc == 1 && (budget_mb << 20) < (uint64_t)min_pool_sz) goto fail;
+            if (has_explicit_budget && (eff_budget_mb << 20) < (uint64_t)min_pool_sz) goto fail;
             if (max_slots_rc == 1 && (max_slots_ov == 0ULL || max_slots_ov < (uint64_t)K_req)) goto fail;
 
             bool try_slab_stream = want_slab_stream_cfg &&
@@ -4822,8 +4872,8 @@ int scar_qw4_metal_open(
                     /* Wave 2M-1: Compute raw availability once, test tail-pool aliasing (+0 MiB extra RAM) first,
                      * and fail-soft to standalone sb0/sb1 on tiny fixtures (e.g., 2-layer Gate 27y). */
                     uint64_t raw_avail = 0ULL;
-                    if (budget_rc == 1) {
-                        raw_avail = budget_mb << 20;
+                    if (has_explicit_budget) {
+                        raw_avail = eff_budget_mb << 20;
                     } else {
                         uint64_t scr_est = base_scratch_bytes;
                         raw_avail = (scar_checked_add_u64(&scr_est, plan_128.total_bytes) == 0)
@@ -4859,10 +4909,9 @@ int scar_qw4_metal_open(
                     : kQw4MoeScratchCapBytes;
                 for (uint32_t tier : kQw4MoeGroupTiers) {
                     if (tier > eng->prefill_super_batch) continue;
-                    /* Wave 2L-1: On 16 GB Macs (rwss <= 12 GiB) in budgeted MoE-LRU auto-mode, cap B_moe <= 1024 to
-                     * reclaim ~215 MiB of prefill scratch into the decode S3-FIFO pool (1024 still saturates SGM!). */
-                    if (eng->moe_lru_enabled && budget_rc != 1 && rwss_bytes > 0ULL &&
-                        rwss_bytes <= kQw4CompactMacRwssMaxBytes && tier > 1024u) {
+                    /* Wave 2L-1 / U2A.1: On 16 GB Macs (rwss <= 12 GiB), cap B_moe <= 1024 in auto MoE-LRU
+                     * and in dense Full-ZC (> 7.5 GiB wired, auto or forced) to keep peak GPU RAM safely under RWSS! */
+                    if ((compact_auto_lru || compact_full_zc) && tier > 1024u) {
                         continue;
                     }
                     MoeScratchPlan plan_t = {};
@@ -4874,7 +4923,7 @@ int scar_qw4_metal_open(
                             calc_auto_gpu_avail(scr_t) == 0ULL) {
                             continue;
                         }
-                    } else if (eng->moe_lru_enabled && budget_rc != 1) {
+                    } else if (eng->moe_lru_enabled && !has_explicit_budget) {
                         uint64_t scr_t = base_scratch_bytes;
                         uint64_t req_after_scr = slab_deduct_bytes;
                         const uint64_t min_lru_keep = std::max<uint64_t>((uint64_t)min_pool_sz, kQw4MoeLruAutoMinPoolBytes);
@@ -4908,8 +4957,8 @@ int scar_qw4_metal_open(
         /* 9c. Multi-Pool MoE Expert S3-FIFO Allocation using TRUE final total_scratch_bytes & aliased/standalone slab deduction */
         if (eng->moe_lru_enabled) {
             uint64_t pool_avail = 0ULL;
-            if (budget_rc == 1) {
-                const uint64_t req_bytes = budget_mb << 20;
+            if (has_explicit_budget) {
+                const uint64_t req_bytes = eff_budget_mb << 20;
                 pool_avail = (req_bytes > slab_deduct_bytes) ? (req_bytes - slab_deduct_bytes) : 0ULL;
             } else {
                 const uint64_t avail = calc_auto_gpu_avail(total_scratch_bytes);
@@ -5314,9 +5363,9 @@ size_t scar_qw4_metal_window_count(const ScarQw4MetalEngine* eng) {
 }
 
 int scar_qw4_metal_is_zero_copy(const ScarQw4MetalEngine* eng) {
-    /* Sovereign transparency: returns 1 iff FULL-model Zero-Copy Mode is active.
-     * In Budgeted MoE LRU Mode (dense+shared ZC, routed experts LRU-staged), returns 0;
-     * inspect wired_zc_bytes and LRU counters via scar_qw4_metal_get_lru_stats(). */
+    /* Sovereign transparency: returns 1 iff FULL-model Zero-Copy Mode is active (dense + all routed MoE slabs ZC;
+     * untied RAW_FP16 embed_tokens still streams via 4 KiB/row F_NOCACHE pread when separate lm_head exists).
+     * In Budgeted MoE LRU Mode, returns 0; inspect wired_zc_bytes and LRU counters via scar_qw4_metal_get_lru_stats(). */
     return (eng != nullptr && !eng->moe_lru_enabled && eng->qw4_zc.verify_zero_copy()) ? 1 : 0;
 }
 

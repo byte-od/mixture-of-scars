@@ -4639,6 +4639,7 @@ SCAR_M2E_FN SCAR_M2E_U32 scar_core_qw4_uscar_cap_row_floats(SCAR_M2E_U32 d_model
 #define SCAR_QW4_ELEM_MODE_SCACHE_PREP_Q_SO2 10u
 #define SCAR_QW4_ELEM_MODE_CALIB_ACCUM       11u
 #define SCAR_QW4_ELEM_MODE_MOE_WARM_COUNT    12u
+#define SCAR_QW4_ELEM_MODE_RAW_ACT           13u /* In-place 2^E alpha-scaled SCAR_QW4_RAW_ACT_* epilogue (ep.dim, aux0=use_alpha, aux1=act_mode, alpha) */
 
 /* Wave 2G-1 DRY: Backward-compatible ScarGpuQw4ElemParams.aux0 pack/unpack for SCAR_QW4_ELEM_MODE_RMS_2E
  * (bit 0 = has_w, bit 1 = skip_rms, bit 2 = apply_z_gate, bits [3..31] = explicit row_stride; 0/1 match legacy has_w!). */

@@ -119,7 +119,7 @@ static void test_gate_c1_block_gemv(void) {
 }
 
 static void test_gate_c2_to_c7_e2e(void) {
-    char p_m1[256], p_m2[256], p_m3[256], p_m3t[256], p_m3e[256], p_bad1[256], p_bad2[256], p_bad3[256];
+    char p_m1[256], p_m2[256], p_m3[256], p_m3t[256], p_m3e[256], p_m3h[256], p_bad1[256], p_bad2[256], p_bad3[256];
     char p_eng[256], p_bpe[256], p_usc[256], p_snap[256];
     unsigned pid = (unsigned)getpid();
     snprintf(p_m1,   sizeof(p_m1),   "/tmp/scar_tqw4cu_%u_m1.qw4.scar", pid);
@@ -127,6 +127,7 @@ static void test_gate_c2_to_c7_e2e(void) {
     snprintf(p_m3,   sizeof(p_m3),   "/tmp/scar_tqw4cu_%u_m3.qw4.scar", pid);
     snprintf(p_m3t,  sizeof(p_m3t),  "/tmp/scar_tqw4cu_%u_m3t.qw4.scar", pid);
     snprintf(p_m3e,  sizeof(p_m3e),  "/tmp/scar_tqw4cu_%u_m3e.qw4.scar", pid);
+    snprintf(p_m3h,  sizeof(p_m3h),  "/tmp/scar_tqw4cu_%u_m3h.qw4.scar", pid);
     snprintf(p_bad1, sizeof(p_bad1), "/tmp/scar_tqw4cu_%u_bad1.qw4.scar", pid);
     snprintf(p_bad2, sizeof(p_bad2), "/tmp/scar_tqw4cu_%u_bad2.qw4.scar", pid);
     snprintf(p_bad3, sizeof(p_bad3), "/tmp/scar_tqw4cu_%u_bad3.qw4.scar", pid);
@@ -151,6 +152,11 @@ static void test_gate_c2_to_c7_e2e(void) {
     C_CHECK(scar_test_qw4_build_full_fixture_ex(p_m3e, NULL, NULL, NULL, NULL,
                                                 SCAR_TEST_QW4_FIX_TWISTED_E8_MOE) == 0,
             "C2: build Twisted-E8 embed_tokens + MoE fixture");
+    C_CHECK(scar_test_qw4_build_full_fixture_ex(p_m3h, NULL, NULL, NULL, NULL,
+                                                SCAR_TEST_QW4_FIX_FINAL_HC | SCAR_TEST_QW4_FIX_RAW_F16_T2 |
+                                                SCAR_TEST_QW4_FIX_APEX_HEADS_F16 | SCAR_TEST_QW4_FIX_TWISTED_E8_MOE |
+                                                SCAR_TEST_QW4_FIX_HC_INT4) == 0,
+            "C2: build Apex Twisted-E8 + HC-INT4 fixture");
     C_CHECK(scar_test_qw4_build_full_fixture_ex(p_bad1, NULL, NULL, NULL, NULL,
                                                 SCAR_TEST_QW4_FIX_BAD_RAW_F16_QKV) == 0,
             "C2: build adversarial BAD_RAW_F16_QKV fixture");
@@ -179,10 +185,10 @@ static void test_gate_c2_to_c7_e2e(void) {
                 "C2: reject FP16 qNaN RAW_FP16 embed_tokens");
     }
 
-    /* Apex RAW_FP16 heads (separate & tied) + Twisted-E8 embed_tokens & MoE step/prefill parity */
+    /* Apex RAW_FP16 heads (separate & tied) + Twisted-E8 embed_tokens & MoE + HC-INT4 step/prefill parity */
     {
-        const char* apex_paths[3] = { p_m3, p_m3t, p_m3e };
-        for (int ai = 0; ai < 3; ++ai) {
+        const char* apex_paths[4] = { p_m3, p_m3t, p_m3e, p_m3h };
+        for (int ai = 0; ai < 4; ++ai) {
             ScarQw4CpuEngine*  ca = NULL;
             ScarQw4CudaEngine* ga = NULL;
             C_CHECK(scar_qw4_cpu_open(apex_paths[ai], p_eng, p_bpe, NULL, &cfg, &ca) == 0, "C2: open CPU Apex Twisted-E8");
@@ -475,7 +481,7 @@ static void test_gate_c2_to_c7_e2e(void) {
         if (c3_cpu) scar_qw4_cpu_close(c3_cpu);
     }
 
-    unlink(p_m1); unlink(p_m2); unlink(p_m3); unlink(p_m3t); unlink(p_m3e);
+    unlink(p_m1); unlink(p_m2); unlink(p_m3); unlink(p_m3t); unlink(p_m3e); unlink(p_m3h);
     unlink(p_bad1); unlink(p_bad2); unlink(p_bad3);
     unlink(p_eng); unlink(p_bpe); unlink(p_usc); unlink(p_snap);
 }

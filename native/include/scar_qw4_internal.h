@@ -1428,6 +1428,18 @@ static inline void scar_qw4_finalize_calib_2e_host(
     }
 }
 
+/* Wave U2A.1 DRY: Single-source 87.5% RWSS Full Zero-Copy working-set cap shared by Metal open() & auto-budgeting. */
+static inline uint64_t scar_qw4_calc_full_zc_rwss_thresh_bytes(uint64_t rwss_bytes) {
+    return (rwss_bytes / 8ULL) * 7ULL;
+}
+
+/* Single-source conservative OS/scratch headroom reserve: min(512 MiB, rwss_bytes / 16). */
+static inline uint64_t scar_qw4_calc_os_headroom_bytes(uint64_t rwss_bytes) {
+    const uint64_t cap_512m  = 512ULL * 1024ULL * 1024ULL;
+    const uint64_t sixteenth = rwss_bytes >> 4;
+    return (sixteenth < cap_512m) ? sixteenth : cap_512m;
+}
+
 /* Wave 2L-1 DRY: Single-source auto GPU working-set headroom calculator shared by Metal MoE-LRU & unit tests.
  *   - Budgeted MoE LRU + F_NOCACHE direct I/O: 70% RWSS - fixed - os_headroom (zero UBC bloat from routed preads!)
  *   - Budgeted MoE LRU without direct I/O    : 55% RWSS - fixed - os_headroom (preserves macOS UBC headroom)
@@ -1442,18 +1454,13 @@ static inline uint64_t scar_qw4_calc_moe_lru_auto_cap_bytes(
 ) {
     const uint64_t auto_working_cap = moe_lru_enabled
         ? (moe_direct_io_active ? ((rwss_bytes / 10ULL) * 7ULL) : ((rwss_bytes / 20ULL) * 11ULL))
-        : ((rwss_bytes / 8ULL) * 7ULL);
+        : scar_qw4_calc_full_zc_rwss_thresh_bytes(rwss_bytes);
     uint64_t fixed_gpu_bytes = wired_bytes;
     if (scar_checked_add_u64(&fixed_gpu_bytes, state_bytes) != 0 ||
         scar_checked_add_u64(&fixed_gpu_bytes, scratch_bytes) != 0) {
         return 0ULL;
     }
-    uint64_t os_headroom = 0ULL;
-    if (moe_lru_enabled) {
-        const uint64_t cap_512m = 512ULL * 1024ULL * 1024ULL;
-        const uint64_t sixteenth = rwss_bytes >> 4;
-        os_headroom = (sixteenth < cap_512m) ? sixteenth : cap_512m;
-    }
+    const uint64_t os_headroom = moe_lru_enabled ? scar_qw4_calc_os_headroom_bytes(rwss_bytes) : 0ULL;
     if (auto_working_cap > fixed_gpu_bytes && (auto_working_cap - fixed_gpu_bytes) > os_headroom) {
         return auto_working_cap - fixed_gpu_bytes - os_headroom;
     }

@@ -56,8 +56,8 @@ enum ScarQw4SubId {
     SCAR_QW4_SUB_FINAL_NORM        = 2u,
     SCAR_QW4_SUB_LM_HEAD           = 3u,
     SCAR_QW4_SUB_FINAL_HC_NORM     = 4u, /* root hyper_connection_mixer.hc_norm.weight [4*D] RAW_FP32 */
-    SCAR_QW4_SUB_FINAL_HC_DOWN     = 5u, /* root hyper_connection_mixer.input_mix_weight_down.weight [r, 4*D] RAW_FP16 */
-    SCAR_QW4_SUB_FINAL_HC_UP       = 6u, /* root hyper_connection_mixer.input_mix_weight_up.weight [4*D, r] RAW_FP16 */
+    SCAR_QW4_SUB_FINAL_HC_DOWN     = 5u, /* root hyper_connection_mixer.input_mix_weight_down.weight [r, 4*D] RAW_FP16 | SC2D_BLOB (--hc-int4) */
+    SCAR_QW4_SUB_FINAL_HC_UP       = 6u, /* root hyper_connection_mixer.input_mix_weight_up.weight [4*D, r] RAW_FP16 | SC2D_BLOB (--hc-int4) */
     /* Layer norms & Hyper-Connections (hc_count = 4) */
     SCAR_QW4_SUB_INPUT_NORM        = 10u,
     SCAR_QW4_SUB_POST_ATTN_NORM    = 11u,
@@ -109,15 +109,27 @@ static inline uint32_t scar_qw4_make_tensor_id(uint32_t layer_idx, uint32_t sub_
     return ((layer_idx + 1u) << 16) | sub_id;
 }
 
-/* Single-source Tier-2 / Apex allowlist of dense & head matrix sub-IDs that support dual SC2D_BLOB | RAW_FP16 encoding
- * (shared fail-closed by scar-qw4-convert, C99 engine, Apple Metal engine, and CUDA engine). */
+/* Single-source predicate for the 6 Hyper-Connections projection matrices eligible for HC-INT4 (SC2D_BLOB)
+ * or lossless RAW_FP16 (excludes tiny [4, 4*D] HC_*_INJECT gates, which remain strictly RAW_FP16). */
+static inline int scar_qw4_sub_is_hc_mat(uint32_t sub_id) {
+    return (sub_id == SCAR_QW4_SUB_FINAL_HC_DOWN ||
+            sub_id == SCAR_QW4_SUB_FINAL_HC_UP ||
+            sub_id == SCAR_QW4_SUB_HC_ATTN_DOWN ||
+            sub_id == SCAR_QW4_SUB_HC_ATTN_UP ||
+            sub_id == SCAR_QW4_SUB_HC_MLP_DOWN ||
+            sub_id == SCAR_QW4_SUB_HC_MLP_UP) ? 1 : 0;
+}
+
+/* Single-source Tier-2 / Apex / HC allowlist of the 12 dense, head & HC matrix sub-IDs supporting dual
+ * SC2D_BLOB | RAW_FP16 encoding (shared fail-closed by scar-qw4-convert, C99, Apple Metal, and CUDA). */
 static inline int scar_qw4_sub_allows_raw_f16_mat(uint32_t sub_id) {
     return (sub_id == SCAR_QW4_SUB_EMBED_TOKENS ||
             sub_id == SCAR_QW4_SUB_LM_HEAD ||
             sub_id == SCAR_QW4_SUB_DN_IN_A ||
             sub_id == SCAR_QW4_SUB_DN_IN_B ||
             sub_id == SCAR_QW4_SUB_QSA_K_PROJ ||
-            sub_id == SCAR_QW4_SUB_QSA_V_PROJ) ? 1 : 0;
+            sub_id == SCAR_QW4_SUB_QSA_V_PROJ ||
+            scar_qw4_sub_is_hc_mat(sub_id)) ? 1 : 0;
 }
 
 typedef struct {
