@@ -1,0 +1,2227 @@
+"""
+colab/qwen4_apex/scar_codec_bridge.py
+
+Zero-dependency (stdlib-only) ctypes bridge to sovereign `libscar_codec`
+(`native/build/libscar_codec.so` on Linux, `.dylib` on macOS).
+
+Guarantees 100% Law-1 container integrity:
+  - True read-only zero-copy `scar_mmap_open` + `memoryview_at` with active-view
+    lifetime tracking (`WeakSet`, raises `BufferError` on close while views live)
+    and `__del__` cleanup.
+  - Full C11 `scar_sci2d_decode_from_buf(..., NULL, 0)` Law-1 + CRC32 validation on
+    inner `SC2DSCAR v2` blobs inside `parse_sc2d_header` and `decode_sc2d`.
+  - Fail-closed `scar_qw4_validate_raw_tensor_bytes` on raw reads and writes.
+  - Zero-copy `bytearray` packing (no `dst.raw` double-copy) and CRC32 sealing.
+
+Strictly isolated outside `native/`.
+"""
+from __future__ import annotations
+
+import array
+import ctypes
+import math
+import os
+import shutil
+import struct
+import sys
+import weakref
+import zlib
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
+
+# =============================================================================
+# Canonical Constants (1:1 mirror of scar_math_2e_core.inc & scar_qw4_containers.h)
+# =============================================================================
+
+SCAR_SCI2D_CODEC_D4_VQ4            = 0
+SCAR_SCI2D_CODEC_GOSSET_E8         = 1
+SCAR_SCI2D_CODEC_INT4_BLK64        = 2
+SCAR_SCI2D_CODEC_TWISTED_DUAL_E8   = 3
+SCAR_SCI2D_CODEC_RACE4_TWISTED_E8  = 4
+SCAR_SCI2D_CODEC_TWISTED_TRIPLE_E8 = 5
+
+TWISTED_E8_CODEC_MODES = frozenset({
+    SCAR_SCI2D_CODEC_TWISTED_DUAL_E8,
+    SCAR_SCI2D_CODEC_RACE4_TWISTED_E8,
+    SCAR_SCI2D_CODEC_TWISTED_TRIPLE_E8,
+})
+
+SCAR_SCI2D_SUBFLAG_BILATERAL_DEQ   = 0x0002
+SCAR_SCI2D_SUBFLAG_BIORTH_DUAL     = 0x0080
+SCAR_SCI2D_SUBFLAG_FP16_SCALES     = 0x0400
+SCAR_SCI2D_SUBFLAG_E8_MULTISHELL   = 0x0800
+SCAR_SCI2D_SUBFLAG_INT4_SCAR       = 0x1000
+SCAR_SCI2D_SUBFLAG_FWHT_WIDE       = 0x2000
+
+TWISTED_E8_ALLOWED_SUBFLAGS = (
+    SCAR_SCI2D_SUBFLAG_BILATERAL_DEQ
+    | SCAR_SCI2D_SUBFLAG_BIORTH_DUAL
+    | SCAR_SCI2D_SUBFLAG_FP16_SCALES
+    | SCAR_SCI2D_SUBFLAG_FWHT_WIDE
+)
+
+SCAR_SCI2D_HDR_BYTES               = 128
+SCAR_FP16_MAX_F32                  = 65504.0
+SCAR_FP16_ONE_BITS                 = 0x3C00
+SCAR_FP16_MAX_LT2_BITS             = 0x3FFF
+SCAR_FP16_TWO_BITS                 = 0x4000
+SCAR_FP16_EXP_MASK                 = 0x7C00
+SCAR_FP16_SIGN_MASK                = 0x8000
+SCAR_FP16_ABS_MASK                 = 0x7FFF
+SCAR_FP16_POS_MAX_BITS             = 0x7BFF
+SCAR_FP16_NEG_MAX_BITS             = 0xFBFF
+SCAR_SCI2D_IMP_MIN_POS_F32         = 1.0e-12
+SCAR_QW4_SAT_RADIUS_F32            = 1.0e-3
+
+SCAR_TWISTED_E8_RHO1_F32           = 0.5625   # Exact dyadic 9/16
+SCAR_TWISTED_E8_RHO2_F32           = 0.3125   # Exact dyadic 5/16
+
+SCAR_QW4_FLAG_HAS_SCACHE_10        = 0x0001
+SCAR_QW4_FLAG_HAS_ENGRAM_EXT       = 0x0002
+
+SCAR_QW4_TKIND_SC2D_BLOB           = 1
+SCAR_QW4_TKIND_LAYER_MOE_SLAB      = 2
+SCAR_QW4_TKIND_RAW_FP16            = 3
+SCAR_QW4_TKIND_RAW_FP32            = 4
+SCAR_QW4_TKIND_RAW_I64             = 5
+
+SCAR_MOE_PROJ_GATE_UP              = 0
+SCAR_MOE_PROJ_DOWN                 = 1
+SCAR_MOE_PROJ_SHARED_GATE          = 2
+SCAR_MOE_PROJ_SHARED_UP            = 3
+SCAR_MOE_PROJ_SHARED_DOWN          = 4
+
+SCAR_QW4_ROOT_LAYER                = 0xFFFFFFFF
+
+# Sub-IDs (exact match to enum ScarQw4SubId in scar_qw4_containers.h)
+SCAR_QW4_SUB_EMBED_TOKENS          = 1
+SCAR_QW4_SUB_FINAL_NORM            = 2
+SCAR_QW4_SUB_LM_HEAD               = 3
+SCAR_QW4_SUB_FINAL_HC_NORM         = 4
+SCAR_QW4_SUB_FINAL_HC_DOWN         = 5
+SCAR_QW4_SUB_FINAL_HC_UP           = 6
+
+SCAR_QW4_SUB_INPUT_NORM            = 10
+SCAR_QW4_SUB_POST_ATTN_NORM        = 11
+SCAR_QW4_SUB_HC_ATTN_NORM          = 12
+SCAR_QW4_SUB_HC_ATTN_DOWN          = 13
+SCAR_QW4_SUB_HC_ATTN_UP            = 14
+SCAR_QW4_SUB_HC_ATTN_INJECT        = 15
+SCAR_QW4_SUB_HC_MLP_NORM           = 16
+SCAR_QW4_SUB_HC_MLP_DOWN           = 17
+SCAR_QW4_SUB_HC_MLP_UP             = 18
+SCAR_QW4_SUB_HC_MLP_INJECT         = 19
+
+SCAR_QW4_SUB_DN_IN_QKV             = 20
+SCAR_QW4_SUB_DN_IN_Z               = 21
+SCAR_QW4_SUB_DN_IN_A               = 22
+SCAR_QW4_SUB_DN_IN_B               = 23
+SCAR_QW4_SUB_DN_CONV1D             = 24
+SCAR_QW4_SUB_DN_A_LOG              = 25
+SCAR_QW4_SUB_DN_DT_BIAS            = 26
+SCAR_QW4_SUB_DN_NORM               = 27
+SCAR_QW4_SUB_DN_OUT_PROJ           = 28
+
+SCAR_QW4_SUB_QSA_Q_PROJ            = 30
+SCAR_QW4_SUB_QSA_K_PROJ            = 31
+SCAR_QW4_SUB_QSA_V_PROJ            = 32
+SCAR_QW4_SUB_QSA_O_PROJ            = 33
+SCAR_QW4_SUB_QSA_Q_NORM            = 34
+SCAR_QW4_SUB_QSA_K_NORM            = 35
+
+SCAR_QW4_SUB_MOE_GATE              = 40
+SCAR_QW4_SUB_MOE_SHARED_GATE       = 41
+SCAR_QW4_SUB_MOE_SLAB              = 42
+
+SCAR_QW4_SUB_PLE_KEY_PROJ          = 50
+SCAR_QW4_SUB_PLE_VALUE_PROJ        = 51
+SCAR_QW4_SUB_PLE_CONV1D            = 52
+SCAR_QW4_SUB_PLE_NORM_KEY          = 53
+SCAR_QW4_SUB_PLE_NORM_QUERY        = 54
+SCAR_QW4_SUB_PLE_NORM_CONV         = 55
+SCAR_QW4_SUB_PLE_MULTIPLIERS       = 56
+SCAR_QW4_SUB_PLE_HEAD_OFFSETS      = 57
+SCAR_QW4_SUB_PLE_HEAD_VOCABS       = 58
+
+APEX_RAW_FP16_PROMOTED_SUBS = frozenset({
+    SCAR_QW4_SUB_EMBED_TOKENS,
+    SCAR_QW4_SUB_LM_HEAD,
+    SCAR_QW4_SUB_DN_IN_A,
+    SCAR_QW4_SUB_DN_IN_B,
+    SCAR_QW4_SUB_QSA_K_PROJ,
+    SCAR_QW4_SUB_QSA_V_PROJ,
+})
+
+APEX_DENSE_SC2D_SUBS = frozenset({
+    SCAR_QW4_SUB_DN_IN_QKV,
+    SCAR_QW4_SUB_DN_IN_Z,
+    SCAR_QW4_SUB_DN_OUT_PROJ,
+    SCAR_QW4_SUB_QSA_Q_PROJ,
+    SCAR_QW4_SUB_QSA_O_PROJ,
+    SCAR_QW4_SUB_PLE_KEY_PROJ,
+    SCAR_QW4_SUB_PLE_VALUE_PROJ,
+})
+
+CODEC_NAME_TO_MODE = {
+    "int4":      SCAR_SCI2D_CODEC_INT4_BLK64,
+    "dual-e8":   SCAR_SCI2D_CODEC_TWISTED_DUAL_E8,
+    "race4-e8":  SCAR_SCI2D_CODEC_RACE4_TWISTED_E8,
+    "triple-e8": SCAR_SCI2D_CODEC_TWISTED_TRIPLE_E8,
+}
+APEX_EXPERT_CODEC_NAMES = frozenset(CODEC_NAME_TO_MODE.keys())
+
+DISTILL_ANCHORS_FILE = "layer_anchors_fp16.pt"
+DISTILL_TOP128_FILE  = "teacher_tsallis15_top128.pt"
+
+# Uniform3+SignMask exact IEEE-754 Givens constants (1:1 mirror of scar_math_2e_core.inc)
+TWISTED_E8_STAGE_PARAMS = (
+    (
+        (0.855906268, 0.517130990, 0x5),
+        (0.543760483, 0.839240453, 0x3),
+        (0.953926651, 0.300039906, 0x6),
+        (0.677646437, 0.735387861, 0x9),
+    ),
+    (
+        (0.610421688, 0.792076614, 0x3),
+        (0.908799682, 0.417232714, 0x6),
+        (0.422934597, 0.906160210, 0x9),
+        (0.821746409, 0.569853349, 0x5),
+    ),
+    (
+        (0.930928393, 0.365201762, 0x6),
+        (0.743845130, 0.668352020, 0x9),
+        (0.832341274, 0.554263479, 0x5),
+        (0.478998303, 0.877815827, 0x3),
+    ),
+)
+
+BytesLike = Union[bytes, bytearray, memoryview]
+
+
+def validate_moe_slab_hdr_shapes(
+    hdr_map: Dict[Tuple[int, int], Dict[str, Any]],
+    l_idx: int,
+    d_model: int,
+    num_experts: int,
+    has_shared_opt: Optional[int] = None,
+) -> int:
+    """
+    Single-source Law-1 inner `SC2DSCAR v2` shape invariant validator for `LayerMoESlab`:
+      - Requires ALL routed experts `0..num_experts-1` (`GATE_UP` + `DOWN`) to be present;
+      - Enforces uniform `moe_inter > 0` across every routed expert (mirrors C11 `scar_qw4_validate_routed_expert_proj_dims`);
+      - Enforces complete shared triple `(0 or 3)` matching `has_shared_opt` and exact `d_model`/`shared_inter` shapes;
+      - Rejects any unexpected extra `(expert_id, proj_kind)` entries fail-closed.
+    Returns the verified uniform `moe_inter`.
+    """
+    if num_experts <= 0 or d_model <= 0:
+        raise ValueError(f"Layer {l_idx}: invalid LayerMoESlab geometry (E={num_experts}, D={d_model})")
+    moe_inter: Optional[int] = None
+    for e_id in range(num_experts):
+        h_gu = hdr_map.get((e_id, SCAR_MOE_PROJ_GATE_UP))
+        h_dn = hdr_map.get((e_id, SCAR_MOE_PROJ_DOWN))
+        if h_gu is None or h_dn is None:
+            raise ValueError(f"Layer {l_idx} expert {e_id}: missing routed expert pair in LayerMoESlab — fail-closed!")
+        inter_e = int(h_dn["cols"])
+        if int(h_gu["cols"]) != d_model or int(h_dn["rows"]) != d_model or inter_e <= 0 or int(h_gu["rows"]) != 2 * inter_e:
+            raise ValueError(
+                f"Layer {l_idx} expert {e_id}: inconsistent inner SC2D shapes "
+                f"gu={h_gu['rows']}x{h_gu['cols']} dn={h_dn['rows']}x{h_dn['cols']} (D={d_model})"
+            )
+        if moe_inter is None:
+            moe_inter = inter_e
+        elif inter_e != moe_inter:
+            raise ValueError(
+                f"Layer {l_idx} expert {e_id}: non-uniform moe_inter={inter_e} != {moe_inter} — fail-closed!"
+            )
+    assert moe_inter is not None
+
+    h_sg = hdr_map.get((num_experts, SCAR_MOE_PROJ_SHARED_GATE))
+    h_su = hdr_map.get((num_experts, SCAR_MOE_PROJ_SHARED_UP))
+    h_sd = hdr_map.get((num_experts, SCAR_MOE_PROJ_SHARED_DOWN))
+    n_sh = int(h_sg is not None) + int(h_su is not None) + int(h_sd is not None)
+    if n_sh not in (0, 3):
+        raise ValueError(f"Layer {l_idx}: partial shared_expert entries ({n_sh}/3) in LayerMoESlab — fail-closed!")
+    if has_shared_opt is not None and bool(has_shared_opt) != (n_sh == 3):
+        raise ValueError(
+            f"Layer {l_idx}: LayerMoESlab has_shared={has_shared_opt} disagrees with shared entries={n_sh} — fail-closed!"
+        )
+    if h_sg is not None and h_su is not None and h_sd is not None:
+        sh_inter = int(h_sg["rows"])
+        if (
+            sh_inter <= 0
+            or int(h_sg["cols"]) != d_model
+            or int(h_su["rows"]) != sh_inter
+            or int(h_su["cols"]) != d_model
+            or int(h_sd["rows"]) != d_model
+            or int(h_sd["cols"]) != sh_inter
+        ):
+            raise ValueError(
+                f"Layer {l_idx}: inconsistent shared_expert inner SC2D shapes "
+                f"sg={h_sg['rows']}x{h_sg['cols']} su={h_su['rows']}x{h_su['cols']} "
+                f"sd={h_sd['rows']}x{h_sd['cols']} (D={d_model})"
+            )
+
+    expected_entries = 2 * num_experts + n_sh
+    if len(hdr_map) != expected_entries:
+        raise ValueError(
+            f"Layer {l_idx}: unexpected LayerMoESlab entry count {len(hdr_map)} != {expected_entries} — fail-closed!"
+        )
+    return moe_inter
+
+
+def _forge_qw4_outer_crcs(buf: bytearray) -> None:
+    """Test-only helper: recompute every outer descriptor `tensor_crc32`, `payload_crc32`, and `hdr_crc32`."""
+    hdr = ScarQw4HeaderV1.from_buffer(buf, 0)
+    desc_sz = ctypes.sizeof(ScarQw4TensorDescV1)
+    for di in range(int(hdr.num_descriptors)):
+        td = ScarQw4TensorDescV1.from_buffer(buf, int(hdr.desc_offset) + di * desc_sz)
+        off_b = int(td.byte_offset)
+        len_b = int(td.byte_len)
+        td.tensor_crc32 = zlib.crc32(buf[off_b:off_b + len_b]) & 0xFFFFFFFF
+        del td
+    hdr.payload_crc32 = zlib.crc32(buf[64:]) & 0xFFFFFFFF
+    hdr.hdr_crc32 = zlib.crc32(buf[:ScarQw4HeaderV1.hdr_crc32.offset]) & 0xFFFFFFFF
+    del hdr
+
+
+def scar_qw4_make_tensor_id(layer_idx: int, sub_id: int) -> int:
+    if sub_id <= 0 or sub_id > 0xFFFF:
+        raise ValueError(f"Invalid sub_id={sub_id}")
+    if layer_idx == SCAR_QW4_ROOT_LAYER:
+        return (0xFFFF << 16) | sub_id
+    if layer_idx < 0 or layer_idx >= 0xFFFE:
+        raise ValueError(f"Invalid layer_idx={layer_idx}")
+    return ((layer_idx + 1) << 16) | sub_id
+
+
+def scar_sci2d_code_stride(codec_mode: int) -> int:
+    strides = {
+        SCAR_SCI2D_CODEC_D4_VQ4: 16,
+        SCAR_SCI2D_CODEC_GOSSET_E8: 8,
+        SCAR_SCI2D_CODEC_INT4_BLK64: 32,
+        SCAR_SCI2D_CODEC_TWISTED_DUAL_E8: 16,
+        SCAR_SCI2D_CODEC_RACE4_TWISTED_E8: 16,
+        SCAR_SCI2D_CODEC_TWISTED_TRIPLE_E8: 24,
+    }
+    if codec_mode not in strides:
+        raise ValueError(f"Unknown codec_mode={codec_mode}")
+    return strides[codec_mode]
+
+
+def scar_sci2d_fwht_wide_width(cols: int) -> int:
+    if cols > 0 and (cols % 1024) == 0:
+        return 1024
+    if cols > 0 and (cols % 512) == 0:
+        return 512
+    return 0
+
+
+def align64(n: int) -> int:
+    return (n + 63) & ~63
+
+
+def scar_sci_default_signs64() -> List[float]:
+    """Exact mirror of scar_sci_build_default_signs64 (used by SC2DSCAR v2 when !FWHT_WIDE & != INT4_BLK64)."""
+    out: List[float] = []
+    for i in range(64):
+        h = ((i * 2654435761) & 0xFFFFFFFF) ^ (i >> 3)
+        out.append(-1.0 if (h & 1) else 1.0)
+    return out
+
+
+def scar_rademacher0_signs(width: int) -> List[float]:
+    """Exact mirror of scar_core_rademacher0_sign(0..width-1) (used by SC2DSCAR v2 when FWHT_WIDE)."""
+    mask64 = 0xFFFFFFFFFFFFFFFF
+    out: List[float] = []
+    for idx in range(width):
+        x = (idx * 0xD1B54A32D192ED03) & mask64
+        x = (x + 0x9E3779B97F4A7C15) & mask64
+        x = ((x ^ (x >> 30)) * 0xBF58476D1CE4E5B9) & mask64
+        x = ((x ^ (x >> 27)) * 0x94D049BB133111EB) & mask64
+        h = (x ^ (x >> 31)) & mask64
+        out.append(-1.0 if (h & 1) else 1.0)
+    return out
+
+
+def _py_fwht64(vals: Sequence[float]) -> List[float]:
+    """Single-source orthonormal FWHT-64 helper (stdlib-only)."""
+    row = [float(x) for x in vals]
+    h = 1
+    while h < 64:
+        for i in range(0, 64, h * 2):
+            for j in range(i, i + h):
+                a, b = row[j], row[j + h]
+                row[j] = a + b
+                row[j + h] = a - b
+        h *= 2
+    return [x * 0.125 for x in row]
+
+
+def free_disk_gib(path: Optional[str] = None) -> float:
+    target = path if path is not None else ("/content" if os.path.isdir("/content") else ".")
+    return shutil.disk_usage(target).free / (1024 ** 3)
+
+
+def purge_hf_xet_cache(tag: str = "Colab") -> float:
+    """Purge ~10-16 GiB HF Xet transfer cache immediately after download (safe while hub snapshot stays!)."""
+    hf_home = os.environ.get("HF_HOME") or os.path.expanduser("~/.cache/huggingface")
+    xet_dir = os.environ.get("HF_XET_CACHE") or os.path.join(hf_home, "xet")
+    if xet_dir and os.path.isdir(xet_dir):
+        print(f"[{tag}] Purging HF Xet cache at {xet_dir} ...")
+        shutil.rmtree(xet_dir, ignore_errors=True)
+    return free_disk_gib()
+
+
+def purge_hf_hub_cache(tag: str = "Colab") -> float:
+    """
+    Free ~106-120 GiB HuggingFace hub + Xet caches cleanly to prevent Colab disk ENOSPC.
+    Checks HF_HUB_CACHE / HUGGINGFACE_HUB_CACHE / HF_XET_CACHE / HF_HOME in canonical priority order.
+    """
+    hf_home = os.environ.get("HF_HOME") or os.path.expanduser("~/.cache/huggingface")
+    hub_dir = (
+        os.environ.get("HF_HUB_CACHE")
+        or os.environ.get("HUGGINGFACE_HUB_CACHE")
+        or os.path.join(hf_home, "hub")
+    )
+    if hub_dir and os.path.isdir(hub_dir):
+        print(f"[{tag}] Purging HF hub cache at {hub_dir} to free disk space...")
+        shutil.rmtree(hub_dir, ignore_errors=True)
+    free_gb = purge_hf_xet_cache(tag=tag)
+    print(f"[{tag}] Free disk after cache purge: {free_gb:.1f} GiB")
+    return free_gb
+
+
+def verify_drive_mount(drive_dir: str, tag: str = "Colab") -> bool:
+    """
+    Fail-fast check that `/content/drive` is genuinely mounted when targeting Google Drive.
+    Returns True if `drive_dir` resides on Colab DriveFS (`/content/drive/...`), False otherwise.
+    """
+    if not drive_dir:
+        return False
+    real_d = os.path.realpath(drive_dir)
+    abs_d = os.path.abspath(drive_dir)
+    is_drive_fuse = (
+        real_d == "/content/drive" or real_d.startswith("/content/drive/")
+        or abs_d == "/content/drive" or abs_d.startswith("/content/drive/")
+    )
+    if is_drive_fuse and not os.path.ismount("/content/drive"):
+        raise RuntimeError(
+            f"[{tag}] Google Drive target '{drive_dir}' requested, but /content/drive is NOT mounted! "
+            "Run `from google.colab import drive; drive.mount('/content/drive')` first."
+        )
+    return is_drive_fuse
+
+
+def backup_files_to_drive(paths: Sequence[str], drive_dir: str, tag: str = "Colab") -> None:
+    """
+    Back up files/directories to Google Drive (or local POSIX destination):
+      - Fails fast if `/content/drive/...` (including via symlinks) is requested while Drive is NOT mounted.
+      - Checks destination `drive_dir` free quota via `shutil.disk_usage` and local staging space on DriveFS.
+      - Guards against symlink/bind-mount self-copy via `os.path.samefile`.
+      - Writes directly + calls `os.fsync` on DriveFS FUSE (avoids double-uploading/trashing `.tmp_copy`);
+        uses atomic `tmp -> os.replace` on local POSIX filesystems.
+    """
+    if not drive_dir:
+        return
+    is_drive_fuse = verify_drive_mount(drive_dir, tag=tag)
+    os.makedirs(drive_dir, exist_ok=True)
+    items: List[Tuple[str, str, int]] = []
+    for src_p in paths:
+        if os.path.isdir(src_p):
+            sub_dst = os.path.join(drive_dir, os.path.basename(os.path.abspath(src_p)))
+            os.makedirs(sub_dst, exist_ok=True)
+            for fn in sorted(os.listdir(src_p)):
+                fp = os.path.join(src_p, fn)
+                dp = os.path.join(sub_dst, fn)
+                if os.path.isfile(fp) and not (os.path.exists(dp) and os.path.samefile(fp, dp)):
+                    items.append((fp, dp, os.path.getsize(fp)))
+        elif os.path.isfile(src_p):
+            dp = os.path.join(drive_dir, os.path.basename(os.path.abspath(src_p)))
+            if not (os.path.exists(dp) and os.path.samefile(src_p, dp)):
+                items.append((src_p, dp, os.path.getsize(src_p)))
+
+    if not items:
+        print(f"[{tag}] Google Drive backup: all target files already in place at {drive_dir}.")
+        return
+
+    total_gb = sum(sz for _, _, sz in items) / (1024 ** 3)
+    dst_free_gb = free_disk_gib(drive_dir)
+    if dst_free_gb < total_gb + 1.0:
+        raise RuntimeError(
+            f"[{tag}] Insufficient free space on backup target '{drive_dir}': "
+            f"{dst_free_gb:.2f} GiB free < {total_gb + 1.0:.2f} GiB needed ({len(items)} files)!"
+        )
+    if is_drive_fuse:
+        local_free_gb = free_disk_gib()
+        if local_free_gb < total_gb + 2.0:
+            print(
+                f"[{tag}] WARNING: local disk {local_free_gb:.1f} GiB is tight for DriveFS staging buffer "
+                f"({total_gb:.2f} GiB across {len(items)} files)!"
+            )
+    copied = 0
+    for src_p, dst_p, sz in items:
+        print(f"[{tag}] Backing up {os.path.basename(src_p)} ({sz / (1024 ** 3):.2f} GiB) -> {dst_p} ...")
+        if is_drive_fuse:
+            shutil.copy2(src_p, dst_p)
+            try:
+                fd = os.open(dst_p, os.O_RDONLY)
+                try:
+                    os.fsync(fd)
+                finally:
+                    os.close(fd)
+            except OSError:
+                pass
+            copied += 1
+        else:
+            tmp_dst = dst_p + ".tmp_copy"
+            try:
+                shutil.copy2(src_p, tmp_dst)
+                os.replace(tmp_dst, dst_p)
+                copied += 1
+            except BaseException:
+                if os.path.exists(tmp_dst):
+                    try:
+                        os.remove(tmp_dst)
+                    except OSError:
+                        pass
+                raise
+    print(f"[{tag}] Google Drive backup COMPLETE ({total_gb:.2f} GiB across {copied} files)!")
+    if is_drive_fuse and copied > 0:
+        print(f"[{tag}] IMPORTANT: Run `from google.colab import drive; drive.flush_and_unmount()` before disconnecting Colab so DriveFS finishes background uploads!")
+
+
+# =============================================================================
+# Exact ctypes ABI Structs (asserted sizes against C11 LP64 headers)
+# =============================================================================
+
+class ScarMmapView(ctypes.Structure):
+    _fields_ = [
+        ("base_ptr", ctypes.c_void_p),
+        ("byte_len", ctypes.c_size_t),
+        ("fd", ctypes.c_int),
+        ("writable", ctypes.c_int),
+    ]
+
+
+class ScarContainerHeaderV6(ctypes.Structure):
+    _fields_ = [
+        ("magic", ctypes.c_char * 8),
+        ("version", ctypes.c_uint32),
+        ("codec_mode", ctypes.c_uint32),
+        ("num_blocks", ctypes.c_uint32),
+        ("orig_numel", ctypes.c_uint32),
+        ("num_spikes", ctypes.c_uint32),
+        ("flags", ctypes.c_uint32),
+        ("global_scale_2e", ctypes.c_float),
+        ("codes_offset", ctypes.c_uint32),
+        ("max_rel_err", ctypes.c_float),
+        ("scales_offset", ctypes.c_uint32),
+        ("masks_offset", ctypes.c_uint32),
+        ("spikes_offset", ctypes.c_uint32),
+        ("payload_crc32", ctypes.c_uint32),
+        ("hdr_crc32", ctypes.c_uint32),
+    ]
+
+
+class ScarV6Scar2DHeader(ctypes.Structure):
+    _fields_ = [
+        ("magic2d", ctypes.c_char * 8),
+        ("version2d", ctypes.c_uint32),
+        ("rows", ctypes.c_uint32),
+        ("cols", ctypes.c_uint32),
+        ("scar_rank", ctypes.c_uint32),
+        ("gamma_scar", ctypes.c_float),
+        ("deq_offset", ctypes.c_uint32),
+        ("ta_offset", ctypes.c_uint32),
+        ("tb_offset", ctypes.c_uint32),
+        ("reserved", ctypes.c_uint32 * 6),
+    ]
+
+
+class ScarSci2DPrecomputedSpec(ctypes.Structure):
+    _fields_ = [
+        ("rows", ctypes.c_uint32),
+        ("cols", ctypes.c_uint32),
+        ("codec_mode", ctypes.c_uint32),
+        ("subflags2d", ctypes.c_uint32),
+        ("scar_rank", ctypes.c_uint32),
+        ("row_m_f16", ctypes.c_void_p),
+        ("row_exp2", ctypes.c_void_p),
+        ("col_m_f16", ctypes.c_void_p),
+        ("col_exp2", ctypes.c_void_p),
+        ("codes_u8", ctypes.c_void_p),
+        ("e8_shells_u16", ctypes.c_void_p),
+        ("block_scales", ctypes.c_void_p),
+        ("gamma_ranks", ctypes.c_void_p),
+        ("ta_slab", ctypes.c_void_p),
+        ("tb_slab", ctypes.c_void_p),
+        ("num_col_spikes", ctypes.c_uint32),
+        ("col_spike_ids", ctypes.c_void_p),
+        ("col_spike_vals_f16", ctypes.c_void_p),
+    ]
+
+
+class ScarSci2DExtConfig(ctypes.Structure):
+    _fields_ = [
+        ("codec_mode", ctypes.c_uint32),
+        ("use_fp16_scales", ctypes.c_uint32),
+        ("use_e8_multishell", ctypes.c_uint32),
+        ("use_fwht_wide", ctypes.c_uint32),
+        ("scar_rank", ctypes.c_uint32),
+        ("use_int4_scar", ctypes.c_uint32),
+        ("num_col_spikes", ctypes.c_uint32),
+        ("col_importance_opt", ctypes.c_void_p),
+        ("col_imp_alpha", ctypes.c_float),
+        ("coupled_scar_passes", ctypes.c_uint32),
+    ]
+
+
+class ScarQw4HeaderV1(ctypes.Structure):
+    _fields_ = [
+        ("magic", ctypes.c_char * 8),
+        ("version", ctypes.c_uint32),
+        ("flags", ctypes.c_uint32),
+        ("d_model", ctypes.c_uint32),
+        ("num_layers", ctypes.c_uint32),
+        ("vocab_size", ctypes.c_uint32),
+        ("num_experts", ctypes.c_uint32),
+        ("moe_top_k", ctypes.c_uint32),
+        ("num_descriptors", ctypes.c_uint32),
+        ("desc_offset", ctypes.c_uint64),
+        ("total_bytes", ctypes.c_uint64),
+        ("payload_crc32", ctypes.c_uint32),
+        ("hdr_crc32", ctypes.c_uint32),
+    ]
+
+
+class ScarQw4TensorDescV1(ctypes.Structure):
+    _fields_ = [
+        ("tensor_id", ctypes.c_uint32),
+        ("layer_idx", ctypes.c_uint32),
+        ("kind", ctypes.c_uint32),
+        ("sub_id", ctypes.c_uint32),
+        ("rows", ctypes.c_uint32),
+        ("cols", ctypes.c_uint32),
+        ("aux0", ctypes.c_uint32),
+        ("tensor_crc32", ctypes.c_uint32),
+        ("byte_offset", ctypes.c_uint64),
+        ("byte_len", ctypes.c_uint64),
+        ("reserved", ctypes.c_uint64 * 2),
+    ]
+
+
+class ScarMoeSlabHeaderV1(ctypes.Structure):
+    _fields_ = [
+        ("magic", ctypes.c_char * 8),
+        ("num_entries", ctypes.c_uint32),
+        ("num_experts", ctypes.c_uint32),
+        ("has_shared", ctypes.c_uint32),
+        ("top_k", ctypes.c_uint32),
+        ("entries_offset", ctypes.c_uint32),
+        ("slab_bytes", ctypes.c_uint32),
+        ("reserved", ctypes.c_uint32 * 8),
+    ]
+
+
+class ScarMoeExpertEntry(ctypes.Structure):
+    _fields_ = [
+        ("expert_id", ctypes.c_uint32),
+        ("proj_kind", ctypes.c_uint32),
+        ("rel_offset", ctypes.c_uint32),
+        ("byte_len", ctypes.c_uint32),
+    ]
+
+
+class ScarMoeSlabEntryInput(ctypes.Structure):
+    _fields_ = [
+        ("expert_id", ctypes.c_uint32),
+        ("proj_kind", ctypes.c_uint32),
+        ("blob", ctypes.c_void_p),
+        ("byte_len", ctypes.c_uint32),
+    ]
+
+
+class ScarQw4View(ctypes.Structure):
+    _fields_ = [
+        ("base_ptr", ctypes.c_void_p),
+        ("byte_len", ctypes.c_size_t),
+        ("hdr", ScarQw4HeaderV1),
+        ("descs_ptr", ctypes.c_void_p),
+    ]
+
+
+class ScarQw4StreamWriter(ctypes.Structure):
+    _fields_ = [
+        ("fd", ctypes.c_int),
+        ("tmp_path", ctypes.c_char * 1024),
+        ("dst_path", ctypes.c_char * 1024),
+        ("hdr", ScarQw4HeaderV1),
+        ("descs", ctypes.c_void_p),
+        ("desc_cap", ctypes.c_uint32),
+        ("desc_count", ctypes.c_uint32),
+        ("cur_offset", ctypes.c_uint64),
+        ("running_payload_crc", ctypes.c_uint32),
+    ]
+
+
+assert ctypes.sizeof(ScarContainerHeaderV6) == 64
+assert ctypes.sizeof(ScarV6Scar2DHeader) == 64
+assert ctypes.sizeof(ScarQw4HeaderV1) == 64
+assert ctypes.sizeof(ScarQw4TensorDescV1) == 64
+assert ctypes.sizeof(ScarMoeSlabHeaderV1) == 64
+assert ctypes.sizeof(ScarMoeExpertEntry) == 16
+if ctypes.sizeof(ctypes.c_void_p) == 8:
+    assert ctypes.sizeof(ScarMmapView) == 24
+    assert ctypes.sizeof(ScarSci2DPrecomputedSpec) == 128
+    assert ctypes.sizeof(ScarSci2DExtConfig) == 48
+    assert ctypes.sizeof(ScarMoeSlabEntryInput) == 24
+    assert ctypes.sizeof(ScarQw4View) == 88
+    assert ctypes.sizeof(ScarQw4StreamWriter) == 2152
+
+
+# =============================================================================
+# Qwen4 Tensor Classifier (1:1 mirror of scar_qw4_convert.c:qw4_classify_tensor)
+# =============================================================================
+
+_ROOT_TENSOR_MAP: Dict[str, Tuple[str, int]] = {
+    "embed_tokens.weight": ("SC2D", SCAR_QW4_SUB_EMBED_TOKENS),
+    "norm.weight": ("RAW_F32", SCAR_QW4_SUB_FINAL_NORM),
+    "lm_head.weight": ("SC2D", SCAR_QW4_SUB_LM_HEAD),
+    "hyper_connection_mixer.hc_norm.weight": ("RAW_F32", SCAR_QW4_SUB_FINAL_HC_NORM),
+    "hyper_connection_mixer.input_mix_weight_down.weight": ("RAW_F16", SCAR_QW4_SUB_FINAL_HC_DOWN),
+    "hyper_connection_mixer.input_mix_weight_up.weight": ("RAW_F16", SCAR_QW4_SUB_FINAL_HC_UP),
+}
+
+_LAYER_TENSOR_MAP: Dict[str, Tuple[str, int]] = {
+    "input_layernorm.weight": ("RAW_F32", SCAR_QW4_SUB_INPUT_NORM),
+    "post_attention_layernorm.weight": ("RAW_F32", SCAR_QW4_SUB_POST_ATTN_NORM),
+    "hc_attn.norm.weight": ("RAW_F32", SCAR_QW4_SUB_HC_ATTN_NORM),
+    "attn_hc.norm.weight": ("RAW_F32", SCAR_QW4_SUB_HC_ATTN_NORM),
+    "attn_hyper_connection.hc_norm.weight": ("RAW_F32", SCAR_QW4_SUB_HC_ATTN_NORM),
+    "hc_attn.down.weight": ("RAW_F16", SCAR_QW4_SUB_HC_ATTN_DOWN),
+    "attn_hc.down.weight": ("RAW_F16", SCAR_QW4_SUB_HC_ATTN_DOWN),
+    "attn_hyper_connection.input_mix_weight_down.weight": ("RAW_F16", SCAR_QW4_SUB_HC_ATTN_DOWN),
+    "hc_attn.up.weight": ("RAW_F16", SCAR_QW4_SUB_HC_ATTN_UP),
+    "attn_hc.up.weight": ("RAW_F16", SCAR_QW4_SUB_HC_ATTN_UP),
+    "attn_hyper_connection.input_mix_weight_up.weight": ("RAW_F16", SCAR_QW4_SUB_HC_ATTN_UP),
+    "hc_attn.inject.weight": ("RAW_F16", SCAR_QW4_SUB_HC_ATTN_INJECT),
+    "attn_hc.inject.weight": ("RAW_F16", SCAR_QW4_SUB_HC_ATTN_INJECT),
+    "attn_hyper_connection.block_inject_weight.weight": ("RAW_F16", SCAR_QW4_SUB_HC_ATTN_INJECT),
+    "hc_mlp.norm.weight": ("RAW_F32", SCAR_QW4_SUB_HC_MLP_NORM),
+    "mlp_hc.norm.weight": ("RAW_F32", SCAR_QW4_SUB_HC_MLP_NORM),
+    "mlp_hyper_connection.hc_norm.weight": ("RAW_F32", SCAR_QW4_SUB_HC_MLP_NORM),
+    "hc_mlp.down.weight": ("RAW_F16", SCAR_QW4_SUB_HC_MLP_DOWN),
+    "mlp_hc.down.weight": ("RAW_F16", SCAR_QW4_SUB_HC_MLP_DOWN),
+    "mlp_hyper_connection.input_mix_weight_down.weight": ("RAW_F16", SCAR_QW4_SUB_HC_MLP_DOWN),
+    "hc_mlp.up.weight": ("RAW_F16", SCAR_QW4_SUB_HC_MLP_UP),
+    "mlp_hc.up.weight": ("RAW_F16", SCAR_QW4_SUB_HC_MLP_UP),
+    "mlp_hyper_connection.input_mix_weight_up.weight": ("RAW_F16", SCAR_QW4_SUB_HC_MLP_UP),
+    "hc_mlp.inject.weight": ("RAW_F16", SCAR_QW4_SUB_HC_MLP_INJECT),
+    "mlp_hc.inject.weight": ("RAW_F16", SCAR_QW4_SUB_HC_MLP_INJECT),
+    "mlp_hyper_connection.block_inject_weight.weight": ("RAW_F16", SCAR_QW4_SUB_HC_MLP_INJECT),
+    "linear_attn.in_proj_qkv.weight": ("SC2D", SCAR_QW4_SUB_DN_IN_QKV),
+    "linear_attn.in_proj_z.weight": ("SC2D", SCAR_QW4_SUB_DN_IN_Z),
+    "linear_attn.in_proj_a.weight": ("SC2D", SCAR_QW4_SUB_DN_IN_A),
+    "linear_attn.in_proj_b.weight": ("SC2D", SCAR_QW4_SUB_DN_IN_B),
+    "linear_attn.conv1d.weight": ("RAW_F16", SCAR_QW4_SUB_DN_CONV1D),
+    "linear_attn.A_log": ("RAW_F32", SCAR_QW4_SUB_DN_A_LOG),
+    "linear_attn.dt_bias": ("RAW_F32", SCAR_QW4_SUB_DN_DT_BIAS),
+    "linear_attn.norm.weight": ("RAW_F32", SCAR_QW4_SUB_DN_NORM),
+    "linear_attn.out_proj.weight": ("SC2D", SCAR_QW4_SUB_DN_OUT_PROJ),
+    "self_attn.q_proj.weight": ("SC2D", SCAR_QW4_SUB_QSA_Q_PROJ),
+    "self_attn.k_proj.weight": ("SC2D", SCAR_QW4_SUB_QSA_K_PROJ),
+    "self_attn.v_proj.weight": ("SC2D", SCAR_QW4_SUB_QSA_V_PROJ),
+    "self_attn.o_proj.weight": ("SC2D", SCAR_QW4_SUB_QSA_O_PROJ),
+    "self_attn.q_norm.weight": ("RAW_F32", SCAR_QW4_SUB_QSA_Q_NORM),
+    "self_attn.k_norm.weight": ("RAW_F32", SCAR_QW4_SUB_QSA_K_NORM),
+    "mlp.gate.weight": ("RAW_F16", SCAR_QW4_SUB_MOE_GATE),
+    "mlp.shared_expert_gate.weight": ("RAW_F16", SCAR_QW4_SUB_MOE_SHARED_GATE),
+    "mlp.experts.gate_up_proj": ("MOE_3D_GATE_UP", SCAR_QW4_SUB_MOE_SLAB),
+    "mlp.experts.gate_up_proj.weight": ("MOE_3D_GATE_UP", SCAR_QW4_SUB_MOE_SLAB),
+    "mlp.experts.down_proj": ("MOE_3D_DOWN", SCAR_QW4_SUB_MOE_SLAB),
+    "mlp.experts.down_proj.weight": ("MOE_3D_DOWN", SCAR_QW4_SUB_MOE_SLAB),
+    "mlp.shared_expert.gate_proj.weight": ("MOE_SHARED_GATE", SCAR_QW4_SUB_MOE_SLAB),
+    "mlp.shared_expert.up_proj.weight": ("MOE_SHARED_UP", SCAR_QW4_SUB_MOE_SLAB),
+    "mlp.shared_expert.down_proj.weight": ("MOE_SHARED_DOWN", SCAR_QW4_SUB_MOE_SLAB),
+}
+
+
+def classify_qwen4_tensor(raw_name: str, num_layers: int) -> Tuple[str, int, int, int]:
+    """
+    Classify a safetensors weight name identically to scar_qw4_convert.c.
+    Returns (action, layer_idx, sub_id, aux_idx).
+    Raises ValueError on FP8 .weight_scale_inv (fail-closed).
+    """
+    if raw_name.endswith(".weight_scale_inv"):
+        raise ValueError(f"Unsupported FP8 scale tensor (fail-closed): {raw_name}")
+    if (
+        raw_name.startswith("visual.")
+        or raw_name.startswith("model.visual.")
+        or raw_name.startswith("mtp.")
+        or ".indexer." in raw_name
+    ):
+        return ("DROP", SCAR_QW4_ROOT_LAYER, 0, 0)
+
+    p = raw_name
+    if p.startswith("model.language_model."):
+        p = p[len("model.language_model."):]
+    elif p.startswith("model."):
+        p = p[len("model."):]
+
+    if p in _ROOT_TENSOR_MAP:
+        act, sub_id = _ROOT_TENSOR_MAP[p]
+        return (act, SCAR_QW4_ROOT_LAYER, sub_id, 0)
+
+    if not p.startswith("layers."):
+        return ("UNKNOWN", SCAR_QW4_ROOT_LAYER, 0, 0)
+
+    rem = p[len("layers."):]
+    dot = rem.find(".")
+    if dot <= 0 or not rem[:dot].isdigit():
+        return ("UNKNOWN", SCAR_QW4_ROOT_LAYER, 0, 0)
+    layer_idx = int(rem[:dot])
+    if layer_idx < 0 or layer_idx >= num_layers:
+        return ("UNKNOWN", SCAR_QW4_ROOT_LAYER, 0, 0)
+    rest = rem[dot + 1:]
+
+    if rest in _LAYER_TENSOR_MAP:
+        act, sub_id = _LAYER_TENSOR_MAP[rest]
+        return (act, layer_idx, sub_id, 0)
+
+    if rest.startswith("mlp.experts."):
+        erem = rest[len("mlp.experts."):]
+        edot = erem.find(".")
+        if edot > 0 and erem[:edot].isdigit():
+            eid = int(erem[:edot])
+            erest = erem[edot + 1:]
+            if erest == "gate_up_proj.weight":
+                return ("MOE_2D_GATE_UP", layer_idx, SCAR_QW4_SUB_MOE_SLAB, eid)
+            if erest == "down_proj.weight":
+                return ("MOE_2D_DOWN", layer_idx, SCAR_QW4_SUB_MOE_SLAB, eid)
+
+    if rest.startswith("ple.") or rest.startswith("engram."):
+        pr = rest[4:] if rest.startswith("ple.") else rest[7:]
+        ple_map = {
+            "key_proj.weight": ("SC2D", SCAR_QW4_SUB_PLE_KEY_PROJ),
+            "value_proj.weight": ("SC2D", SCAR_QW4_SUB_PLE_VALUE_PROJ),
+            "conv1d.weight": ("RAW_F16", SCAR_QW4_SUB_PLE_CONV1D),
+            "short_conv.weight": ("RAW_F16", SCAR_QW4_SUB_PLE_CONV1D),
+            "norm_key.weight": ("RAW_F32", SCAR_QW4_SUB_PLE_NORM_KEY),
+            "norm_query.weight": ("RAW_F32", SCAR_QW4_SUB_PLE_NORM_QUERY),
+            "norm_conv.weight": ("RAW_F32", SCAR_QW4_SUB_PLE_NORM_CONV),
+        }
+        if pr in ple_map:
+            act, sub_id = ple_map[pr]
+            return (act, layer_idx, sub_id, 0)
+        pe = pr[len("ple_embedding."):] if pr.startswith("ple_embedding.") else pr
+        if pe.startswith("ngram_embedding.shard_") and pe.endswith(".weight"):
+            sid_s = pe[len("ngram_embedding.shard_"):-len(".weight")]
+            if sid_s.isdigit():
+                return ("PLE_SHARD", layer_idx, 0, int(sid_s))
+        if pe == "ngram_embedding.weight":
+            return ("PLE_SHARD", layer_idx, 0, 0)
+        if pe in ("layer_multipliers", "multipliers"):
+            return ("RAW_I64", layer_idx, SCAR_QW4_SUB_PLE_MULTIPLIERS, 0)
+        if pe in ("ngram_heads_offsets", "head_offsets"):
+            return ("RAW_I64", layer_idx, SCAR_QW4_SUB_PLE_HEAD_OFFSETS, 0)
+        if pe in ("ngram_heads_vocab_sizes", "head_vocab_sizes"):
+            return ("RAW_I64", layer_idx, SCAR_QW4_SUB_PLE_HEAD_VOCABS, 0)
+
+    return ("UNKNOWN", layer_idx, 0, 0)
+
+
+# =============================================================================
+# Zero-Copy ctypes Pointer & Finite FP16 Serialization Helpers (stdlib-safe)
+# =============================================================================
+
+def float_to_f16_finite_u16(val: float) -> int:
+    """Finite IEEE-754 float -> uint16 FP16 bits (clamps >65504, NaN/Inf/-0.0 -> +0.0)."""
+    if not math.isfinite(val) or val == 0.0:
+        return 0
+    if val > SCAR_FP16_MAX_F32:
+        val = SCAR_FP16_MAX_F32
+    elif val < -SCAR_FP16_MAX_F32:
+        val = -SCAR_FP16_MAX_F32
+    h = struct.unpack("<H", struct.pack("<e", val))[0]
+    if (h & SCAR_FP16_EXP_MASK) == SCAR_FP16_EXP_MASK:
+        return SCAR_FP16_POS_MAX_BITS if val >= 0.0 else SCAR_FP16_NEG_MAX_BITS
+    if (h & SCAR_FP16_ABS_MASK) == 0:
+        return 0
+    return h
+
+
+def f32_seq_to_le16_finite_bytes(vals: Sequence[float]) -> bytes:
+    out = array.array("H", (float_to_f16_finite_u16(float(v)) for v in vals))
+    if sys.byteorder != "little":
+        out.byteswap()
+    return out.tobytes()
+
+
+class _PyBuffer(ctypes.Structure):
+    _fields_ = [
+        ("buf", ctypes.c_void_p),
+        ("obj", ctypes.c_void_p),
+        ("len", ctypes.c_ssize_t),
+        ("itemsize", ctypes.c_ssize_t),
+        ("readonly", ctypes.c_int),
+        ("ndim", ctypes.c_int),
+        ("format", ctypes.c_char_p),
+        ("shape", ctypes.POINTER(ctypes.c_ssize_t)),
+        ("strides", ctypes.POINTER(ctypes.c_ssize_t)),
+        ("suboffsets", ctypes.POINTER(ctypes.c_ssize_t)),
+        ("internal", ctypes.c_void_p),
+    ]
+
+
+_py_get_buffer = ctypes.pythonapi.PyObject_GetBuffer
+_py_get_buffer.argtypes = [ctypes.py_object, ctypes.POINTER(_PyBuffer), ctypes.c_int]
+_py_get_buffer.restype = ctypes.c_int
+
+_py_release_buffer = ctypes.pythonapi.PyBuffer_Release
+_py_release_buffer.argtypes = [ctypes.POINTER(_PyBuffer)]
+_py_release_buffer.restype = None
+
+
+class _PinnedPyBuf:
+    """Zero-copy buffer protocol pin (shutdown-safe cached release & byref callables)."""
+
+    __slots__ = ("_pb", "_pinned", "_release", "_byref", "addr")
+
+    def __init__(self, obj: Any):
+        self._pb = _PyBuffer()
+        self._pinned = False
+        self._release = _py_release_buffer
+        self._byref = ctypes.byref
+        rc = _py_get_buffer(obj, self._byref(self._pb), 0)
+        if rc != 0:
+            raise BufferError(f"PyObject_GetBuffer failed for {type(obj)}")
+        self._pinned = True
+        self.addr = int(self._pb.buf or 0)
+
+    def release(self) -> None:
+        if self._pinned:
+            self._pinned = False
+            rel = self._release
+            byref_fn = self._byref
+            if rel is not None and byref_fn is not None:
+                rel(byref_fn(self._pb))
+
+    def __del__(self) -> None:
+        self.release()
+
+
+def _release_keep(keep: Any) -> None:
+    """Deterministically release any `_PinnedPyBuf` export before raising so caller `memoryview.release()` never hits BufferError."""
+    if isinstance(keep, tuple) and len(keep) == 2 and isinstance(keep[1], _PinnedPyBuf):
+        keep[1].release()
+
+
+def _buf_nbytes(obj: Any) -> Optional[int]:
+    """Return exact byte size for Python buffer-like objects (None for raw int address or None)."""
+    if obj is None or isinstance(obj, int):
+        return None
+    if isinstance(obj, memoryview):
+        return obj.nbytes
+    if isinstance(obj, (bytes, bytearray)):
+        return len(obj)
+    if isinstance(obj, array.array):
+        return obj.buffer_info()[1] * obj.itemsize
+    if hasattr(obj, "numel") and hasattr(obj, "element_size"):
+        return int(obj.numel() * obj.element_size())
+    if hasattr(obj, "nbytes"):
+        return int(obj.nbytes)
+    if isinstance(obj, ctypes.Array):
+        return ctypes.sizeof(obj)
+    return None
+
+
+def _as_c_ptr(obj: Any) -> Tuple[int, Any]:
+    """Zero-copy (address, keepalive_ref) for bytes/bytearray/memoryview/ctypes/array/numpy/torch/int_ptr."""
+    if obj is None:
+        return (0, None)
+    if isinstance(obj, int):
+        return (obj, None)
+    if isinstance(obj, ctypes.Array):
+        return (ctypes.addressof(obj), obj)
+    if isinstance(obj, bytes):
+        cp = ctypes.c_char_p(obj)
+        return (ctypes.cast(cp, ctypes.c_void_p).value or 0, (obj, cp))
+    if isinstance(obj, bytearray):
+        if len(obj) == 0:
+            return (0, obj)
+        arr = (ctypes.c_char * len(obj)).from_buffer(obj)
+        return (ctypes.addressof(arr), (obj, arr))
+    if isinstance(obj, memoryview):
+        if obj.nbytes == 0:
+            return (0, obj)
+        if obj.c_contiguous:
+            pin = _PinnedPyBuf(obj)
+            return (pin.addr, (obj, pin))
+        b = obj.tobytes()
+        cp = ctypes.c_char_p(b)
+        return (ctypes.cast(cp, ctypes.c_void_p).value or 0, (b, cp))
+    if isinstance(obj, array.array):
+        addr, _ = obj.buffer_info()
+        return (addr, obj)
+    if hasattr(obj, "data_ptr") and hasattr(obj, "is_contiguous"):
+        t = obj.detach().cpu().contiguous()
+        return (int(t.data_ptr()), t)
+    if hasattr(obj, "ctypes") and hasattr(obj, "flags"):
+        arr = obj if obj.flags["C_CONTIGUOUS"] else obj.copy(order="C")
+        return (int(arr.ctypes.data), arr)
+    raise TypeError(f"Unsupported buffer type for ctypes bridge: {type(obj)}")
+
+
+# =============================================================================
+# libscar_codec Bridge
+# =============================================================================
+
+class ScarCodecLib:
+    def __init__(self, lib_path: Optional[str] = None):
+        if lib_path is None:
+            repo_root = Path(__file__).resolve().parents[2]
+            names = ("libscar_codec.dylib", "libscar_codec.so") if sys.platform == "darwin" else ("libscar_codec.so", "libscar_codec.dylib")
+            for nm in names:
+                c = repo_root / "native" / "build" / nm
+                if c.is_file():
+                    lib_path = str(c)
+                    break
+        if lib_path is None or not os.path.isfile(lib_path):
+            raise FileNotFoundError(
+                "libscar_codec shared library not found. Build it first via `make -C native CC=gcc build/libscar_codec.so`."
+            )
+        self.lib_path = lib_path
+        lib = ctypes.CDLL(lib_path)
+        self.lib = lib
+
+        # scar_mmap_open / scar_mmap_close (true read-only MAP_PRIVATE zero-copy!)
+        lib.scar_mmap_open.argtypes = [ctypes.c_char_p, ctypes.c_int, ctypes.POINTER(ScarMmapView)]
+        lib.scar_mmap_open.restype = ctypes.c_int
+        lib.scar_mmap_close.argtypes = [ctypes.POINTER(ScarMmapView)]
+        lib.scar_mmap_close.restype = None
+
+        # scar_fwht_wide_inplace_f32
+        lib.scar_fwht_wide_inplace_f32.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+        lib.scar_fwht_wide_inplace_f32.restype = ctypes.c_int
+
+        # scar_sci2d_*
+        lib.scar_sci2d_pack_precomputed_to_buf.argtypes = [
+            ctypes.POINTER(ScarSci2DPrecomputedSpec), ctypes.c_void_p, ctypes.c_size_t,
+        ]
+        lib.scar_sci2d_pack_precomputed_to_buf.restype = ctypes.c_size_t
+
+        lib.scar_sci2d_default_ext_config.argtypes = [
+            ctypes.POINTER(ScarSci2DExtConfig), ctypes.c_uint32,
+        ]
+        lib.scar_sci2d_default_ext_config.restype = None
+
+        lib.scar_sci2d_encode_extended_to_buf.argtypes = [
+            ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32,
+            ctypes.POINTER(ScarSci2DExtConfig), ctypes.c_void_p, ctypes.c_size_t,
+        ]
+        lib.scar_sci2d_encode_extended_to_buf.restype = ctypes.c_size_t
+
+        lib.scar_sci2d_decode_from_buf.argtypes = [
+            ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p,
+            ctypes.c_void_p, ctypes.c_size_t,
+            ctypes.POINTER(ctypes.c_uint32), ctypes.POINTER(ctypes.c_uint32),
+        ]
+        lib.scar_sci2d_decode_from_buf.restype = ctypes.c_size_t
+
+        # scar_qw4_*
+        lib.scar_qw4_pack_moe_slab_to_buf.argtypes = [
+            ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32,
+            ctypes.POINTER(ScarMoeSlabEntryInput), ctypes.c_uint32,
+            ctypes.c_void_p, ctypes.c_size_t,
+        ]
+        lib.scar_qw4_pack_moe_slab_to_buf.restype = ctypes.c_size_t
+
+        lib.scar_qw4_validate_raw_tensor_bytes.argtypes = [
+            ctypes.c_void_p, ctypes.c_size_t, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32,
+        ]
+        lib.scar_qw4_validate_raw_tensor_bytes.restype = ctypes.c_int
+
+        lib.scar_qw4_view_bind.argtypes = [
+            ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int, ctypes.POINTER(ScarQw4View),
+        ]
+        lib.scar_qw4_view_bind.restype = ctypes.c_int
+
+        lib.scar_qw4_view_get_desc.argtypes = [
+            ctypes.POINTER(ScarQw4View), ctypes.c_uint32, ctypes.POINTER(ScarQw4TensorDescV1),
+        ]
+        lib.scar_qw4_view_get_desc.restype = ctypes.c_int
+
+        lib.scar_qw4_writer_begin.argtypes = [
+            ctypes.POINTER(ScarQw4StreamWriter), ctypes.c_char_p,
+            ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32,
+            ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32,
+        ]
+        lib.scar_qw4_writer_begin.restype = ctypes.c_int
+
+        lib.scar_qw4_writer_append_tensor.argtypes = [
+            ctypes.POINTER(ScarQw4StreamWriter),
+            ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32,
+            ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32,
+            ctypes.c_void_p, ctypes.c_uint64,
+        ]
+        lib.scar_qw4_writer_append_tensor.restype = ctypes.c_int
+
+        lib.scar_qw4_writer_commit.argtypes = [ctypes.POINTER(ScarQw4StreamWriter)]
+        lib.scar_qw4_writer_commit.restype = ctypes.c_int
+
+        lib.scar_qw4_writer_abort.argtypes = [ctypes.POINTER(ScarQw4StreamWriter)]
+        lib.scar_qw4_writer_abort.restype = None
+
+    def validate_raw_tensor_bytes(self, data: Any, rows: int, cols: int, kind: int, nbytes: Optional[int] = None) -> None:
+        """Fail-closed C11 Law-1 raw-tensor IEEE-754 finiteness + byte-length check (DRY via `_buf_nbytes`)."""
+        actual = _buf_nbytes(data)
+        if nbytes is not None:
+            blen = int(nbytes)
+            if blen < 0 or (actual is not None and blen > actual):
+                raise ValueError(f"validate_raw_tensor_bytes nbytes={blen} out of bounds for buffer size {actual}")
+        elif actual is not None:
+            blen = actual
+        else:
+            raise TypeError(f"Cannot infer byte length for {type(data)}; pass explicit nbytes")
+        addr, keep = _as_c_ptr(data)
+        try:
+            rc = self.lib.scar_qw4_validate_raw_tensor_bytes(addr, blen, rows, cols, kind)
+        finally:
+            _release_keep(keep)
+        if rc != 0:
+            raise ValueError(f"scar_qw4_validate_raw_tensor_bytes FAILED (kind={kind}, {rows}x{cols}, bytes={blen})")
+
+    def extract_canonical_e8_lut(self) -> List[List[float]]:
+        """
+        Query the EXACT 241 x 8 Gosset E8 LUT (0x00 vacuum + 240 roots, ||u||^2 = 8)
+        directly from libscar_codec via SC2DSCAR v2 GOSSET_E8 decode + exact inverse FWHT-64.
+        """
+        rows, cols = 241, 64
+        codes = bytearray(rows * 8)
+        for c in range(rows):
+            codes[c * 8] = c
+        row_m = array.array("H", [SCAR_FP16_ONE_BITS] * rows)
+        row_e = array.array("h", [0] * rows)
+        col_m = array.array("H", [SCAR_FP16_ONE_BITS] * cols)
+        col_e = array.array("h", [0] * cols)
+        scales = array.array("H", [SCAR_FP16_ONE_BITS] * rows)
+        subf = SCAR_SCI2D_SUBFLAG_BILATERAL_DEQ | SCAR_SCI2D_SUBFLAG_FP16_SCALES
+        blob = self.pack_precomputed_sc2d(
+            rows=rows, cols=cols, codec_mode=SCAR_SCI2D_CODEC_GOSSET_E8, subflags2d=subf,
+            row_m_f16=row_m, row_exp2=row_e, col_m_f16=col_m, col_exp2=col_e,
+            codes_u8=codes, block_scales=scales,
+        )
+        dec, dr, dc = self.decode_sc2d(blob)
+        assert (dr, dc) == (rows, cols)
+        signs64 = scar_sci_default_signs64()
+        lut: List[List[float]] = []
+        for c in range(rows):
+            raw64 = _py_fwht64([float(dec[c * 64 + k]) * signs64[k] for k in range(64)])
+            row = raw64[:8]
+            tail_err = max(abs(x) for x in raw64[8:])
+            assert tail_err < 1e-6, f"E8 LUT row {c} non-zero tail: {tail_err}"
+            norm2 = sum(x * x for x in row)
+            if c == 0:
+                assert norm2 == 0.0, f"E8 vacuum row 0 non-zero: {norm2}"
+            else:
+                assert abs(norm2 - 8.0) < 1e-5, f"E8 root {c} norm2={norm2} != 8.0"
+            lut.append(row)
+        return lut
+
+    def fwht_wide_inplace(self, vals: Sequence[float], width: int) -> List[float]:
+        if len(vals) != width:
+            raise ValueError(f"fwht_wide_inplace expected len(vals)=={width}, got {len(vals)}")
+        arr = (ctypes.c_float * width)(*vals)
+        rc = self.lib.scar_fwht_wide_inplace_f32(ctypes.byref(arr), width)
+        if rc != 0:
+            raise RuntimeError(f"scar_fwht_wide_inplace_f32 failed (width={width}, rc={rc})")
+        return [float(arr[i]) for i in range(width)]
+
+    def pack_precomputed_sc2d(
+        self,
+        rows: int,
+        cols: int,
+        codec_mode: int,
+        subflags2d: int,
+        row_m_f16: Any,
+        row_exp2: Any,
+        col_m_f16: Any,
+        col_exp2: Any,
+        codes_u8: Any,
+        block_scales: Any,
+        e8_shells_u16: Any = None,
+        scar_rank: int = 0,
+        gamma_ranks: Any = None,
+        ta_slab: Any = None,
+        tb_slab: Any = None,
+        num_col_spikes: int = 0,
+        col_spike_ids: Any = None,
+        col_spike_vals_f16: Any = None,
+    ) -> bytearray:
+        """Pack precomputed SC2DSCAR v2 directly into a single bytearray (zero dst.raw double-copy!)."""
+        if rows <= 0 or cols <= 0:
+            raise ValueError(f"pack_precomputed_sc2d invalid shape ({rows}x{cols})")
+        bpr = (cols + 63) // 64
+        nb = rows * bpr
+        c_stride = scar_sci2d_code_stride(codec_mode)
+        sc_elem = 2 if (subflags2d & SCAR_SCI2D_SUBFLAG_FP16_SCALES) else 4
+        checks = [
+            ("row_m_f16", row_m_f16, rows * 2),
+            ("row_exp2", row_exp2, rows * 2),
+            ("col_m_f16", col_m_f16, cols * 2),
+            ("col_exp2", col_exp2, cols * 2),
+            ("codes_u8", codes_u8, nb * c_stride),
+            ("block_scales", block_scales, nb * sc_elem),
+        ]
+        if e8_shells_u16 is not None:
+            checks.append(("e8_shells_u16", e8_shells_u16, nb * 2))
+        if scar_rank > 0:
+            has_i4_scar = (subflags2d & SCAR_SCI2D_SUBFLAG_INT4_SCAR) != 0
+            if has_i4_scar:
+                ta_blks = scar_rank * ((cols + 63) // 64)
+                tb_blks = scar_rank * ((rows + 63) // 64)
+                ta_min = align64(ta_blks * 32) + ta_blks * 2
+                tb_min = align64(tb_blks * 32) + tb_blks * 2
+            else:
+                ta_min = scar_rank * ((cols + 3) // 4)
+                tb_min = rows * ((scar_rank + 3) // 4)
+            checks.extend([
+                ("gamma_ranks", gamma_ranks, scar_rank * 4),
+                ("ta_slab", ta_slab, ta_min),
+                ("tb_slab", tb_slab, tb_min),
+            ])
+        if num_col_spikes > 0:
+            checks.extend([
+                ("col_spike_ids", col_spike_ids, num_col_spikes * 4),
+                ("col_spike_vals_f16", col_spike_vals_f16, num_col_spikes * rows * 2),
+            ])
+        for fname, fobj, min_b in checks:
+            if fobj is None:
+                raise ValueError(f"pack_precomputed_sc2d missing required buffer '{fname}'")
+            got_b = _buf_nbytes(fobj)
+            if got_b is not None and got_b < min_b:
+                raise ValueError(f"pack_precomputed_sc2d buffer '{fname}' too small: {got_b}B < {min_b}B")
+
+        ptrs: List[Any] = []
+        try:
+            def p(obj: Any) -> int:
+                addr, keep = _as_c_ptr(obj)
+                ptrs.append(keep)
+                return addr
+
+            spec = ScarSci2DPrecomputedSpec(
+                rows=rows, cols=cols, codec_mode=codec_mode, subflags2d=subflags2d, scar_rank=scar_rank,
+                row_m_f16=p(row_m_f16), row_exp2=p(row_exp2), col_m_f16=p(col_m_f16), col_exp2=p(col_exp2),
+                codes_u8=p(codes_u8), e8_shells_u16=p(e8_shells_u16), block_scales=p(block_scales),
+                gamma_ranks=p(gamma_ranks), ta_slab=p(ta_slab), tb_slab=p(tb_slab),
+                num_col_spikes=num_col_spikes, col_spike_ids=p(col_spike_ids), col_spike_vals_f16=p(col_spike_vals_f16),
+            )
+            need = self.lib.scar_sci2d_pack_precomputed_to_buf(ctypes.byref(spec), None, 0)
+            if need == 0:
+                raise RuntimeError(
+                    f"scar_sci2d_pack_precomputed_to_buf size query failed "
+                    f"(rows={rows}, cols={cols}, codec={codec_mode}, subflags=0x{subflags2d:x})"
+                )
+            dst = bytearray(need)
+            dst_arr = (ctypes.c_char * need).from_buffer(dst)
+            written = self.lib.scar_sci2d_pack_precomputed_to_buf(ctypes.byref(spec), ctypes.addressof(dst_arr), need)
+            del dst_arr
+        finally:
+            for kp in ptrs:
+                _release_keep(kp)
+        if written != need:
+            raise RuntimeError(
+                f"scar_sci2d_pack_precomputed_to_buf failed Law-1 self-validation "
+                f"(written={written}, need={need}, codec={codec_mode})"
+            )
+        return dst
+
+    def encode_extended_sc2d(
+        self,
+        mat_f32: Any,
+        rows: int,
+        cols: int,
+        codec_mode: int,
+        use_fp16_scales: int = 1,
+        use_e8_multishell: int = 0,
+        use_fwht_wide: int = 1,
+        scar_rank: int = 0,
+        use_int4_scar: int = 0,
+        num_col_spikes: int = 0,
+        col_importance_opt: Any = None,
+        col_imp_alpha: float = 0.5,
+        coupled_scar_passes: int = 1,
+    ) -> bytearray:
+        """Encode extended SC2DSCAR v2 directly into a single bytearray (zero dst.raw copy!)."""
+        if rows <= 0 or cols <= 0:
+            raise ValueError(f"encode_extended_sc2d invalid shape ({rows}x{cols})")
+        src_b = _buf_nbytes(mat_f32)
+        if src_b is not None and src_b < rows * cols * 4:
+            raise ValueError(f"encode_extended_sc2d mat_f32 too small: {src_b}B < {rows * cols * 4}B")
+        imp_b = _buf_nbytes(col_importance_opt)
+        if imp_b is not None and imp_b < cols * 4:
+            raise ValueError(f"encode_extended_sc2d col_importance_opt too small: {imp_b}B < {cols * 4}B")
+        keep_src = None
+        keep_imp = None
+        try:
+            src_addr, keep_src = _as_c_ptr(mat_f32)
+            imp_addr, keep_imp = _as_c_ptr(col_importance_opt)
+            cfg = ScarSci2DExtConfig()
+            self.lib.scar_sci2d_default_ext_config(ctypes.byref(cfg), codec_mode)
+            cfg.use_fp16_scales = use_fp16_scales
+            cfg.use_e8_multishell = use_e8_multishell
+            cfg.use_fwht_wide = use_fwht_wide if scar_sci2d_fwht_wide_width(cols) > 0 else 0
+            cfg.scar_rank = scar_rank
+            cfg.use_int4_scar = use_int4_scar
+            cfg.num_col_spikes = num_col_spikes
+            cfg.col_importance_opt = imp_addr
+            cfg.col_imp_alpha = float(col_imp_alpha) if imp_addr != 0 else 0.0
+            cfg.coupled_scar_passes = coupled_scar_passes
+
+            need = self.lib.scar_sci2d_encode_extended_to_buf(
+                src_addr, rows, cols, ctypes.byref(cfg), None, 0
+            )
+            if need == 0:
+                raise RuntimeError(f"scar_sci2d_encode_extended_to_buf size query failed (rows={rows}, cols={cols}, codec={codec_mode})")
+            dst = bytearray(need)
+            dst_arr = (ctypes.c_char * need).from_buffer(dst)
+            written = self.lib.scar_sci2d_encode_extended_to_buf(
+                src_addr, rows, cols, ctypes.byref(cfg), ctypes.addressof(dst_arr), need
+            )
+            del dst_arr
+        finally:
+            _release_keep(keep_src)
+            _release_keep(keep_imp)
+        if written == 0:
+            raise RuntimeError(f"scar_sci2d_encode_extended_to_buf failed (rows={rows}, cols={cols}, codec={codec_mode})")
+        if written < need:
+            del dst[written:]
+        return dst
+
+    def decode_sc2d(self, blob: BytesLike) -> Tuple[array.array, int, int]:
+        """Law-1 pre-allocation size query via scar_sci2d_decode_from_buf(..., None, 0) before allocating."""
+        blen = _buf_nbytes(blob)
+        if blen is None or blen < SCAR_SCI2D_HDR_BYTES:
+            raise ValueError("SC2DSCAR blob < 128 bytes")
+        src_addr, keep_src = _as_c_ptr(blob)
+        try:
+            orows = ctypes.c_uint32(0)
+            ocols = ctypes.c_uint32(0)
+            numel = self.lib.scar_sci2d_decode_from_buf(
+                src_addr, blen, None, None, 0, ctypes.byref(orows), ctypes.byref(ocols),
+            )
+            if numel == 0:
+                raise RuntimeError("scar_sci2d_decode_from_buf Law-1 pre-validation failed (numel=0)")
+            out = array.array("f", [0.0]) * numel
+            out_addr, _ = out.buffer_info()
+            got = self.lib.scar_sci2d_decode_from_buf(
+                src_addr, blen, None, out_addr, numel, ctypes.byref(orows), ctypes.byref(ocols),
+            )
+        finally:
+            _release_keep(keep_src)
+        if got != numel:
+            raise RuntimeError(f"scar_sci2d_decode_from_buf failed (got={got}, exp={numel})")
+        return out, int(orows.value), int(ocols.value)
+
+    def pack_moe_slab(
+        self,
+        num_experts: int,
+        has_shared: int,
+        top_k: int,
+        entries: Sequence[Tuple[int, int, BytesLike]],
+        d_model: Optional[int] = None,
+        verify_inner: bool = True,
+    ) -> bytearray:
+        """
+        Pack LayerMoESlab directly into a single bytearray (zero dst.raw copy!).
+        When `verify_inner=True` (default), enforces C11 Law-1 + CRC32 validation on EVERY inner
+        `SC2DSCAR v2` entry and uniform routed/shared shape invariants BEFORE sealing!
+        """
+        if num_experts <= 0:
+            raise ValueError(f"pack_moe_slab requires num_experts > 0, got {num_experts}")
+        n = len(entries)
+        arr = (ScarMoeSlabEntryInput * n)()
+        keepalive: List[Any] = []
+        hdr_map: Dict[Tuple[int, int], Dict[str, Any]] = {}
+        try:
+            for i, (eid, pkind, blob) in enumerate(entries):
+                blen = _buf_nbytes(blob)
+                if blen is None or blen <= 0 or blen >= (1 << 32):
+                    raise ValueError(f"pack_moe_slab invalid blob byte_len={blen} for expert={eid}, proj={pkind}")
+                if verify_inner:
+                    key = (int(eid), int(pkind))
+                    if key in hdr_map:
+                        raise ValueError(f"pack_moe_slab duplicate entry key={key} — fail-closed!")
+                    hdr_map[key] = self.parse_sc2d_header(blob, verify_law1=True)
+                addr, keep = _as_c_ptr(blob)
+                keepalive.append(keep)
+                arr[i].expert_id = eid
+                arr[i].proj_kind = pkind
+                arr[i].blob = addr
+                arr[i].byte_len = blen
+            if verify_inner:
+                d_chk = int(d_model) if d_model is not None else int(hdr_map.get((0, SCAR_MOE_PROJ_DOWN), {}).get("rows", 0))
+                validate_moe_slab_hdr_shapes(hdr_map, -1, d_chk, num_experts, has_shared_opt=has_shared)
+            need = self.lib.scar_qw4_pack_moe_slab_to_buf(
+                num_experts, has_shared, top_k, arr, n, None, 0
+            )
+            if need == 0:
+                raise RuntimeError(f"scar_qw4_pack_moe_slab_to_buf size query failed (E={num_experts}, n={n})")
+            dst = bytearray(need)
+            dst_arr = (ctypes.c_char * need).from_buffer(dst)
+            written = self.lib.scar_qw4_pack_moe_slab_to_buf(
+                num_experts, has_shared, top_k, arr, n, ctypes.addressof(dst_arr), need
+            )
+            del dst_arr
+        finally:
+            for kp in keepalive:
+                _release_keep(kp)
+        if written != need:
+            raise RuntimeError(f"scar_qw4_pack_moe_slab_to_buf failed (written={written}, need={need})")
+        return dst
+
+    def validate_moe_slab_inner_blobs(
+        self,
+        slab_buf: BytesLike,
+        l_idx: int,
+        d_model: int,
+        num_experts: int,
+        executor: Optional[ThreadPoolExecutor] = None,
+    ) -> Dict[Tuple[int, int], Dict[str, Any]]:
+        """
+        Single-source C11 Law-1 + CRC32 + shape validator for ALL inner `SC2DSCAR v2` blobs inside a `LayerMoESlab`.
+        Validates header bounds, entry spans, duplicate keys, every routed/shared inner `SC2DSCAR v2` CRC32 & Law-1,
+        mandatory `0..E-1` routed pairs, uniform `moe_inter`, and shared triple shapes.
+        """
+        hdr_sz = ctypes.sizeof(ScarMoeSlabHeaderV1)
+        ent_sz = ctypes.sizeof(ScarMoeExpertEntry)
+        blen = _buf_nbytes(slab_buf)
+        if blen is None or blen < hdr_sz:
+            raise ValueError(f"Layer {l_idx}: LayerMoESlab truncated ({blen}B < {hdr_sz}B)")
+        sh = ScarMoeSlabHeaderV1.from_buffer_copy(slab_buf[:hdr_sz])
+        if sh.magic != b"MOESLAB1":
+            raise ValueError(f"Layer {l_idx}: LayerMoESlab bad magic {sh.magic!r}")
+        if int(sh.num_experts) != num_experts or int(sh.has_shared) not in (0, 1) or int(sh.slab_bytes) != blen:
+            raise ValueError(
+                f"Layer {l_idx}: LayerMoESlab header mismatch "
+                f"(E={sh.num_experts}/{num_experts}, has_shared={sh.has_shared}, bytes={sh.slab_bytes}/{blen})"
+            )
+        ent_off = int(sh.entries_offset)
+        n_ent = int(sh.num_entries)
+        if ent_off < hdr_sz or ent_off + n_ent * ent_sz > blen:
+            raise ValueError(f"Layer {l_idx}: LayerMoESlab entry table out of bounds")
+        blob_map: Dict[Tuple[int, int], BytesLike] = {}
+        for i in range(n_ent):
+            em = ScarMoeExpertEntry.from_buffer_copy(slab_buf[ent_off + i * ent_sz:ent_off + (i + 1) * ent_sz])
+            rel_off = int(em.rel_offset)
+            ent_len = int(em.byte_len)
+            if rel_off < ent_off + n_ent * ent_sz or ent_len <= 0 or rel_off + ent_len > blen:
+                raise ValueError(f"Layer {l_idx}: LayerMoESlab entry {i} span [{rel_off}..{rel_off + ent_len}) out of bounds ({blen}B)")
+            key = (int(em.expert_id), int(em.proj_kind))
+            if key in blob_map:
+                raise ValueError(f"Layer {l_idx}: LayerMoESlab duplicate entry key={key}")
+            blob_map[key] = slab_buf[rel_off:rel_off + ent_len]
+
+        futs: Dict[Tuple[int, int], Any] = {}
+        try:
+            if executor is not None:
+                futs = {key: executor.submit(self.parse_sc2d_header, b_mv, True) for key, b_mv in blob_map.items()}
+                hdr_map = {key: fut.result() for key, fut in futs.items()}
+                futs.clear()
+            else:
+                hdr_map = {key: self.parse_sc2d_header(b_mv, True) for key, b_mv in blob_map.items()}
+            validate_moe_slab_hdr_shapes(hdr_map, l_idx, d_model, num_experts, has_shared_opt=int(sh.has_shared))
+            return hdr_map
+        finally:
+            for fut in futs.values():
+                if not fut.cancel():
+                    try:
+                        fut.result()
+                    except Exception:
+                        pass
+            futs.clear()
+            blob_map.clear()
+
+    def parse_sc2d_header(self, blob: BytesLike, verify_law1: bool = True) -> Dict[str, Any]:
+        """
+        Parse and C11 Law-1-validate an SC2DSCAR v2 blob (runs full C11 `scar_sci2d_decode_from_buf(..., None, 0)`
+        which invokes `scar_block_view_v6_bind(..., verify_crc=1)`, checking CRCs, span bounds, `codes <= 240`,
+        `c2==0 => rot==0`, valid FP16 deq scales/exps, and exact block counts!).
+        """
+        blen = _buf_nbytes(blob)
+        if blen is None or blen < SCAR_SCI2D_HDR_BYTES:
+            raise ValueError("SC2DSCAR blob < 128B")
+        if bytes(blob[:8]) != b"SCARv6\x00\x00" or bytes(blob[64:72]) != b"SC2DSCAR":
+            raise ValueError("Not a valid SC2DSCAR v2 blob (magic mismatch)")
+        if verify_law1:
+            src_addr, keep_src = _as_c_ptr(blob)
+            try:
+                orows = ctypes.c_uint32(0)
+                ocols = ctypes.c_uint32(0)
+                numel = self.lib.scar_sci2d_decode_from_buf(
+                    src_addr, blen, None, None, 0, ctypes.byref(orows), ctypes.byref(ocols),
+                )
+            finally:
+                _release_keep(keep_src)
+            if numel == 0:
+                raise ValueError("SC2DSCAR v2 blob FAILED C11 Law-1 + CRC32 validation!")
+        h1 = ScarContainerHeaderV6.from_buffer_copy(blob[:64])
+        h2 = ScarV6Scar2DHeader.from_buffer_copy(blob[64:SCAR_SCI2D_HDR_BYTES])
+        if int(h1.version) != 6 or int(h2.version2d) != 2:
+            raise ValueError(f"Unsupported SC2DSCAR version ({h1.version}/{h2.version2d})")
+        subflags = int(h2.reserved[0])
+        bpr = (int(h2.cols) + 63) >> 6
+        c_stride = scar_sci2d_code_stride(int(h1.codec_mode))
+        code_bytes = int(h1.num_blocks) * c_stride
+        has_aux = (
+            int(h1.codec_mode) == SCAR_SCI2D_CODEC_RACE4_TWISTED_E8
+            or (int(h1.codec_mode) == SCAR_SCI2D_CODEC_GOSSET_E8 and (subflags & SCAR_SCI2D_SUBFLAG_E8_MULTISHELL) != 0)
+        )
+        shells_off = int(h1.codes_offset) + align64(code_bytes) if has_aux else 0
+        return {
+            "rows": int(h2.rows),
+            "cols": int(h2.cols),
+            "bpr": bpr,
+            "num_blocks": int(h1.num_blocks),
+            "codec_mode": int(h1.codec_mode),
+            "subflags2d": subflags,
+            "scar_rank": int(h2.scar_rank),
+            "num_spikes": int(h1.num_spikes),
+            "deq_offset": int(h2.deq_offset),
+            "codes_offset": int(h1.codes_offset),
+            "code_stride": c_stride,
+            "shells_offset": shells_off,
+            "scales_offset": int(h1.scales_offset),
+        }
+
+    def verify_qw4_file(self, path: str, verify_crc: bool = True, verify_inner: bool = True) -> Dict[str, Any]:
+        """
+        End-to-end read-only zero-copy Law-1 + CRC32 verification:
+          - Outer `SCARQW41` header/payload/descriptor CRC32 & span checks via `scar_mmap_open` + `scar_qw4_view_bind`.
+          - When `verify_inner=True` (default): parallel C11 validation of EVERY `RAW_*` tensor, EVERY dense
+            `SC2D_BLOB` (CRC32 + Law-1 + exact rows/cols), fail-closed rejection of non-canonical `LAYER_MOE_SLAB`
+            descriptors, and EVERY inner routed/shared `SC2DSCAR v2` blob + shape invariant inside every `LayerMoESlab`!
+        """
+        with Qw4MmapViewCtx(self, path, verify_crc=verify_crc) as mv:
+            h = mv.hdr
+            D = int(h.d_model)
+            L = int(h.num_layers)
+            E = int(h.num_experts)
+            if verify_inner:
+                descs = mv.get_descs()
+                workers = max(2, min(8, os.cpu_count() or 4))
+
+                def _check_sc2d_desc(buf_mv: memoryview, r_exp: int, c_exp: int, l_i: int, s_i: int) -> None:
+                    sh2 = self.parse_sc2d_header(buf_mv, verify_law1=True)
+                    if sh2["rows"] != r_exp or sh2["cols"] != c_exp:
+                        raise ValueError(
+                            f"SC2D_BLOB shape mismatch (layer={l_i}, sub={s_i}, expected={r_exp}x{c_exp}, "
+                            f"got={sh2['rows']}x{sh2['cols']})"
+                        )
+
+                mvs: List[memoryview] = []
+                futs: List[Any] = []
+                with ThreadPoolExecutor(max_workers=workers) as pool:
+                    try:
+                        for td in descs:
+                            l_i = int(td.layer_idx)
+                            s_i = int(td.sub_id)
+                            k_i = int(td.kind)
+                            r_i = int(td.rows)
+                            c_i = int(td.cols)
+                            td_mv = mv.memoryview_at(int(td.byte_offset), int(td.byte_len))
+                            mvs.append(td_mv)
+                            if k_i in (SCAR_QW4_TKIND_RAW_FP16, SCAR_QW4_TKIND_RAW_FP32, SCAR_QW4_TKIND_RAW_I64):
+                                futs.append(pool.submit(self.validate_raw_tensor_bytes, td_mv, r_i, c_i, k_i))
+                            elif k_i == SCAR_QW4_TKIND_SC2D_BLOB:
+                                futs.append(pool.submit(_check_sc2d_desc, td_mv, r_i, c_i, l_i, s_i))
+                            elif k_i == SCAR_QW4_TKIND_LAYER_MOE_SLAB:
+                                if s_i != SCAR_QW4_SUB_MOE_SLAB or l_i == SCAR_QW4_ROOT_LAYER or l_i >= L:
+                                    raise ValueError(
+                                        f"Non-canonical LAYER_MOE_SLAB descriptor (layer={l_i}, sub_id={s_i}) — fail-closed!"
+                                    )
+                                self.validate_moe_slab_inner_blobs(td_mv, l_i, D, E, executor=pool)
+                            else:
+                                raise ValueError(f"Unsupported QW4 descriptor kind={k_i} (layer={l_i}, sub={s_i})")
+                        for fut in futs:
+                            fut.result()
+                        futs.clear()
+                    finally:
+                        for fut in futs:
+                            if not fut.cancel():
+                                try:
+                                    fut.result()
+                                except Exception:
+                                    pass
+                        futs.clear()
+                        for m in mvs:
+                            m.release()
+                        mvs.clear()
+            return {
+                "path": path,
+                "total_bytes": int(h.total_bytes),
+                "flags": int(h.flags),
+                "d_model": D,
+                "num_layers": L,
+                "vocab_size": int(h.vocab_size),
+                "num_experts": E,
+                "moe_top_k": int(h.moe_top_k),
+                "num_descriptors": int(h.num_descriptors),
+            }
+
+
+class _MmapOwner:
+    """
+    Refcounted PROT_READ mmap owner: guarantees `scar_mmap_close` NEVER unmaps while any
+    exported `memoryview` is still alive (even across exception unwinding or GC!), preventing SIGSEGV!
+    """
+    __slots__ = ("_close_fn", "_byref", "mm", "closed")
+
+    def __init__(self, close_fn: Any, mm: ScarMmapView):
+        self._close_fn = close_fn
+        self._byref = ctypes.byref
+        self.mm = mm
+        self.closed = False
+
+    def unmap(self) -> None:
+        if not self.closed:
+            self.closed = True
+            fn = self._close_fn
+            byref_fn = self._byref
+            if fn is not None and byref_fn is not None:
+                fn(byref_fn(self.mm))
+
+    def __del__(self) -> None:
+        self.unmap()
+
+
+class _TrackedMmapSlice:
+    """Acyclic weakref-tracked slice guard (`memoryview -> arr -> _TrackedMmapSlice -> _MmapOwner`)."""
+    __slots__ = ("_owner", "__weakref__")
+
+    def __init__(self, owner: _MmapOwner):
+        self._owner = owner
+
+
+class Qw4MmapViewCtx:
+    """
+    Single-source read-only zero-copy SCARQW41 mmap context manager backed directly by
+    `scar_mmap_open(path, 0, &mm)`:
+      - True PROT_READ mapping with deterministic unmap when all views are released.
+      - Strict `BufferError` on normal `close()` if any exported `memoryview` still lives.
+      - Zero-SIGSEGV refcounted defer on exception unwinding / `__del__`: drops context ref
+        without force-unmapping live pointers so `_MmapOwner.__del__` unmaps only after the
+        last surviving `memoryview` dies!
+    """
+
+    def __init__(self, codec: ScarCodecLib, path: str, verify_crc: bool = True):
+        self.codec = codec
+        self.path = path
+        self.verify_crc = verify_crc
+        self._owner: Optional[_MmapOwner] = None
+        self._qv = ScarQw4View()
+        self._open = False
+        self._live_views: "weakref.WeakSet[_TrackedMmapSlice]" = weakref.WeakSet()
+
+    def __enter__(self) -> "Qw4MmapViewCtx":
+        if not os.path.isfile(self.path) or os.path.getsize(self.path) < 64:
+            raise ValueError(f"SCARQW41 file missing or < 64B: {self.path}")
+        mm = ScarMmapView(None, 0, -1, 0)
+        rc = self.codec.lib.scar_mmap_open(self.path.encode("utf-8"), 0, ctypes.byref(mm))
+        if rc != 0:
+            raise RuntimeError(f"scar_mmap_open failed on {self.path} (rc={rc})")
+        self._owner = _MmapOwner(self.codec.lib.scar_mmap_close, mm)
+        self._open = True
+        if not mm.base_ptr or mm.byte_len < 64:
+            self.close()
+            raise RuntimeError(f"scar_mmap_open returned invalid/truncated view on {self.path}")
+        brc = self.codec.lib.scar_qw4_view_bind(
+            mm.base_ptr, mm.byte_len, 1 if self.verify_crc else 0, ctypes.byref(self._qv)
+        )
+        if brc != 0:
+            self.close()
+            raise RuntimeError(f"Law-1 scar_qw4_view_bind FAILED on {self.path} (verify_crc={self.verify_crc})")
+        return self
+
+    def close(self, force: bool = False) -> None:
+        if not self._open:
+            return
+        if len(self._live_views) > 0:
+            if not force:
+                raise BufferError(f"Cannot unmap {self.path}: {len(self._live_views)} exported memoryview(s) still alive")
+            # Exception unwinding / GC: never force-unmap live pointers! Detach owner so it
+            # unmaps automatically as soon as the last surviving memoryview is released.
+            self._open = False
+            self._owner = None
+            return
+        self._open = False
+        owner = self._owner
+        self._owner = None
+        if owner is not None:
+            owner.unmap()
+
+    def __exit__(self, exc_type, exc_val, exc_tb) -> None:
+        self.close(force=(exc_type is not None))
+
+    def __del__(self) -> None:
+        if getattr(self, "_open", False):
+            self.close(force=True)
+
+    @property
+    def base_ptr(self) -> int:
+        if not self._open or self._owner is None:
+            raise RuntimeError("Qw4MmapViewCtx is closed")
+        return int(self._owner.mm.base_ptr)
+
+    @property
+    def byte_len(self) -> int:
+        if self._owner is None:
+            return 0
+        return int(self._owner.mm.byte_len)
+
+    @property
+    def hdr(self) -> ScarQw4HeaderV1:
+        return self._qv.hdr
+
+    def get_descs(self) -> List[ScarQw4TensorDescV1]:
+        if not self._open or self._owner is None:
+            raise RuntimeError("Qw4MmapViewCtx is closed")
+        out: List[ScarQw4TensorDescV1] = []
+        for i in range(int(self._qv.hdr.num_descriptors)):
+            td = ScarQw4TensorDescV1()
+            if self.codec.lib.scar_qw4_view_get_desc(ctypes.byref(self._qv), i, ctypes.byref(td)) != 0:
+                raise RuntimeError(f"scar_qw4_view_get_desc failed at idx={i}")
+            out.append(td)
+        return out
+
+    def ptr_at(self, offset: int, length: int) -> int:
+        if offset < 0 or length < 0 or offset + length > self.byte_len:
+            raise IndexError(f"Out-of-bounds mmap slice [{offset}..{offset + length}) vs {self.byte_len}")
+        return self.base_ptr + offset
+
+    def memoryview_at(self, offset: int, length: int) -> memoryview:
+        """
+        True zero-copy read-only `memoryview` directly over the PROT_READ mmap slice.
+        Tracked via WeakSet + refcounted `_MmapOwner` (BufferError on normal leak, zero SIGSEGV on exception!).
+        """
+        addr = self.ptr_at(offset, length)
+        if length == 0:
+            return memoryview(b"")
+        assert self._owner is not None
+        arr = (ctypes.c_ubyte * length).from_address(addr)
+        holder = _TrackedMmapSlice(self._owner)
+        # Acyclic ownership: memoryview/sub-views -> arr -> holder -> _MmapOwner.
+        arr._scar_holder = holder  # type: ignore[attr-defined]
+        self._live_views.add(holder)
+        return memoryview(arr).cast("B").toreadonly()
+
+
+class Qw4StreamWriterCtx:
+    """Context manager wrapping ScarQw4StreamWriter (validates raw tensors on write, atomic commit, abort on error)."""
+
+    def __init__(
+        self,
+        codec: ScarCodecLib,
+        dst_path: str,
+        flags: int,
+        d_model: int,
+        num_layers: int,
+        vocab_size: int,
+        num_experts: int,
+        moe_top_k: int,
+        max_descriptors: int = 4096,
+    ):
+        self.codec = codec
+        self.dst_path = dst_path
+        self._d_model = int(d_model)
+        self._num_layers = int(num_layers)
+        self._num_experts = int(num_experts)
+        self._byref = ctypes.byref
+        self._abort_fn = codec.lib.scar_qw4_writer_abort
+        self.w = ScarQw4StreamWriter()
+        self.w.fd = -1
+        self._active = False
+        rc = codec.lib.scar_qw4_writer_begin(
+            self._byref(self.w), dst_path.encode("utf-8"),
+            flags, d_model, num_layers, vocab_size, num_experts, moe_top_k, max_descriptors,
+        )
+        if rc != 0:
+            raise RuntimeError(f"scar_qw4_writer_begin failed for {dst_path} (rc={rc})")
+        self._active = True
+
+    def append(
+        self,
+        layer_idx: int,
+        sub_id: int,
+        kind: int,
+        rows: int,
+        cols: int,
+        data: Any,
+        aux0: int = 0,
+        byte_len_override: Optional[int] = None,
+        verify_inner: bool = True,
+    ) -> None:
+        if not self._active:
+            raise RuntimeError("Qw4StreamWriterCtx is closed")
+        tid = scar_qw4_make_tensor_id(layer_idx, sub_id)
+        addr, keep = _as_c_ptr(data)
+        try:
+            actual = _buf_nbytes(data)
+            if byte_len_override is not None:
+                nbytes = int(byte_len_override)
+                if nbytes < 0 or (actual is not None and nbytes > actual):
+                    raise ValueError(f"Qw4StreamWriterCtx.append byte_len_override={nbytes} out of bounds for buffer ({actual}B)")
+            elif actual is not None:
+                nbytes = actual
+            else:
+                raise TypeError(f"Cannot infer byte length for {type(data)}")
+
+            if kind in (SCAR_QW4_TKIND_RAW_FP16, SCAR_QW4_TKIND_RAW_FP32, SCAR_QW4_TKIND_RAW_I64):
+                vrc = self.codec.lib.scar_qw4_validate_raw_tensor_bytes(addr, nbytes, rows, cols, kind)
+                if vrc != 0:
+                    raise ValueError(
+                        f"scar_qw4_validate_raw_tensor_bytes FAILED (layer={layer_idx}, sub={sub_id}, kind={kind}, {rows}x{cols})"
+                    )
+            elif kind == SCAR_QW4_TKIND_SC2D_BLOB:
+                if verify_inner:
+                    orows = ctypes.c_uint32(0)
+                    ocols = ctypes.c_uint32(0)
+                    numel = self.codec.lib.scar_sci2d_decode_from_buf(
+                        addr, nbytes, None, None, 0, self._byref(orows), self._byref(ocols),
+                    )
+                    if numel == 0 or int(orows.value) != rows or int(ocols.value) != cols:
+                        raise ValueError(
+                            f"SC2D_BLOB FAILED C11 Law-1 + CRC32 / shape check "
+                            f"(layer={layer_idx}, sub={sub_id}, expected={rows}x{cols}, got={orows.value}x{ocols.value}, numel={numel})"
+                        )
+            elif kind == SCAR_QW4_TKIND_LAYER_MOE_SLAB:
+                if (
+                    sub_id != SCAR_QW4_SUB_MOE_SLAB
+                    or layer_idx == SCAR_QW4_ROOT_LAYER
+                    or layer_idx < 0
+                    or layer_idx >= self._num_layers
+                ):
+                    raise ValueError(
+                        f"Non-canonical LAYER_MOE_SLAB descriptor (layer={layer_idx}, sub_id={sub_id}) — fail-closed!"
+                    )
+                if addr == 0 or nbytes < ctypes.sizeof(ScarMoeSlabHeaderV1) or nbytes > 0x7FFFFFFF:
+                    raise ValueError(f"LAYER_MOE_SLAB invalid pointer/length (addr=0x{addr:x}, nbytes={nbytes}B)")
+                if verify_inner:
+                    slab_arr = (ctypes.c_ubyte * nbytes).from_address(addr)
+                    slab_mv = memoryview(slab_arr).cast("B").toreadonly()
+                    try:
+                        self.codec.validate_moe_slab_inner_blobs(slab_mv, layer_idx, self._d_model, self._num_experts)
+                    finally:
+                        slab_mv.release()
+                        del slab_arr
+            else:
+                raise ValueError(f"Unsupported QW4 tensor kind={kind} (layer={layer_idx}, sub={sub_id})")
+
+            rc = self.codec.lib.scar_qw4_writer_append_tensor(
+                self._byref(self.w), tid, layer_idx, kind, sub_id, rows, cols, aux0, addr, nbytes,
+            )
+        finally:
+            _release_keep(keep)
+        if rc != 0:
+            raise RuntimeError(
+                f"scar_qw4_writer_append_tensor failed (layer={layer_idx}, sub={sub_id}, kind={kind}, rc={rc})"
+            )
+
+    def commit(self) -> None:
+        if not self._active:
+            return
+        self._active = False
+        rc = self.codec.lib.scar_qw4_writer_commit(self._byref(self.w))
+        if rc != 0:
+            raise RuntimeError(f"scar_qw4_writer_commit failed for {self.dst_path} (rc={rc})")
+
+    def abort(self) -> None:
+        if not self._active:
+            return
+        self._active = False
+        fn = self._abort_fn
+        byref_fn = self._byref
+        if fn is not None and byref_fn is not None:
+            fn(byref_fn(self.w))
+
+    def __enter__(self) -> "Qw4StreamWriterCtx":
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb) -> None:
+        if exc_type is not None:
+            self.abort()
+        elif self._active:
+            self.commit()
+
+    def __del__(self) -> None:
+        if getattr(self, "_active", False):
+            self.abort()
+
+
+def _py_apply_twisted_q(m: int, v8: Sequence[float]) -> List[float]:
+    v = [float(x) for x in v8]
+    idx = m & 3
+    for stage in range(3):
+        c, s, neg_mask = TWISTED_E8_STAGE_PARAMS[stage][idx]
+        stride = 1 << stage
+        p = 0
+        i = 0
+        while i < 8:
+            for j in range(stride):
+                sp = -s if ((neg_mask >> p) & 1) else s
+                x = v[i + j]
+                y = v[i + j + stride]
+                v[i + j] = c * x - sp * y
+                v[i + j + stride] = sp * x + c * y
+                p += 1
+            i += stride << 1
+    return v
+
+
+def run_bridge_self_test(lib_path: Optional[str] = None) -> None:
+    """
+    100% stdlib self-test (runs directly on Mac without numpy/torch AND on Colab!):
+    Verifies ABI structs, canonical E8 LUT, Uniform3+SignMask Q_m parity for Dual/Race4/Triple,
+    FWHT_WIDE-512 + Rademacher0, Law-1-validated parse_sc2d_header (incl. corrupt CRC rejection!),
+    pre-alloc decode_sc2d, coupled-2 INT4_SCAR, raw-tensor NaN rejection, tracked zero-copy
+    memoryview_at (incl. BufferError guard!), LayerMoESlab, and SCARQW41 Law-1 CRC32.
+    """
+    import tempfile
+    codec = ScarCodecLib(lib_path)
+    e8_lut = codec.extract_canonical_e8_lut()
+    assert len(e8_lut) == 241
+
+    rows, cols = 4, 64
+    bpr = 1
+    row_m = array.array("H", [SCAR_FP16_ONE_BITS] * rows)
+    row_e = array.array("h", [0] * rows)
+    col_m = array.array("H", [SCAR_FP16_ONE_BITS] * cols)
+    col_e = array.array("h", [0] * cols)
+    scales = array.array("H", [SCAR_FP16_ONE_BITS] * (rows * bpr))
+    s64 = scar_sci_default_signs64()
+
+    for mode, stride, has_rot in (
+        (SCAR_SCI2D_CODEC_TWISTED_DUAL_E8, 16, False),
+        (SCAR_SCI2D_CODEC_RACE4_TWISTED_E8, 16, True),
+        (SCAR_SCI2D_CODEC_TWISTED_TRIPLE_E8, 24, False),
+    ):
+        codes = bytearray(rows * bpr * stride)
+        rots = array.array("H", [0] * (rows * bpr)) if has_rot else None
+        expected = [0.0] * (rows * cols)
+        for r in range(rows):
+            rot16 = 0
+            for g in range(8):
+                c1 = 1 + ((r * 17 + g * 13) % 240)
+                c2 = 0 if (r == 3 and g == 7) else (1 + ((r * 29 + g * 31) % 240))
+                c3 = 1 + ((r * 43 + g * 7) % 240) if mode == SCAR_SCI2D_CODEC_TWISTED_TRIPLE_E8 else 0
+                m2 = ((r + g) & 3) if (has_rot and c2 != 0) else 0
+                base = r * stride
+                codes[base + g] = c1
+                codes[base + 8 + g] = c2
+                if stride == 24:
+                    codes[base + 16 + g] = c3
+                if has_rot:
+                    rot16 |= (m2 << (2 * g))
+                w8 = list(e8_lut[c1])
+                if c2 != 0:
+                    q2 = _py_apply_twisted_q(m2, e8_lut[c2])
+                    for k in range(8):
+                        w8[k] += SCAR_TWISTED_E8_RHO1_F32 * q2[k]
+                if mode == SCAR_SCI2D_CODEC_TWISTED_TRIPLE_E8 and c3 != 0:
+                    q3 = _py_apply_twisted_q(1, e8_lut[c3])
+                    for k in range(8):
+                        w8[k] += SCAR_TWISTED_E8_RHO2_F32 * q3[k]
+                for k in range(8):
+                    expected[r * 64 + g * 8 + k] = w8[k]
+            if rots is not None:
+                rots[r] = rot16
+            fw = _py_fwht64(expected[r * 64:(r + 1) * 64])
+            expected[r * 64:(r + 1) * 64] = [fw[k] * s64[k] for k in range(64)]
+
+        subf = SCAR_SCI2D_SUBFLAG_BILATERAL_DEQ | SCAR_SCI2D_SUBFLAG_FP16_SCALES
+        blob = codec.pack_precomputed_sc2d(
+            rows=rows, cols=cols, codec_mode=mode, subflags2d=subf,
+            row_m_f16=row_m, row_exp2=row_e, col_m_f16=col_m, col_exp2=col_e,
+            codes_u8=codes, block_scales=scales, e8_shells_u16=rots,
+        )
+        hdr = codec.parse_sc2d_header(memoryview(blob).toreadonly(), verify_law1=True)
+        assert hdr["codec_mode"] == mode and hdr["rows"] == rows and hdr["cols"] == cols
+        assert (hdr["shells_offset"] > 0) == has_rot
+        # Verify corrupt inner SC2D CRC fails closed!
+        bad_blob = bytearray(blob)
+        bad_blob[-1] ^= 0xFF
+        crc_rejected = False
+        try:
+            codec.parse_sc2d_header(bad_blob, verify_law1=True)
+        except ValueError:
+            crc_rejected = True
+        assert crc_rejected, "parse_sc2d_header failed to reject corrupt SC2D CRC!"
+
+        dec, dr, dc = codec.decode_sc2d(memoryview(blob).toreadonly())
+        assert (dr, dc) == (rows, cols)
+        max_diff = max(abs(dec[i] - expected[i]) for i in range(rows * cols))
+        assert max_diff < 2e-6, f"Twisted-E8 mode={mode} decode parity mismatch: max_diff={max_diff}"
+
+    # 1b. Verify FWHT_WIDE (512) + rademacher0_sign exact parity on RACE4_TWISTED_E8
+    w_rows, w_cols = 2, 512
+    w_bpr = w_cols // 64
+    w_codes = bytearray(w_rows * w_bpr * 16)
+    w_rots = array.array("H", [0] * (w_rows * w_bpr))
+    w_scales = array.array("H", [SCAR_FP16_ONE_BITS] * (w_rows * w_bpr))
+    w_exp = [0.0] * (w_rows * w_cols)
+    rad512 = scar_rademacher0_signs(512)
+    for r in range(w_rows):
+        row_lat = [0.0] * w_cols
+        for blk in range(w_bpr):
+            rot16 = 0
+            b_idx = r * w_bpr + blk
+            for g in range(8):
+                c1 = 1 + ((r * 31 + blk * 11 + g * 7) % 240)
+                c2 = 1 + ((r * 19 + blk * 23 + g * 5) % 240)
+                m2 = (r + blk + g) & 3
+                w_codes[b_idx * 16 + g] = c1
+                w_codes[b_idx * 16 + 8 + g] = c2
+                rot16 |= (m2 << (2 * g))
+                w8 = list(e8_lut[c1])
+                q2 = _py_apply_twisted_q(m2, e8_lut[c2])
+                for k in range(8):
+                    row_lat[blk * 64 + g * 8 + k] = w8[k] + SCAR_TWISTED_E8_RHO1_F32 * q2[k]
+            w_rots[b_idx] = rot16
+        fw_row = codec.fwht_wide_inplace(row_lat, 512)
+        for c in range(w_cols):
+            w_exp[r * w_cols + c] = fw_row[c] * rad512[c]
+    w_blob = codec.pack_precomputed_sc2d(
+        rows=w_rows, cols=w_cols, codec_mode=SCAR_SCI2D_CODEC_RACE4_TWISTED_E8,
+        subflags2d=SCAR_SCI2D_SUBFLAG_BILATERAL_DEQ | SCAR_SCI2D_SUBFLAG_FP16_SCALES | SCAR_SCI2D_SUBFLAG_FWHT_WIDE,
+        row_m_f16=array.array("H", [SCAR_FP16_ONE_BITS] * w_rows), row_exp2=array.array("h", [0] * w_rows),
+        col_m_f16=array.array("H", [SCAR_FP16_ONE_BITS] * w_cols), col_exp2=array.array("h", [0] * w_cols),
+        codes_u8=w_codes, block_scales=w_scales, e8_shells_u16=w_rots,
+    )
+    w_hdr = codec.parse_sc2d_header(w_blob)
+    assert w_hdr["shells_offset"] > 0 and (w_hdr["subflags2d"] & SCAR_SCI2D_SUBFLAG_FWHT_WIDE) != 0
+    w_dec, wdr, wdc = codec.decode_sc2d(w_blob)
+    assert (wdr, wdc) == (w_rows, w_cols)
+    assert max(abs(w_dec[i] - w_exp[i]) for i in range(w_rows * w_cols)) < 2e-6
+
+    # 2. Verify encode_extended_sc2d + LayerMoESlab + SCARQW41 writer + NaN reject + tracked memoryview_at
+    dense_r, dense_c = 64, 512
+    mat = array.array("f", [math.sin(0.13 * i) * 0.25 + (3.0 if (i % 64) == 7 else 0.0) for i in range(dense_r * dense_c)])
+    imp = array.array("f", [1.0 + 0.01 * (c % 16) for c in range(dense_c)])
+    dense_blob = codec.encode_extended_sc2d(
+        mat, dense_r, dense_c, codec_mode=SCAR_SCI2D_CODEC_INT4_BLK64,
+        use_fp16_scales=1, use_fwht_wide=1, scar_rank=8, use_int4_scar=1,
+        num_col_spikes=8, col_importance_opt=imp, col_imp_alpha=0.5, coupled_scar_passes=2,
+    )
+    _, dr, dc = codec.decode_sc2d(dense_blob)
+    assert (dr, dc) == (dense_r, dense_c)
+
+    exp_blob_gu = codec.encode_extended_sc2d(
+        array.array("f", [math.cos(0.07 * i) for i in range(64 * 64)]), 64, 64,
+        codec_mode=SCAR_SCI2D_CODEC_TWISTED_TRIPLE_E8, use_fwht_wide=0,
+    )
+    exp_blob_dn = codec.encode_extended_sc2d(
+        array.array("f", [math.sin(0.09 * i) for i in range(64 * 32)]), 64, 32,
+        codec_mode=SCAR_SCI2D_CODEC_RACE4_TWISTED_E8, use_fwht_wide=0,
+    )
+    sh_blob_g = codec.encode_extended_sc2d(
+        array.array("f", [math.sin(0.05 * i) for i in range(32 * 64)]), 32, 64,
+        codec_mode=SCAR_SCI2D_CODEC_INT4_BLK64, use_fwht_wide=0,
+    )
+    sh_blob_u = codec.encode_extended_sc2d(
+        array.array("f", [math.cos(0.06 * i) for i in range(32 * 64)]), 32, 64,
+        codec_mode=SCAR_SCI2D_CODEC_INT4_BLK64, use_fwht_wide=0,
+    )
+    sh_blob_d = codec.encode_extended_sc2d(
+        array.array("f", [math.sin(0.08 * i) for i in range(64 * 32)]), 64, 32,
+        codec_mode=SCAR_SCI2D_CODEC_INT4_BLK64, use_fwht_wide=0,
+    )
+    slab = codec.pack_moe_slab(
+        num_experts=2, has_shared=1, top_k=1,
+        entries=[
+            (0, SCAR_MOE_PROJ_GATE_UP, exp_blob_gu), (0, SCAR_MOE_PROJ_DOWN, exp_blob_dn),
+            (1, SCAR_MOE_PROJ_GATE_UP, exp_blob_gu), (1, SCAR_MOE_PROJ_DOWN, exp_blob_dn),
+            (2, SCAR_MOE_PROJ_SHARED_GATE, sh_blob_g), (2, SCAR_MOE_PROJ_SHARED_UP, sh_blob_u),
+            (2, SCAR_MOE_PROJ_SHARED_DOWN, sh_blob_d),
+        ],
+    )
+    # Negative write-time checks on pack_moe_slab: corrupt inner blob + non-uniform moe_inter!
+    bad_exp = bytearray(exp_blob_dn)
+    bad_exp[-1] ^= 0xFF
+    bad_pack_rej = False
+    try:
+        codec.pack_moe_slab(
+            num_experts=2, has_shared=0, top_k=1,
+            entries=[
+                (0, SCAR_MOE_PROJ_GATE_UP, exp_blob_gu), (0, SCAR_MOE_PROJ_DOWN, bad_exp),
+                (1, SCAR_MOE_PROJ_GATE_UP, exp_blob_gu), (1, SCAR_MOE_PROJ_DOWN, exp_blob_dn),
+            ],
+        )
+    except ValueError:
+        bad_pack_rej = True
+    assert bad_pack_rej, "pack_moe_slab failed to reject corrupt inner SC2D blob!"
+
+    exp_gu_diff = codec.encode_extended_sc2d(
+        array.array("f", [math.cos(0.11 * i) for i in range(32 * 64)]), 32, 64,
+        codec_mode=SCAR_SCI2D_CODEC_INT4_BLK64, use_fwht_wide=0,
+    )
+    exp_dn_diff = codec.encode_extended_sc2d(
+        array.array("f", [math.sin(0.11 * i) for i in range(64 * 16)]), 64, 16,
+        codec_mode=SCAR_SCI2D_CODEC_INT4_BLK64, use_fwht_wide=0,
+    )
+    diff_inter_rej = False
+    try:
+        codec.pack_moe_slab(
+            num_experts=2, has_shared=0, top_k=1,
+            entries=[
+                (0, SCAR_MOE_PROJ_GATE_UP, exp_blob_gu), (0, SCAR_MOE_PROJ_DOWN, exp_blob_dn),
+                (1, SCAR_MOE_PROJ_GATE_UP, exp_gu_diff), (1, SCAR_MOE_PROJ_DOWN, exp_dn_diff),
+            ],
+        )
+    except ValueError:
+        diff_inter_rej = True
+    assert diff_inter_rej, "pack_moe_slab failed to reject non-uniform moe_inter across routed experts!"
+
+    with tempfile.TemporaryDirectory() as td:
+        out_p = os.path.join(td, "bridge_selftest.qw4.scar")
+        with Qw4StreamWriterCtx(codec, out_p, SCAR_QW4_FLAG_HAS_SCACHE_10, 64, 1, 16, 2, 1, 32) as w:
+            w.append(SCAR_QW4_ROOT_LAYER, SCAR_QW4_SUB_EMBED_TOKENS, SCAR_QW4_TKIND_RAW_FP16,
+                     16, 64, f32_seq_to_le16_finite_bytes([0.01 * i for i in range(16 * 64)]))
+            w.append(0, SCAR_QW4_SUB_DN_OUT_PROJ, SCAR_QW4_TKIND_SC2D_BLOB, dense_r, dense_c, dense_blob)
+            w.append(0, SCAR_QW4_SUB_MOE_SLAB, SCAR_QW4_TKIND_LAYER_MOE_SLAB, 2, 7, slab, aux0=1)
+            bad_nan = struct.pack("<H", 0x7E00) * 64
+            rejected = False
+            try:
+                w.append(0, SCAR_QW4_SUB_INPUT_NORM, SCAR_QW4_TKIND_RAW_FP16, 64, 1, bad_nan)
+            except ValueError:
+                rejected = True
+            assert rejected, "Qw4StreamWriterCtx.append failed to reject NaN RAW_FP16!"
+            bad_sc2d = bytearray(dense_blob)
+            bad_sc2d[-1] ^= 0xFF
+            sc2d_rejected = False
+            try:
+                w.append(0, SCAR_QW4_SUB_QSA_O_PROJ, SCAR_QW4_TKIND_SC2D_BLOB, dense_r, dense_c, bad_sc2d)
+            except ValueError:
+                sc2d_rejected = True
+            assert sc2d_rejected, "Qw4StreamWriterCtx.append failed to reject corrupt SC2D_BLOB CRC32!"
+            bad_slab = bytearray(slab)
+            bad_slab[-1] ^= 0xFF
+            slab_rejected = False
+            try:
+                w.append(0, SCAR_QW4_SUB_MOE_SLAB, SCAR_QW4_TKIND_LAYER_MOE_SLAB, 2, 7, bad_slab, aux0=1)
+            except ValueError:
+                slab_rejected = True
+            assert slab_rejected, "Qw4StreamWriterCtx.append failed to reject corrupt inner LAYER_MOE_SLAB!"
+            non_canon_rej = False
+            try:
+                w.append(SCAR_QW4_ROOT_LAYER, SCAR_QW4_SUB_MOE_SLAB, SCAR_QW4_TKIND_LAYER_MOE_SLAB, 2, 7, slab, aux0=1)
+            except ValueError:
+                non_canon_rej = True
+            assert non_canon_rej, "Qw4StreamWriterCtx.append failed to reject non-canonical root LAYER_MOE_SLAB!"
+
+        # Full end-to-end outer + inner verify_qw4_file MUST pass on clean container!
+        vinfo = codec.verify_qw4_file(out_p, verify_crc=True)
+        assert vinfo["num_descriptors"] == 3 and vinfo["d_model"] == 64
+
+        # Forged-outer-CRC negative tests: prove outer Qw4MmapViewCtx passes while verify_qw4_file rejects EVERY case!
+        with open(out_p, "rb") as f_ok:
+            clean_bytes = f_ok.read()
+        desc_sz = ctypes.sizeof(ScarQw4TensorDescV1)
+        sh_sz = ctypes.sizeof(ScarMoeSlabHeaderV1)
+        en_sz = ctypes.sizeof(ScarMoeExpertEntry)
+
+        def _assert_forged_rejected(mut_buf: bytearray, tag: str) -> None:
+            _forge_qw4_outer_crcs(mut_buf)
+            bp = os.path.join(td, f"forged_{tag}.qw4.scar")
+            with open(bp, "wb") as bf:
+                bf.write(mut_buf)
+            with Qw4MmapViewCtx(codec, bp, verify_crc=True):
+                pass
+            rej = False
+            try:
+                codec.verify_qw4_file(bp, verify_crc=True)
+            except ValueError:
+                rej = True
+            assert rej, f"verify_qw4_file failed to reject forged-outer-CRC case '{tag}'!"
+
+        # (a) Tampered inner dense SC2D_BLOB
+        b_dense = bytearray(clean_bytes)
+        hb = ScarQw4HeaderV1.from_buffer(b_dense, 0)
+        td_d = ScarQw4TensorDescV1.from_buffer(b_dense, int(hb.desc_offset) + 1 * desc_sz)
+        b_dense[int(td_d.byte_offset) + int(td_d.byte_len) - 1] ^= 0xFF
+        del td_d, hb
+        _assert_forged_rejected(b_dense, "dense_sc2d")
+
+        # (b) Tampered inner routed expert inside LAYER_MOE_SLAB
+        b_routed = bytearray(clean_bytes)
+        hb = ScarQw4HeaderV1.from_buffer(b_routed, 0)
+        td_s = ScarQw4TensorDescV1.from_buffer(b_routed, int(hb.desc_offset) + 2 * desc_sz)
+        s_off = int(td_s.byte_offset)
+        sh_b = ScarMoeSlabHeaderV1.from_buffer_copy(b_routed[s_off:s_off + sh_sz])
+        em0 = ScarMoeExpertEntry.from_buffer_copy(b_routed[s_off + int(sh_b.entries_offset):s_off + int(sh_b.entries_offset) + en_sz])
+        b_routed[s_off + int(em0.rel_offset) + int(em0.byte_len) - 1] ^= 0xFF
+        del td_s, hb
+        _assert_forged_rejected(b_routed, "slab_routed")
+
+        # (c) Tampered inner shared expert inside LAYER_MOE_SLAB
+        b_shared = bytearray(clean_bytes)
+        hb = ScarQw4HeaderV1.from_buffer(b_shared, 0)
+        td_s = ScarQw4TensorDescV1.from_buffer(b_shared, int(hb.desc_offset) + 2 * desc_sz)
+        s_off = int(td_s.byte_offset)
+        sh_b = ScarMoeSlabHeaderV1.from_buffer_copy(b_shared[s_off:s_off + sh_sz])
+        last_e = int(sh_b.num_entries) - 1
+        em_sh = ScarMoeExpertEntry.from_buffer_copy(
+            b_shared[s_off + int(sh_b.entries_offset) + last_e * en_sz:s_off + int(sh_b.entries_offset) + (last_e + 1) * en_sz]
+        )
+        b_shared[s_off + int(em_sh.rel_offset) + int(em_sh.byte_len) - 1] ^= 0xFF
+        del td_s, hb
+        _assert_forged_rejected(b_shared, "slab_shared")
+
+        # (d) Non-canonical LAYER_MOE_SLAB descriptor (sub_id != SCAR_QW4_SUB_MOE_SLAB)
+        b_noncanon = bytearray(clean_bytes)
+        hb = ScarQw4HeaderV1.from_buffer(b_noncanon, 0)
+        td_s = ScarQw4TensorDescV1.from_buffer(b_noncanon, int(hb.desc_offset) + 2 * desc_sz)
+        td_s.sub_id = SCAR_QW4_SUB_QSA_Q_PROJ
+        td_s.tensor_id = scar_qw4_make_tensor_id(int(td_s.layer_idx), SCAR_QW4_SUB_QSA_Q_PROJ)
+        del td_s, hb
+        _assert_forged_rejected(b_noncanon, "slab_noncanon_subid")
+
+        with Qw4MmapViewCtx(codec, out_p, verify_crc=True) as mv:
+            descs = mv.get_descs()
+            assert len(descs) == 3 and int(mv.hdr.d_model) == 64
+            slab_mv = mv.memoryview_at(int(descs[2].byte_offset), int(descs[2].byte_len))
+            assert bytes(slab_mv[:8]) == bytes(slab[:8]) and slab_mv[0] == slab[0]
+            # Verify active-view BufferError guard before releasing!
+            buf_err = False
+            try:
+                mv.close()
+            except BufferError:
+                buf_err = True
+            assert buf_err, "Qw4MmapViewCtx.close() failed to block unmap with live memoryview!"
+            slab_mv.release()
+            del slab_mv
+        # Verify post-close get_descs() guard (prevents post-unmap UAF!)
+        closed_err = False
+        try:
+            mv.get_descs()
+        except RuntimeError:
+            closed_err = True
+        assert closed_err, "Qw4MmapViewCtx.get_descs() failed to block post-close call!"
+        # Also verify exception unwinding keeps surviving memoryview valid (ZERO SIGSEGV!)
+        leaked_mv = None
+        try:
+            with Qw4MmapViewCtx(codec, out_p, verify_crc=True) as mv2:
+                d2 = mv2.get_descs()
+                leaked_mv = mv2.memoryview_at(int(d2[2].byte_offset), int(d2[2].byte_len))
+                raise RuntimeError("simulated abort with live view")
+        except RuntimeError:
+            pass
+        assert leaked_mv is not None and bytes(leaked_mv[:8]) == bytes(slab[:8])
+        leaked_mv.release()
+        del leaked_mv
+
+    print(f"[scar_codec_bridge] --self-test PASS (lib={codec.lib_path}, E8=241, Dual/Race4/Triple+FWHT512 <2e-6, Law1-SC2D+Slab+ForgedCRC+refcounted-mmap OK)")
+
+
+if __name__ == "__main__":
+    run_bridge_self_test()
