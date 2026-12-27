@@ -2105,7 +2105,8 @@ def verify_gpu_math_against_c11(codec: ScarCodecLib, device: torch.device) -> No
     p_test, tau_dense = tsallis15_entmax_gpu(z_test)
     tp_sp, ti_sp, tau_sp = tsallis15_topk_sparse_gpu(z_test, top_k=128)
     tp_ref, ti_ref = torch.topk(p_test, k=128, dim=-1)
-    assert (tp_sp - tp_ref).abs().max().item() < 1e-6 and torch.equal(ti_sp, ti_ref)
+    nz_sp = tp_ref > 0.0
+    assert int(nz_sp.sum().item()) > 0 and (tp_sp - tp_ref).abs().max().item() < 1e-6 and torch.equal(ti_sp[nz_sp], ti_ref[nz_sp])
     assert abs(float(tau_dense.item()) - float(tau_sp.item())) < 1e-5
     assert abs(float(p_test.sum().item()) - 1.0) < 1e-5 and float(tsallis15_fenchel_young_loss_gpu(z_test, p_test).item()) < 1e-6
     wk, _ = moe_route_topk_tsallis15_gpu(z_test, top_k=8)
