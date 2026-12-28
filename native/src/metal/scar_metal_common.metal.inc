@@ -581,9 +581,9 @@ inline float msl_top8_extract_margin_f32(
         if (win_t == 0xFFFFFFFFu) return 0.0f;
         if (tid == win_t) ++cur;
         if (j == 0u) top0 = best_v;
-        else half_acc += scar_core_qw4_top8_margin_term_f32(top0, best_v, k_cap);
+        else half_acc += scar_core_top8_margin_term_f32(top0, best_v, k_cap);
     }
-    return scar_core_qw4_top8_margin_finish_f32(half_acc);
+    return scar_core_top8_margin_finish_f32(half_acc);
 }
 
 /* Shared .uscar v2 O(1) E8 Query Helpers & Kernel (Titan + Qw4) */

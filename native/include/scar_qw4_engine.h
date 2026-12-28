@@ -577,14 +577,15 @@ static inline uint32_t scar_qw4_detect_think_loop_mdl(
     return 0u;
 }
 
-/* Stage 2D-3 DRY: Single-source reactive cycle repulsion penalty (0.0f when disabled or no active cycle). */
+/* Stage 2D-3 / Exp 5 DRY: Single-source monotonic Law-7 reactive cycle repulsion penalty
+ * (0.0f when disabled or no active cycle; max(2*al, 0.35f) clamped to 8.0f; +Inf -> 8.0f). */
 static inline float scar_qw4_reactive_pen_f32(int reactive_enabled, uint32_t cycle_period, float anti_loop_pen) {
     if (reactive_enabled == 0 || cycle_period == 0u) return 0.0f;
-    float base = (scar_isfinite_f32(anti_loop_pen) && anti_loop_pen > 0.0f)
-        ? (anti_loop_pen * 2.0f)
-        : SCAR_QW4_REACTIVE_DEFAULT_PEN_F32;
-    if (!scar_isfinite_f32(base) || base > SCAR_QW4_REACTIVE_MAX_PEN_F32) base = SCAR_QW4_REACTIVE_MAX_PEN_F32;
-    return base;
+    float a = scar_sanitize_f32(anti_loop_pen);
+    if (!(a > 0.0f)) return SCAR_QW4_REACTIVE_DEFAULT_PEN_F32;
+    if (a >= 0.5f * SCAR_QW4_REACTIVE_MAX_PEN_F32) return SCAR_QW4_REACTIVE_MAX_PEN_F32;
+    float scaled = a * 2.0f;
+    return (scaled > SCAR_QW4_REACTIVE_DEFAULT_PEN_F32) ? scaled : SCAR_QW4_REACTIVE_DEFAULT_PEN_F32;
 }
 
 /* Single-source fail-closed ScarQw4EngineConfig validator (shared by C99, Apple Metal & NVIDIA CUDA). */

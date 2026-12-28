@@ -6,7 +6,7 @@
  *   2. scar_mmap_open / scar_mmap_close (MAP_SHARED writable / MAP_PRIVATE read-only)
  *   3. Atomic O_EXCL file writes & 128-hop anti-aliasing POSIX path checks
  *   4. .stel ("SCARTEL1") Parameterized telemetry ring (unbounded num_layers & num_mos_experts)
- *   5. scar_default_config & scar_lean_default_config (shared core engine defaults; v6 & v9 live in scar_v6_codec.c & scar_sfield_v9.c)
+ *   (Engine defaults & v9 live in libscar_titan: scar_titan_ops.c & scar_sfield_v9.c; v6 lives in scar_v6_codec.c)
  */
 
 #ifndef _FILE_OFFSET_BITS
@@ -25,7 +25,6 @@
 #endif
 
 #include "scar_math_2e.h"
-#include "scar_model_layout.h"
 
 #include <fcntl.h>
 #include "scar_codec_internal.h"
@@ -1188,72 +1187,4 @@ int scar_stel_read_latest(
         memcpy(out_mos, fvals + 16u + hdr.num_layers, (size_t)hdr.num_mos_experts * sizeof(float));
     }
     return 0;
-}
-
-/* ============================================================================
- * 6. Canonical Default Engine Configurations (Zero-Dep Pure Initializers)
- * ============================================================================ */
-
-void scar_default_config(ScarEngineConfig* cfg, uint32_t d_model) {
-    if (cfg == NULL) return;
-    memset(cfg, 0, sizeof(*cfg));
-    d_model = scar_model_align64_dim(d_model);
-
-    cfg->vocab_size = 256u;
-    cfg->d_form = d_model;
-    cfg->d_world = d_model;
-    cfg->d_bus = d_model;
-    cfg->d_key = scar_model_default_d_key(d_model);
-    cfg->num_cycles = (d_model >= 512u) ? 4u : 3u;
-    cfg->num_subspaces = 4u;
-    cfg->base_rank = 8u;
-    cfg->scar_rank = 8u;
-    cfg->num_mos_experts = 8u;
-    cfg->mos_top_k = 2u;
-    cfg->mos_rank = 4u;
-    cfg->wy_chunk_size = 64u;
-    cfg->ring_len = SCAR_SFIELD_DEFAULT_RING_LEN;
-    cfg->biorth_slots = SCAR_SFIELD_DEFAULT_BIORTH_SLOTS;
-    cfg->biorth_buckets = SCAR_SFIELD_DEFAULT_BIORTH_BUCKETS;
-    cfg->f2_max_patch_bytes = 8u;
-    cfg->f2_coalesce_theta = 0.25f;
-    cfg->s1_g0_theta = 0.35f;
-    cfg->s2_surprise_theta = 0.60f;
-    cfg->vacuum_kappa = SCAR_USCAR_DEFAULT_KAPPA_F32;
-    cfg->rrr_rho_thresh = 0.65f;
-    cfg->vernier_bits = 4u;
-    cfg->fast_scar_rank = 0u;
-    cfg->lean_mode = 0u;
-    cfg->enable_proper_time_phase = 0u;
-    cfg->enable_p1_contrastive = 1u;
-    cfg->enable_point_3d = 1u;
-    cfg->enable_mos_dual_cone = 0u;
-    cfg->enable_scache_mh = 0u;
-    cfg->num_mem_stages = 1u;
-}
-
-void scar_lean_default_config(ScarEngineConfig* cfg, uint32_t d_model) {
-    if (cfg == NULL) return;
-    scar_default_config(cfg, d_model);
-    cfg->num_cycles = 1u;
-    cfg->base_rank = 4u;
-    cfg->scar_rank = 4u;
-    cfg->num_mos_experts = 4u;
-    cfg->mos_top_k = 1u;
-    cfg->mos_rank = 4u;
-    cfg->wy_chunk_size = 16u;
-    cfg->ring_len = 0u;
-    cfg->biorth_slots = 0u;
-    cfg->biorth_buckets = 1u;
-    cfg->f2_max_patch_bytes = 1u;
-    cfg->f2_coalesce_theta = 0.0f;
-    cfg->s1_g0_theta = 0.0f;
-    cfg->s2_surprise_theta = 0.32f;
-    cfg->vacuum_kappa = 0.18f;
-    cfg->vernier_bits = 0u;
-    cfg->fast_scar_rank = 0u;
-    cfg->lean_mode = 1u;
-    cfg->enable_proper_time_phase = 0u;
-    cfg->enable_p1_contrastive = 0u;
-    cfg->enable_point_3d = 0u;
 }

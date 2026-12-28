@@ -24,7 +24,7 @@ extern "C" {
  * Guards qNaN/sNaN/+-Inf via bit-level scar_isfinite_f64 and |g_val| >= 1.0 (incl. |g_val| > FLT_MAX) BEFORE float cast. */
 SCAR_HD float scar_qw4_biorth_fallback_g2_f64(double g_val) {
     if (!scar_isfinite_f64(g_val) || g_val <= -1.0 || g_val >= 1.0) return 1.0f;
-    return scar_core_qw4_biorth_fallback_g2_f32((float)g_val);
+    return scar_core_biorth_fallback_g2_f32((float)g_val);
 }
 
 /* ============================================================================
@@ -1363,7 +1363,7 @@ static inline uint32_t scar_qw4_unit_row_2e_knorm_f32(const float* src, float* d
     (void)scar_core_frexp_ieee_bits(amax_u, &e_max);
     double sum_sq = 0.0;
     for (uint32_t i = 0u; i < n; ++i) {
-        float xs = scar_core_qw4_ldexp_bits_f32(scar_sanitize_f32(src[i]), -e_max);
+        float xs = scar_core_ldexp_bits_f32(scar_sanitize_f32(src[i]), -e_max);
         dst_unit[i] = xs;
         sum_sq += (double)xs * (double)xs;
     }
@@ -1376,7 +1376,7 @@ static inline uint32_t scar_qw4_unit_row_2e_knorm_f32(const float* src, float* d
     for (uint32_t i = 0u; i < n; ++i) {
         dst_unit[i] = scar_sanitize_f32((float)((double)dst_unit[i] * inv_d));
     }
-    return scar_core_qw4_knorm_pack_u32((float)nrm_d, e_max);
+    return scar_core_knorm_pack_u32((float)nrm_d, e_max);
 }
 
 /* Wave 2H-1/2H-2 DRY: Single-head FP64 Cholesky G^{-1} + exact ridge Behrens-Scharf u_loo recomputation

@@ -1053,6 +1053,16 @@ if grep -rnE '(\bO_TRUNC\b|\b(fopen|freopen)\s*\([^,]+,\s*"([wa]|r[^"]*\+))' inc
   echo "[FAIL] Non-atomic O_TRUNC or write-mode fopen()/freopen() detected in native/{include,src,tools}/ — use scar_write_buffer_atomic / scar_open_unique_tmp_fd!" >&2
   exit 1
 fi
+if [[ ! -f include/scar_math_2e_core.inc || -L include/scar_math_2e_core.inc || ! -r include/scar_math_2e_core.inc || ! -s include/scar_math_2e_core.inc ]]; then
+  echo "[FAIL] Gate 3 core-layer purity violation: missing/symlinked/unreadable/empty include/scar_math_2e_core.inc!" >&2
+  exit 1
+fi
+_g3_core_rc=0
+grep -inE 'qw4|qwen' include/scar_math_2e_core.inc || _g3_core_rc=$?
+if [[ "${_g3_core_rc}" -ne 1 ]]; then
+  echo "[FAIL] Gate 3 core-layer purity violation: Qw4/Qwen identifier or grep error (rc=${_g3_core_rc}) in include/scar_math_2e_core.inc!" >&2
+  exit 1
+fi
 CUDA_LAW6_FILES=( src/cuda/*.(cu|cuh)(N.) tests/*.cu(N.) )
 if [[ "${#CUDA_LAW6_FILES[@]}" -lt 2 ]]; then
   echo "[FAIL] Law-6 check expected >= 2 CUDA source files (found ${#CUDA_LAW6_FILES[@]})!" >&2

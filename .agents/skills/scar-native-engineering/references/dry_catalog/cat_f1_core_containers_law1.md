@@ -23,10 +23,10 @@
 | `scar_pack_sfield_bus_caps` | `native/include/scar_model_layout.h` | C/C++/CUDA | Empacotador de capacidades `ring_len`/`biorth_slots` em `HEAD_SCALARS` v9 |
 | `scar_unpack_sfield_bus_caps` | `native/include/scar_model_layout.h` | C/C++/CUDA | Desempacotador de capacidades `ring_len`/`biorth_slots` em `HEAD_SCALARS` v9 |
 | `scar_validate_biorth_buckets` | `native/include/scar_model_layout.h` | C/C++/CUDA | Validador único fail-closed de geometria `(biorth_slots, biorth_buckets)` em `scar_model_layout.h` |
-| `scar_validate_sfield_bus_caps` | `native/include/scar_model_layout.h` | C/C++/CUDA | Validador/canonicalizador único fail-closed de `(ring_len, biorth_slots, biorth_buckets)` v9 (`scar_operator_core.c` + `scar_container.c` + overlay `scar_b2b`) |
-| `scar_pack_sfield_biorth_buckets` | `native/include/scar_model_layout.h` | C/C++/CUDA | Empacotador de `biorth_buckets` (`SCAR_SFIELD_BUS_CAPS_TAG \| bb`) em `SCAR_LID_OUT_BUS_ANCHORS.rank` v9 (`scar_container.c` + overlay `scar_b2b`) |
+| `scar_validate_sfield_bus_caps` | `native/include/scar_model_layout.h` | C/C++/CUDA | Validador/canonicalizador único fail-closed de `(ring_len, biorth_slots, biorth_buckets)` v9 (`scar_titan_ops.c` + `scar_sfield_v9.c` + overlay `scar_b2b`) |
+| `scar_pack_sfield_biorth_buckets` | `native/include/scar_model_layout.h` | C/C++/CUDA | Empacotador de `biorth_buckets` (`SCAR_SFIELD_BUS_CAPS_TAG \| bb`) em `SCAR_LID_OUT_BUS_ANCHORS.rank` v9 (`scar_sfield_v9.c` + overlay `scar_b2b`) |
 | `scar_unpack_sfield_biorth_buckets` | `native/include/scar_model_layout.h` | C/C++/CUDA | Desempacotador e validador fail-closed Lei 1 de `biorth_buckets` em `SCAR_LID_OUT_BUS_ANCHORS.rank` v9 |
-| `scar_unpack_sfield_scache_caps` | `native/include/scar_model_layout.h` | C/C++/CUDA | Desempacotador/validador único fail-closed de `(ring_len, biorth_slots, biorth_buckets)` v9 (`scar_operator_core.c` + `scar_container.c` ×2) |
+| `scar_unpack_sfield_scache_caps` | `native/include/scar_model_layout.h` | C/C++/CUDA | Desempacotador/validador único fail-closed de `(ring_len, biorth_slots, biorth_buckets)` v9 (`scar_titan_ops.c` + `scar_sfield_v9.c`) |
 | `scar_sfield_v9_is_primary_e8_lid` | `native/include/scar_model_layout.h` | C/C++/CUDA | Predicado de camada `E8` primária obrigatória com `rank >= 1` |
 | `SCAR_V6_2D_V3_ROW_DEQ_IDX` | `native/include/scar_containers.h` | C/C++ | Índice `0u` de metadado `row_deq` no cabeçalho `.scar v6` 2D v3 |
 | `SCAR_V6_2D_V3_GAMMA_OFF_IDX` | `native/include/scar_containers.h` | C/C++ | Índice `1u` de offset `gamma` per-rank no cabeçalho `.scar v6` 2D v3 |

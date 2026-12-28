@@ -5804,7 +5804,7 @@ static void qw4_metal_post_load_state_cleanup(ScarQw4MetalEngine* eng) {
             const uint32_t* rkvexp = is_fp16
                 ? (ra + scar_core_qw4_ring_aux_kvexp_off(ly.qsa_n_kv, eng->cfg.ring_len, has_birth, has_tag))
                 : nullptr;
-            const uint32_t rot_dim = scar_core_qw4_so2_eff_dim(eng->cfg.so2_phase_dim, ly.qsa_hd);
+            const uint32_t rot_dim = scar_core_so2_eff_dim(eng->cfg.so2_phase_dim, ly.qsa_hd);
             scar_qw4_hier_rebuild_all_host(
                 static_cast<float*>([ly.sc_hier_balls contents]), ly.qsa_n_kv, eng->cfg.ring_len,
                 ly.qsa_hd, rot_dim, is_fp16, nb, eng->cfg.ring_banks, brvals,
@@ -5928,7 +5928,7 @@ static ScarGpuQw4ScacheParams qw4_encode_scache_score_precomp_pair(
     qep.group_dim  = q_stride;
     qep.mode       = SCAR_QW4_ELEM_MODE_SCACHE_PREP_Q_SO2;
     qep.aux0       = (uint32_t)step0;
-    qep.aux1       = scar_core_qw4_so2_eff_dim(eng->cfg.so2_phase_dim, ly.qsa_hd) |
+    qep.aux1       = scar_core_so2_eff_dim(eng->cfg.so2_phase_dim, ly.qsa_hd) |
                      (use_q_pre_f16 ? (uint32_t)SCAR_QW4_SO2_PREP_QPRE_F16_BIT : 0u);
     qep.alpha      = eng->cfg.so2_base_freq;
     [enc setComputePipelineState:eng->pso_elem_op];

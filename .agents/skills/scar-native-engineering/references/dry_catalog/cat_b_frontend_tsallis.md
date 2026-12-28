@@ -1,6 +1,6 @@
 # Categoria B — `ByteShockFrontEnd`, `F2 CSR`, `HEAD_SCALARS`, `Tsallis-1.5` & `Gate G0/S1/S2`
 
-> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `B`** · **`80` Estado 1 + `17` Estado 2 = `97` símbolos (`0` Estado 3)**
+> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `B`** · **`79` Estado 1 + `17` Estado 2 = `96` símbolos (`0` Estado 3)**
 
 ## Categoria B — `ByteShockFrontEnd`, `F2 CSR`, `HEAD_SCALARS`, `Tsallis-1.5` & `Gate G0/S1/S2`
 
@@ -62,8 +62,7 @@
 | `scar_validate_and_clamp_exec_thresholds` | `native/include/scar_model_layout.h` | C/C++/CUDA | Validador/clamp único de limiares `F2`/`S1`/`S2`/`vacuum_kappa` |
 | `scar_vocab_token_to_nonvac_byte` | `native/include/scar_math_2e.h` | C/C++/CUDA | Projeção segura de token `v` para byte UTF-8 não-vácuo (`!= 0x00`) |
 | `scar_is_delimiter_byte` | `native/include/scar_math_2e.h` | C/C++/CUDA | Predicado único de delimitador de morfema UTF-8 |
-| `scar_top8_cap_margin_zmax_f32` | `native/include/scar_math_2e.h` | C/C++/CUDA | Margem FP64 overflow-safe `m_8` top-1 vs top-8 com saída opcional `zmax` |
-| `scar_top8_cap_margin_f32` | `native/include/scar_math_2e.h` | C/C++/CUDA | Margem `m_8` top-1 vs top-8 para ganho adaptativo |
+| `scar_top8_cap_margin_f32` | `native/include/scar_math_2e.h` | C/C++/CUDA | Margem FP64 overflow-safe `m_8` top-1 vs top-8 sobre logits raw pré-penalidade |
 | `scar_adaptive_cap_temp_f64` | `native/include/scar_math_2e.h` | C/C++/CUDA | Temperatura adaptativa `T_eff` + derivadas exatas em FP64 |
 | `scar_tsallis15_solve_tau_shift_f64` | `native/include/scar_math_2e.h` | C/C++/CUDA | Solver quadrático active-set salvaguardado FP64 (Welford + certificado KKT + bisseção anti-stall) de `tau = lambda* - zmax` `Tsallis-1.5` |
 | `scar_tsallis15_probs_f32` | `native/include/scar_math_2e.h` | C/C++/CUDA | Projeção `Tsallis-1.5` shift-invariante delegando a `scar_tsallis15_solve_tau_shift_f64` |

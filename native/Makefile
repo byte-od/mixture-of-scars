@@ -74,6 +74,7 @@ CODEC_SRCS := \
     src/physics/scar_physics_dsp_synth.c
 
 TITAN_SRCS := \
+    src/c99/scar_titan_ops.c \
     src/c99/scar_sfield_v9.c \
     src/c99/scar_engine_cpu.c \
     src/c99/scar_lean_cpu.c \
@@ -364,12 +365,18 @@ cuda: $(C99_TARGETS) $(CUDA_SCI_TARGETS) $(QW4_CUDA_TARGETS)
 # =============================================================================
 # 8. Acyclic DAG Enforcement & Domain Test Suites
 # =============================================================================
-check_dag: all
+check_dag: all $(QW4_AGENT_OBJ)
 	@set -eu; export LC_ALL=C; \
 	list_scar_deps() { \
+		if [ ! -f "$$1" ] || [ -L "$$1" ]; then \
+			echo "[FAIL] Missing or symlink binary in check_dag: $$1" >&2; \
+			exit 1; \
+		fi; \
 		if [ "$(UNAME_S)" = "Darwin" ]; then \
 			base="$$(basename "$$1")"; \
+			skip_lines="+2"; \
 			case "$$1" in *.dylib) \
+				skip_lines="+3"; \
 				id_out="$$(otool -D "$$1")"; \
 				id_line="$$(printf '%s\n' "$$id_out" | sed -n '2p')"; \
 				if [ "$$id_line" != "@rpath/$$base" ]; then \
@@ -378,18 +385,79 @@ check_dag: all
 				fi; \
 			;; esac; \
 			tool_out="$$(otool -L "$$1")"; \
-			raw="$$(printf '%s\n' "$$tool_out" | tail -n +2 | awk '{print $$1}' | grep 'libscar_' | grep -v "^@rpath/$$base$$" || true)"; \
-			bad="$$(printf '%s\n' "$$raw" | grep -v '^@rpath/libscar_' | grep -v '^$$' || true)"; \
+			raw="$$(printf '%s\n' "$$tool_out" | tail -n "$$skip_lines" | sed -n 's/^[[:space:]]*\(.*\) (compatibility version .*$$/\1/p' | grep 'libscar_' || true)"; \
+			bad="$$(printf '%s\n' "$$raw" | awk 'NF && ($$0 !~ /^@rpath\/libscar_/ || index(substr($$0, 8), "/") > 0 || $$0 ~ /[[:space:]]/)')"; \
 			if [ -n "$$bad" ]; then \
-				echo "[FAIL] Non-@rpath libscar_* dependency in $$1: $$bad" >&2; \
+				echo "[FAIL] Non-@rpath or malformed libscar_* dependency in $$1: $$bad" >&2; \
 				exit 1; \
 			fi; \
-			printf '%s\n' "$$raw" | sed -n 's|^@rpath/\(libscar_[^[:space:]]*\)$$|\1|p' | sort -u || true; \
+			printf '%s\n' "$$raw" | sed -n 's|^@rpath/\(libscar_[^[:space:]]*\)$$|\1|p' | sort -u; \
 		else \
+			base="$$(basename "$$1")"; \
 			tool_out="$$(readelf -d "$$1")"; \
-			printf '%s\n' "$$tool_out" | sed -n 's/.*Shared library: \[\(libscar_[^]]*\)\].*/\1/p' | sort -u || true; \
+			case "$$1" in *.so) \
+				soname="$$(printf '%s\n' "$$tool_out" | sed -n 's/.*Library soname: \[\([^]]*\)\].*/\1/p' | head -n 1)"; \
+				if [ "$$soname" != "$$base" ]; then \
+					echo "[FAIL] Unexpected DT_SONAME in $$1: '$$soname' (expected '$$base')" >&2; \
+					exit 1; \
+				fi; \
+			;; esac; \
+			raw="$$(printf '%s\n' "$$tool_out" | sed -n 's/.*Shared library: \[\([^]]*libscar_[^]]*\)\].*/\1/p')"; \
+			bad="$$(printf '%s\n' "$$raw" | awk 'NF && ($$0 !~ /^libscar_/ || index($$0, "/") > 0 || $$0 ~ /[[:space:]]/)')"; \
+			if [ -n "$$bad" ]; then \
+				echo "[FAIL] Non-canonical DT_NEEDED libscar_* dependency in $$1: $$bad" >&2; \
+				exit 1; \
+			fi; \
+			printf '%s\n' "$$raw" | awk 'NF' | sort -u; \
 		fi; \
 	}; \
+	extract_scar_exports() { \
+		bin="$$1"; \
+		if [ ! -f "$$bin" ] || [ -L "$$bin" ]; then \
+			echo "[FAIL] Missing or symlink binary in extract_scar_exports: $$bin" >&2; \
+			exit 1; \
+		fi; \
+		if [ "$(UNAME_S)" = "Darwin" ]; then \
+			nm_out="$$(nm -gU -P "$$bin")"; \
+			printf '%s\n' "$$nm_out" | awk 'NF >= 2 && $$2 ~ /^[A-Za-z]$$/ && $$2 != "U" && $$2 != "u" && $$2 != "w" && $$2 != "v" { s=$$1; sub(/^_/, "", s); if (s ~ /^(scar_|uscar_)/) print s }' | sort -u; \
+		else \
+			case "$$bin" in *.o) \
+				nm_out="$$(nm -g --defined-only -P "$$bin")"; \
+			;; *) \
+				nm_out="$$(nm -g -D --defined-only -P "$$bin")"; \
+			;; esac; \
+			printf '%s\n' "$$nm_out" | awk 'NF >= 2 && $$2 ~ /^[A-Za-z]$$/ && $$2 != "U" && $$2 != "u" && $$2 != "w" && $$2 != "v" { s=$$1; sub(/@.*/, "", s); if (s ~ /^(scar_|uscar_)/) print s }' | sort -u; \
+		fi; \
+	}; \
+	intersect_syms() { \
+		BAN_SYMS="$$1" LIB_SYMS="$$2" awk 'BEGIN { \
+			n1 = split(ENVIRON["BAN_SYMS"], a, "\n"); for (i=1; i<=n1; ++i) if (a[i] != "") ban[a[i]] = 1; \
+			n2 = split(ENVIRON["LIB_SYMS"], b, "\n"); for (i=1; i<=n2; ++i) if (b[i] in ban) print b[i]; \
+		}'; \
+	}; \
+	agent_syms="$$(extract_scar_exports "$(QW4_AGENT_OBJ)")"; \
+	agent_cnt="$$(printf '%s\n' "$$agent_syms" | awk 'NF { c++ } END { print c + 0 }')"; \
+	if [ "$$agent_cnt" -lt 30 ]; then \
+		echo "[FAIL] Expected >= 30 scar_*/uscar_* symbols in $(QW4_AGENT_OBJ), got $$agent_cnt" >&2; \
+		exit 1; \
+	fi; \
+	titan_core_syms="$$(extract_scar_exports "$(LIB_TITAN)")"; \
+	titan_cnt="$$(printf '%s\n' "$$titan_core_syms" | awk 'NF { c++ } END { print c + 0 }')"; \
+	if [ "$$titan_cnt" -lt 60 ]; then \
+		echo "[FAIL] Expected >= 60 scar_*/uscar_* symbols in $(LIB_TITAN), got $$titan_cnt" >&2; \
+		exit 1; \
+	fi; \
+	titan_syms="$$titan_core_syms"; \
+	titan_m_syms=""; \
+	if [ "$(UNAME_S)" = "Darwin" ]; then \
+		titan_m_syms="$$(extract_scar_exports "$(LIB_TITAN_METAL)")"; \
+		titan_m_cnt="$$(printf '%s\n' "$$titan_m_syms" | awk 'NF { c++ } END { print c + 0 }')"; \
+		if [ "$$titan_m_cnt" -lt 10 ]; then \
+			echo "[FAIL] Expected >= 10 scar_*/uscar_* symbols in $(LIB_TITAN_METAL), got $$titan_m_cnt" >&2; \
+			exit 1; \
+		fi; \
+		titan_syms="$$(printf '%s\n%s\n' "$$titan_core_syms" "$$titan_m_syms" | awk 'NF' | sort -u)"; \
+	fi; \
 	check_exact_deps() { \
 		bin="$$1"; expected="$$2"; \
 		deps="$$(list_scar_deps "$$bin")"; \
@@ -400,27 +468,39 @@ check_dag: all
 		fi; \
 		echo "[OK] DAG verified: $$bin -> [$$actual]"; \
 	}; \
-	check_no_agent_exports() { \
-		lib="$$1"; \
-		if [ "$(UNAME_S)" = "Darwin" ]; then \
-			syms="$$(nm -gU "$$lib")"; \
-		else \
-			syms="$$(nm -D --defined-only "$$lib")"; \
-		fi; \
-		leaked="$$(printf '%s\n' "$$syms" | grep -E 'scar_qw4_(backend_init_|prefix_cache_|chatml_|openai_|agent_)' || true)"; \
-		if [ -n "$$leaked" ]; then \
-			echo "[FAIL] Agent/serve symbol leaked into shared library $$lib: $$leaked" >&2; \
+	check_lib_exports() { \
+		lib="$$1"; check_titan="$$2"; \
+		if [ "$$#" -ge 3 ]; then lib_syms="$$3"; else lib_syms="$$(extract_scar_exports "$$lib")"; fi; \
+		if [ -z "$$lib_syms" ]; then \
+			echo "[FAIL] Empty scar_*/uscar_* export set extracted from $$lib" >&2; \
 			exit 1; \
+		fi; \
+		leaked_a="$$(intersect_syms "$$agent_syms" "$$lib_syms")"; \
+		if [ -n "$$leaked_a" ]; then \
+			echo "[FAIL] Agent/serve symbol leaked into shared library $$lib: $$leaked_a" >&2; \
+			exit 1; \
+		fi; \
+		if [ "$$check_titan" = "1" ]; then \
+			leaked_t="$$(intersect_syms "$$titan_syms" "$$lib_syms")"; \
+			if [ -n "$$leaked_t" ]; then \
+				echo "[FAIL] Titan symbol leaked into non-Titan shared library $$lib: $$leaked_t" >&2; \
+				exit 1; \
+			fi; \
+			leaked_re="$$(printf '%s\n' "$$lib_syms" | grep -E '^(scar_default_config$$|scar_lean_default_config$$|scar_sfield_v9_|scar_bus_state_|scar_mos_|scar_ghost_|scar_auto_grow_|scar_grow_trigger_str$$|scar_model_count_e8_blocks$$|scar_canonical_eval_|scar_goldenslice_project_f32$$|scar_proper_time_so2_rotate_block64_f32$$|scar_tricompass_build_f32$$|scar_recent_bytes_push_u8$$|scar_add_rolled64_f32$$|scar_frontend_|scar_lean_|scar_cpu_|scar_shard_|scar_promote_|scar_build_crystal_model_v9|scar_expand_model_v9_|scar_encode_world_prompt_|scar_ppmi15_|scar_titan_metal_)' || true)"; \
+			if [ -n "$$leaked_re" ]; then \
+				echo "[FAIL] Titan regression symbol leaked into non-Titan shared library $$lib: $$leaked_re" >&2; \
+				exit 1; \
+			fi; \
 		fi; \
 	}; \
 	check_exact_deps "$(LIB_CORE)"  ""; \
 	check_exact_deps "$(LIB_CODEC)" "libscar_core.$(SHARED_EXT)"; \
 	check_exact_deps "$(LIB_TITAN)" "libscar_core.$(SHARED_EXT)"; \
 	check_exact_deps "$(LIB_QW4)"   "libscar_codec.$(SHARED_EXT) libscar_core.$(SHARED_EXT)"; \
-	check_no_agent_exports "$(LIB_CORE)"; \
-	check_no_agent_exports "$(LIB_CODEC)"; \
-	check_no_agent_exports "$(LIB_TITAN)"; \
-	check_no_agent_exports "$(LIB_QW4)"; \
+	check_lib_exports "$(LIB_CORE)"  1; \
+	check_lib_exports "$(LIB_CODEC)" 1; \
+	check_lib_exports "$(LIB_TITAN)" 0 "$$titan_core_syms"; \
+	check_lib_exports "$(LIB_QW4)"   1; \
 	check_exact_deps "$(BUILD)/scar-cli" "libscar_codec.$(SHARED_EXT) libscar_core.$(SHARED_EXT) libscar_titan.$(SHARED_EXT)"; \
 	check_exact_deps "$(BUILD)/scar_lean_cpu" "libscar_core.$(SHARED_EXT) libscar_titan.$(SHARED_EXT)"; \
 	check_exact_deps "$(BUILD)/scar_expand_isometric" "libscar_core.$(SHARED_EXT) libscar_titan.$(SHARED_EXT)"; \
@@ -429,9 +509,9 @@ check_dag: all
 		check_exact_deps "$(LIB_CODEC_METAL)" "libscar_codec.dylib libscar_core.dylib"; \
 		check_exact_deps "$(LIB_TITAN_METAL)" "libscar_core.dylib libscar_titan.dylib"; \
 		check_exact_deps "$(LIB_QW4_METAL)"   "libscar_codec.dylib libscar_core.dylib libscar_qw4.dylib"; \
-		check_no_agent_exports "$(LIB_CODEC_METAL)"; \
-		check_no_agent_exports "$(LIB_TITAN_METAL)"; \
-		check_no_agent_exports "$(LIB_QW4_METAL)"; \
+		check_lib_exports "$(LIB_CODEC_METAL)" 1; \
+		check_lib_exports "$(LIB_TITAN_METAL)" 0 "$$titan_m_syms"; \
+		check_lib_exports "$(LIB_QW4_METAL)"   1; \
 		check_exact_deps "$(BUILD)/scar_lean_metal" "libscar_core.dylib libscar_titan.dylib libscar_titan_metal.dylib"; \
 		check_exact_deps "$(BUILD)/scar-physics-bench_metal" "libscar_codec.dylib libscar_codec_metal.dylib libscar_core.dylib"; \
 		check_exact_deps "$(BUILD)/scar-qw4-infer_metal" "libscar_codec.dylib libscar_core.dylib libscar_qw4.dylib libscar_qw4_metal.dylib"; \

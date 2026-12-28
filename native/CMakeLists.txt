@@ -82,6 +82,7 @@ target_compile_options(scar_codec PRIVATE ${SCAR_SIMD_FLAGS})
 target_link_libraries(scar_codec PUBLIC scar_core PRIVATE ${_SCAR_HOST_LIBS})
 
 add_library(scar_titan SHARED
+    src/c99/scar_titan_ops.c
     src/c99/scar_sfield_v9.c
     src/c99/scar_engine_cpu.c
     src/c99/scar_lean_cpu.c

@@ -161,7 +161,7 @@
 | `scar_core_c1_decay_f32` | `native/include/scar_math_2e_core.inc` | All | Decaimento $2^E$ em `[0, 1]` via `scar_core_c1_exp_rate_f32(-r)` (zero `libm`, DeltaNet/SCache C99 + Metal MSL Marco 3) |
 | `scar_core_c1_exp_rate_f32` | `native/include/scar_math_2e_core.inc` | All | Taxa positiva `2^E` + polinômio grau-6 em `[-87, 88]` estritamente normal FTZ-imune (zero `libm`) |
 | `scar_core_qw4_scache_alpha_f32` | `native/include/scar_qw4_math.inc` | All | Decaimento multi-escala $C^1$ por sub-bloco `b/h_kv_sub` do `SCache MH` |
-| `scar_core_qw4_sat_inv_rms_2e_f32` | `native/include/scar_math_2e_core.inc` | All | Inverso da norma esférica $2^E$ com saturação zero-preserving (`sigma_0=1e-3`, FTZ/overflow-imune) |
+| `scar_core_sat_inv_rms_2e_f32` | `native/include/scar_math_2e_core.inc` | All | Inverso da norma esférica $2^E$ com saturação zero-preserving (`sigma_0=1e-3`, FTZ/overflow-imune) |
 | `scar_core_qw4_clamp_sal_decay_f32` | `native/include/scar_qw4_math.inc` | All | Clamp canônico `[0.9f, 0.99999f]` de `sal_decay` Qw4 |
 | `SCAR_QW4_EMPTY_EXP_SENTINEL` | `native/include/scar_qw4_math.inc` | All | Sentinela `-1000000` de expoente vazio em Block-GEMV/GEMM `2^E` |
 | `SCAR_QW4_EMPTY_EXP_FLOOR` | `native/include/scar_qw4_math.inc` | All | Piso `-999999` separando expoentes reais de sentinela vazio |
@@ -170,17 +170,17 @@
 | `SCAR_QW4_RAW_ACT_C1_X_LOGISTIC` | `native/include/scar_qw4_math.inc` | All | Modo `2u` ativação $x \cdot \sigma_{C^1}(x)$ em GEMV/GEMM FP16 bruto |
 | `SCAR_QW4_RAW_ACT_TWO_C1_LOGISTIC` | `native/include/scar_qw4_math.inc` | All | Modo `3u` ativação $2 \cdot \sigma_{C^1}(x)$ em GEMV/GEMM FP16 bruto |
 | `SCAR_QW4_RAW_ACT_HC4_CONTRACT` | `native/include/scar_qw4_math.inc` | All | Modo `4u` de fusão `B=1` `hc_up + HC_CONTRACT` em `k_qw4_raw_f16_gemv` (`0` escrita/leitura `d_work_c`, `0.0-ULP`) |
-| `scar_core_qw4_f32_is_fast_normal` | `native/include/scar_math_2e_core.inc` | All | Predicado escalar normal-range `\|x\| \in \{0\} \cup [2^{-40}, 2^{40}]` rejeitando `NaN`/`Inf`/subnormais |
+| `scar_core_qw4_f32_is_fast_normal` | `native/include/scar_qw4_math.inc` | All | Predicado escalar normal-range `\|x\| \in \{0\} \cup [2^{-40}, 2^{40}]` rejeitando `NaN`/`Inf`/subnormais |
 | `scar_core_qw4_hc4_contract_2e_f32` | `native/include/scar_qw4_math.inc` | All | Contração 4-streams Hyper-Connection `0.0-ULP` (fast-path associativo par-a-par + fallback `2^E` Sterbenz–Dekker FTZ-imune) |
 | `scar_core_f32_bits_is_pos_finite` | `native/include/scar_math_2e_core.inc` | All | Predicado IEEE-754 de float positivo finito (`>0 && finite`) |
 | `scar_core_f32_bits_is_nonzero_finite` | `native/include/scar_math_2e_core.inc` | All | Predicado IEEE-754 de float não-nulo finito (`!=0 && finite`) |
-| `scar_core_qw4_fwht_inv_sqrt_f32` | `native/include/scar_math_2e_core.inc` | All | Fator exato $1/\sqrt{N}$ para FWHT-64/512/1024 |
+| `scar_core_fwht_inv_sqrt_f32` | `native/include/scar_math_2e_core.inc` | All | Fator exato $1/\sqrt{N}$ para FWHT-64/512/1024 |
 | `scar_core_qw4_apply_raw_act_f32` | `native/include/scar_qw4_math.inc` | All | Aplicador único de ativação `SCAR_QW4_RAW_ACT_*` |
 | `scar_core_qw4_deltanet_gates_f32` | `native/include/scar_qw4_math.inc` | All | Portas `DeltaNet` `alpha`/`beta` $C^1$ zero-`exp` |
 | `SCAR_QW4_RING_FP16_EXP_MIN` | `native/include/scar_qw4_math.inc` | All | Piso `-161` de expoente `2^E` de `Ring K/V FP16` cobrindo subnormais `2^-149` |
 | `SCAR_QW4_RING_FP16_EXP_MAX` | `native/include/scar_qw4_math.inc` | All | Teto `115` de expoente `2^E` de `Ring K/V FP16` cobrindo `±FLT_MAX` |
 | `SCAR_QW4_RING_FP16_CEIL_ABS_U16` | `native/include/scar_qw4_math.inc` | All | Teto `0x6FFFu` (`8188`) em `e_store==115` prevenindo carry RNE para `+Inf` em `±FLT_MAX` |
-| `scar_core_qw4_ldexp_bits_f32` | `native/include/scar_math_2e_core.inc` | All | Escalonador puro-inteiro IEEE-754 `x * 2^e` com 0 multiplicações FP e imunidade DAZ/FTZ |
+| `scar_core_ldexp_bits_f32` | `native/include/scar_math_2e_core.inc` | All | Escalonador puro-inteiro IEEE-754 `x * 2^e` com 0 multiplicações FP e imunidade DAZ/FTZ |
 | `scar_core_qw4_ring_fp16_max_abs_u16` | `native/include/scar_qw4_math.inc` | All | Teto exato `|h|` dependente de `e_store` (`0x6FFF` em `115`, `0x7000` em `<115`) |
 | `scar_core_qw4_ring_fp16_exp_from_amax_u32` | `native/include/scar_qw4_math.inc` | All | Extrator puro-bits de `e_store` por `(slot, hkv)` imune a DAZ/FTZ |
 | `scar_core_qw4_ring_fp16_encode_elem_u16` | `native/include/scar_qw4_math.inc` | All | Codificador `2^E` FP16 de elemento de `Ring K/V` |
@@ -220,7 +220,7 @@
 | `msl_dd_fma_f32` | `native/src/metal/scar_codec_shaders.metal` | `1×` em `msl_oblique_pass2_elem_fast` |
 | `msl_dd_exp_from_f32` | `native/src/metal/scar_codec_shaders.metal` | `1×` em `msl_oblique_pass2_elem_dd_exp` |
 | `msl_median_pair_f32_bits` | `native/src/metal/scar_codec_shaders.metal` | Média FTZ-imune `MslDdExp` de par mediano par em `scar_metal_sci2d_enc_classify_infill_amax_kernel`, `1×` local |
-| `SCAR_QW4_SAT_RADIUS_F32` | `native/include/scar_math_2e_core.inc` | `1.0e-3f`, `2×` interno em `scar_core_qw4_sat_inv_rms_2e_f32` |
+| `SCAR_SAT_RADIUS_F32` | `native/include/scar_math_2e_core.inc` | `1.0e-3f`, `2×` interno em `scar_core_sat_inv_rms_2e_f32` |
 | `scar_cap_inv_norm_f64` | `native/include/scar_math_2e.h` | Núcleo aberto (`<=1` uso externo pós-separação Titan B2B) |
 | `scar_dev_isfinite_f64` | `native/src/cuda/scar_cuda_common.cuh` | Núcleo aberto (`<=1` uso externo pós-separação Titan B2B) |
 | `SCAR_TRICOMPASS_SINGULAR_NORM_SQ_F64` | `native/include/scar_math_2e.h` | Núcleo aberto (`<=1` uso externo pós-separação Titan B2B) |

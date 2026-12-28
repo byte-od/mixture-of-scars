@@ -3846,7 +3846,7 @@ static int qw4_state_validate_layer_payload(
                     uint32_t bstep = scar_ld_le32(bbirth_p + sidx * 4u);
                     if ((uint64_t)bstep + min_age_for_biorth >= hdr->step_idx) return -1;
                     uint32_t pk = scar_ld_le32(bknorm_p + sidx * 4u);
-                    if (pk == 0u || !scar_core_qw4_knorm_valid_u32(pk)) return -1;
+                    if (pk == 0u || !scar_core_knorm_valid_u32(pk)) return -1;
                     if (is_bfp16) {
                         uint32_t bke = scar_ld_le32(bke_p + sidx * 4u);
                         if (qw4_state_validate_fp16_kv_slot_pair(
@@ -5525,8 +5525,8 @@ int scar_qw4_biorth_recompute_ginv_head_f64(
                 }
                 float v = (float)sv;
                 int elem_ok = (i == j)
-                    ? scar_core_qw4_biorth_woodbury_diag_ok_f32(v, lam_f)
-                    : scar_core_qw4_biorth_woodbury_offdiag_ok_f32(v, lam_f);
+                    ? scar_core_biorth_woodbury_diag_ok_f32(v, lam_f)
+                    : scar_core_biorth_woodbury_offdiag_ok_f32(v, lam_f);
                 if (!elem_ok) {
                     ok = 0;
                     break;
@@ -5534,7 +5534,7 @@ int scar_qw4_biorth_recompute_ginv_head_f64(
                 ginv_h[(size_t)i * b_stride + (size_t)j] = v;
             }
             if (ok) {
-                u_loo_h[i] = scar_core_qw4_loo_uniqueness_f32(ginv_h[(size_t)i * b_stride + (size_t)i]);
+                u_loo_h[i] = scar_core_loo_uniqueness_f32(ginv_h[(size_t)i * b_stride + (size_t)i]);
             }
         }
     }

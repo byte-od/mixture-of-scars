@@ -561,6 +561,100 @@ static void test_gate_c2_to_c7_e2e(void) {
                     scar_qw4_cuda_step_token_ex(c3_gpu, 41u, 0u, lg, &mg2) == 0 &&
                     scar_test_cos_strict_f64(lc, lg, 128u) > 0.9999,
                     "C9: cross-backend SCARQW4S v2 continuation parity");
+            /* C9b (Exp 5): Active reactive cycle non-stacking repulsion + raw pre-penalty m_8 parity (CPU == CUDA) */
+            {
+                ScarQw4EngineConfig crx;
+                scar_qw4_default_engine_config(&crx);
+                crx.ring_len           = 24u;
+                crx.biorth_slots       = 8u;
+                crx.sink_len           = 2u;
+                crx.inv_temp           = 0.25f;
+                crx.auto_cap_gain      = 0.0f;
+                crx.anti_loop_pen      = 1.0f;
+                crx.reactive_anti_loop = 1;
+                ScarQw4CpuEngine*  rx_cpu = NULL;
+                ScarQw4CudaEngine* rx_gpu = NULL;
+                C_CHECK(scar_qw4_cpu_open(p_m1, p_eng, p_bpe, NULL, &crx, &rx_cpu) == 0 && rx_cpu != NULL, "C9b: rx CPU open");
+                C_CHECK(scar_qw4_cuda_open(p_m1, p_eng, p_bpe, NULL, &crx, &rx_gpu) == 0 && rx_gpu != NULL, "C9b: rx CUDA open");
+                if (rx_cpu != NULL && rx_gpu != NULL) {
+                    const uint32_t cyc_seq[5] = { 14u, 78u, 52u, 78u, 52u };
+                    ScarQw4StepMetrics mc3, mg3;
+                    for (uint32_t k = 0u; k < 5u; ++k) {
+                        C_CHECK(scar_qw4_cpu_step_token_ex(rx_cpu, cyc_seq[k], 0u, lc, &mc3) == 0, "C9b: rx CPU cyc step");
+                        C_CHECK(scar_qw4_cuda_step_token_ex(rx_gpu, cyc_seq[k], 0u, lg, &mg3) == 0, "C9b: rx CUDA cyc step");
+                    }
+                    /* Independent non-tautological references directly on CUDA logits lg:
+                     *   p_ns: Exp 5 non-stacking (14u -> -1.0, 78u/52u -> -2.0 once, *0.25)
+                     *   p_st: old 3x stacking    (14u -> -1.0, 78u -> -5.0, 52u -> -3.0, *0.25)
+                     *   p_ac: broken prefix->cyc (14u -> -2.0, 78u/52u -> -2.0, *0.25) */
+                    float lg_ns[128], lg_st[128], lg_ac[128], p_ns[128], p_st[128], p_ac[128];
+                    for (uint32_t i = 0u; i < 128u; ++i) {
+                        float base = scar_core_sanitize_f32(lg[i]);
+                        float v_ns = base, v_st = base, v_ac = base;
+                        if (i == 14u)      { v_ns -= 1.0f; v_st -= 1.0f; v_ac -= 2.0f; }
+                        else if (i == 78u) { v_ns -= 2.0f; v_st -= 5.0f; v_ac -= 2.0f; }
+                        else if (i == 52u) { v_ns -= 2.0f; v_st -= 3.0f; v_ac -= 2.0f; }
+                        lg_ns[i] = scar_core_sanitize_f32(v_ns * 0.25f);
+                        lg_st[i] = scar_core_sanitize_f32(v_st * 0.25f);
+                        lg_ac[i] = scar_core_sanitize_f32(v_ac * 0.25f);
+                    }
+                    scar_tsallis15_probs_f32(lg_ns, p_ns, NULL, 128);
+                    scar_tsallis15_probs_f32(lg_st, p_st, NULL, 128);
+                    scar_tsallis15_probs_f32(lg_ac, p_ac, NULL, 128);
+                    uint32_t supp_ns = 0u;
+                    float mp_ns = 0.0f, mp_st = 0.0f, mp_ac = 0.0f;
+                    for (uint32_t i = 0u; i < 128u; ++i) {
+                        if (p_ns[i] > 0.0f) { supp_ns++; if (p_ns[i] > mp_ns) mp_ns = p_ns[i]; }
+                        if (p_st[i] > 0.0f) { if (p_st[i] > mp_st) mp_st = p_st[i]; }
+                        if (p_ac[i] > 0.0f) { if (p_ac[i] > mp_ac) mp_ac = p_ac[i]; }
+                    }
+                    uint32_t tok_ns = scar_tsallis15_select_qmc_u32(p_ns, 0u, 128u, scar_core_noble8_qmc_u01_f32(4ULL, 0, 0));
+                    C_CHECK(p_ns[78u] > 1.0e-3f && p_st[78u] == 0.0f && fabsf(mp_ns - mp_st) > 1.0e-3f &&
+                            p_ns[14u] > p_ac[14u] + 1.0e-2f && fabsf(mp_ns - mp_ac) > 5.0e-3f,
+                            "C9b: Exp-5 non-tautology separation (non-stacking vs 3x stacking & prefix-vs-cycle)");
+                    C_CHECK(mg3.support_size == supp_ns &&
+                            mg3.chosen_token == tok_ns &&
+                            fabsf(mg3.max_prob - mp_ns) < 1.0e-4f &&
+                            mc3.chosen_token == mg3.chosen_token &&
+                            mc3.support_size == mg3.support_size &&
+                            fabsf(mc3.max_prob - mg3.max_prob) < 2.0e-3f &&
+                            fabsf(mc3.cap_margin_m8 - scar_top8_cap_margin_f32(lc, 128u)) < 1.0e-4f &&
+                            fabsf(mg3.cap_margin_m8 - scar_top8_cap_margin_f32(lg, 128u)) < 1.0e-4f,
+                            "C9b: Exp-5 active reactive cycle non-stacking & raw m_8 exact ref + CPU==CUDA parity");
+                    /* Strong repulsion + inv_temp=16: verify raw-vs-post m_8 divergence while CPU == CUDA report exact raw m_8 */
+                    C_CHECK(scar_qw4_cpu_set_readout_params(rx_cpu, 16.0f, 0.0f, 50.0f) == 0 &&
+                            scar_qw4_cuda_set_readout_params(rx_gpu, 16.0f, 0.0f, 50.0f) == 0,
+                            "C9b: set_readout_params(inv_temp=16, al_pen=50)");
+                    uint32_t hist_rx[24] = { 14u, 78u, 52u, 78u, 52u };
+                    uint32_t n_hrx = 5u;
+                    uint32_t next_t = mc3.chosen_token;
+                    int saw_div = 0;
+                    for (uint32_t st = 0u; st < 16u && !saw_div; ++st) {
+                        C_CHECK(scar_qw4_cpu_step_token_ex(rx_cpu, next_t, 0u, lc, &mc3) == 0 &&
+                                scar_qw4_cuda_step_token_ex(rx_gpu, next_t, 0u, lg, &mg3) == 0,
+                                "C9b: strong repulsion step");
+                        if (n_hrx < 24u) hist_rx[n_hrx++] = next_t;
+                        float raw_c = scar_top8_cap_margin_f32(lc, 128u);
+                        float raw_g = scar_top8_cap_margin_f32(lg, 128u);
+                        C_CHECK(fabsf(mc3.cap_margin_m8 - raw_c) < 1.0e-4f &&
+                                fabsf(mg3.cap_margin_m8 - raw_g) < 1.0e-4f &&
+                                fabsf(mc3.cap_margin_m8 - mg3.cap_margin_m8) < 2.0e-2f,
+                                "C9b: Exp-5 raw pre-penalty m_8 invariant under al_pen=50, inv_temp=16");
+                        float post_g[128];
+                        memcpy(post_g, lg, sizeof(post_g));
+                        for (uint32_t h = 0u; h < n_hrx; ++h) {
+                            int dup = 0;
+                            for (uint32_t p = 0u; p < h; ++p) if (hist_rx[p] == hist_rx[h]) { dup = 1; break; }
+                            if (!dup && hist_rx[h] < 128u) post_g[hist_rx[h]] = scar_core_sanitize_f32(post_g[hist_rx[h]] - 50.0f);
+                        }
+                        if (fabsf(scar_top8_cap_margin_f32(post_g, 128u) - raw_g) > 1.0e-2f) saw_div = 1;
+                        next_t = mc3.chosen_token;
+                    }
+                    C_CHECK(saw_div != 0, "C9b: Exp-5 verified post-penalty m_8 divergence (non-tautology)");
+                }
+                if (rx_gpu) scar_qw4_cuda_close(rx_gpu);
+                if (rx_cpu) scar_qw4_cpu_close(rx_cpu);
+            }
             free(sg);
         }
         if (c3_gpu) scar_qw4_cuda_close(c3_gpu);
@@ -604,6 +698,12 @@ int main(void) {
     C_CHECK(scar_qw4_cuda_step_token(NULL, 0u, NULL, NULL) != 0, "API: step_token rejects NULL");
     C_CHECK(scar_qw4_cuda_get_stats(NULL, NULL) != 0, "API: get_stats rejects NULL");
     C_CHECK(scar_qw4_cuda_collect_calib_stats(NULL, NULL, 0u, NULL, NULL) != 0, "API: collect_calib_stats rejects NULL");
+    /* Exp 5: Host-always Law-7 non-stacking repulsion & monotonic reactive_pen invariants */
+    C_CHECK(scar_core_qw4_repulsion_pen_f32(1, 1, 1.0f, 2.0f) == 2.0f &&
+            scar_core_qw4_repulsion_pen_f32(1, 1, 50.0f, 8.0f) == 50.0f &&
+            scar_qw4_reactive_pen_f32(1, 2u, 0.05f) == SCAR_QW4_REACTIVE_DEFAULT_PEN_F32 &&
+            scar_qw4_reactive_pen_f32(1, 2u, scar_bits_to_f32(0x7F800000u)) == SCAR_QW4_REACTIVE_MAX_PEN_F32,
+            "API: Exp-5 non-stacking repulsion_pen & monotonic reactive_pen (+Inf-safe)");
 
     if (!scar_qw4_cuda_is_available()) {
         printf("[test_qw4_cuda] SKIP: no CUDA GPU available (API fail-closed checks: %d passed, %d failed)\n",

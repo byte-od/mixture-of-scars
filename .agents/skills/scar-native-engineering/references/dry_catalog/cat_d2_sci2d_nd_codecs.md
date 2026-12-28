@@ -93,7 +93,7 @@
 | `scar_quantize_block64_direct_f32` | `native/include/scar_codec_internal.h` | C/C++ | Quantizador raw-domain `E8`/`E8-MS`/`D4` sem `FWHT-64` interno (`apply_fwht64=0`) para tiles pré-rotacionados `FWHT_WIDE` |
 | `scar_core_int4_unpack_nibble_i32` | `native/include/scar_math_2e_core.inc` | All | Desempacotador de nibble signed 4-bit simétrico `[-7..+7]` |
 | `scar_sci2d_build_block_gemv_params` | `native/include/scar_scientific_codec.h` | C/C++ | Construtor fail-closed de `ScarGpuBlockGemvParams` a partir de `ScarBlockViewV6` |
-| `scar_core_qw4_gemv_num_tiles` | `native/include/scar_math_2e_core.inc` | All | Contagem exata de tiles `FWHT-64/512/1024` de um `ScarGpuBlockGemvParams` |
+| `scar_core_qw4_gemv_num_tiles` | `native/include/scar_qw4_math.inc` | All | Contagem exata de tiles `FWHT-64/512/1024` de um `ScarGpuBlockGemvParams` |
 | `scar_sci2d_is_legacy_v2_mode` | `native/include/scar_scientific_codec.h` | C/C++/CUDA | Guarda fail-closed impedindo kernels GPU legados de lerem modos estendidos |
 | `scar_core_align64_u64` | `native/include/scar_math_2e_core.inc` | All | Alinhamento 64B em 64-bit unsigned imune a truncamento 32-bit |
 | `scar_core_int4_blk64_scales_off` | `native/include/scar_math_2e_core.inc` | All | Offset relativo 64B-alinhado de escalas FP16 em slab `INT4-B64` |
@@ -110,7 +110,7 @@
 | `SCAR_D4_CANON_SQRT2_F32` | `native/include/scar_math_2e_core.inc` | All | Fator inverso canônico `sqrt(2)` `0.0-ULP` das cascas `D4 VQ4` |
 | `scar_core_d4_canon_shell_mul_f32` | `native/include/scar_math_2e_core.inc` | All | Multiplicador `0.0-ULP` de casca canônica `D4 VQ4` para LUT `char4` em SRAM |
 | `scar_core_d4_canon_inv_shell_mul_f32` | `native/include/scar_math_2e_core.inc` | All | Multiplicador inverso `0.0-ULP` de quantização inteira `[-5..+5]` da LUT `D4 VQ4` em SRAM |
-| `scar_core_qw4_sgm_row_mw_mul_f32` | `native/include/scar_math_2e_core.inc` | All | Limitante superior exato por modo (`0..9`) de `\|w_lat\|` na guarda de Hölder SGM (`8.0`/`3.25`/`2.0`/`2.5`/`3.625`/`4.5`/`4.0`/`3.5`) |
+| `scar_core_qw4_sgm_row_mw_mul_f32` | `native/include/scar_qw4_math.inc` | All | Limitante superior exato por modo (`0..9`) de `\|w_lat\|` na guarda de Hölder SGM (`8.0`/`3.25`/`2.0`/`2.5`/`3.625`/`4.5`/`4.0`/`3.5`) |
 | `SCAR_SCI2D_CODEC_TWISTED_DUAL_E8` | `native/include/scar_math_2e_core.inc` | All | Modo canônico `3u` `Twisted Dual-E8` (`16 B/blk64` códigos + escala `FP16`, `2.25 bpw`) |
 | `SCAR_SCI2D_CODEC_RACE4_TWISTED_E8` | `native/include/scar_math_2e_core.inc` | All | Modo canônico `4u` `Race-4×Rot Twisted-E8` (`16 B` códigos + `2 B` `rot_sel_u16` + escala `FP16`, `2.50 bpw`) |
 | `SCAR_SCI2D_CODEC_TWISTED_TRIPLE_E8` | `native/include/scar_math_2e_core.inc` | All | Modo canônico `5u` `Twisted Triple-E8` (`24 B/blk64` códigos + escala `FP16`, `3.25 bpw`) |

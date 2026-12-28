@@ -12066,25 +12066,25 @@ static int test_gate29_marco3_qw4_c99_engine_and_cli(void) {
                    scar_core_qw4_scache_alpha_f32(1023u, 1024u) < 1.0f &&
                    scar_core_qw4_scache_alpha_f32(5u, 1u) == scar_core_qw4_scache_alpha_f32(0u, 1u) &&
                    /* Zero-preserving 2^E saturation inv-RMS (normal, silent head, boundary & IEEE-754 extremes) */
-                   fabsf(scar_core_qw4_sat_inv_rms_2e_f32(1.0f, 0) - 0.9999995f) < 1.0e-5f &&
-                   fabsf(scar_core_qw4_sat_inv_rms_2e_f32(1.0f, -10) - 0.698673f) < 1.0e-5f &&
-                   fabsf(scar_core_qw4_sat_inv_rms_2e_f32(1.0f, -29) - 1.862645e-6f) < 1.0e-9f &&
-                   fabsf(scar_core_qw4_sat_inv_rms_2e_f32(1.0f, -30) - 9.313226e-7f) < 1.0e-9f &&
-                   scar_core_qw4_sat_inv_rms_2e_f32(1.0f, -135) > 2.0e-38f &&
-                   scar_core_qw4_sat_inv_rms_2e_f32(1.0f, -136) == 0.0f &&
-                   scar_core_qw4_sat_inv_rms_2e_f32(1.0f, INT32_MIN) == 0.0f &&
-                   fabsf(scar_core_qw4_sat_inv_rms_2e_f32(1.0f, INT32_MAX) - 1.0f) < 1.0e-6f &&
-                   scar_isfinite_f32(scar_core_qw4_sat_inv_rms_2e_f32(FLT_MAX, 0)) &&
-                   scar_isfinite_f32(scar_core_qw4_sat_inv_rms_2e_f32(FLT_MAX, -30)) &&
+                   fabsf(scar_core_sat_inv_rms_2e_f32(1.0f, 0) - 0.9999995f) < 1.0e-5f &&
+                   fabsf(scar_core_sat_inv_rms_2e_f32(1.0f, -10) - 0.698673f) < 1.0e-5f &&
+                   fabsf(scar_core_sat_inv_rms_2e_f32(1.0f, -29) - 1.862645e-6f) < 1.0e-9f &&
+                   fabsf(scar_core_sat_inv_rms_2e_f32(1.0f, -30) - 9.313226e-7f) < 1.0e-9f &&
+                   scar_core_sat_inv_rms_2e_f32(1.0f, -135) > 2.0e-38f &&
+                   scar_core_sat_inv_rms_2e_f32(1.0f, -136) == 0.0f &&
+                   scar_core_sat_inv_rms_2e_f32(1.0f, INT32_MIN) == 0.0f &&
+                   fabsf(scar_core_sat_inv_rms_2e_f32(1.0f, INT32_MAX) - 1.0f) < 1.0e-6f &&
+                   scar_isfinite_f32(scar_core_sat_inv_rms_2e_f32(FLT_MAX, 0)) &&
+                   scar_isfinite_f32(scar_core_sat_inv_rms_2e_f32(FLT_MAX, -30)) &&
                    /* R2 adversarial: small/subnormal mean_sq_y continuity across 19->20 & FTZ safety */
-                   fabsf(scar_core_qw4_sat_inv_rms_2e_f32(1.0e-20f, 19) - 5.2356e8f) < 1.0e6f &&
-                   fabsf(scar_core_qw4_sat_inv_rms_2e_f32(1.0e-20f, 20) - 1.0429e9f) < 2.0e6f &&
-                   fabsf(scar_core_qw4_sat_inv_rms_2e_f32(1.0e-42f, 0) - 1000.0f) < 1.0e-2f &&
-                   fabsf(scar_core_qw4_sat_inv_rms_2e_f32(1.0e-42f, 20) - 1.048576e9f) < 2.0e6f &&
-                   fabsf(scar_core_qw4_sat_inv_rms_2e_f32(1.0e-42f, 127) - 1.0e21f) < 1.0e18f &&
-                   scar_core_qw4_sat_inv_rms_2e_f32(0.0f, 0) == 0.0f &&
-                   scar_core_qw4_sat_inv_rms_2e_f32(-1.0f, 0) == 0.0f &&
-                   scar_core_qw4_sat_inv_rms_2e_f32((float)NAN, 0) == 0.0f,
+                   fabsf(scar_core_sat_inv_rms_2e_f32(1.0e-20f, 19) - 5.2356e8f) < 1.0e6f &&
+                   fabsf(scar_core_sat_inv_rms_2e_f32(1.0e-20f, 20) - 1.0429e9f) < 2.0e6f &&
+                   fabsf(scar_core_sat_inv_rms_2e_f32(1.0e-42f, 0) - 1000.0f) < 1.0e-2f &&
+                   fabsf(scar_core_sat_inv_rms_2e_f32(1.0e-42f, 20) - 1.048576e9f) < 2.0e6f &&
+                   fabsf(scar_core_sat_inv_rms_2e_f32(1.0e-42f, 127) - 1.0e21f) < 1.0e18f &&
+                   scar_core_sat_inv_rms_2e_f32(0.0f, 0) == 0.0f &&
+                   scar_core_sat_inv_rms_2e_f32(-1.0f, 0) == 0.0f &&
+                   scar_core_sat_inv_rms_2e_f32((float)NAN, 0) == 0.0f,
                    "Gate 29: scar_core_c1_{exp_rate,x_logistic,softpos,decay,logistic} & sat_inv_rms extreme/tail check failed");
         uint32_t h_cur[3] = {2u, 2u, 2u}, h_step[3] = {0}, h_com[3] = {0};
         CHECK_TRUE(scar_qw4_ple_pad_token_id(1, 2u, 128u) == 2u &&
@@ -12205,10 +12205,10 @@ static int test_gate29_marco3_qw4_c99_engine_and_cli(void) {
                        scar_core_qw4_biorth_age_factor_f32(10u, 20u, 0.9995f) == 1.0f &&
                        scar_core_qw4_biorth_age_factor_f32(2048u, 0u, 0.9995f) > 0.92f &&
                        scar_core_qw4_biorth_age_factor_f32(100000u, 0u, 0.9995f) > SCAR_QW4_BIORTH_AGE_FLOOR_F32 &&
-                       scar_core_qw4_loo_uniqueness_f32((float)NAN) == 0.0f &&
-                       scar_core_qw4_loo_uniqueness_f32(0.0f) == 0.0f &&
-                       scar_core_qw4_loo_uniqueness_f32(1.0f) == 1.0f &&
-                       scar_core_qw4_loo_uniqueness_f32(4.0f) == 0.5f &&
+                       scar_core_loo_uniqueness_f32((float)NAN) == 0.0f &&
+                       scar_core_loo_uniqueness_f32(0.0f) == 0.0f &&
+                       scar_core_loo_uniqueness_f32(1.0f) == 1.0f &&
+                       scar_core_loo_uniqueness_f32(4.0f) == 0.5f &&
                        /* Wave 2J-1b: Sink-excluded Tsallis-1.5 dispersion W_fast gate (zero log(), AGX-FTZ immune) */
                        scar_core_qw4_wfast_disp_gate_f32(1.0f, 1.0f) == 0.0f &&
                        scar_core_qw4_wfast_disp_gate_f32(1.0f, 1.0001f) == 0.0f &&
@@ -15136,9 +15136,9 @@ static int test_gate33_wave2d2_agent_pro_supersede_ring_fp16_and_v3_prefix_cache
                    scar_core_qw4_ring_fp16_encode_elem_u16(0.0f, 0) == 0u &&
                    scar_core_qw4_ring_fp16_encode_elem_u16(-0.0f, 0) == 0u &&
                    scar_core_qw4_ring_fp16_encode_elem_u16((float)NAN, 0) == 0u &&
-                   scar_core_qw4_ldexp_bits_f32(1.5f, -151) == 0.0f &&
-                   scar_core_qw4_ldexp_bits_f32(1.0f, -150) == 0.0f &&
-                   scar_core_qw4_ldexp_bits_f32(1.5f, -150) == 1.40129846e-45f &&
+                   scar_core_ldexp_bits_f32(1.5f, -151) == 0.0f &&
+                   scar_core_ldexp_bits_f32(1.0f, -150) == 0.0f &&
+                   scar_core_ldexp_bits_f32(1.5f, -150) == 1.40129846e-45f &&
                    scar_core_qw4_ring_fp16_decode_elem_f32(0x6600u, -161) == 0.0f,
                    "Gate 33: Ring FP16 zero/NaN sanitize & exact RNE subnormal boundary (rsh==24/25)");
         uint16_t h_inf = scar_core_qw4_ring_fp16_encode_elem_u16(INFINITY, SCAR_QW4_RING_FP16_EXP_MAX);
@@ -15745,19 +15745,19 @@ static int test_gate34_wave2d3_elastic_biorth_m8_reactive_brake(void) {
                    scar_core_qw4_biorth_bucket_from_proj( 1.0f, -1.0f, -1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 4u) == 1u &&
                    scar_core_qw4_biorth_bucket_from_proj(-1.0f,  1.0f, -1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 4u) == 2u &&
                    scar_core_qw4_biorth_bucket_from_proj( 1.0f,  1.0f, -1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 4u) == 3u &&
-                   scar_core_qw4_walsh_sign0_f32(0u) == 1.0f && scar_core_qw4_walsh_sign0_f32(1u) == -1.0f &&
-                   scar_core_qw4_walsh_sign1_f32(0u) == 1.0f && scar_core_qw4_walsh_sign1_f32(2u) == -1.0f,
+                   scar_core_walsh_sign0_f32(0u) == 1.0f && scar_core_walsh_sign0_f32(1u) == -1.0f &&
+                   scar_core_walsh_sign1_f32(0u) == 1.0f && scar_core_walsh_sign1_f32(2u) == -1.0f,
                    "Gate 34: Walsh-Rademacher orthogonal bucket routing");
 
         /* Overflow-safe m_8 margin & adaptive inv_temp under extreme +-FLT_MAX / NaN / 0 */
-        float h_ext = scar_core_qw4_top8_margin_term_f32(FLT_MAX, -FLT_MAX, 8u);
-        float m_ext = scar_core_qw4_top8_margin_finish_f32(h_ext);
-        float m_nan = scar_core_qw4_top8_margin_finish_f32((float)NAN);
+        float h_ext = scar_core_top8_margin_term_f32(FLT_MAX, -FLT_MAX, 8u);
+        float m_ext = scar_core_top8_margin_finish_f32(h_ext);
+        float m_nan = scar_core_top8_margin_finish_f32((float)NAN);
         CHECK_TRUE(scar_isfinite_f32(m_ext) && m_ext > 0.0f && m_nan == 0.0f,
                    "Gate 34: m_8 top8_margin extreme +-FLT_MAX & NaN immunity");
-        float g_flat  = scar_core_qw4_adaptive_inv_temp_f32(1.0f, 2.0f, 0.0f);
-        float g_sharp = scar_core_qw4_adaptive_inv_temp_f32(1.0f, 2.0f, 5.0f);
-        float g_off   = scar_core_qw4_adaptive_inv_temp_f32(1.0f, 0.0f, 0.0f);
+        float g_flat  = scar_core_adaptive_inv_temp_f32(1.0f, 2.0f, 0.0f);
+        float g_sharp = scar_core_adaptive_inv_temp_f32(1.0f, 2.0f, 5.0f);
+        float g_off   = scar_core_adaptive_inv_temp_f32(1.0f, 0.0f, 0.0f);
         CHECK_TRUE(g_off == 1.0f && g_flat == 3.0f && g_sharp > 1.0f && g_sharp < g_flat,
                    "Gate 34: adaptive_inv_temp monotonic sharper on flat logits & exact identity at gain==0");
 
@@ -15778,11 +15778,21 @@ static int test_gate34_wave2d3_elastic_biorth_m8_reactive_brake(void) {
         uint32_t r_np[6] = { 1u, 2u, 3u, 4u, 5u, 6u };
         CHECK_TRUE(scar_qw4_detect_recent_cycle(r_np, 6u, 6u, &lnext) == 0u && lnext == SCAR_QW4_VACUUM_TOKEN_SENTINEL,
                    "Gate 34: non-periodic returns 0");
+        const float f_inf34  = scar_bits_to_f32(0x7F800000u);
+        const float f_ninf34 = scar_bits_to_f32(0xFF800000u);
+        const float f_nan34  = scar_bits_to_f32(0x7FC00001u);
         CHECK_TRUE(scar_qw4_reactive_pen_f32(0, 2u, 0.0f) == 0.0f &&
                    scar_qw4_reactive_pen_f32(1, 0u, 0.5f) == 0.0f &&
                    scar_qw4_reactive_pen_f32(1, 2u, 0.0f) == SCAR_QW4_REACTIVE_DEFAULT_PEN_F32 &&
-                   scar_qw4_reactive_pen_f32(1, 2u, 2.0f) == 4.0f,
-                   "Gate 34: reactive_pen_f32 scaling & clamping");
+                   scar_qw4_reactive_pen_f32(1, 2u, 0.05f) == SCAR_QW4_REACTIVE_DEFAULT_PEN_F32 &&
+                   scar_qw4_reactive_pen_f32(1, 2u, 1.0f) == 2.0f &&
+                   scar_qw4_reactive_pen_f32(1, 2u, 2.0f) == 4.0f &&
+                   scar_qw4_reactive_pen_f32(1, 2u, 50.0f) == SCAR_QW4_REACTIVE_MAX_PEN_F32 &&
+                   scar_qw4_reactive_pen_f32(1, 2u, FLT_MAX) == SCAR_QW4_REACTIVE_MAX_PEN_F32 &&
+                   scar_qw4_reactive_pen_f32(1, 2u, f_inf34) == SCAR_QW4_REACTIVE_MAX_PEN_F32 &&
+                   scar_qw4_reactive_pen_f32(1, 2u, f_ninf34) == SCAR_QW4_REACTIVE_DEFAULT_PEN_F32 &&
+                   scar_qw4_reactive_pen_f32(1, 2u, f_nan34) == SCAR_QW4_REACTIVE_DEFAULT_PEN_F32,
+                   "Gate 34: reactive_pen_f32 monotonic scaling, clamping & +Inf/NaN Law-7 safety");
 
         /* Config validation fail-closed checks */
         ScarQw4EngineConfig c_ok;
@@ -16741,9 +16751,9 @@ static int test_gate37_wave2e2_biorth_kb8_squared_energy_and_coherent_drain(void
         float sum0 = 0.0f, sum1 = 0.0f, sum2 = 0.0f;
         float dot01 = 0.0f, dot02 = 0.0f, dot12 = 0.0f;
         for (uint32_t c = 0u; c < 256u; ++c) {
-            float s0 = scar_core_qw4_walsh_sign0_f32(c);
-            float s1 = scar_core_qw4_walsh_sign1_f32(c);
-            float s2 = scar_core_qw4_walsh_sign2_f32(c);
+            float s0 = scar_core_walsh_sign0_f32(c);
+            float s1 = scar_core_walsh_sign1_f32(c);
+            float s2 = scar_core_walsh_sign2_f32(c);
             sum0 += s0; sum1 += s1; sum2 += s2;
             dot01 += s0 * s1; dot02 += s0 * s2; dot12 += s1 * s2;
         }
@@ -16779,10 +16789,10 @@ static int test_gate37_wave2e2_biorth_kb8_squared_energy_and_coherent_drain(void
                 memset(gmat, 0, sizeof(gmat));
                 for (uint32_t c = 0u; c < hds[hi]; ++c) {
                     float wv[7] = {
-                        scar_core_qw4_walsh_sign0_f32(c), scar_core_qw4_walsh_sign1_f32(c),
-                        scar_core_qw4_walsh_sign2_f32(c), scar_core_qw4_walsh_sign3_f32(c),
-                        scar_core_qw4_walsh_sign4_f32(c), scar_core_qw4_walsh_sign5_f32(c),
-                        scar_core_qw4_walsh_sign6_f32(c)
+                        scar_core_walsh_sign0_f32(c), scar_core_walsh_sign1_f32(c),
+                        scar_core_walsh_sign2_f32(c), scar_core_walsh_sign3_f32(c),
+                        scar_core_walsh_sign4_f32(c), scar_core_walsh_sign5_f32(c),
+                        scar_core_walsh_sign6_f32(c)
                     };
                     for (int a = 0; a < 7; ++a) {
                         wsum[a] += wv[a];
@@ -16820,13 +16830,13 @@ static int test_gate37_wave2e2_biorth_kb8_squared_energy_and_coherent_drain(void
             float v_sub[4]  = { 1.0e-42f, -2.0e-42f, 0.0f, 3.0e-42f };
             float v_opp[4]  = { -1.0e-42f, 2.0e-42f, 0.0f, -3.0e-42f };
             float v_nan[4]  = { (float)NAN, 1.0f, 0.0f, 0.0f };
-            CHECK_TRUE(scar_core_qw4_vec_cos_2e_f32(v_zero, v_zero, 4u) == 1.0f &&
-                       scar_core_qw4_vec_cos_2e_f32(v_zero, v_big,  4u) == 0.0f &&
-                       fabsf(scar_core_qw4_vec_cos_2e_f32(v_big, v_big, 4u) - 1.0f) < 1e-5f &&
-                       fabsf(scar_core_qw4_vec_cos_2e_f32(v_sub, v_sub, 4u) - 1.0f) < 1e-5f &&
-                       fabsf(scar_core_qw4_vec_cos_2e_f32(v_sub, v_opp, 4u) + 1.0f) < 1e-5f &&
-                       scar_isfinite_f32(scar_core_qw4_vec_cos_2e_f32(v_nan, v_big, 4u)),
-                       "Gate 37A/2G-2: scar_core_qw4_vec_cos_2e_f32 Law-7 extremes");
+            CHECK_TRUE(scar_core_vec_cos_2e_f32(v_zero, v_zero, 4u) == 1.0f &&
+                       scar_core_vec_cos_2e_f32(v_zero, v_big,  4u) == 0.0f &&
+                       fabsf(scar_core_vec_cos_2e_f32(v_big, v_big, 4u) - 1.0f) < 1e-5f &&
+                       fabsf(scar_core_vec_cos_2e_f32(v_sub, v_sub, 4u) - 1.0f) < 1e-5f &&
+                       fabsf(scar_core_vec_cos_2e_f32(v_sub, v_opp, 4u) + 1.0f) < 1e-5f &&
+                       scar_isfinite_f32(scar_core_vec_cos_2e_f32(v_nan, v_big, 4u)),
+                       "Gate 37A/2G-2: scar_core_vec_cos_2e_f32 Law-7 extremes");
         }
 
         /* Passive novel fact vs frequently attended low-surprise filler AND aged recall-saturated slot (anti-freeze M_sub<=hd) */
@@ -16836,27 +16846,27 @@ static int test_gate37_wave2e2_biorth_kb8_squared_energy_and_coherent_drain(void
         CHECK_TRUE(passive_novel > boring_popular &&
                    passive_novel > SCAR_QW4_BIORTH_RECALL_CAP_F32 * SCAR_QW4_BIORTH_AGE_FLOOR_F32 &&
                    scar_core_qw4_biorth_base_sal_f32(FLT_MAX, 1.0f) == SCAR_QW4_BIORTH_SAL_CAP_F32 &&
-                   scar_core_qw4_walsh_mask8_f32(0x100u, 0x100u) == 1.0f &&
+                   scar_core_walsh_mask8_f32(0x100u, 0x100u) == 1.0f &&
                    scar_core_qw4_biorth_route_bucket_ex_f32(w_probe, 0u, 8u, 1u) == 0u &&
                    scar_core_qw4_biorth_route_bucket_ex_f32(w_probe, 0u, 8u, 32u) < 32u,
                    "Gate 37A/2G-2: passive novel fact outscores popular filler and aged recall cap (1.40*0.85=1.19 < 1.3725) + walsh mask8/route");
 
         /* Squared Behrens-Scharf cand/slot score IEEE-754 & FTZ/overflow safety */
-        float c_norm = scar_core_qw4_biorth_cand_score_f32(0.75f, 0.80f);
-        float s_norm = scar_core_qw4_biorth_slot_score_f32(0.50f, 0.80f, 1.0f);
-        float s_ftz  = scar_core_qw4_biorth_slot_score_f32(1.0e-20f, 1.0e20f, 1.0f);
-        float s_ftz2 = scar_core_qw4_biorth_slot_score_f32(1.0e-20f, 1.0e38f, 1.0e-20f);
-        float s_ovf  = scar_core_qw4_biorth_slot_score_f32(1.0f, FLT_MAX, 2.0f);
+        float c_norm = scar_core_biorth_cand_score_f32(0.75f, 0.80f);
+        float s_norm = scar_core_biorth_slot_score_f32(0.50f, 0.80f, 1.0f);
+        float s_ftz  = scar_core_biorth_slot_score_f32(1.0e-20f, 1.0e20f, 1.0f);
+        float s_ftz2 = scar_core_biorth_slot_score_f32(1.0e-20f, 1.0e38f, 1.0e-20f);
+        float s_ovf  = scar_core_biorth_slot_score_f32(1.0f, FLT_MAX, 2.0f);
         CHECK_TRUE(fabsf(c_norm - 0.60f) < 1e-6f &&
                    fabsf(s_norm - 0.20f) < 1e-6f &&
                    scar_isfinite_f32(s_ftz) && s_ftz > 0.0f &&
                    scar_isfinite_f32(s_ftz2) && s_ftz2 > 0.0f &&
                    scar_isfinite_f32(s_ovf) && s_ovf <= FLT_MAX &&
-                   scar_core_qw4_biorth_cand_score_f32((float)NAN, 1.0f) == 0.0f &&
-                   scar_core_qw4_biorth_cand_score_f32(0.5f, (float)NAN) == 0.0f &&
-                   scar_core_qw4_biorth_slot_score_f32((float)NAN, 1.0f, 1.0f) == 0.0f &&
-                   scar_core_qw4_biorth_slot_score_f32(0.5f, -1.0f, 1.0f) == 0.0f &&
-                   scar_core_qw4_biorth_slot_score_f32(0.5f, 1.0f, -1.0f) == 0.0f,
+                   scar_core_biorth_cand_score_f32((float)NAN, 1.0f) == 0.0f &&
+                   scar_core_biorth_cand_score_f32(0.5f, (float)NAN) == 0.0f &&
+                   scar_core_biorth_slot_score_f32((float)NAN, 1.0f, 1.0f) == 0.0f &&
+                   scar_core_biorth_slot_score_f32(0.5f, -1.0f, 1.0f) == 0.0f &&
+                   scar_core_biorth_slot_score_f32(0.5f, 1.0f, -1.0f) == 0.0f,
                    "Gate 37A: squared Behrens-Scharf scorers IEEE-754/FTZ/overflow safe");
     }
 
@@ -17147,36 +17157,36 @@ static int test_gate37_wave2e2_biorth_kb8_squared_energy_and_coherent_drain(void
 
         /* Stage A-1 (Wave 2H-1): packed 32-bit knorm + unit_row_2e_knorm extremes + biorth_all_full + streaming SCARQW4P */
         {
-            CHECK_TRUE(scar_core_qw4_knorm_pack_u32(0.0f, 0) == 0u &&
-                       scar_core_qw4_knorm_pack_u32(NAN, 0) == 0u &&
-                       scar_core_qw4_knorm_pack_u32(INFINITY, 0) == 0u &&
-                       scar_core_qw4_knorm_valid_u32(0u) == 1 &&
-                       scar_core_qw4_knorm_valid_u32(1u) == 0 &&
-                       scar_core_qw4_knorm_valid_u32(107u << 23u) == 0 &&
-                       scar_core_qw4_knorm_valid_u32(393u << 23u) == 0,
+            CHECK_TRUE(scar_core_knorm_pack_u32(0.0f, 0) == 0u &&
+                       scar_core_knorm_pack_u32(NAN, 0) == 0u &&
+                       scar_core_knorm_pack_u32(INFINITY, 0) == 0u &&
+                       scar_core_knorm_valid_u32(0u) == 1 &&
+                       scar_core_knorm_valid_u32(1u) == 0 &&
+                       scar_core_knorm_valid_u32(107u << 23u) == 0 &&
+                       scar_core_knorm_valid_u32(393u << 23u) == 0,
                        "Stage A-1: knorm fail-closed zero/NaN/Inf/OOB");
-            uint32_t pk1 = scar_core_qw4_knorm_pack_u32(0.75f, 12);
+            uint32_t pk1 = scar_core_knorm_pack_u32(0.75f, 12);
             float um = 0.0f; int ue = 0;
-            scar_core_qw4_knorm_unpack_f32(pk1, &um, &ue);
-            CHECK_TRUE(scar_core_qw4_knorm_valid_u32(pk1) == 1 && um == 0.75f && ue == 12,
+            scar_core_knorm_unpack_f32(pk1, &um, &ue);
+            CHECK_TRUE(scar_core_knorm_valid_u32(pk1) == 1 && um == 0.75f && ue == 12,
                        "Stage A-1: knorm 0.0-ULP round-trip");
-            uint32_t pk_hi = scar_core_qw4_knorm_pack_u32(0.99999994f, 134);
-            uint32_t pk_lo = scar_core_qw4_knorm_pack_u32(0.5f, -148);
-            CHECK_TRUE(scar_core_qw4_knorm_valid_u32(pk_hi) == 1 && scar_core_qw4_knorm_valid_u32(pk_lo) == 1,
+            uint32_t pk_hi = scar_core_knorm_pack_u32(0.99999994f, 134);
+            uint32_t pk_lo = scar_core_knorm_pack_u32(0.5f, -148);
+            CHECK_TRUE(scar_core_knorm_valid_u32(pk_hi) == 1 && scar_core_knorm_valid_u32(pk_lo) == 1,
                        "Stage A-1: knorm extreme exponent bounds [-148, +134]");
 
             /* unit_row_2e_knorm on +-FLT_MAX, 1e-42 subnormal, NaN, and normal vectors */
             float v_max[4] = { FLT_MAX, -FLT_MAX, 0.0f, 0.0f };
             uint32_t kn_max = scar_qw4_unit_row_2e_knorm_f32(v_max, v_max, 4u);
-            scar_core_qw4_knorm_unpack_f32(kn_max, &um, &ue);
-            CHECK_TRUE(scar_core_qw4_knorm_valid_u32(kn_max) == 1 && ue >= 128 &&
+            scar_core_knorm_unpack_f32(kn_max, &um, &ue);
+            CHECK_TRUE(scar_core_knorm_valid_u32(kn_max) == 1 && ue >= 128 &&
                        fabsf(v_max[0] - 0.70710677f) < 1e-5f && fabsf(v_max[1] + 0.70710677f) < 1e-5f,
                        "Stage A-1: unit_row_2e_knorm +-FLT_MAX no overflow");
 
             float v_sub[4] = { 1.0e-42f, 0.0f, -1.0e-42f, 0.0f };
             uint32_t kn_sub = scar_qw4_unit_row_2e_knorm_f32(v_sub, v_sub, 4u);
-            scar_core_qw4_knorm_unpack_f32(kn_sub, &um, &ue);
-            CHECK_TRUE(scar_core_qw4_knorm_valid_u32(kn_sub) == 1 && ue < -130 &&
+            scar_core_knorm_unpack_f32(kn_sub, &um, &ue);
+            CHECK_TRUE(scar_core_knorm_valid_u32(kn_sub) == 1 && ue < -130 &&
                        fabsf(v_sub[0] - 0.70710677f) < 1e-4f,
                        "Stage A-1: unit_row_2e_knorm 1e-42 subnormal FTZ-safe");
 
@@ -17191,14 +17201,14 @@ static int test_gate37_wave2e2_biorth_kb8_squared_energy_and_coherent_drain(void
 
             /* Stage A-1 Post-Review fixes: proj_sq_ok bounds, single-source recompute_ginv_head_f64,
              * forged v1/non-slim v2 PrefixCache rejection, and active sc_bknorm == 0u rejection */
-            CHECK_TRUE(scar_core_qw4_biorth_proj_sq_ok_f32(0.0f) == 1 &&
-                       scar_core_qw4_biorth_proj_sq_ok_f32(-5.0e-5f) == 1 &&
-                       scar_core_qw4_biorth_proj_sq_ok_f32(1.005f) == 1 &&
-                       scar_core_qw4_biorth_proj_sq_ok_f32(-1.0e-3f) == 0 &&
-                       scar_core_qw4_biorth_proj_sq_ok_f32(1.02f) == 0 &&
-                       scar_core_qw4_biorth_proj_sq_ok_f32(NAN) == 0 &&
-                       scar_core_qw4_biorth_proj_sq_ok_f32(INFINITY) == 0,
-                       "Stage A-1: scar_core_qw4_biorth_proj_sq_ok_f32 bounds");
+            CHECK_TRUE(scar_core_biorth_proj_sq_ok_f32(0.0f) == 1 &&
+                       scar_core_biorth_proj_sq_ok_f32(-5.0e-5f) == 1 &&
+                       scar_core_biorth_proj_sq_ok_f32(1.005f) == 1 &&
+                       scar_core_biorth_proj_sq_ok_f32(-1.0e-3f) == 0 &&
+                       scar_core_biorth_proj_sq_ok_f32(1.02f) == 0 &&
+                       scar_core_biorth_proj_sq_ok_f32(NAN) == 0 &&
+                       scar_core_biorth_proj_sq_ok_f32(INFINITY) == 0,
+                       "Stage A-1: scar_core_biorth_proj_sq_ok_f32 bounds");
 
             {
                 float kh[2u * 4u] = { 1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f };
@@ -18451,27 +18461,27 @@ static int test_gate40_wave2k1_engram_reader_biorth_nope_and_dry(void) {
                    scar_core_qw4_biorth_route_bucket_ex_f32(k_t1, 0u, 128u, 32u) < 32u,
                    "Gate 40b: SO(2) proper-time invariance of NoPE H_8 bucket routing");
 
-        /* scar_core_qw4_biorth_fallback_g2_f32, scar_qw4_biorth_fallback_g2_f64 & scar_core_qw4_auto_biorth_buckets */
+        /* scar_core_biorth_fallback_g2_f32, scar_qw4_biorth_fallback_g2_f64 & scar_core_qw4_auto_biorth_buckets */
         const float s_nan = scar_bits_to_f32(0x7F800001u);
         const float p_inf = scar_bits_to_f32(0x7F800000u);
         const float n_inf = scar_bits_to_f32(0xFF800000u);
         const double s_nan64 = scar_bits_to_f64(0x7FF0000000000001ULL);
         const double p_inf64 = scar_bits_to_f64(0x7FF0000000000000ULL);
-        CHECK_TRUE(scar_core_qw4_biorth_fallback_g2_f32(s_nan) == 1.0f &&
-                   scar_core_qw4_biorth_fallback_g2_f32(p_inf) == 1.0f &&
-                   scar_core_qw4_biorth_fallback_g2_f32(n_inf) == 1.0f &&
-                   scar_core_qw4_biorth_fallback_g2_f32(1.0f)  == 1.0f &&
-                   scar_core_qw4_biorth_fallback_g2_f32(-1.0f) == 1.0f &&
-                   scar_core_qw4_biorth_fallback_g2_f32(1.5f)  == 1.0f &&
-                   scar_f32_to_bits(scar_core_qw4_biorth_fallback_g2_f32(-0.0f)) == 0u &&
-                   scar_core_qw4_biorth_fallback_g2_f32(-0.5f) == 0.25f &&
+        CHECK_TRUE(scar_core_biorth_fallback_g2_f32(s_nan) == 1.0f &&
+                   scar_core_biorth_fallback_g2_f32(p_inf) == 1.0f &&
+                   scar_core_biorth_fallback_g2_f32(n_inf) == 1.0f &&
+                   scar_core_biorth_fallback_g2_f32(1.0f)  == 1.0f &&
+                   scar_core_biorth_fallback_g2_f32(-1.0f) == 1.0f &&
+                   scar_core_biorth_fallback_g2_f32(1.5f)  == 1.0f &&
+                   scar_f32_to_bits(scar_core_biorth_fallback_g2_f32(-0.0f)) == 0u &&
+                   scar_core_biorth_fallback_g2_f32(-0.5f) == 0.25f &&
                    scar_qw4_biorth_fallback_g2_f64(5.4e39)     == 1.0f &&
                    scar_qw4_biorth_fallback_g2_f64(-5.4e39)    == 1.0f &&
                    scar_qw4_biorth_fallback_g2_f64(s_nan64)    == 1.0f &&
                    scar_qw4_biorth_fallback_g2_f64(p_inf64)    == 1.0f &&
                    scar_f32_to_bits(scar_qw4_biorth_fallback_g2_f64(-0.0)) == 0u &&
                    scar_qw4_biorth_fallback_g2_f64(-0.5)       == 0.25f,
-                   "Gate 40b: scar_core_qw4_biorth_fallback_g2_f32 & scar_qw4_biorth_fallback_g2_f64 IEEE-754/FLT_MAX bounds");
+                   "Gate 40b: scar_core_biorth_fallback_g2_f32 & scar_qw4_biorth_fallback_g2_f64 IEEE-754/FLT_MAX bounds");
         ScarMmapView mm_chk = SCAR_MMAP_VIEW_INIT;
         ScarMmapView mm_chk2;
         scar_mmap_view_init(&mm_chk2);
@@ -19305,8 +19315,8 @@ static int test_gate42_wave2l1_moe_lru_budget_s3fifo_and_4k_dma_dry(void) {
 }
 
 /* ============================================================================
- * Gate 43: Wave 2L-2 MDL <think> Brake, Soft Clause-Boundary Grace, Law-7 2^E
- *          Raw-Scale m_8 Unscaling, Pre-Temp Repulsion & Guarded NoPE Supersede
+ * Gate 43: Wave 2L-2 / Exp 5 MDL <think> Brake, Soft Clause-Boundary Grace,
+ *          Pre-Penalty Raw-Scale m_8, Non-Stacking Pre-Temp Repulsion & Supersede
  * ============================================================================ */
 static int test_gate43_wave2l2_mdl_grace_m8_repulsion_and_supersede(void) {
     /* 43a: scar_qw4_detect_think_loop_mdl bounds, zero OOB aliasing & exact thresholds */
@@ -19392,29 +19402,27 @@ static int test_gate43_wave2l2_mdl_grace_m8_repulsion_and_supersede(void) {
                    "Gate 43b: budget < 64 enforces exact hard close with grace=0");
     }
 
-    /* 43c: Law-7 2^E scar_core_qw4_unscale_m8_2e_f32 & scar_core_qw4_sanitize_inv_temp_f32 */
+    /* 43c: Law-7 2^E scar_core_sanitize_inv_temp_f32 & Exp-5 non-stacking scar_core_qw4_repulsion_pen_f32 */
     const float f_nan = scar_bits_to_f32(0x7FC00001u);
     const float f_inf = scar_bits_to_f32(0x7F800000u);
     const float f_sub = scar_bits_to_f32(0x00000004u); /* tiny subnormal ~5.6e-45 */
-    CHECK_TRUE(scar_core_qw4_sanitize_inv_temp_f32(16.0f) == 16.0f &&
-               scar_core_qw4_sanitize_inv_temp_f32(f_sub) == f_sub &&
-               scar_core_qw4_sanitize_inv_temp_f32(0.0f) == 1.0f &&
-               scar_core_qw4_sanitize_inv_temp_f32(-2.0f) == 1.0f &&
-               scar_core_qw4_sanitize_inv_temp_f32(f_nan) == 1.0f &&
-               scar_core_qw4_sanitize_inv_temp_f32(f_inf) == 1.0f,
-               "Gate 43c: scar_core_qw4_sanitize_inv_temp_f32 Law-7 bit-level checks");
-    CHECK_TRUE(scar_core_qw4_unscale_m8_2e_f32(0.0f, 16.0f) == 0.0f &&
-               scar_core_qw4_unscale_m8_2e_f32(-1.0f, 16.0f) == 0.0f &&
-               scar_core_qw4_unscale_m8_2e_f32(f_nan, 16.0f) == 0.0f &&
-               scar_core_qw4_unscale_m8_2e_f32(f_inf, 16.0f) == 0.0f &&
-               scar_core_qw4_unscale_m8_2e_f32(1.0f, 0.0f) == 0.0f &&
-               scar_core_qw4_unscale_m8_2e_f32(1.0f, f_nan) == 0.0f &&
-               scar_core_qw4_unscale_m8_2e_f32(1.2345f, 1.0f) == 1.2345f &&
-               fabsf(scar_core_qw4_unscale_m8_2e_f32(16.0f, 16.0f) - 1.0f) < 1e-6f &&
-               fabsf(scar_core_qw4_unscale_m8_2e_f32(f_sub, f_sub) - 1.0f) < 1e-6f &&
-               scar_core_qw4_unscale_m8_2e_f32(1.0e35f, 1.0e-30f) == SCAR_FLT_MAX_F32 &&
-               scar_core_qw4_unscale_m8_2e_f32(1.0e-35f, 1.0e30f) == 0.0f,
-               "Gate 43c: scar_core_qw4_unscale_m8_2e_f32 subnormal/overflow/NaN immunity");
+    CHECK_TRUE(scar_core_sanitize_inv_temp_f32(16.0f) == 16.0f &&
+               scar_core_sanitize_inv_temp_f32(f_sub) == f_sub &&
+               scar_core_sanitize_inv_temp_f32(0.0f) == 1.0f &&
+               scar_core_sanitize_inv_temp_f32(-2.0f) == 1.0f &&
+               scar_core_sanitize_inv_temp_f32(f_nan) == 1.0f &&
+               scar_core_sanitize_inv_temp_f32(f_inf) == 1.0f,
+               "Gate 43c: scar_core_sanitize_inv_temp_f32 Law-7 bit-level checks");
+    CHECK_TRUE(scar_core_qw4_repulsion_pen_f32(0, 0, 5.0f, 8.0f) == 0.0f &&
+               scar_core_qw4_repulsion_pen_f32(1, 0, 1.0f, 2.0f) == 1.0f &&
+               scar_core_qw4_repulsion_pen_f32(0, 1, 1.0f, 2.0f) == 2.0f &&
+               scar_core_qw4_repulsion_pen_f32(1, 1, 1.0f, 2.0f) == 2.0f &&
+               scar_core_qw4_repulsion_pen_f32(1, 1, 50.0f, 8.0f) == 50.0f &&
+               scar_core_qw4_repulsion_pen_f32(1, 1, -3.0f, f_nan) == 0.0f &&
+               scar_core_qw4_repulsion_pen_f32(1, 1, f_nan, 2.0f) == 2.0f &&
+               scar_core_qw4_repulsion_pen_f32(1, 0, f_inf, 0.0f) == SCAR_FLT_MAX_F32 &&
+               scar_core_qw4_repulsion_pen_f32(1, 1, scar_bits_to_f32(0x80000000u), -1.0f) == 0.0f,
+               "Gate 43c: Exp-5 scar_core_qw4_repulsion_pen_f32 non-stacking max(al, r) & Law-7 extremes");
 
     /* 43d: Guarded NoPE supersede predicate (pure-bit total order: fail-closed on NaN/sNaN/+-Inf/+-0.0 & subnormal ordering) */
     const float f_snan = scar_bits_to_f32(0x7F800001u);
@@ -19471,10 +19479,105 @@ static int test_gate43_wave2l2_mdl_grace_m8_repulsion_and_supersede(void) {
                     m1.cap_margin_m8 > 0.0f &&
                     fabsf(m16.cap_margin_m8 - m1.cap_margin_m8) < 1.0e-4f) {
                     uint32_t top0 = m16.chosen_token;
+                    float raw_logits_rep[128];
                     if (scar_qw4_cpu_set_readout_params(e16, 16.0f, 0.0f, 50.0f) == 0 &&
-                        scar_qw4_cpu_step_token(e16, top0, NULL, &m_rep) == 0 &&
+                        scar_qw4_cpu_step_token(e16, top0, raw_logits_rep, &m_rep) == 0 &&
                         m_rep.chosen_token != top0 && m_rep.delta_bytes == 0) {
-                        ok43e = 1;
+                        /* Exp 5: Verify raw-vs-post-penalty m_8 actually diverges (non-tautology) while cap_margin_m8 matches raw! */
+                        uint32_t hist_t[20];
+                        uint32_t n_hist = 2u;
+                        hist_t[0] = 5u; hist_t[1] = top0;
+                        float ref_raw_m8 = scar_top8_cap_margin_f32(raw_logits_rep, 128u);
+                        int raw_ok = (fabsf(m_rep.cap_margin_m8 - ref_raw_m8) < 1.0e-5f) ? 1 : 0;
+                        int saw_div = 0;
+                        {
+                            float post_lg[128];
+                            memcpy(post_lg, raw_logits_rep, sizeof(post_lg));
+                            post_lg[5u]   = scar_core_sanitize_f32(post_lg[5u] - 50.0f);
+                            if (top0 != 5u && top0 < 128u) post_lg[top0] = scar_core_sanitize_f32(post_lg[top0] - 50.0f);
+                            if (fabsf(scar_top8_cap_margin_f32(post_lg, 128u) - ref_raw_m8) > 1.0e-2f) saw_div = 1;
+                        }
+                        /* If step-2 didn't hit a raw top-8 token, step greedy tokens until a penalized token hits top-8! */
+                        uint32_t next_t = m_rep.chosen_token;
+                        for (uint32_t st = 0u; raw_ok && !saw_div && st < 16u; ++st) {
+                            ScarQw4StepMetrics ms = { 0 };
+                            if (scar_qw4_cpu_step_token(e16, next_t, raw_logits_rep, &ms) != 0) { raw_ok = 0; break; }
+                            if (n_hist < 20u) hist_t[n_hist++] = next_t;
+                            float rm8 = scar_top8_cap_margin_f32(raw_logits_rep, 128u);
+                            if (!(fabsf(ms.cap_margin_m8 - rm8) < 1.0e-5f)) { raw_ok = 0; break; }
+                            float post_lg[128];
+                            memcpy(post_lg, raw_logits_rep, sizeof(post_lg));
+                            for (uint32_t h = 0u; h < n_hist; ++h) {
+                                int dup = 0;
+                                for (uint32_t p = 0u; p < h; ++p) if (hist_t[p] == hist_t[h]) { dup = 1; break; }
+                                if (!dup && hist_t[h] < 128u) post_lg[hist_t[h]] = scar_core_sanitize_f32(post_lg[hist_t[h]] - 50.0f);
+                            }
+                            if (fabsf(scar_top8_cap_margin_f32(post_lg, 128u) - rm8) > 1.0e-2f) saw_div = 1;
+                            next_t = ms.chosen_token;
+                        }
+                        /* Exp 5: C99 E2E non-stacking & prefix-vs-cycle repulsion proof under active period-2 cycle {78u,52u}
+                         * + recent-only prefix 14u. Dyadic inv_temp=0.25f (2^-2) + al_pen=1.0f (r_pen=2.0f):
+                         *   - Non-stacking keeps 78u inside Tsallis-1.5 support (p_ns[78] > 1e-3) while old 3x stacking (-5.0f) kicks 78u out.
+                         *   - Prefix 14u gets -1.0f (p_ns[14] ~ 0.164) while erroneously giving 14u cycle penalty -2.0f drops p_ac[14] ~ 0.086. */
+                        int ns_ok = 0;
+                        ScarQw4EngineConfig crx;
+                        scar_qw4_default_engine_config(&crx);
+                        crx.inv_temp           = 0.25f;
+                        crx.auto_cap_gain      = 0.0f;
+                        crx.anti_loop_pen      = 1.0f;
+                        crx.reactive_anti_loop = 1;
+                        ScarQw4CpuEngine* erx = NULL;
+                        if (scar_qw4_cpu_open(p_m, p_e, p_b, NULL, &crx, &erx) == 0 && erx != NULL) {
+                            const uint32_t cyc_seq[5] = { 14u, 78u, 52u, 78u, 52u };
+                            float raw_c[128];
+                            ScarQw4StepMetrics mc = { 0 };
+                            int step_ok = 1;
+                            for (uint32_t k = 0u; k < 5u; ++k) {
+                                if (scar_qw4_cpu_step_token(erx, cyc_seq[k], raw_c, &mc) != 0) { step_ok = 0; break; }
+                            }
+                            if (step_ok) {
+                                /* Reference 1 (Exp 5 non-stacking):   14u -> -1.0, 78u -> -2.0, 52u -> -2.0 (max once), then *0.25.
+                                 * Reference 2 (old 3x stacking):      14u -> -1.0, 78u -> -5.0 (al+2r), 52u -> -3.0 (al+r), then *0.25.
+                                 * Reference 3 (broken prefix->cycle): 14u -> -2.0, 78u -> -2.0, 52u -> -2.0, then *0.25. */
+                                float lg_ns[128], lg_st[128], lg_ac[128], p_ns[128], p_st[128], p_ac[128];
+                                for (uint32_t i = 0u; i < 128u; ++i) {
+                                    float base = scar_core_sanitize_f32(raw_c[i]);
+                                    float v_ns = base, v_st = base, v_ac = base;
+                                    if (i == 14u)      { v_ns -= 1.0f; v_st -= 1.0f; v_ac -= 2.0f; }
+                                    else if (i == 78u) { v_ns -= 2.0f; v_st -= 5.0f; v_ac -= 2.0f; }
+                                    else if (i == 52u) { v_ns -= 2.0f; v_st -= 3.0f; v_ac -= 2.0f; }
+                                    lg_ns[i] = scar_core_sanitize_f32(v_ns * 0.25f);
+                                    lg_st[i] = scar_core_sanitize_f32(v_st * 0.25f);
+                                    lg_ac[i] = scar_core_sanitize_f32(v_ac * 0.25f);
+                                }
+                                scar_tsallis15_probs_f32(lg_ns, p_ns, NULL, 128);
+                                scar_tsallis15_probs_f32(lg_st, p_st, NULL, 128);
+                                scar_tsallis15_probs_f32(lg_ac, p_ac, NULL, 128);
+                                uint32_t supp_ns = 0u;
+                                float mp_ns = 0.0f, mp_st = 0.0f, mp_ac = 0.0f;
+                                for (uint32_t i = 0u; i < 128u; ++i) {
+                                    if (p_ns[i] > 0.0f) { supp_ns++; if (p_ns[i] > mp_ns) mp_ns = p_ns[i]; }
+                                    if (p_st[i] > 0.0f) { if (p_st[i] > mp_st) mp_st = p_st[i]; }
+                                    if (p_ac[i] > 0.0f) { if (p_ac[i] > mp_ac) mp_ac = p_ac[i]; }
+                                }
+                                float u_qmc = scar_core_noble8_qmc_u01_f32(4ULL, 0, 0);
+                                uint32_t tok_ns = scar_tsallis15_select_qmc_u32(p_ns, 0u, 128u, u_qmc);
+                                float raw_m8_c = scar_top8_cap_margin_f32(raw_c, 128u);
+                                int dist_diff = (p_ns[78u] > 1.0e-3f && p_st[78u] == 0.0f &&
+                                                 fabsf(mp_ns - mp_st) > 1.0e-3f &&
+                                                 p_ns[14u] > p_ac[14u] + 1.0e-2f &&
+                                                 fabsf(mp_ns - mp_ac) > 5.0e-3f) ? 1 : 0;
+                                if (dist_diff &&
+                                    mc.support_size == supp_ns &&
+                                    mc.chosen_token == tok_ns &&
+                                    fabsf(mc.max_prob - mp_ns) < 1.0e-5f &&
+                                    fabsf(mc.cap_margin_m8 - raw_m8_c) < 1.0e-5f) {
+                                    ns_ok = 1;
+                                }
+                            }
+                            scar_qw4_cpu_close(erx);
+                        }
+                        if (raw_ok && saw_div && ns_ok) ok43e = 1;
                     }
                 }
             }
@@ -19505,7 +19608,7 @@ static int test_gate43_wave2l2_mdl_grace_m8_repulsion_and_supersede(void) {
         CHECK_TRUE(scar_test_cli_rejected_cleanly(system(cmd43)), "Gate 43f: serve rejects --self-test --port");
     }
 
-    printf("[PASS] Gate 43: Wave 2L-2 MDL <think> Brake, Soft Clause Grace, 2^E Unscale m_8, Pre-Temp Repulsion & Guarded NoPE Supersede\n");
+    printf("[PASS] Gate 43: Wave 2L-2 / Exp 5 MDL <think> Brake, Soft Clause Grace, Pre-Penalty Raw m_8, Non-Stacking Pre-Temp Repulsion & Guarded NoPE Supersede\n");
     return 0;
 }
 
@@ -19936,7 +20039,7 @@ static int test_gate46_wave2m3_always_on_m8_uscar_and_topo_validators(void) {
                    "Gate 46b: MoE adversarial & orphaned shared rejections");
     }
 
-    /* 46c: Always-on exact cap_margin_m8 on C99 CPU when auto_cap_gain==0 (0.0-ULP logit/token parity + exact scar_top8_cap_margin_zmax_f32)
+    /* 46c: Always-on exact cap_margin_m8 on C99 CPU when auto_cap_gain==0 (0.0-ULP logit/token parity + exact scar_top8_cap_margin_f32)
      *      & scar_qw4_cpu_uscar_remember_tokens via unified scar_qw4_uscar_mint_from_cap_rows(io_hdr_opt=NULL) */
     {
         const unsigned long pid = (unsigned long)getpid();
@@ -19962,11 +20065,8 @@ static int test_gate46_wave2m3_always_on_m8_uscar_and_topo_validators(void) {
         ScarQw4StepMetrics m = { 0 };
         CHECK_TRUE(scar_qw4_cpu_step_token_ex(ec, 7u, 0u, logits, &m) == 0 && m.delta_bytes == 0,
                    "Gate 46c: step token");
-        /* Reference exact raw-scale m_8 computed directly from logits[128] scaled by inv_temp=16 */
-        float scaled[128];
-        for (uint32_t i = 0u; i < 128u; ++i) scaled[i] = scar_clamp_f64_to_f32((double)scar_core_sanitize_f32(logits[i]) * 16.0);
-        float zm_ref = 0.0f;
-        float ref_m8 = scar_core_qw4_unscale_m8_2e_f32(scar_top8_cap_margin_zmax_f32(scaled, 128u, &zm_ref), 16.0f);
+        /* Exp 5: Reference exact pre-penalty raw-scale m_8 computed directly from logits[128] */
+        float ref_m8 = scar_top8_cap_margin_f32(logits, 128u);
         CHECK_TRUE(scar_isfinite_f32(m.cap_margin_m8) && m.cap_margin_m8 > 0.0f &&
                    fabsf(m.cap_margin_m8 - ref_m8) < 1.0e-5f,
                    "Gate 46c: always-on cap_margin_m8 matches exact raw-scale reference even at auto_cap_gain==0, inv_temp==16");
