@@ -1,6 +1,6 @@
-# Catálogo DRY — PoC Qwen4 (Paper 2b) — `scar_qw4_internal.h`, `scar_qw4_shaders.metal`, `scar_qw4_test_fixture.h` & `scar_qw4_math.inc` (GPU ABI)
+# Catálogo DRY — PoC Qwen4 (Paper 2b) — `scar_qw4_internal.h`, `scar_qw4_shaders.metal` & `scar_qw4_math.inc` (GPU ABI)
 
-> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `POC4`** · **`188` Estado 1 + `13` Estado 2 = `201` símbolos (`0` Estado 3)**
+> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `POC4`** · **`169` Estado 1 + `13` Estado 2 = `182` símbolos (`0` Estado 3)**
 
 ### Estado 1 — Canônico Compartilhado (`>= 2` usos ativos)
 
@@ -101,7 +101,6 @@
 | `msl_qw4_scar_add_term_2e` | `native/src/ai/poc/metal/scar_qw4_shaders.metal` | MSL | Acumulador `2^E` de termo de cicatriz (`2-bit`/`INT4_SCAR`) |
 | `msl_qw4_col_spike_accum_xm_2e` | `native/src/ai/poc/metal/scar_qw4_shaders.metal` | MSL | Acumulador `2^E` `COL_SPIKE_FP16` sobre `(xm, xe)` pré-carregado (`msl_qw4_col_spike_term_2e` + `sub = 0..rps-1` em `k_qw4_block_gemv`) |
 | `msl_qw4_col_spikes_accum_row_2e` | `native/src/ai/poc/metal/scar_qw4_shaders.metal` | MSL | Loop `2^E` unificado `COL_SPIKE_FP16` |
-| `msl_qw4_seal_hier_block` | `native/src/ai/poc/metal/scar_qw4_shaders.metal` | MSL | Selador cooperativo exato `2^E` de bounding-ball `MasterCtrlRing` (Lei 3/7, compartilhado por `3b` single-token e `3b` chunk-end em `k_qw4_scache_mh_update`) |
 | `msl_qw4_e8_unpack_octad_f32` | `native/src/ai/poc/metal/scar_qw4_shaders.metal` | MSL | Desempacotador sobrecarregado de octeto `Gosset E8` para `float[8]` (`Qw4LatLutSmem*` SRAM e `device const float4*` vetorizado) |
 | `msl_qw4_twisted_decode_octad_f32` | `native/src/ai/poc/metal/scar_qw4_shaders.metal` | MSL | Template único decodificador de octeto `Twisted-E8` (`Dual`/`Race4`/`Triple`/`JointRace4`) compartilhado por `embed_lookup`, `block_gemm`, `block_sub4_dot_direct` e `i4_sgm` |
 | `msl_qw4_e8h_sram_octad_f32` | `native/src/ai/poc/metal/scar_qw4_shaders.metal` | MSL | Decodificador branchless algébrico SRAM `Construction-A E8H` (`7/8/9`) via `Qw4LatLutSmem.e8h_u16` (`4×` menos BW SRAM, fail-closed `0xFFFFu`) |
@@ -135,9 +134,9 @@
 | `SCAR_QW4_MAX_HEAD_DIM` | `native/include/ai/poc/scar_qw4_math.inc` | All | Teto canônico `1024u` de `head_dim` QSA/SCache GQA |
 | `scar_qw4_validate_routed_expert_proj_dims` | `native/include/ai/poc/scar_qw4_internal.h` | C/C++/CUDA | Validador único independente de ordem `[2*moe_inter, D]` / `[D, moe_inter]` de especialistas roteados |
 | `scar_qw4_validate_shared_expert_proj_dims` | `native/include/ai/poc/scar_qw4_internal.h` | C/C++/CUDA | Validador único independente de ordem `[sh_inter, D]` / `[D, sh_inter]` |
-| `scar_qw4_validate_shared_expert_blob` | `native/include/ai/poc/scar_qw4_internal.h` | C/C++/CUDA | Validador Law-1 independente de ordem dos 3 blobs `shared_expert` (`scar_rank <= 64`, `nt > 0`, `*io_sh_inter`) |
+| `scar_qw4_validate_shared_expert_blob_ex` | `native/include/ai/poc/scar_qw4_internal.h` | C/C++/CUDA | Validador Law-1 de blobs `shared_expert` com `allow_legacy_v1_src` para transcodificação offline `--from-qw4` |
+| `scar_qw4_validate_shared_expert_blob` | `native/include/ai/poc/scar_qw4_internal.h` | C/C++/CUDA | Wrapper runtime `allow_legacy_v1_src=0` sobre `scar_qw4_validate_shared_expert_blob_ex` (`scar_rank <= 64`, `nt > 0`, `*io_sh_inter`) |
 | `scar_qw4_validate_ple_layer_geom` | `native/include/ai/poc/scar_qw4_internal.h` | C/C++/CUDA | Validador Law-1 único da subcamada PLE/Engram (`key/val/conv1d/norms` vs `ScarEngramHeaderV1`) |
-| `scar_test_qw4_reseal_state_crcs` | `native/tests/poc/scar_qw4_test_fixture.h` | C/C++ | Helper único de resselagem dual CRC32 `SCARQW4S` para suítes adversariais C99/Metal |
 | `ScarQw4ScacheLayerSizes` | `native/include/ai/poc/scar_qw4_internal.h` | C/C++/CUDA | Tamanhos overflow-safe de buffers O(1) `SCache MH` |
 | `scar_qw4_calc_scache_layer_sizes` | `native/include/ai/poc/scar_qw4_internal.h` | C/C++/CUDA | Calculador único de buffers O(1) `SCache MH` |
 | `scar_qw4_state_bind_init_common` | `native/include/ai/poc/scar_qw4_internal.h` | C/C++/CUDA | Inicializador único de `ScarQw4StateEngineBind` |
@@ -147,13 +146,10 @@
 | `scar_qw4_scache_reverse_range_host` | `native/include/ai/poc/scar_qw4_internal.h` | C/C++ | Reversor in-place zero-scratch de faixa de slots `ScarRingBank` |
 | `scar_qw4_scache_compact_remove_tag_host` | `native/include/ai/poc/scar_qw4_internal.h` | C/C++ | Compactação cronológica zero-scratch 3-reversões por `ring_tag` |
 | `scar_qw4_init_gpu_sample_params` | `native/include/ai/poc/scar_qw4_internal.h` | C/C++/CUDA | Construtor único de `ScarGpuQw4SampleParams` (incl. `auto_cap_gain` + detecção reativa de ciclo) |
-| `scar_qw4_hier_invalidate_bank_host` | `native/include/ai/poc/scar_qw4_internal.h` | C/C++ | Invalidador O(1) de bolas `MasterCtrlRing` sobrepostas a um banco em `bank_clear_mask`/`bank_set_tag` |
-| `scar_qw4_hier_seal_block_host` | `native/include/ai/poc/scar_qw4_internal.h` | C/C++ | Selador exato FP64 de bloco 32-slots `MasterCtrlRing` com guarda `ring_fp16` |
-| `scar_qw4_hier_rebuild_all_host` | `native/include/ai/poc/scar_qw4_internal.h` | C/C++/CUDA | Reconstrutor lazy pós-`load_state` zerando resíduos `EPHEMERAL` e selando blocos cheios |
+| `scar_qw4_build_block_gemv_params` | `native/include/ai/poc/scar_qw4_internal.h` | C/C++/CUDA | Wrapper único PoC sobre `scar_sci2d_build_block_gemv_params` aplicando `scar_core_qw4_codec_enabled` fail-closed (C99, Metal, CUDA, Convert) |
 | `scar_qw4_calc_drain_ring_sizes` | `native/include/ai/poc/scar_qw4_internal.h` | C/C++/CUDA | Calculadora overflow-safe única de tamanho do anel drain `Biorth -> .uscar v2` |
 | `scar_qw4_calc_work_sc_bytes` | `native/include/ai/poc/scar_qw4_internal.h` | C/C++/CUDA | Calculadora overflow-safe única de `d_work_sc` (incl. `s_attn_stash` + `surp_stash` + `d_L_h` + `chunk_stash`) |
 | `scar_qw4_populate_gpu_step_metrics` | `native/include/ai/poc/scar_qw4_internal.h` | C/C++/CUDA | Preenchedor único de `ScarQw4StepMetrics` a partir dos buffers de telemetria GPU |
-| `scar_qw4_extract_bank_rvals` | `native/include/ai/poc/scar_qw4_internal.h` | C/C++/CUDA | Extração canônica de `brvals[SCAR_QW4_MAX_RING_BANKS]` para `scar_qw4_hier_rebuild_all_host` |
 | `scar_qw4_uscar_refresh_hdr` | `native/include/ai/poc/scar_qw4_internal.h` | C/C++/CUDA | Atualização CRC32-verificada de `UScarHeaderV2` em `MAP_SHARED` |
 | `scar_qw4_uscar_plan_capture` | `native/include/ai/poc/scar_qw4_internal.h` | C/C++/CUDA | Planejador único de captura Online RRR `(r_use, max_obs, stride)` |
 | `scar_qw4_uscar_mint_from_cap_rows` | `native/include/ai/poc/scar_qw4_internal.h` | C/C++/CUDA | Unpack + causal targets + `uscar_v2_mint_rrr_cartridge` + refresh + `scar_secure_zero_mem` |
@@ -171,29 +167,14 @@
 | `scar_qw4_calc_moe_lru_auto_cap_bytes` | `native/include/ai/poc/scar_qw4_internal.h` | C/C++ | Calculadora única de folga GPU (`70%` RWSS sob `F_NOCACHE`, `55%` fallback, `87.5%` Full-ZC) |
 | `scar_qw4_calc_s3fifo_caps` | `native/include/ai/poc/scar_qw4_internal.h` | C/C++ | Dimensionador único de filas `S3-FIFO-MoE` (`10%` `< 256` slots, `20%` `>= 256` slots, `2x` Ghost) |
 | `scar_qw4_align_4k_dma_slot_stride` | `native/include/ai/poc/scar_qw4_internal.h` | C/C++ | Alinhador overflow-safe a `4 KiB` + folga de `4 KiB` para DMA direto `F_NOCACHE` (`>= 64 KiB`) |
-| `scar_qw4_init_gpu_scache_params` | `native/include/ai/poc/scar_qw4_internal.h` | C/C++/CUDA | Inicializador único de `ScarGpuQw4ScacheParams` compartilhado por Metal (`chunk` + `step`) e CUDA (`has_tag`, `write_tag` mascarado por `SUPERSEDE`, `hier_block_sz`) |
+| `scar_qw4_init_gpu_scache_params` | `native/include/ai/poc/scar_qw4_internal.h` | C/C++/CUDA | Inicializador único de `ScarGpuQw4ScacheParams` compartilhado por Metal (`chunk` + `step`) e CUDA (`has_tag`, `write_tag` mascarado por `SUPERSEDE`) |
 | `ScarQw4SlabAliasPlan` | `native/include/ai/poc/scar_qw4_internal.h` | C/C++ | Plano determinístico de aliasing temporal dos 2 slabs ping-pong de prefill na cauda dos pools `S3-FIFO` |
 | `scar_qw4_plan_slab_alias` | `native/include/ai/poc/scar_qw4_internal.h` | C/C++ | Planejador C99 puro (overflow-safe, sem cruzamento de `MTLBuffer`, pulando caudas parciais) de aliasing `LayerMoESlab <-> S3-FIFO` |
 | `scar_qw4_validate_hc_layer_geom` | `native/include/ai/poc/scar_qw4_internal.h` | C/C++/CUDA | Validador único fail-closed de geometria HC4 8-tensores e `hc_count` uniforme (C99, Metal, CUDA) |
 | `scar_qw4_validate_dn_layer_geom` | `native/include/ai/poc/scar_qw4_internal.h` | C/C++/CUDA | Validador único fail-closed de presença 9-tensores DeltaNet, exclusão mútua QSA e geometria (C99, Metal, CUDA) |
 | `scar_qw4_validate_moe_layer_geom` | `native/include/ai/poc/scar_qw4_internal.h` | C/C++/CUDA | Validador único fail-closed de consistência cruzada MoE gate/slab/shared (C99, Metal, CUDA) |
-| `scar_test_qw4_fill_harmonic` | `native/tests/poc/scar_qw4_test_fixture.h` | C/C++ | Gerador harmônico determinístico Zero-Gaussiana de fixtures Qwen4-SCache |
-| `scar_test_qw4_encode_mat` | `native/tests/poc/scar_qw4_test_fixture.h` | C/C++ | Codificador de matriz `SC2DSCAR v2` estendido de teste |
-| `scar_test_qw4_build_full_fixture` | `native/tests/poc/scar_qw4_test_fixture.h` | C/C++ | Construtor de bundle sintético completo Qwen4-SCache (DeltaNet+SCache+MoE+HC4+PLE+BPE+`.uscar v2`) |
-| `scar_test_qw4_build_full_fixture_ex` | `native/tests/poc/scar_qw4_test_fixture.h` | C/C++ | Construtor parametrizado (`FINAL_NORM` ou `FINAL_HC` raiz `lowrank=5*D` sem `FINAL_NORM`) |
-| `SCAR_TEST_QW4_FIX_FINAL_HC` | `native/tests/poc/scar_qw4_test_fixture.h` | C/C++ | Bitmask flag `1` de fixture Qwen4-SCache: emite `FINAL_HC` raiz (`lowrank=5*D`) sem `FINAL_NORM` |
-| `SCAR_TEST_QW4_FIX_RAW_F16_T2` | `native/tests/poc/scar_qw4_test_fixture.h` | C/C++ | Bitmask flag `2` de fixture Qwen4-SCache: promove projeções da allowlist Tier-2 para `RAW_FP16` |
-| `SCAR_TEST_QW4_FIX_BAD_RAW_F16_QKV` | `native/tests/poc/scar_qw4_test_fixture.h` | C/C++ | Bitmask flag `4` adversarial: força `RAW_FP16` em `DN_IN_QKV` fora da allowlist (deve ser rejeitado fail-closed) |
-| `SCAR_TEST_QW4_FIX_BAD_NAN_F16` | `native/tests/poc/scar_qw4_test_fixture.h` | C/C++ | Bitmask flag `8` adversarial: injeta `0x7E00` (`qNaN`) em `DN_IN_A` `RAW_FP16` (deve ser rejeitado fail-closed) |
-| `SCAR_TEST_QW4_FIX_APEX_HEADS_F16` | `native/tests/poc/scar_qw4_test_fixture.h` | C/C++ | Bitmask flag `64`: emite `EMBED_TOKENS` e `LM_HEAD` separados em `RAW_FP16` |
-| `SCAR_TEST_QW4_FIX_APEX_TIED_HEAD` | `native/tests/poc/scar_qw4_test_fixture.h` | C/C++ | Bitmask flag `128`: emite `EMBED_TOKENS` amarrado em `RAW_FP16` sem `LM_HEAD` separado |
-| `SCAR_TEST_QW4_FIX_TWISTED_E8_MOE` | `native/tests/poc/scar_qw4_test_fixture.h` | C/C++ | Bitmask flag `256`: codifica projeções densas e experts MoE nos modos `Twisted-E8` (`Dual`/`Race4`/`Triple`) |
-| `SCAR_TEST_QW4_FIX_BAD_NAN_EMBED` | `native/tests/poc/scar_qw4_test_fixture.h` | C/C++ | Bitmask flag `512` adversarial: injeta `0x7E00` (`qNaN`) em `EMBED_TOKENS` `RAW_FP16` (rejeição fail-closed) |
-| `SCAR_TEST_QW4_FIX_HC_INT4` | `native/tests/poc/scar_qw4_test_fixture.h` | C/C++ | Bitmask flag `1024`: codifica as 6 matrizes HC `{DOWN,UP}` (`FINAL_HC` + `ATTN`/`MLP`) como `INT4_BLK64` `SC2D_BLOB` |
-| `SCAR_TEST_QW4_FIX_WAVE_U2B_CODECS` | `native/tests/poc/scar_qw4_test_fixture.h` | C/C++ | Bitmask flag `2048`: codifica `embed`/`dense`/`MoE` nos modos Wave U2B (`JOINT_RACE4_E8`, `E8H_12B`, `HOLO4_E8H_14B`) |
-| `scar_test_qw4_build_full_fixture_custom` | `native/tests/poc/scar_qw4_test_fixture.h` | C/C++ | Construtor parametrizado (`SCAR_TEST_QW4_FIX_*` bitmask, `moe_inter`, `top_k`, `include_moe`) de fixtures Qwen4 |
-| `SCAR_TEST_QW4_FIX_SPLIT_MOE_BLOB` | `native/tests/poc/scar_qw4_test_fixture.h` | `C11/C++20` | Bitmask `16`: empacota `MOESLAB1` não-contíguo `gate_up` antes de `down` para exercitar Split-Blob `pread` |
-| `SCAR_TEST_QW4_FIX_NO_HC_NO_NORM` | `native/tests/poc/scar_qw4_test_fixture.h` | `C11/C++20` | Bitmask `32`: omite `HC` + `INPUT_NORM` + `POST_ATTN_NORM` para exercitar `norm_in == d_batch_h_state @ norm_in_off > 0` |
+| `SCAR_QW4_METAL_OVERRIDE_ENV_COUNT` | `native/include/ai/poc/scar_qw4_internal.h` | C/C++ | Constante `6` da tabela única de env vars `SCAR_METAL_*` isoladas por `ScarQw4SelfTestEnvGuard` e `ScopedLruEnv` |
+| `scar_qw4_metal_override_env_name` | `native/include/ai/poc/scar_qw4_internal.h` | C/C++ | Resolvedor único dos 6 nomes de env vars `SCAR_METAL_*` compartilhado por CLI `--self-test` e `test_metal_phase1.mm` |
 
 ### Estado 2 — Uso Único em Header/Shader Compartilhado (`<= 1` consumidor ativo)
 

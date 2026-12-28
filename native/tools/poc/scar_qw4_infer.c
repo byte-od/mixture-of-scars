@@ -166,27 +166,12 @@ static int qw4_run_self_test(void) {
     /* Verify Metal Zero-Copy parity when compiled with SCAR_HAS_METAL */
 #ifdef SCAR_HAS_METAL
     if (scar_qw4_metal_is_available()) {
-        const char* prev_lru_mb = getenv("SCAR_METAL_MOE_LRU_BUDGET_MB");
-        const char* prev_lru_sl = getenv("SCAR_METAL_MOE_LRU_MAX_SLOTS");
-        const char* prev_lru_pc = getenv("SCAR_METAL_MOE_POOL_CAP_BYTES");
-        const char* prev_lru_di = getenv("SCAR_METAL_MOE_DIRECT_IO");
-        char saved_lru_mb[64], saved_lru_sl[64], saved_lru_pc[64], saved_lru_di[64];
-        int had_lru_mb = 0, had_lru_sl = 0, had_lru_pc = 0, had_lru_di = 0;
-        if (prev_lru_mb != NULL) { snprintf(saved_lru_mb, sizeof(saved_lru_mb), "%s", prev_lru_mb); had_lru_mb = 1; }
-        if (prev_lru_sl != NULL) { snprintf(saved_lru_sl, sizeof(saved_lru_sl), "%s", prev_lru_sl); had_lru_sl = 1; }
-        if (prev_lru_pc != NULL) { snprintf(saved_lru_pc, sizeof(saved_lru_pc), "%s", prev_lru_pc); had_lru_pc = 1; }
-        if (prev_lru_di != NULL) { snprintf(saved_lru_di, sizeof(saved_lru_di), "%s", prev_lru_di); had_lru_di = 1; }
-        (void)unsetenv("SCAR_METAL_MOE_LRU_BUDGET_MB");
-        (void)unsetenv("SCAR_METAL_MOE_LRU_MAX_SLOTS");
-        (void)unsetenv("SCAR_METAL_MOE_POOL_CAP_BYTES");
-        (void)unsetenv("SCAR_METAL_MOE_DIRECT_IO");
+        ScarQw4SelfTestEnvGuard env_guard;
+        scar_qw4_tool_selftest_env_clear(&env_guard);
 
         ScarQw4MetalEngine* mtl = NULL;
         int m_open_rc = scar_qw4_metal_open(p_model, NULL, NULL, p_uscar, &cfg, &mtl);
-        if (had_lru_mb) (void)setenv("SCAR_METAL_MOE_LRU_BUDGET_MB", saved_lru_mb, 1);
-        if (had_lru_sl) (void)setenv("SCAR_METAL_MOE_LRU_MAX_SLOTS", saved_lru_sl, 1);
-        if (had_lru_pc) (void)setenv("SCAR_METAL_MOE_POOL_CAP_BYTES", saved_lru_pc, 1);
-        if (had_lru_di) (void)setenv("SCAR_METAL_MOE_DIRECT_IO", saved_lru_di, 1);
+        scar_qw4_tool_selftest_env_restore(&env_guard);
         if (m_open_rc != 0) {
             scar_qw4_cpu_close(cpu);
             goto cleanup;
@@ -1040,9 +1025,9 @@ int main(int argc, char** argv) {
             ? scar_forensic_longest_common_substring_c99(gen_audit, half_g, gen_audit + half_g, gen_audit_len - half_g)
             : 0u;
         double m8_mean = (m8_cnt > 0u) ? (m8_sum / (double)m8_cnt) : 0.0;
-        printf("\n[scar-qw4-infer] done delta_bytes=%lld support=%u max_prob=%.4f m8=%.4f min_m8=%.4f mean_m8=%.4f pruned=%u uscar_hits=%llu lcs_prompt=%u lcs_self=%u prefill_tok=%zu prefill_ms=%.1f prefill_tps=%.2f decode_tok=%u decode_ms=%.1f decode_tps=%.2f",
+        printf("\n[scar-qw4-infer] done delta_bytes=%lld support=%u max_prob=%.4f m8=%.4f min_m8=%.4f mean_m8=%.4f uscar_hits=%llu lcs_prompt=%u lcs_self=%u prefill_tok=%zu prefill_ms=%.1f prefill_tps=%.2f decode_tok=%u decode_ms=%.1f decode_tps=%.2f",
                (long long)last_m.delta_bytes, last_m.support_size, last_m.max_prob, last_m.cap_margin_m8,
-               (double)m8_min, m8_mean, last_m.hier_pruned_blocks, (unsigned long long)total_uscar_hits, lcs_prompt, lcs_self, prompt_len, prefill_ms, prefill_tps,
+               (double)m8_min, m8_mean, (unsigned long long)total_uscar_hits, lcs_prompt, lcs_self, prompt_len, prefill_ms, prefill_tps,
                gen_tokens, dec_ms, dec_tps);
         if (opts.spec_draft > 0u) {
             double acc_pct = (spec_stats.drafted_tokens > 0ULL)

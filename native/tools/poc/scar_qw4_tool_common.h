@@ -11,7 +11,14 @@
 #ifndef SCAR_QW4_TOOL_COMMON_H
 #define SCAR_QW4_TOOL_COMMON_H
 
+/* Ensure POSIX.1-2008 setenv()/unsetenv() declarations under strict Linux glibc -std=c11. */
+#if !defined(_POSIX_C_SOURCE) || _POSIX_C_SOURCE < 200809L
+#undef _POSIX_C_SOURCE
+#define _POSIX_C_SOURCE 200809L
+#endif
+
 #include "scar_qw4_agent.h"
+#include "scar_qw4_internal.h"
 #include "scar_cli_args.h"
 #include "scar_codec_internal.h"
 
@@ -239,7 +246,8 @@ static inline int scar_qw4_tool_parse_common_opt(
     } else if (strcmp(a, "--ring-elastic") == 0) {
         o->cfg.ring_elastic = 1;
     } else if (strcmp(a, "--hier-prune") == 0) {
-        o->cfg.hier_prune = 1;
+        fprintf(stderr, "%s --hier-prune was retired in v3 (Exp 6: -7.5%% decode regression)\n", prog_tag);
+        return -1;
     } else if (strcmp(a, "--auto-cap-gain") == 0) {
         if (++(*io_idx) >= argc ||
             scar_cli_parse_f32_bounded(prog_tag, "--auto-cap-gain", argv[*io_idx],
@@ -274,6 +282,16 @@ static inline int scar_qw4_tool_parse_common_opt(
             uint32_t mb_u = 0u;
             if (scar_cli_parse_u32_bounded(prog_tag, "--moe-lru-mb", mv,
                                            1u, (uint32_t)SCAR_QW4_MOE_LRU_MAX_BUDGET_MB, &mb_u) != 0) {
+                return -1;
+            }
+            if (scar_core_v1_enabled() != scar_runtime_v1_enabled()) {
+                fprintf(stderr, "%s SCAR_ENABLE_V1 mismatch between binary (%d) and libscar_core (%d)\n",
+                        prog_tag, scar_core_v1_enabled(), scar_runtime_v1_enabled());
+                return -1;
+            }
+            if (!scar_runtime_v1_enabled()) {
+                fprintf(stderr, "%s --moe-lru-mb %u requires SCAR_ENABLE_V1=1 (rebuild with `make -C native SCAR_ENABLE_V1=1 poc`)\n",
+                        prog_tag, mb_u);
                 return -1;
             }
             o->cfg.moe_lru_budget_mb = (int32_t)mb_u;
@@ -749,8 +767,8 @@ static inline int scar_qw4_tool_build_mini_fixture(
         scar_qw4_tool_append_f32(&wr, 0u, SCAR_QW4_SUB_POST_ATTN_NORM, D, 1.0f) != 0 ||
         scar_qw4_tool_append_mat(&wr, 0u, SCAR_QW4_SUB_DN_IN_QKV, 3u * D, D, SCAR_SCI2D_CODEC_GOSSET_E8, 0u, 1, 201u, 0.2f) != 0 ||
         scar_qw4_tool_append_mat(&wr, 0u, SCAR_QW4_SUB_DN_IN_Z, D, D, SCAR_SCI2D_CODEC_GOSSET_E8, 0u, 0, 202u, 0.2f) != 0 ||
-        scar_qw4_tool_append_mat(&wr, 0u, SCAR_QW4_SUB_DN_IN_A, 2u, D, SCAR_SCI2D_CODEC_D4_VQ4, 0u, 0, 203u, 0.1f) != 0 ||
-        scar_qw4_tool_append_mat(&wr, 0u, SCAR_QW4_SUB_DN_IN_B, 2u, D, SCAR_SCI2D_CODEC_D4_VQ4, 0u, 0, 204u, 0.1f) != 0 ||
+        scar_qw4_tool_append_mat(&wr, 0u, SCAR_QW4_SUB_DN_IN_A, 2u, D, SCAR_SCI2D_CODEC_GOSSET_E8, 0u, 0, 203u, 0.1f) != 0 ||
+        scar_qw4_tool_append_mat(&wr, 0u, SCAR_QW4_SUB_DN_IN_B, 2u, D, SCAR_SCI2D_CODEC_GOSSET_E8, 0u, 0, 204u, 0.1f) != 0 ||
         scar_qw4_tool_append_mat(&wr, 0u, SCAR_QW4_SUB_DN_OUT_PROJ, D, D, SCAR_SCI2D_CODEC_GOSSET_E8, 0u, 1, 205u, 0.2f) != 0 ||
         scar_qw4_tool_append_f16(&wr, 0u, SCAR_QW4_SUB_DN_CONV1D, 3u * D, 4u, 206u, 0.25f) != 0 ||
         scar_qw4_tool_append_f32(&wr, 0u, SCAR_QW4_SUB_DN_A_LOG, 2u, -0.5f) != 0 ||
@@ -890,7 +908,6 @@ static inline void scar_qw4_tool_print_common_opts(FILE* fp) {
         "  --ring-fp16               Store SCache Ring K/V in 2^E-equilibrated FP16 (-50%% ring RAM/BW)\n"
         "  --biorth-fp16             Store SCache Biorth K/V in 2^E-equilibrated FP16 (-50%% Biorth RAM/BW)\n"
         "  --ring-elastic            Enable 2-Zone Elastic Bank-0 + EPHEMERAL ThinkRing (cap>=16) retention\n"
-        "  --hier-prune              Enable 2-Level MasterCtrlRing exact 0.0-ULP Cauchy-Schwarz block pruning\n"
         "  --biorth-slots <4..8192>  Per-KV-head BiorthogonalDualWheel total slots (default: 256)\n"
         "  --biorth-buckets <1..128> Power-of-2 Walsh-Rademacher Biorth buckets (auto-derived when >64 slots)\n"
         "  --sink-len <0..8>         Pinned attention sink slots (default: 4)\n"
@@ -906,11 +923,50 @@ static inline void scar_qw4_tool_print_common_opts(FILE* fp) {
         "  --so2-phase <0|mult64>    Component-5 planar SO(2) phase dim (default: 64)\n"
         "  --ring-beta <f32>         SCache SlidingRing Tsallis-1.5 scale in (0,4] (default: 0.5)\n"
         "  --backend <auto|metal|cuda|cpu> Execution backend (default: auto)\n"
-        "  --moe-lru-mb <auto|0|MB>  Metal MoE S3-FIFO budget (auto=87.5%% RWSS, 0|off=force Full-ZC, >0=MiB)\n"
+        "  --moe-lru-mb <auto|0|MB>  Metal MoE S3-FIFO budget (auto=87.5%% RWSS, 0|off=force Full-ZC, >0=MiB [SCAR_ENABLE_V1=1])\n"
         "  --verify-crc              Verify full multi-GB payload CRC32 at open (opt-in; Law-1 always on)\n"
         "  --no-verify-crc           Skip full payload CRC32 at open (default; Law-1 checks remain)\n"
         "  --self-test               Run deterministic synthetic end-to-end verification\n"
     );
+}
+
+/* Wave 2C DRY: Single-source Metal LRU / prefill env isolation guard shared by scar-qw4-infer & scar-qw4-serve --self-test. */
+typedef struct {
+    int   had[SCAR_QW4_METAL_OVERRIDE_ENV_COUNT];
+    char* val[SCAR_QW4_METAL_OVERRIDE_ENV_COUNT];
+} ScarQw4SelfTestEnvGuard;
+
+static inline void scar_qw4_tool_selftest_env_clear(ScarQw4SelfTestEnvGuard* g) {
+    if (g == NULL) return;
+    memset(g, 0, sizeof(*g));
+    for (int i = 0; i < SCAR_QW4_METAL_OVERRIDE_ENV_COUNT; ++i) {
+        const char* name = scar_qw4_metal_override_env_name(i);
+        const char* prev = (name != NULL) ? getenv(name) : NULL;
+        if (prev != NULL) {
+            const size_t len = strlen(prev);
+            char* copy = (char*)malloc(len + 1u);
+            if (copy != NULL) {
+                memcpy(copy, prev, len + 1u);
+                g->val[i] = copy;
+                g->had[i] = 1;
+            }
+        }
+        if (name != NULL) (void)unsetenv(name);
+    }
+}
+
+static inline void scar_qw4_tool_selftest_env_restore(ScarQw4SelfTestEnvGuard* g) {
+    if (g == NULL) return;
+    for (int i = 0; i < SCAR_QW4_METAL_OVERRIDE_ENV_COUNT; ++i) {
+        const char* name = scar_qw4_metal_override_env_name(i);
+        if (name != NULL) {
+            if (g->had[i] && g->val[i] != NULL) (void)setenv(name, g->val[i], 1);
+            else                                (void)unsetenv(name);
+        }
+        free(g->val[i]);
+        g->val[i] = NULL;
+        g->had[i] = 0;
+    }
 }
 
 #endif /* SCAR_QW4_TOOL_COMMON_H */

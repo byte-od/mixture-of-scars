@@ -1,6 +1,6 @@
 # Catálogo DRY — Core — Containers `mmap`/Lei 1, `.uscar v2`, `.stel`, I/O Atômico `O_EXCL`, `scar_cli_args.h` & `scar_test_common.h`
 
-> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `CORE5`** · **`232` Estado 1 + `16` Estado 2 = `248` símbolos (`0` Estado 3)**
+> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `CORE5`** · **`233` Estado 1 + `16` Estado 2 = `249` símbolos (`0` Estado 3)**
 
 ### Estado 1 — Canônico Compartilhado (`>= 2` usos ativos)
 
@@ -238,6 +238,7 @@
 | `scar_read_regular_file_bounded` | `native/include/core/scar_codec_internal.h` | C/C++ | Wrapper `nofollow=1` (`O_NOFOLLOW`) sobre `scar_read_regular_file_bounded_ex` |
 | `scar_secure_zero_mem` | `native/include/core/scar_codec_internal.h` | C/C++/CUDA | Zeroização `volatile uint8_t*` anti-DSE |
 | `SCAR_NOINLINE` | `native/include/core/scar_codec_internal.h` | C/C++ | Atributo portátil `noinline` para isolar frames grandes de caminhos frios fora do prólogo do hot path |
+| `scar_runtime_v1_enabled` | `native/include/core/scar_api.h` | C/C++ | Consulta ABI de runtime `0/1` sobre se `libscar_core` foi compilada com `SCAR_ENABLE_V1=1` |
 
 ### Estado 2 — Uso Único em Header/Shader Compartilhado (`<= 1` consumidor ativo)
 

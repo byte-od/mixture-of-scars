@@ -25,6 +25,17 @@
  *   SCAR_M2E_CS_ABS(x)   : absolute value on SCAR_M2E_CS_REAL (fabs in C/CUDA, scar_core_abs_f32 in MSL)
  */
 
+/* Canonical single-source build gate for legacy v1 compatibility paths (0 = default v2/v3, 1 = legacy v1). */
+#ifndef SCAR_ENABLE_V1
+#define SCAR_ENABLE_V1                        0
+#endif
+#if (SCAR_ENABLE_V1 != 0) && (SCAR_ENABLE_V1 != 1)
+#error "SCAR_ENABLE_V1 must be 0 or 1"
+#endif
+SCAR_M2E_FN int scar_core_v1_enabled(void) {
+    return (SCAR_ENABLE_V1 != 0) ? 1 : 0;
+}
+
 /* Canonical .uscar v2 binary ABI header offsets, flags & rotation cap (verified via compile-time offsetof asserts in scar_api.h) */
 #ifndef SCAR_USCAR_HDR_DIR_OFFSET_BYTE
 #define SCAR_USCAR_HDR_DIR_OFFSET_BYTE        40u

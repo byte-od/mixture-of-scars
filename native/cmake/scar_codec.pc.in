@@ -9,4 +9,4 @@ URL: https://github.com/byte-od/mixture-of-scars
 Version: @PROJECT_VERSION@
 Libs: -L"${libdir}" -lscar_codec -lscar_core -lm
 Libs.private: @SCAR_PC_LIBS_PRIVATE@
-Cflags: -I"${includedir}/scar" -I"${includedir}"
+Cflags: -I"${includedir}/scar" -I"${includedir}" @SCAR_PC_V1_CFLAG@

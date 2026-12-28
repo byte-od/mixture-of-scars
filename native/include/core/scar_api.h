@@ -73,6 +73,9 @@ typedef struct {
     uint32_t num_mem_stages;        /* 0 or 1 = Stage 0 only; 2..M = Stage 0 + (L_mem-1) interleaved pure-MH-WY stages */
 } ScarEngineConfig;
 
+/* Canonical runtime probe reporting whether this library was built with SCAR_ENABLE_V1=1 (0 = default v2/v3). */
+int scar_runtime_v1_enabled(void);
+
 void scar_default_config(ScarEngineConfig* cfg, uint32_t d_model);
 void scar_lean_default_config(ScarEngineConfig* cfg, uint32_t d_model);
 

@@ -12,11 +12,18 @@
 UNAME_S := $(shell uname -s)
 UNAME_M := $(shell uname -m)
 
-CC       ?= clang
-CXX      ?= clang++
-NVCC     ?= nvcc
-BUILD    ?= build
-SANITIZE ?= 0
+CC             ?= clang
+CXX            ?= clang++
+NVCC           ?= nvcc
+BUILD          ?= build
+SANITIZE       ?= 0
+SCAR_ENABLE_V1 ?= 0
+
+ifneq ($(SCAR_ENABLE_V1),0)
+ifneq ($(SCAR_ENABLE_V1),1)
+$(error SCAR_ENABLE_V1 must be 0 or 1 (got '$(SCAR_ENABLE_V1)'))
+endif
+endif
 
 # Strict Compile-Time Header DAG Include Sets (Zero Upward/Cross-Domain Include Leakage)
 INC_CORE  := -Iinclude/core
@@ -27,12 +34,12 @@ INC_CLI   := $(INC_CODEC) -Iinclude/ai/titan
 INC_ALL   := $(INC_POC) -Iinclude/ai/titan
 
 ifeq ($(SANITIZE),1)
-    CFLAGS_BASE       := -std=c11 -O1 -g -fPIC -fno-omit-frame-pointer -fsanitize=address,undefined,alignment -fno-sanitize-recover=all -ffp-contract=off -Wall -Wextra -Wno-unused-parameter -Werror
-    CXXFLAGS_BASE     := -std=c++20 -O1 -g -fPIC -fno-omit-frame-pointer -fsanitize=address,undefined,alignment -fno-sanitize-recover=all -ffp-contract=off -Wall -Wextra -Wno-unused-parameter -Werror
+    CFLAGS_BASE       := -std=c11 -O1 -g -fPIC -fno-omit-frame-pointer -fsanitize=address,undefined,alignment -fno-sanitize-recover=all -ffp-contract=off -DSCAR_ENABLE_V1=$(SCAR_ENABLE_V1) -Wall -Wextra -Wno-unused-parameter -Werror
+    CXXFLAGS_BASE     := -std=c++20 -O1 -g -fPIC -fno-omit-frame-pointer -fsanitize=address,undefined,alignment -fno-sanitize-recover=all -ffp-contract=off -DSCAR_ENABLE_V1=$(SCAR_ENABLE_V1) -Wall -Wextra -Wno-unused-parameter -Werror
     SAN_LINK_FLAGS    := -fsanitize=address,undefined,alignment -fno-sanitize-recover=all
 else
-    CFLAGS_BASE       := -std=c11 -O3 -fPIC -ffp-contract=off -Wall -Wextra -Wno-unused-parameter -Werror
-    CXXFLAGS_BASE     := -std=c++20 -O3 -fPIC -ffp-contract=off -Wall -Wextra -Wno-unused-parameter -Werror
+    CFLAGS_BASE       := -std=c11 -O3 -fPIC -ffp-contract=off -DSCAR_ENABLE_V1=$(SCAR_ENABLE_V1) -Wall -Wextra -Wno-unused-parameter -Werror
+    CXXFLAGS_BASE     := -std=c++20 -O3 -fPIC -ffp-contract=off -DSCAR_ENABLE_V1=$(SCAR_ENABLE_V1) -Wall -Wextra -Wno-unused-parameter -Werror
     SAN_LINK_FLAGS    :=
     ifeq ($(UNAME_M),x86_64)
         CFLAGS_BASE += -mavx2 -mfma
@@ -50,7 +57,7 @@ CUDA_ARCH_FLAGS   ?= -gencode arch=compute_75,code=sm_75 -gencode arch=compute_8
 # Phase 2b (9dc8068): splitting monolithic Stage-8A QKV bwd eliminated the CUDA 13.0 ptxas sm_120 -O3 R_odd->RZ bug
 # (118/118 bare PASS + 0-hazard racecheck + 3.07x speedup on RTX PRO 6000 Blackwell). Override with PTXAS_SM120_FLAGS='-Xptxas -O0' only for debug.
 PTXAS_SM120_FLAGS ?=
-NVCCFLAGS := -std=c++20 -O3 --expt-relaxed-constexpr --fmad=false $(CUDA_ARCH_FLAGS) $(PTXAS_SM120_FLAGS) -Isrc/core/cuda
+NVCCFLAGS := -std=c++20 -O3 --expt-relaxed-constexpr --fmad=false -DSCAR_ENABLE_V1=$(SCAR_ENABLE_V1) $(CUDA_ARCH_FLAGS) $(PTXAS_SM120_FLAGS) -Isrc/core/cuda
 
 ifeq ($(UNAME_S),Darwin)
     SHARED_EXT       := dylib
@@ -109,12 +116,41 @@ CUDA_CORE_HDRS := $(wildcard include/core/*.h include/core/*.inc) src/core/cuda/
 CUDA_SCI_HDRS  := $(CUDA_CORE_HDRS) $(wildcard include/codec/*.h)
 CUDA_QW4_HDRS  := $(CUDA_SCI_HDRS) $(wildcard include/ai/poc/*.h include/ai/poc/*.inc)
 
-OBJ_DIR       := $(BUILD)/obj
+OBJ_DIR       := $(BUILD)/obj_v$(SCAR_ENABLE_V1)
+V1_STAMP      := $(BUILD)/.scar_v1_mode
+_V1_PREV      := $(shell cat "$(V1_STAMP)" 2>/dev/null)
+.PHONY: _scar_v1_force _scar_clean_force
+_scar_v1_force:
+_scar_clean_force:
+_CLEAN_DEP    :=
+ifneq (,$(filter clean,$(MAKECMDGOALS)))
+ifneq (,$(filter-out clean,$(MAKECMDGOALS)))
+.NOTPARALLEL:
+_CLEAN_DEP    := _scar_clean_force
+endif
+endif
+ifneq ($(_V1_PREV),$(SCAR_ENABLE_V1))
+$(V1_STAMP): _scar_v1_force $(_CLEAN_DEP) | $(BUILD)
+else
+$(V1_STAMP): $(_CLEAN_DEP) | $(BUILD)
+endif
+	@mkdir -p "$(BUILD)"
+	@if [ ! -f "$@" ] || [ "$$(cat "$@" 2>/dev/null)" != "$(SCAR_ENABLE_V1)" ]; then \
+		rm -f "$(BUILD)"/*.dylib "$(BUILD)"/*.so \
+		      "$(BUILD)"/scar-cli "$(BUILD)"/scar_lean* "$(BUILD)"/scar_expand_isometric \
+		      "$(BUILD)"/scar-physics-bench* "$(BUILD)"/scar-qw4-* "$(BUILD)"/test_*; \
+		printf '%s\n' "$(SCAR_ENABLE_V1)" > "$@.tmp.$$$$" && mv -f "$@.tmp.$$$$" "$@"; \
+	fi
 CORE_OBJS     := $(patsubst %.c,$(OBJ_DIR)/cpu/%.o,$(CORE_SRCS))
 CODEC_OBJS    := $(patsubst %.c,$(OBJ_DIR)/cpu/%.o,$(CODEC_SRCS))
 TITAN_OBJS    := $(patsubst %.c,$(OBJ_DIR)/cpu/%.o,$(TITAN_SRCS))
 QW4_OBJS      := $(patsubst %.c,$(OBJ_DIR)/cpu/%.o,$(QW4_SRCS))
 QW4_AGENT_OBJ := $(OBJ_DIR)/cpu/$(patsubst %.c,%.o,$(QW4_AGENT_SRC))
+ifeq ($(SCAR_ENABLE_V1),1)
+    QW4_METAL_LRU_OBJ := $(OBJ_DIR)/metal/src/ai/poc/v1/scar_qw4_metal_lru_v1.o
+else
+    QW4_METAL_LRU_OBJ := $(OBJ_DIR)/metal/src/ai/poc/metal/scar_qw4_metal_lru_stub.o
+endif
 
 LIB_CORE      := $(BUILD)/libscar_core.$(SHARED_EXT)
 LIB_CODEC     := $(BUILD)/libscar_codec.$(SHARED_EXT)
@@ -201,32 +237,32 @@ endef
 
 define SCAR_CXX_OBJ
 	@mkdir -p $(@D)
-	$(CXX) $(CXXFLAGS_BASE) -fobjc-arc $(1) -MMD -MP -MF $(@:.o=.d) -c $< -o $@
+	$(CXX) $(CXXFLAGS_BASE) -fobjc-arc -fvisibility-inlines-hidden $(1) -MMD -MP -MF $(@:.o=.d) -c $< -o $@
 endef
 
 # CPU library objects (strict compile-time DAG -I per domain directory)
-$(OBJ_DIR)/cpu/src/core/%.o:     src/core/%.c     | $(BUILD); $(call SCAR_CC_OBJ,$(INC_CORE))
-$(OBJ_DIR)/cpu/src/codec/%.o:    src/codec/%.c    | $(BUILD); $(call SCAR_CC_OBJ,$(INC_CODEC))
-$(OBJ_DIR)/cpu/src/ai/titan/%.o: src/ai/titan/%.c | $(BUILD); $(call SCAR_CC_OBJ,$(INC_TITAN))
-$(OBJ_DIR)/cpu/src/ai/poc/%.o:   src/ai/poc/%.c   | $(BUILD); $(call SCAR_CC_OBJ,$(INC_POC))
+$(OBJ_DIR)/cpu/src/core/%.o:     src/core/%.c     $(_CLEAN_DEP) | $(BUILD); $(call SCAR_CC_OBJ,$(INC_CORE))
+$(OBJ_DIR)/cpu/src/codec/%.o:    src/codec/%.c    $(_CLEAN_DEP) | $(BUILD); $(call SCAR_CC_OBJ,$(INC_CODEC))
+$(OBJ_DIR)/cpu/src/ai/titan/%.o: src/ai/titan/%.c $(_CLEAN_DEP) | $(BUILD); $(call SCAR_CC_OBJ,$(INC_TITAN))
+$(OBJ_DIR)/cpu/src/ai/poc/%.o:   src/ai/poc/%.c   $(_CLEAN_DEP) | $(BUILD); $(call SCAR_CC_OBJ,$(INC_POC))
 
 # CPU tool & test objects
-$(OBJ_DIR)/cpu/tools/scar_cli.o:   tools/scar_cli.c   | $(BUILD); $(call SCAR_CC_OBJ,$(INC_CLI))
-$(OBJ_DIR)/cpu/tools/codec/%.o:    tools/codec/%.c    | $(BUILD); $(call SCAR_CC_OBJ,$(INC_CODEC))
-$(OBJ_DIR)/cpu/tools/titan/%.o:    tools/titan/%.c    | $(BUILD); $(call SCAR_CC_OBJ,$(INC_TITAN))
-$(OBJ_DIR)/cpu/tools/poc/%.o:      tools/poc/%.c      | $(BUILD); $(call SCAR_CC_OBJ,$(INC_POC) -Itools/poc)
-$(OBJ_DIR)/cpu/tests/codec/%.o:    tests/codec/%.c    | $(BUILD); $(call SCAR_CC_OBJ,$(INC_CODEC) -Itests/core)
-$(OBJ_DIR)/cpu/tests/titan/%.o:    tests/titan/%.c    | $(BUILD); $(call SCAR_CC_OBJ,$(INC_TITAN) -Itests/core)
-$(OBJ_DIR)/cpu/tests/test_c99_phase0.o: tests/test_c99_phase0.c | $(BUILD); $(call SCAR_CC_OBJ,$(INC_ALL) -Itests/core -Itests/poc)
+$(OBJ_DIR)/cpu/tools/scar_cli.o:   tools/scar_cli.c   $(_CLEAN_DEP) | $(BUILD); $(call SCAR_CC_OBJ,$(INC_CLI))
+$(OBJ_DIR)/cpu/tools/codec/%.o:    tools/codec/%.c    $(_CLEAN_DEP) | $(BUILD); $(call SCAR_CC_OBJ,$(INC_CODEC))
+$(OBJ_DIR)/cpu/tools/titan/%.o:    tools/titan/%.c    $(_CLEAN_DEP) | $(BUILD); $(call SCAR_CC_OBJ,$(INC_TITAN))
+$(OBJ_DIR)/cpu/tools/poc/%.o:      tools/poc/%.c      $(_CLEAN_DEP) | $(BUILD); $(call SCAR_CC_OBJ,$(INC_POC) -Itools/poc)
+$(OBJ_DIR)/cpu/tests/codec/%.o:    tests/codec/%.c    $(_CLEAN_DEP) | $(BUILD); $(call SCAR_CC_OBJ,$(INC_CODEC) -Itests/core)
+$(OBJ_DIR)/cpu/tests/titan/%.o:    tests/titan/%.c    $(_CLEAN_DEP) | $(BUILD); $(call SCAR_CC_OBJ,$(INC_TITAN) -Itests/core)
+$(OBJ_DIR)/cpu/tests/test_c99_phase0.o: tests/test_c99_phase0.c $(_CLEAN_DEP) | $(BUILD); $(call SCAR_CC_OBJ,$(INC_ALL) -Itests/core -Itests/poc)
 
 # CUDA host objects
-$(OBJ_DIR)/cuda/tools/poc/%.o: tools/poc/%.c | $(BUILD); $(call SCAR_CC_OBJ,-DSCAR_HAS_CUDA=1 $(INC_POC) -Itools/poc)
-$(OBJ_DIR)/cuda/tests/poc/%.o: tests/poc/%.c | $(BUILD); $(call SCAR_CC_OBJ,-DSCAR_HAS_CUDA=1 $(INC_POC) -Itests/core -Itests/poc)
+$(OBJ_DIR)/cuda/tools/poc/%.o: tools/poc/%.c $(_CLEAN_DEP) | $(BUILD); $(call SCAR_CC_OBJ,-DSCAR_HAS_CUDA=1 $(INC_POC) -Itools/poc)
+$(OBJ_DIR)/cuda/tests/poc/%.o: tests/poc/%.c $(_CLEAN_DEP) | $(BUILD); $(call SCAR_CC_OBJ,-DSCAR_HAS_CUDA=1 $(INC_POC) -Itests/core -Itests/poc)
 
 # =============================================================================
 # 3. Four Acyclic Core/Domain Shared Libraries (Zero HTTP/SSE/ChatML inside!)
 # =============================================================================
-$(LIB_CORE): $(CORE_OBJS) | $(BUILD)
+$(LIB_CORE): $(CORE_OBJS) $(V1_STAMP) | $(BUILD)
 	$(CC) $(SHARED_LDFLAGS) $(CORE_OBJS) -o $@ $(HOST_LIBS)
 
 $(LIB_CODEC): $(CODEC_OBJS) $(LINK_CORE) | $(BUILD)
@@ -275,18 +311,21 @@ $(BUILD)/test_scar_scientific_adversarial$(CPU_BIN_SFX): $(OBJ_DIR)/cpu/tests/co
 # 5. Three Independent Apple Metal Metallibs & Shared Libraries (Darwin)
 # =============================================================================
 ifeq ($(UNAME_S),Darwin)
-$(OBJ_DIR)/metal/src/codec/metal/%.o:    src/codec/metal/%.mm    | $(BUILD); $(call SCAR_CXX_OBJ,$(INC_CODEC) -I"$(CURDIR)/src/core/metal")
-$(OBJ_DIR)/metal/src/ai/titan/metal/%.o: src/ai/titan/metal/%.mm | $(BUILD); $(call SCAR_CXX_OBJ,$(INC_TITAN) -I"$(CURDIR)/src/core/metal")
-$(OBJ_DIR)/metal/src/ai/poc/metal/%.o:   src/ai/poc/metal/%.mm   | $(BUILD); $(call SCAR_CXX_OBJ,$(INC_POC) -I"$(CURDIR)/src/core/metal")
-$(OBJ_DIR)/metal/tools/codec/%.o:        tools/codec/%.c         | $(BUILD); $(call SCAR_CC_OBJ,-DSCAR_HAS_METAL=1 $(INC_CODEC))
-$(OBJ_DIR)/metal/tools/titan/%.o:        tools/titan/%.c         | $(BUILD); $(call SCAR_CC_OBJ,-DSCAR_HAS_METAL=1 $(INC_TITAN))
-$(OBJ_DIR)/metal/tools/poc/%.o:          tools/poc/%.c           | $(BUILD); $(call SCAR_CC_OBJ,-DSCAR_HAS_METAL=1 $(INC_POC) -Itools/poc)
-$(OBJ_DIR)/metal/tests/codec/%.o:        tests/codec/%.c         | $(BUILD); $(call SCAR_CC_OBJ,-DSCAR_HAS_METAL=1 $(INC_CODEC) -Itests/core)
-$(OBJ_DIR)/metal/tests/test_metal_phase1.o: tests/test_metal_phase1.mm | $(BUILD); $(call SCAR_CXX_OBJ,$(INC_ALL) -I"$(CURDIR)/src/core/metal" -Itests/core -Itests/poc)
+$(OBJ_DIR)/metal/src/codec/metal/%.o:    src/codec/metal/%.mm    $(_CLEAN_DEP) | $(BUILD); $(call SCAR_CXX_OBJ,$(INC_CODEC) -I"$(CURDIR)/src/core/metal")
+$(OBJ_DIR)/metal/src/ai/titan/metal/%.o: src/ai/titan/metal/%.mm $(_CLEAN_DEP) | $(BUILD); $(call SCAR_CXX_OBJ,$(INC_TITAN) -I"$(CURDIR)/src/core/metal")
+$(OBJ_DIR)/metal/src/ai/poc/metal/%.o:   src/ai/poc/metal/%.mm   $(_CLEAN_DEP) | $(BUILD); $(call SCAR_CXX_OBJ,$(INC_POC) -I"$(CURDIR)/src/core/metal" -I"$(CURDIR)/src/ai/poc/metal")
+$(OBJ_DIR)/metal/src/ai/poc/v1/%.o:      src/ai/poc/v1/%.mm      $(_CLEAN_DEP) | $(BUILD); $(call SCAR_CXX_OBJ,$(INC_POC) -I"$(CURDIR)/src/core/metal" -I"$(CURDIR)/src/ai/poc/metal")
+$(OBJ_DIR)/metal/tools/codec/%.o:        tools/codec/%.c         $(_CLEAN_DEP) | $(BUILD); $(call SCAR_CC_OBJ,-DSCAR_HAS_METAL=1 $(INC_CODEC))
+$(OBJ_DIR)/metal/tools/titan/%.o:        tools/titan/%.c         $(_CLEAN_DEP) | $(BUILD); $(call SCAR_CC_OBJ,-DSCAR_HAS_METAL=1 $(INC_TITAN))
+$(OBJ_DIR)/metal/tools/poc/%.o:          tools/poc/%.c           $(_CLEAN_DEP) | $(BUILD); $(call SCAR_CC_OBJ,-DSCAR_HAS_METAL=1 $(INC_POC) -Itools/poc)
+$(OBJ_DIR)/metal/tests/codec/%.o:        tests/codec/%.c         $(_CLEAN_DEP) | $(BUILD); $(call SCAR_CC_OBJ,-DSCAR_HAS_METAL=1 $(INC_CODEC) -Itests/core)
+$(OBJ_DIR)/metal/tests/test_metal_phase1.o: tests/test_metal_phase1.mm $(_CLEAN_DEP) | $(BUILD); $(call SCAR_CXX_OBJ,$(INC_ALL) -I"$(CURDIR)/src/core/metal" -Itests/core -Itests/poc)
 
 # Distinct .air per domain (race-free under make -j); strict IEEE-754 -fno-fast-math & domain-scoped -I
+# All 3 .metal shader domains are 100% SCAR_ENABLE_V1-invariant (Gate 3 forbids #if SCAR_ENABLE_V1 in shaders).
 define SCAR_METALLIB_RULE
-$(BUILD)/scar_$(1).metallib: $(2) $(CORE_MSL_HDRS) $(4) | $(BUILD)
+$(BUILD)/scar_$(1).metallib: $(2) $(CORE_MSL_HDRS) $(4) $(_CLEAN_DEP) | $(BUILD)
+	@mkdir -p "$(BUILD)"
 	xcrun -sdk macosx metal -fno-fast-math $(3) -Isrc/core/metal -c $$< -o $(BUILD)/scar_$(1).air
 	xcrun -sdk macosx metallib $(BUILD)/scar_$(1).air -o $$@
 endef
@@ -301,8 +340,8 @@ $(LIB_CODEC_METAL): $(OBJ_DIR)/metal/src/codec/metal/scar_scientific_metal.o $(L
 $(LIB_TITAN_METAL): $(OBJ_DIR)/metal/src/ai/titan/metal/scar_metal_infer.o $(LINK_TITAN) $(TITAN_METALLIB) | $(BUILD)
 	$(CXX) $(SHARED_LDFLAGS) $< $(LINK_TITAN) $(RPATH_FLAG) $(METAL_FRAMEWORKS) -o $@
 
-$(LIB_QW4_METAL): $(OBJ_DIR)/metal/src/ai/poc/metal/scar_qw4_metal.o $(LINK_QW4) $(QW4_METALLIB) | $(BUILD)
-	$(CXX) $(SHARED_LDFLAGS) $< $(LINK_QW4) $(RPATH_FLAG) $(METAL_FRAMEWORKS) -o $@
+$(LIB_QW4_METAL): $(OBJ_DIR)/metal/src/ai/poc/metal/scar_qw4_metal.o $(QW4_METAL_LRU_OBJ) $(LINK_QW4) $(QW4_METALLIB) | $(BUILD)
+	$(CXX) $(SHARED_LDFLAGS) $(OBJ_DIR)/metal/src/ai/poc/metal/scar_qw4_metal.o $(QW4_METAL_LRU_OBJ) $(LINK_QW4) $(RPATH_FLAG) $(METAL_FRAMEWORKS) -o $@
 
 $(BUILD)/scar_lean_metal: $(OBJ_DIR)/metal/tools/titan/scar_lean_main.o $(LIB_TITAN_METAL) $(LINK_TITAN) | $(BUILD)
 	$(CC) $(SAN_LINK_FLAGS) $< $(LIB_TITAN_METAL) $(LINK_TITAN) $(RPATH_FLAG) -o $@ $(HOST_LIBS)
@@ -395,6 +434,15 @@ $(BUILD)/scar-qw4-serve_cuda: $(OBJ_DIR)/cuda/tools/poc/scar_qw4_serve.o $(BUILD
 
 $(BUILD)/test_qw4_cuda: $(OBJ_DIR)/cuda/tests/poc/test_qw4_cuda.o $(BUILD)/libscar_qw4_cuda.so $(LINK_QW4_APP) | $(BUILD)
 	$(CC) $(SAN_LINK_FLAGS) $< $(BUILD)/libscar_qw4_cuda.so $(LINK_QW4_APP) $(RPATH_FLAG) -o $@ $(HOST_LIBS)
+
+# GNU Make 3.81 1-second st_mtime guard: force relink of all linked targets on `make clean <target>`
+# or `SCAR_ENABLE_V1` toggle even when the recipe completes within the same integer wall-clock second.
+ifneq ($(strip $(_CLEAN_DEP)),)
+$(C99_TARGETS) $(METAL_TARGETS) $(CUDA_SCI_TARGETS) $(QW4_CUDA_TARGETS): $(_CLEAN_DEP)
+endif
+ifneq ($(_V1_PREV),$(SCAR_ENABLE_V1))
+$(C99_TARGETS) $(filter-out %.metallib,$(METAL_TARGETS)) $(CUDA_SCI_TARGETS) $(QW4_CUDA_TARGETS): _scar_v1_force
+endif
 
 qw4-cuda: $(LINK_QW4) $(QW4_CUDA_TARGETS)
 
@@ -508,8 +556,8 @@ check_dag: all $(QW4_AGENT_OBJ)
 		echo "[OK] DAG verified: $$bin -> [$$actual]"; \
 	}; \
 	check_lib_exports() { \
-		lib="$$1"; check_titan="$$2"; \
-		if [ "$$#" -ge 3 ]; then lib_syms="$$3"; else lib_syms="$$(extract_scar_exports "$$lib")"; fi; \
+		lib="$$1"; check_titan="$$2"; check_poc="$$3"; \
+		if [ "$$#" -ge 4 ]; then lib_syms="$$4"; else lib_syms="$$(extract_scar_exports "$$lib")"; fi; \
 		if [ -z "$$lib_syms" ]; then \
 			echo "[FAIL] Empty scar_*/uscar_* export set extracted from $$lib" >&2; \
 			exit 1; \
@@ -531,15 +579,31 @@ check_dag: all $(QW4_AGENT_OBJ)
 				exit 1; \
 			fi; \
 		fi; \
+		if [ "$$check_poc" = "1" ]; then \
+			leaked_p="$$(printf '%s\n' "$$lib_syms" | grep -E '^(scar_qw4_|scar_safetensors_|scar_engram_|scar_bpe_)' || true)"; \
+			if [ -n "$$leaked_p" ]; then \
+				echo "[FAIL] PoC symbol leaked into non-PoC shared library $$lib: $$leaked_p" >&2; \
+				exit 1; \
+			fi; \
+		fi; \
 	}; \
 	check_exact_deps "$(LIB_CORE)"  ""; \
 	check_exact_deps "$(LIB_CODEC)" "libscar_core.$(SHARED_EXT)"; \
 	check_exact_deps "$(LIB_TITAN)" "libscar_core.$(SHARED_EXT)"; \
 	check_exact_deps "$(LIB_QW4)"   "libscar_codec.$(SHARED_EXT) libscar_core.$(SHARED_EXT)"; \
-	check_lib_exports "$(LIB_CORE)"  1; \
-	check_lib_exports "$(LIB_CODEC)" 1; \
-	check_lib_exports "$(LIB_TITAN)" 0 "$$titan_core_syms"; \
-	check_lib_exports "$(LIB_QW4)"   1; \
+	core_syms="$$(extract_scar_exports "$(LIB_CORE)")"; \
+	check_lib_exports "$(LIB_CORE)"  1 1 "$$core_syms"; \
+	check_lib_exports "$(LIB_CODEC)" 1 1; \
+	check_lib_exports "$(LIB_TITAN)" 0 1 "$$titan_core_syms"; \
+	check_lib_exports "$(LIB_QW4)"   1 0; \
+	if ! printf '%s\n' "$$core_syms" | grep -qx 'scar_runtime_v1_enabled'; then \
+		echo "[FAIL] Missing Wave 2C ABI symbol scar_runtime_v1_enabled in $(LIB_CORE)" >&2; \
+		exit 1; \
+	fi; \
+	if printf '%s\n' "$$core_syms" | grep -qE '^(scar_fit_2d_(equilibrated_scar_f32(_with_arena)?|scratch_bytes)|scar_eval_2d_ternary_scar_row_f32)$$'; then \
+		echo "[FAIL] Deleted legacy 1-axis factorizer symbol resurrected in $(LIB_CORE)" >&2; \
+		exit 1; \
+	fi; \
 	check_exact_deps "$(BUILD)/scar-cli" "libscar_codec.$(SHARED_EXT) libscar_core.$(SHARED_EXT) libscar_titan.$(SHARED_EXT)"; \
 	check_exact_deps "$(BUILD)/scar_lean_cpu" "libscar_core.$(SHARED_EXT) libscar_titan.$(SHARED_EXT)"; \
 	check_exact_deps "$(BUILD)/scar_expand_isometric" "libscar_core.$(SHARED_EXT) libscar_titan.$(SHARED_EXT)"; \
@@ -548,9 +612,14 @@ check_dag: all $(QW4_AGENT_OBJ)
 		check_exact_deps "$(LIB_CODEC_METAL)" "libscar_codec.dylib libscar_core.dylib"; \
 		check_exact_deps "$(LIB_TITAN_METAL)" "libscar_core.dylib libscar_titan.dylib"; \
 		check_exact_deps "$(LIB_QW4_METAL)"   "libscar_codec.dylib libscar_core.dylib libscar_qw4.dylib"; \
-		check_lib_exports "$(LIB_CODEC_METAL)" 1; \
-		check_lib_exports "$(LIB_TITAN_METAL)" 0 "$$titan_m_syms"; \
-		check_lib_exports "$(LIB_QW4_METAL)"   1; \
+		check_lib_exports "$(LIB_CODEC_METAL)" 1 1; \
+		check_lib_exports "$(LIB_TITAN_METAL)" 0 1 "$$titan_m_syms"; \
+		check_lib_exports "$(LIB_QW4_METAL)"   1 0; \
+		leaked_mtl="$$(nm -gU -P "$(LIB_QW4_METAL)" | awk 'NF >= 2 && $$2 != "U" && $$2 != "u" { s=$$1; sub(/^_/, "", s); if (s !~ /^scar_qw4_metal_/) print $$1 }' || true)"; \
+		if [ -n "$$leaked_mtl" ]; then \
+			echo "[FAIL] Non-public symbol leaked globally from $(LIB_QW4_METAL) (expected strictly scar_qw4_metal_*): $$leaked_mtl" >&2; \
+			exit 1; \
+		fi; \
 		check_exact_deps "$(BUILD)/scar_lean_metal" "libscar_core.dylib libscar_titan.dylib libscar_titan_metal.dylib"; \
 		check_exact_deps "$(BUILD)/scar-physics-bench_metal" "libscar_codec.dylib libscar_codec_metal.dylib libscar_core.dylib"; \
 		check_exact_deps "$(BUILD)/scar-qw4-infer_metal" "libscar_codec.dylib libscar_core.dylib libscar_qw4.dylib libscar_qw4_metal.dylib"; \

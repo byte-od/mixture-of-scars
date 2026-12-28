@@ -17,11 +17,17 @@ else()
     set(_SCAR_LIB_INSTALL_RPATH "$ORIGIN")
 endif()
 
+option(SCAR_ENABLE_V1    "Enable legacy v1 PoC codecs (D4_VQ4, Dual/Race4/Holo4-E8) and Metal Wave-LRU/Slab-Stream" OFF)
 option(SCAR_ENABLE_CUDA  "Build libscar_scientific_cuda and libscar_qw4_cuda (NVIDIA CUDA Scientific ScarCodec & Qwen4 Inference)" OFF)
 if(APPLE)
     option(SCAR_ENABLE_METAL "Build Apple Silicon Metal Zero-Copy libraries (codec, titan, qw4)" ON)
 else()
     option(SCAR_ENABLE_METAL "Build Apple Silicon Metal Zero-Copy libraries (codec, titan, qw4)" OFF)
+endif()
+if(SCAR_ENABLE_V1)
+    set(_SCAR_V1_INT 1)
+else()
+    set(_SCAR_V1_INT 0)
 endif()
 
 # Strict IEEE-754 & Native SIMD Flags
@@ -59,6 +65,7 @@ set_target_properties(scar_core PROPERTIES
     SOVERSION ${PROJECT_VERSION_MAJOR}
     INSTALL_RPATH "${_SCAR_LIB_INSTALL_RPATH}"
 )
+target_compile_definitions(scar_core PUBLIC SCAR_ENABLE_V1=${_SCAR_V1_INT})
 target_compile_options(scar_core PRIVATE ${SCAR_SIMD_FLAGS})
 target_link_libraries(scar_core PRIVATE ${_SCAR_HOST_LIBS})
 
@@ -126,6 +133,7 @@ target_include_directories(scar_qw4_serve PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/include/codec
     ${CMAKE_CURRENT_SOURCE_DIR}/include/ai/poc
 )
+target_compile_definitions(scar_qw4_serve PRIVATE SCAR_ENABLE_V1=${_SCAR_V1_INT})
 target_compile_options(scar_qw4_serve PRIVATE ${SCAR_SIMD_FLAGS})
 
 # =============================================================================
@@ -212,7 +220,7 @@ set(_SCAR_METAL_LIBS_INSTALL "")
 set(_SCAR_METALLIBS_INSTALL "")
 if(APPLE AND SCAR_ENABLE_METAL)
     enable_language(OBJCXX)
-    set(_SCAR_OBJCXX_FLAGS "$<$<NOT:$<CONFIG:Debug>>:-O3>" -ffp-contract=off -Wall -Wextra -Wno-unused-parameter -Werror -fobjc-arc)
+    set(_SCAR_OBJCXX_FLAGS "$<$<NOT:$<CONFIG:Debug>>:-O3>" -ffp-contract=off -Wall -Wextra -Wno-unused-parameter -Werror -fobjc-arc -fvisibility-inlines-hidden)
     execute_process(COMMAND xcrun -sdk macosx metal --version RESULT_VARIABLE SCAR_METAL_RC OUTPUT_QUIET ERROR_QUIET)
 
     function(scar_add_metallib domain shader_rel extra_inc)
@@ -275,12 +283,20 @@ if(APPLE AND SCAR_ENABLE_METAL)
     target_compile_options(scar_titan_metal PRIVATE ${_SCAR_OBJCXX_FLAGS})
     target_link_libraries(scar_titan_metal PUBLIC scar_titan PRIVATE "-framework Metal" "-framework Foundation")
 
-    add_library(scar_qw4_metal SHARED src/ai/poc/metal/scar_qw4_metal.mm)
+    if(SCAR_ENABLE_V1)
+        set(_SCAR_QW4_METAL_LRU_SRC src/ai/poc/v1/scar_qw4_metal_lru_v1.mm)
+    else()
+        set(_SCAR_QW4_METAL_LRU_SRC src/ai/poc/metal/scar_qw4_metal_lru_stub.mm)
+    endif()
+    add_library(scar_qw4_metal SHARED src/ai/poc/metal/scar_qw4_metal.mm ${_SCAR_QW4_METAL_LRU_SRC})
     if(TARGET scar_qw4_metallib_aot)
         add_dependencies(scar_qw4_metal scar_qw4_metallib_aot)
         list(APPEND _SCAR_METALLIBS_INSTALL "${CMAKE_CURRENT_BINARY_DIR}/scar_qw4.metallib")
     endif()
-    target_include_directories(scar_qw4_metal PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/core/metal)
+    target_include_directories(scar_qw4_metal PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/core/metal
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/ai/poc/metal
+    )
     set_target_properties(scar_qw4_metal PROPERTIES VERSION ${PROJECT_VERSION} SOVERSION ${PROJECT_VERSION_MAJOR} INSTALL_RPATH "${_SCAR_LIB_INSTALL_RPATH}")
     target_compile_options(scar_qw4_metal PRIVATE ${_SCAR_OBJCXX_FLAGS})
     target_link_libraries(scar_qw4_metal PUBLIC scar_qw4 PRIVATE "-framework Metal" "-framework Foundation")
@@ -459,6 +475,7 @@ if(UNIX AND NOT APPLE)
 else()
     set(SCAR_PC_LIBS_PRIVATE "")
 endif()
+set(SCAR_PC_V1_CFLAG "-DSCAR_ENABLE_V1=${_SCAR_V1_INT}")
 
 configure_file(
     ${CMAKE_CURRENT_SOURCE_DIR}/cmake/scar_codec.pc.in

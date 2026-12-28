@@ -1,6 +1,6 @@
 # Catálogo DRY — PoC Qwen4 (Paper 2b) — `scar_qw4_engine.h`, `scar_qw4_agent.h` & `scar_qw4_tool_common.h`
 
-> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `POC3`** · **`221` Estado 1 + `4` Estado 2 = `225` símbolos (`0` Estado 3)**
+> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `POC3`** · **`224` Estado 1 + `4` Estado 2 = `228` símbolos (`0` Estado 3)**
 
 ### Estado 1 — Canônico Compartilhado (`>= 2` usos ativos)
 
@@ -147,7 +147,10 @@
 | `scar_qw4_map_temp_to_tsallis_inv_temp` | `native/include/ai/poc/scar_qw4_agent.h` | C/C++ | Mapeamento soberano `temperature >= 0 -> inv_temp > 0` finito `Tsallis-1.5` (zero `argmax`) |
 | `scar_qw4_tool_opts_init` | `native/tools/poc/scar_qw4_tool_common.h` | C/C++ | Inicializador comum de `ScarQw4ToolOpts` |
 | `scar_qw4_tool_parse_common_opt` | `native/tools/poc/scar_qw4_tool_common.h` | C/C++ | Parser CLI comum Law-10 (`--model/--engram/--bpe/--uscar/--load-state/--save-state/--ring-len/--temp/...`) |
-| `scar_qw4_tool_print_common_opts` | `native/tools/poc/scar_qw4_tool_common.h` | C/C++ | Impressor único de `--help` para as 26 flags comuns |
+| `scar_qw4_tool_print_common_opts` | `native/tools/poc/scar_qw4_tool_common.h` | C/C++ | Impressor único de `--help` para as 35 flags comuns |
+| `ScarQw4SelfTestEnvGuard` | `native/tools/poc/scar_qw4_tool_common.h` | C/C++ | Guarda RAII-like de isolamento das 6 env vars `SCAR_METAL_*` nos `--self-test` (`scar-qw4-infer` + `scar-qw4-serve`) |
+| `scar_qw4_tool_selftest_env_clear` | `native/tools/poc/scar_qw4_tool_common.h` | C/C++ | Salva e limpa `SCAR_METAL_MOE_*` e `SCAR_METAL_PREFILL_SUPER_BATCH` antes do `--self-test` |
+| `scar_qw4_tool_selftest_env_restore` | `native/tools/poc/scar_qw4_tool_common.h` | C/C++ | Restaura env vars salvas em `ScarQw4SelfTestEnvGuard` após o `--self-test` |
 | `scar_qw4_tool_open_engine` | `native/tools/poc/scar_qw4_tool_common.h` | C/C++ | Abertura backend-agnóstica |
 | `scar_qw4_tool_close_engine` | `native/tools/poc/scar_qw4_tool_common.h` | C/C++ | Fechamento seguro de `ScarQw4ToolEngine` |
 | `scar_qw4_tool_build_mini_fixture` | `native/tools/poc/scar_qw4_tool_common.h` | C/C++ | Construtor único de fixture sintético `SCARQW41` + `SCARBPE1` + `.uscar v2` |

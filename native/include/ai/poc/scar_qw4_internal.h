@@ -207,7 +207,6 @@ typedef struct {
     size_t   biorth_knorm_bytes; /* [n_kv * biorth_slots * (biorth_fp16 ? 2 : 1) * 4]: GPU co-located knorm + bkvexp */
     size_t   biorth_ginv_bytes;
     size_t   meta_bytes;
-    size_t   hier_balls_bytes;   /* Wave 2D-4: Transient MasterCtrlRing sealed bounding balls [n_kv, n_blk, hd + 4] */
     uint64_t total_layer_bytes;
 } ScarQw4ScacheLayerSizes;
 
@@ -265,7 +264,6 @@ static inline int scar_qw4_calc_scache_layer_sizes(
 ) {
     if (cfg == NULL || out_sz == NULL || kv_out == 0u || n_kv == 0u || sub_d == 0u || (kv_out % n_kv) != 0u) return -1;
     memset(out_sz, 0, sizeof(*out_sz));
-    const uint32_t hd        = kv_out / n_kv;
     const uint32_t nb        = (cfg->num_ring_banks > 0u) ? cfg->num_ring_banks : 1u;
     const uint32_t kb        = (cfg->biorth_buckets > 0u) ? cfg->biorth_buckets : 1u;
     if (!scar_core_qw4_biorth_geom_valid(cfg->biorth_slots, kb, SCAR_QW4_MAX_BIORTH_TOTAL_SLOTS)) return -1;
@@ -279,13 +277,10 @@ static inline int scar_qw4_calc_scache_layer_sizes(
     const size_t   biorth_elem_bytes = is_bfp16 ? sizeof(uint16_t) : sizeof(float);
     const uint32_t aux_rows        = scar_core_qw4_ring_aux_rows(n_kv, has_birth, has_tag, is_fp16);
     const uint32_t meta_u32_len    = scar_core_qw4_sc_meta_len_ex(n_kv, nb, kb);
-    const uint32_t hier_blks       = (cfg->hier_prune != 0) ? scar_core_qw4_hier_num_blocks(cfg->ring_len) : 0u;
-    const uint32_t ball_stride     = scar_core_qw4_hier_ball_stride(hd);
-    size_t bsub_sq = 0u, n_kv_kb = 0u, n_kv_hb = 0u;
+    size_t bsub_sq = 0u, n_kv_kb = 0u;
     if (meta_u32_len == 0u ||
         scar_checked_mul_sz((size_t)b_sub, (size_t)b_sub, &bsub_sq) != 0 ||
         scar_checked_mul_sz((size_t)n_kv, (size_t)kb, &n_kv_kb) != 0 ||
-        scar_checked_mul_sz((size_t)n_kv, (size_t)hier_blks, &n_kv_hb) != 0 ||
         scar_checked_mul3_sz((size_t)kv_out, (size_t)sub_d, sizeof(float), &out_sz->w_fast_bytes) != 0 ||
         scar_checked_mul3_sz((size_t)cfg->ring_len, (size_t)kv_out, ring_elem_bytes, &out_sz->ring_kv_bytes) != 0 ||
         scar_checked_mul3_sz((size_t)n_kv, (size_t)cfg->ring_len, sizeof(uint32_t), &out_sz->ring_attn_bytes) != 0 ||
@@ -296,8 +291,7 @@ static inline int scar_qw4_calc_scache_layer_sizes(
         scar_checked_mul_sz((size_t)scar_core_qw4_biorth_knorm_words(n_kv, cfg->biorth_slots, is_bfp16),
                             sizeof(uint32_t), &out_sz->biorth_knorm_bytes) != 0 ||
         scar_checked_mul3_sz(n_kv_kb, bsub_sq, sizeof(float), &out_sz->biorth_ginv_bytes) != 0 ||
-        scar_checked_mul_sz((size_t)meta_u32_len, sizeof(uint32_t), &out_sz->meta_bytes) != 0 ||
-        scar_checked_mul3_sz(n_kv_hb, (size_t)ball_stride, sizeof(float), &out_sz->hier_balls_bytes) != 0) {
+        scar_checked_mul_sz((size_t)meta_u32_len, sizeof(uint32_t), &out_sz->meta_bytes) != 0) {
         memset(out_sz, 0, sizeof(*out_sz));
         return -1;
     }
@@ -310,8 +304,7 @@ static inline int scar_qw4_calc_scache_layer_sizes(
          out_sz->biorth_scalar_bytes > max_single_buf ||
          out_sz->biorth_knorm_bytes > max_single_buf ||
          out_sz->biorth_ginv_bytes > max_single_buf ||
-         out_sz->meta_bytes > max_single_buf ||
-         out_sz->hier_balls_bytes > max_single_buf)) {
+         out_sz->meta_bytes > max_single_buf)) {
         memset(out_sz, 0, sizeof(*out_sz));
         return -1;
     }
@@ -330,8 +323,7 @@ static inline int scar_qw4_calc_scache_layer_sizes(
         scar_checked_add_u64(&tot, (uint64_t)out_sz->biorth_scalar_bytes) != 0 ||
         scar_checked_add_u64(&tot, (uint64_t)out_sz->biorth_scalar_bytes) != 0 ||
         scar_checked_add_u64(&tot, (uint64_t)out_sz->biorth_ginv_bytes) != 0 ||
-        scar_checked_add_u64(&tot, (uint64_t)out_sz->meta_bytes) != 0 ||
-        scar_checked_add_u64(&tot, (uint64_t)out_sz->hier_balls_bytes) != 0) {
+        scar_checked_add_u64(&tot, (uint64_t)out_sz->meta_bytes) != 0) {
         memset(out_sz, 0, sizeof(*out_sz));
         return -1;
     }
@@ -662,6 +654,18 @@ static inline int scar_qw4_validate_routed_expert_proj_dims(
     return 0;
 }
 
+/* Wave 2C DRY: Single-source PoC edge-dispatch wrapper enforcing scar_core_qw4_codec_enabled()
+ * (rejects dominated v1 PoC codecs {0,3,4,8} when SCAR_ENABLE_V1==0 while keeping codec/ 100% live). */
+static inline int scar_qw4_build_block_gemv_params(
+    const ScarBlockViewV6* view,
+    ScarGpuBlockGemvParams* out_p
+) {
+    if (view == NULL || out_p == NULL) return -1;
+    if (scar_core_v1_enabled() != scar_runtime_v1_enabled()) return -1;
+    if (!scar_core_qw4_codec_enabled(view->hdr.codec_mode)) return -1;
+    return scar_sci2d_build_block_gemv_params(view, out_p);
+}
+
 /* Single-source routed MoE expert Law-1 validator & ScarGpuMoeExpertSlot builder
  * (shared across Apple Metal Full-ZC/LRU and NVIDIA CUDA HBM-resident backends). */
 static inline int scar_qw4_validate_and_build_routed_slot(
@@ -682,7 +686,7 @@ static inline int scar_qw4_validate_and_build_routed_slot(
     ScarBlockViewV6 bv;
     if (scar_block_view_v6_bind(blob_ptr, byte_len, verify_crc, &bv) != 0) return -1;
     ScarGpuBlockGemvParams gp;
-    if (scar_sci2d_build_block_gemv_params(&bv, &gp) != 0) return -1;
+    if (scar_qw4_build_block_gemv_params(&bv, &gp) != 0) return -1;
     if (gp.scar_rank > 64u) return -1;
     const uint32_t nt = scar_core_qw4_gemv_num_tiles(gp.blocks_per_row, gp.subflags2d, gp.fwht_width);
     const uint32_t pc = gp.blocks_per_row << 6;
@@ -725,8 +729,38 @@ static inline int scar_qw4_validate_shared_expert_proj_dims(
     return 0;
 }
 
-/* Wave 2K-1 DRY: Single-source order-independent shared-expert SC2D blob validator (proj_kind 2=gate, 3=up, 4=down)
- * across C99, Apple Metal, NVIDIA CUDA, and scar-qw4-convert --from-qw4. */
+/* Wave 2K-1 / 2C DRY: Single-source order-independent shared-expert SC2D blob validator (proj_kind 2=gate, 3=up, 4=down)
+ * across C99, Apple Metal, NVIDIA CUDA, and scar-qw4-convert --from-qw4 (allow_legacy_v1_src=1 for offline v1->v2/v3 source decode). */
+static inline int scar_qw4_validate_shared_expert_blob_ex(
+    const uint8_t* blob_ptr,
+    size_t byte_len,
+    uint32_t proj_kind,
+    uint32_t d_model,
+    int verify_crc,
+    int allow_legacy_v1_src,
+    uint32_t* io_sh_inter,
+    ScarBlockViewV6* out_bv_opt,
+    ScarGpuBlockGemvParams* out_gp_opt
+) {
+    if (blob_ptr == NULL || byte_len == 0u || io_sh_inter == NULL || d_model == 0u) return -1;
+    if (proj_kind < 2u || proj_kind > 4u) return -1;
+    ScarBlockViewV6 bv;
+    if (scar_block_view_v6_bind(blob_ptr, byte_len, verify_crc, &bv) != 0) return -1;
+    ScarGpuBlockGemvParams gp;
+    if (allow_legacy_v1_src != 0) {
+        if (scar_sci2d_build_block_gemv_params(&bv, &gp) != 0) return -1;
+    } else {
+        if (scar_qw4_build_block_gemv_params(&bv, &gp) != 0) return -1;
+    }
+    if (gp.scar_rank > 64u) return -1;
+    if (scar_core_qw4_gemv_num_tiles(gp.blocks_per_row, gp.subflags2d, gp.fwht_width) == 0u) return -1;
+    if (scar_qw4_validate_shared_expert_proj_dims(proj_kind, bv.rows, bv.cols, d_model, io_sh_inter) != 0) return -1;
+
+    if (out_bv_opt != NULL) *out_bv_opt = bv;
+    if (out_gp_opt != NULL) *out_gp_opt = gp;
+    return 0;
+}
+
 static inline int scar_qw4_validate_shared_expert_blob(
     const uint8_t* blob_ptr,
     size_t byte_len,
@@ -737,19 +771,8 @@ static inline int scar_qw4_validate_shared_expert_blob(
     ScarBlockViewV6* out_bv_opt,
     ScarGpuBlockGemvParams* out_gp_opt
 ) {
-    if (blob_ptr == NULL || byte_len == 0u || io_sh_inter == NULL || d_model == 0u) return -1;
-    if (proj_kind < 2u || proj_kind > 4u) return -1;
-    ScarBlockViewV6 bv;
-    if (scar_block_view_v6_bind(blob_ptr, byte_len, verify_crc, &bv) != 0) return -1;
-    ScarGpuBlockGemvParams gp;
-    if (scar_sci2d_build_block_gemv_params(&bv, &gp) != 0) return -1;
-    if (gp.scar_rank > 64u) return -1;
-    if (scar_core_qw4_gemv_num_tiles(gp.blocks_per_row, gp.subflags2d, gp.fwht_width) == 0u) return -1;
-    if (scar_qw4_validate_shared_expert_proj_dims(proj_kind, bv.rows, bv.cols, d_model, io_sh_inter) != 0) return -1;
-
-    if (out_bv_opt != NULL) *out_bv_opt = bv;
-    if (out_gp_opt != NULL) *out_gp_opt = gp;
-    return 0;
+    return scar_qw4_validate_shared_expert_blob_ex(
+        blob_ptr, byte_len, proj_kind, d_model, verify_crc, 0, io_sh_inter, out_bv_opt, out_gp_opt);
 }
 
 /* Wave 2K-1 DRY: Single-source fail-closed PLE layer geometry & optional SCARENG1 compatibility validator
@@ -966,7 +989,7 @@ static inline void scar_qw4_init_gpu_sample_params(
 }
 
 /* Wave 2M-1 DRY: Single-source ScarGpuQw4ScacheParams initializer shared by Metal (chunked & single-step) and CUDA.
- * Enforces nb >= 2u for has_tag, masks write_tag by SUPERSEDE policy with bounds check, and populates hier_block_sz. */
+ * Enforces nb >= 2u for has_tag and masks write_tag by SUPERSEDE policy with bounds check (hier_block_sz == 0u). */
 static inline void scar_qw4_init_gpu_scache_params(
     ScarGpuQw4ScacheParams* sp,
     uint32_t d_model,
@@ -984,8 +1007,7 @@ static inline void scar_qw4_init_gpu_scache_params(
     uint64_t step_idx,
     uint32_t wb_in,
     const uint32_t* bank_write_tags,
-    uint32_t extra_ctrl,
-    int has_hier_balls
+    uint32_t extra_ctrl
 ) {
     if (sp == NULL) return;
     memset(sp, 0, sizeof(*sp));
@@ -1022,181 +1044,7 @@ static inline void scar_qw4_init_gpu_scache_params(
     sp->write_tag       = (has_tag && bank_write_tags != NULL &&
                            (cfg->ring_banks[wb].policy_flags & SCAR_QW4_BANK_SUPERSEDE) != 0u)
         ? bank_write_tags[wb] : 0u;
-    sp->hier_block_sz   = (cfg->hier_prune != 0 && has_hier_balls != 0 &&
-                           scar_core_qw4_hier_num_blocks(cfg->ring_len) > 0u)
-        ? (uint32_t)SCAR_QW4_HIER_BLOCK_SIZE : 0u;
-}
-
-/* Wave 2D-4 DRY: Single-source host/UMA MasterCtrlRing bounding-ball invalidation, exact sealing,
- * and post-load_state lazy rebuild (shared by C99 CPU, Apple Metal UMA, and NVIDIA CUDA load_state).
- * Header-first AGX-FTZ-immune layout per (hkv, blk):
- *   [0]=r_rot, [1]=r_nope, [2]=valid_f32 (0.0f|1.0f), [3]=c_norm, [4..hd+3]=c_B[0..hd-1]. */
-static inline void scar_qw4_hier_invalidate_bank_host(
-    float* balls,
-    uint32_t n_kv,
-    uint32_t n_blk,
-    uint32_t hd,
-    uint32_t bank_off,
-    uint32_t bank_cap
-) {
-    if (balls == NULL || n_kv == 0u || n_blk == 0u || hd == 0u || bank_cap == 0u) return;
-    const uint32_t stride = scar_core_qw4_hier_ball_stride(hd);
-    const uint32_t blk_lo = bank_off >> SCAR_QW4_HIER_BLOCK_SHIFT;
-    const uint32_t blk_hi = (bank_off + bank_cap - 1u) >> SCAR_QW4_HIER_BLOCK_SHIFT;
-    for (uint32_t hkv = 0u; hkv < n_kv; ++hkv) {
-        for (uint32_t blk = blk_lo; blk <= blk_hi && blk < n_blk; ++blk) {
-            balls[((size_t)hkv * (size_t)n_blk + (size_t)blk) * (size_t)stride + SCAR_QW4_HIER_BALL_VALID_OFF] = 0.0f;
-        }
-    }
-}
-
-static inline void scar_qw4_hier_seal_block_host(
-    float* balls,
-    uint32_t hkv,
-    uint32_t blk,
-    uint32_t n_blk,
-    uint32_t hd,
-    uint32_t rot_dim,
-    int is_fp16,
-    const void* ring_k,
-    const uint32_t* ring_kv_exp_opt,
-    uint32_t kv_out,
-    uint32_t ring_len
-) {
-    if (balls == NULL || ring_k == NULL || blk >= n_blk || hd == 0u) return;
-    const uint32_t stride = scar_core_qw4_hier_ball_stride(hd);
-    float* ball = balls + ((size_t)hkv * (size_t)n_blk + (size_t)blk) * (size_t)stride;
-    ball[SCAR_QW4_HIER_BALL_VALID_OFF] = 0.0f; /* Fail-closed until seal succeeds */
-    const uint32_t b_start = blk << SCAR_QW4_HIER_BLOCK_SHIFT;
-    if (b_start + SCAR_QW4_HIER_BLOCK_SIZE > ring_len) return;
-
-    int k_exps[SCAR_QW4_HIER_BLOCK_SIZE];
-    if (is_fp16 != 0) {
-        if (ring_kv_exp_opt == NULL) return;
-        const uint32_t* exp_row = ring_kv_exp_opt + (size_t)hkv * (size_t)ring_len;
-        for (uint32_t j = 0u; j < SCAR_QW4_HIER_BLOCK_SIZE; ++j) {
-            int ke = scar_core_qw4_ring_fp16_unpack_k_exp(exp_row[b_start + j]);
-            if (ke < -SCAR_QW4_HIER_FP16_EXP_LIMIT || ke > SCAR_QW4_HIER_FP16_EXP_LIMIT) return;
-            k_exps[j] = ke;
-        }
-    }
-
-    float* c_b = ball + SCAR_QW4_HIER_BALL_META_FLOATS;
-    const uint16_t* rk16 = (const uint16_t*)ring_k;
-    const float*    rk32 = (const float*)ring_k;
-    const uint32_t  h_off = hkv * hd;
-    double c_n2 = 0.0;
-    for (uint32_t c = 0u; c < hd; ++c) {
-        double acc = 0.0;
-        for (uint32_t j = 0u; j < SCAR_QW4_HIER_BLOCK_SIZE; ++j) {
-            const size_t idx = (size_t)(b_start + j) * (size_t)kv_out + (size_t)(h_off + c);
-            float kv = (is_fp16 != 0)
-                ? scar_core_qw4_ring_fp16_decode_elem_f32((uint32_t)rk16[idx], k_exps[j])
-                : rk32[idx];
-            if (!scar_isfinite_f32(kv)) return;
-            if (is_fp16 == 0) {
-                uint32_t ku = scar_f32_to_bits(kv) & 0x7FFFFFFFu;
-                if (ku != 0u && ku < SCAR_QW4_HIER_MIN_NORM_BITS_U32) return;
-            }
-            if (fabsf(kv) >= SCAR_CS_SAT_CEIL_F32) return;
-            acc += (double)kv * (double)SCAR_QW4_HIER_INV_BLOCK_F32; /* Exact 2^-5 prescale (zero overflow) */
-        }
-        float cf = (float)acc;
-        if (!scar_isfinite_f32(cf) || fabsf(cf) >= SCAR_CS_SAT_CEIL_F32) return;
-        c_b[c] = cf;
-        c_n2 += (double)cf * (double)cf;
-    }
-    double c_norm_d = sqrt(c_n2);
-    float c_norm = (float)c_norm_d;
-    if (!scar_isfinite_f32(c_norm) || c_norm >= SCAR_CS_SAT_CEIL_F32) return;
-
-    double r_rot_max = 0.0;
-    double r_nope_max = 0.0;
-    const uint32_t rd = (rot_dim <= hd) ? rot_dim : hd;
-    for (uint32_t j = 0u; j < SCAR_QW4_HIER_BLOCK_SIZE; ++j) {
-        const size_t base = (size_t)(b_start + j) * (size_t)kv_out + (size_t)h_off;
-        double d2_rot = 0.0;
-        double d2_nope = 0.0;
-        for (uint32_t c = 0u; c < hd; ++c) {
-            float kv = (is_fp16 != 0)
-                ? scar_core_qw4_ring_fp16_decode_elem_f32((uint32_t)rk16[base + c], k_exps[j])
-                : rk32[base + c];
-            double diff = (double)kv - (double)c_b[c];
-            if (c < rd) d2_rot  += diff * diff;
-            else        d2_nope += diff * diff;
-        }
-        if (d2_rot  > r_rot_max)  r_rot_max  = d2_rot;
-        if (d2_nope > r_nope_max) r_nope_max = d2_nope;
-    }
-    float r_rot  = (float)sqrt(r_rot_max);
-    float r_nope = (float)sqrt(r_nope_max);
-    if (!scar_isfinite_f32(r_rot) || !scar_isfinite_f32(r_nope) ||
-        r_rot >= SCAR_CS_SAT_CEIL_F32 || r_nope >= SCAR_CS_SAT_CEIL_F32) return;
-    ball[SCAR_QW4_HIER_BALL_R_ROT_OFF]  = r_rot;
-    ball[SCAR_QW4_HIER_BALL_R_NOPE_OFF] = r_nope;
-    ball[SCAR_QW4_HIER_BALL_CNORM_OFF]  = c_norm;
-    ball[SCAR_QW4_HIER_BALL_VALID_OFF]  = 1.0f;
-}
-
-/* Stage B-2 DRY (M4a): Single-source extraction of per-bank valid counts for scar_qw4_hier_rebuild_all_host
- * (shared across C99 CPU, Apple Metal UMA, and NVIDIA CUDA). */
-static inline void scar_qw4_extract_bank_rvals(
-    uint32_t nb,
-    const uint32_t* bank_state_opt,
-    uint32_t single_rval,
-    uint32_t out_brvals[SCAR_QW4_MAX_RING_BANKS]
-) {
-    memset(out_brvals, 0, SCAR_QW4_MAX_RING_BANKS * sizeof(uint32_t));
-    if (nb >= 2u && bank_state_opt != NULL) {
-        const uint32_t lim = (nb <= SCAR_QW4_MAX_RING_BANKS) ? nb : SCAR_QW4_MAX_RING_BANKS;
-        for (uint32_t b = 0u; b < lim; ++b) {
-            out_brvals[b] = bank_state_opt[b * SCAR_QW4_SC_META_BANK_WORDS + SCAR_QW4_SC_META_BANK_RVAL_OFF];
-        }
-    } else {
-        out_brvals[0] = single_rval;
-    }
-}
-
-static inline void scar_qw4_hier_rebuild_all_host(
-    float* balls,
-    uint32_t n_kv,
-    uint32_t ring_len,
-    uint32_t hd,
-    uint32_t rot_dim,
-    int is_fp16,
-    uint32_t num_banks,
-    const ScarQw4RingBankSpec* banks,
-    const uint32_t* bank_rvals,
-    const void* ring_k,
-    const uint32_t* ring_kv_exp_opt,
-    uint32_t kv_out
-) {
-    const uint32_t n_blk = scar_core_qw4_hier_num_blocks(ring_len);
-    if (balls == NULL || n_kv == 0u || n_blk == 0u || hd == 0u) return;
-    const uint32_t stride = scar_core_qw4_hier_ball_stride(hd);
-    /* Always wipe all blocks first so EPHEMERAL or cleared banks never retain stale valid flags */
-    memset(balls, 0, (size_t)n_kv * (size_t)n_blk * (size_t)stride * sizeof(float));
-    if (banks == NULL || bank_rvals == NULL || ring_k == NULL || num_banks == 0u) return;
-    for (uint32_t b = 0u; b < num_banks; ++b) {
-        const uint32_t b_off = banks[b].offset;
-        const uint32_t b_cap = banks[b].cap;
-        const uint32_t rv    = (bank_rvals[b] <= b_cap) ? bank_rvals[b] : b_cap;
-        if (rv < SCAR_QW4_HIER_BLOCK_SIZE) continue;
-        const uint32_t b_end_valid = b_off + rv;
-        const uint32_t blk_lo = b_off >> SCAR_QW4_HIER_BLOCK_SHIFT;
-        const uint32_t blk_hi = (b_end_valid - 1u) >> SCAR_QW4_HIER_BLOCK_SHIFT;
-        for (uint32_t blk = blk_lo; blk <= blk_hi && blk < n_blk; ++blk) {
-            const uint32_t s_lo = blk << SCAR_QW4_HIER_BLOCK_SHIFT;
-            const uint32_t s_hi = s_lo + SCAR_QW4_HIER_BLOCK_SIZE;
-            if (s_lo >= b_off && s_hi <= b_end_valid) {
-                for (uint32_t hkv = 0u; hkv < n_kv; ++hkv) {
-                    scar_qw4_hier_seal_block_host(
-                        balls, hkv, blk, n_blk, hd, rot_dim, is_fp16,
-                        ring_k, ring_kv_exp_opt, kv_out, ring_len);
-                }
-            }
-        }
-    }
+    sp->hier_block_sz   = 0u;
 }
 
 /* Wave 2E-2 DRY: Single-source overflow-safe anchor Biorth -> .uscar v2 drain ring sizing
@@ -1306,14 +1154,13 @@ static inline void scar_qw4_populate_gpu_step_metrics(
     }
     uint32_t h_cur  = (hit_buf != NULL) ? hit_buf[SCAR_QW4_HIT_BUF_USCAR_OFF] : 0u;
     uint32_t h_acc  = (hit_buf != NULL) ? hit_buf[SCAR_QW4_HIT_BUF_STRIDE + SCAR_QW4_HIT_BUF_USCAR_OFF] : 0u;
-    uint32_t pruned = (hit_buf != NULL) ? hit_buf[SCAR_QW4_HIT_BUF_PRUNED_OFF] : 0u;
     out_metrics->uscar_hits         = h_cur;
     out_metrics->scache_innovation  = (innov_cnt > 0u) ? (float)(innov_sum / (double)innov_cnt) : 0.0f;
     out_metrics->state_bytes        = state_bytes;
     out_metrics->delta_bytes        = (int64_t)state_bytes - (int64_t)init_state_bytes;
     out_metrics->step_idx           = reported_step_idx;
     out_metrics->batch_uscar_hits   = (uint64_t)h_cur + (uint64_t)h_acc;
-    out_metrics->hier_pruned_blocks = pruned;
+    out_metrics->hier_pruned_blocks = 0u;
 }
 
 /* Stage B-2 DRY (H4b): Single-source CRC32-verified UScarHeaderV2 refresh from MAP_SHARED mmap (Metal + CUDA). */
@@ -1519,7 +1366,7 @@ static inline void scar_qw4_init_model_info_base(
     out_info->biorth_fp16    = cfg->biorth_fp16 ? 1u : 0u;
     out_info->biorth_buckets = (cfg->biorth_buckets > 0u) ? cfg->biorth_buckets : 1u;
     out_info->ring_elastic   = cfg->ring_elastic ? 1u : 0u;
-    out_info->hier_prune     = (cfg->hier_prune != 0 && scar_core_qw4_hier_num_blocks(cfg->ring_len) > 0u) ? 1u : 0u;
+    out_info->hier_prune     = 0u;
     out_info->moe_lru_active = 0u;
 }
 
@@ -1756,6 +1603,21 @@ static inline int scar_qw4_plan_slab_alias(
     tmp.valid      = 1;
     *out_plan = tmp;
     return 0;
+}
+
+/* Wave 2C DRY: Single-source table of Metal LRU/prefill env overrides isolated by CLI --self-test & Metal test suites. */
+#define SCAR_QW4_METAL_OVERRIDE_ENV_COUNT 6
+
+static inline const char* scar_qw4_metal_override_env_name(int idx) {
+    static const char* const k_vars[SCAR_QW4_METAL_OVERRIDE_ENV_COUNT] = {
+        "SCAR_METAL_MOE_LRU_BUDGET_MB",
+        "SCAR_METAL_MOE_LRU_MAX_SLOTS",
+        "SCAR_METAL_MOE_POOL_CAP_BYTES",
+        "SCAR_METAL_MOE_SLAB_STREAM",
+        "SCAR_METAL_MOE_DIRECT_IO",
+        "SCAR_METAL_PREFILL_SUPER_BATCH"
+    };
+    return (idx >= 0 && idx < SCAR_QW4_METAL_OVERRIDE_ENV_COUNT) ? k_vars[idx] : NULL;
 }
 
 #ifdef __cplusplus

@@ -49,21 +49,30 @@ if [[ "${#CORE_HDRS[@]}" -lt 6 || "${#CODEC_HDRS[@]}" -lt 2 || "${#TITAN_HDRS[@]
   exit 1
 fi
 check_hdrs() {
+  local dual_v1="$1"; shift
   local -a inc_flags=()
   while [[ "$#" -gt 0 && "$1" != "--" ]]; do inc_flags+=( "$1" ); shift; done
   shift
-  for h in "$@"; do
-    clang -std=c11 -x c-header "${inc_flags[@]}" -Wall -Wextra -Wconversion -Wshadow -Werror -fsyntax-only "$h"
-    clang++ -std=c++20 -x c++-header "${inc_flags[@]}" -Wall -Wextra -Wconversion -Wshadow -Werror -fsyntax-only "$h"
+  local -a v1_list=( 0 )
+  if [[ "${dual_v1}" == "1" ]]; then v1_list=( 0 1 ); fi
+  for v1_flag in "${v1_list[@]}"; do
+    for h in "$@"; do
+      clang -std=c11 -x c-header -DSCAR_ENABLE_V1="${v1_flag}" "${inc_flags[@]}" -Wall -Wextra -Wconversion -Wshadow -Werror -fsyntax-only "$h"
+      clang++ -std=c++20 -x c++-header -DSCAR_ENABLE_V1="${v1_flag}" "${inc_flags[@]}" -Wall -Wextra -Wconversion -Wshadow -Werror -fsyntax-only "$h"
+    done
   done
 }
-check_hdrs "${INC_CORE[@]}" -- "${CORE_HDRS[@]}" tests/core/scar_test_common.h
-check_hdrs "${INC_CODEC[@]}" -- "${CODEC_HDRS[@]}"
-check_hdrs "${INC_TITAN[@]}" -- "${TITAN_HDRS[@]}"
-check_hdrs "${INC_POC[@]}" -- "${POC_HDRS[@]}" include/ai/poc/scar_qw4_math.inc include/ai/poc/scar_qw4_gpu_abi.inc tests/poc/scar_qw4_test_fixture.h tools/poc/scar_qw4_tool_common.h
+check_hdrs 1 "${INC_CORE[@]}" -- "${CORE_HDRS[@]}" tests/core/scar_test_common.h
+check_hdrs 0 "${INC_CODEC[@]}" -- "${CODEC_HDRS[@]}"
+check_hdrs 0 "${INC_TITAN[@]}" -- "${TITAN_HDRS[@]}"
+check_hdrs 1 "${INC_POC[@]}" -- "${POC_HDRS[@]}" include/ai/poc/scar_qw4_math.inc include/ai/poc/scar_qw4_gpu_abi.inc tests/poc/scar_qw4_test_fixture.h tools/poc/scar_qw4_tool_common.h
 if [[ "$(uname -s)" == "Darwin" ]]; then
   clang++ -std=c++20 -x objective-c++-header -fobjc-arc "${INC_CORE[@]}" -Isrc/core/metal \
     -Wall -Wextra -Wconversion -Wshadow -Werror -ffp-contract=off -fsyntax-only src/core/metal/scar_metal_loader.h
+  for v1_flag in 0 1; do
+    clang++ -std=c++20 -x objective-c++-header -fobjc-arc -DSCAR_ENABLE_V1="${v1_flag}" "${INC_POC[@]}" -Isrc/core/metal -Isrc/ai/poc/metal \
+      -Wall -Wextra -Wconversion -Wshadow -Werror -ffp-contract=off -fsyntax-only src/ai/poc/metal/scar_qw4_metal_priv.h
+  done
 fi
 
 for req_cu in src/core/cuda/scar_cuda_common.cuh src/codec/cuda/scar_scientific_cuda.cu src/ai/poc/cuda/scar_qw4_cuda.cu; do
@@ -1066,35 +1075,57 @@ for gpu_arch in "${CUDA_ARCHS[@]}"; do
       tools/poc/*)                  cu_inc=( "${INC_POC[@]}" -Itools/poc -Isrc/core/cuda ) ;;
       *)                            cu_inc=( "${INC_POC[@]}" -Iinclude/ai/titan -Isrc/core/cuda ) ;;
     esac
+    # Device IR is 100% V1-invariant (Gate 3 forbids #if SCAR_ENABLE_V1 in .cu); verify Law-6 IR once per (arch, cu).
     verify_cuda_law6_ir "$cu" "$gpu_arch" "${cu_inc[@]}"
-    clang++ -std=c++20 -x cuda --cuda-gpu-arch="${gpu_arch}" --cuda-host-only -nocudainc -nocudalib -D__CUDACC__ \
+  done
+  # Core CUDA header isolation guard (strictly INC_CORE) & B2B Titan CUDA header contract guard (device pass per arch)
+  printf '#include <cuda_runtime.h>\n#include "scar_cuda_common.cuh"\n' | \
+    clang++ -std=c++20 -x cuda --cuda-gpu-arch="${gpu_arch}" --cuda-device-only -nocudainc -nocudalib -D__CUDACC__ \
+      -I"${CUDA_STUB}" "${INC_CORE[@]}" -Isrc/core/cuda -Wall -Wextra -Wno-unused-parameter -Werror -fsyntax-only -
+  printf '#include <cuda_runtime.h>\n#include "scar_model_layout.h"\nint _scar_b2b_probe(void){char b[64];return scar_cli_derive_best_sfield_path("a.sfield.scar",b,sizeof(b))+scar_cli_derive_best_uscar_path("a.uscar",b,sizeof(b))+scar_cli_should_update_best_cap(0.5f,0,1.0f)+(int)scar_cli_default_ckpt_every(100u)+(int)(scar_cli_warmup_cosine_lr_scale(1u,10u,2u,1,0.1f)>0.0f);}\n' | \
+    clang++ -std=c++20 -x cuda --cuda-gpu-arch="${gpu_arch}" --cuda-device-only -nocudainc -nocudalib -D__CUDACC__ \
+      -I"${CUDA_STUB}" "${INC_TITAN[@]}" -Wall -Wextra -Wno-unused-parameter -Werror -fsyntax-only -
+  echo "[OK] CUDA ${gpu_arch} device verified (${#CU_FILES[@]}/${#CU_FILES[@]} TUs Law-6 IR + core/Titan CUDA headers clean, 0 mixed .shared/non-.shared LLVM IR phi/select/calls)."
+done
+# Host-side CUDA pass is arch-independent (__CUDA_ARCH__ undefined); verify once per (cu, v1_flag) + once per header.
+for cu in "${CU_FILES[@]}"; do
+  local_v1_list=( 0 )
+  case "$cu" in
+    src/core/*)                   cu_inc=( "${INC_CORE[@]}" -Isrc/core/cuda ) ;;
+    src/codec/*|tools/codec/*)    cu_inc=( "${INC_CODEC[@]}" -Isrc/core/cuda ) ;;
+    src/ai/titan/*|tools/titan/*) cu_inc=( "${INC_TITAN[@]}" -Isrc/core/cuda ) ;;
+    src/ai/poc/*)                 cu_inc=( "${INC_POC[@]}" -Isrc/core/cuda ); local_v1_list=( 0 1 ) ;;
+    tools/poc/*)                  cu_inc=( "${INC_POC[@]}" -Itools/poc -Isrc/core/cuda ); local_v1_list=( 0 1 ) ;;
+    *)                            cu_inc=( "${INC_POC[@]}" -Iinclude/ai/titan -Isrc/core/cuda ); local_v1_list=( 0 1 ) ;;
+  esac
+  for v1_flag in "${local_v1_list[@]}"; do
+    clang++ -std=c++20 -x cuda --cuda-gpu-arch="${CUDA_ARCHS[1]}" --cuda-host-only -nocudainc -nocudalib -D__CUDACC__ -DSCAR_ENABLE_V1="${v1_flag}" \
       -I"${CUDA_STUB}" "${cu_inc[@]}" -Wall -Wextra -Wno-unused-parameter -Werror -fsyntax-only "$cu"
   done
-  # Core CUDA header isolation guard (strictly INC_CORE) & B2B Titan CUDA header contract guard (BOTH passes)
-  for pass_flag in --cuda-device-only --cuda-host-only; do
-    printf '#include <cuda_runtime.h>\n#include "scar_cuda_common.cuh"\n' | \
-      clang++ -std=c++20 -x cuda --cuda-gpu-arch="${gpu_arch}" "${pass_flag}" -nocudainc -nocudalib -D__CUDACC__ \
-        -I"${CUDA_STUB}" "${INC_CORE[@]}" -Isrc/core/cuda -Wall -Wextra -Wno-unused-parameter -Werror -fsyntax-only -
-    printf '#include <cuda_runtime.h>\n#include "scar_model_layout.h"\nint _scar_b2b_probe(void){char b[64];return scar_cli_derive_best_sfield_path("a.sfield.scar",b,sizeof(b))+scar_cli_derive_best_uscar_path("a.uscar",b,sizeof(b))+scar_cli_should_update_best_cap(0.5f,0,1.0f)+(int)scar_cli_default_ckpt_every(100u)+(int)(scar_cli_warmup_cosine_lr_scale(1u,10u,2u,1,0.1f)>0.0f);}\n' | \
-      clang++ -std=c++20 -x cuda --cuda-gpu-arch="${gpu_arch}" "${pass_flag}" -nocudainc -nocudalib -D__CUDACC__ \
-        -I"${CUDA_STUB}" "${INC_TITAN[@]}" -Wall -Wextra -Wno-unused-parameter -Werror -fsyntax-only -
-  done
-  echo "[OK] CUDA ${gpu_arch} verified (${#CU_FILES[@]}/${#CU_FILES[@]} TUs + core/Titan CUDA headers clean, 0 mixed .shared/non-.shared LLVM IR phi/select/calls)."
 done
-clang -std=c11 -DSCAR_HAS_CUDA=1 "${INC_POC[@]}" -Itools/poc -Wall -Wextra -Wconversion -Wshadow -Werror -x c-header -fsyntax-only tools/poc/scar_qw4_tool_common.h
-clang++ -std=c++20 -DSCAR_HAS_CUDA=1 "${INC_POC[@]}" -Itools/poc -Wall -Wextra -Wconversion -Wshadow -Werror -x c++-header -fsyntax-only tools/poc/scar_qw4_tool_common.h
-for c_cuda_tu in tools/poc/scar_qw4_infer.c tools/poc/scar_qw4_serve.c tests/poc/test_qw4_cuda.c; do
-  if [[ ! -f "$c_cuda_tu" || -L "$c_cuda_tu" ]]; then
-    echo "[FAIL] Gate 2 missing required regular CUDA C11 TU: ${c_cuda_tu}!" >&2
-    exit 1
-  fi
-  case "$c_cuda_tu" in
-    tools/poc/*) c_cuda_inc=( "${INC_POC[@]}" -Itools/poc ) ;;
-    tests/poc/*) c_cuda_inc=( "${INC_POC[@]}" -Itests/core -Itests/poc ) ;;
-    *)           c_cuda_inc=( "${INC_POC[@]}" ) ;;
-  esac
-  clang -std=c11 -DSCAR_HAS_CUDA=1 "${c_cuda_inc[@]}" \
-    -Wall -Wextra -Wno-unused-parameter -Werror -fsyntax-only "$c_cuda_tu"
+printf '#include <cuda_runtime.h>\n#include "scar_cuda_common.cuh"\n' | \
+  clang++ -std=c++20 -x cuda --cuda-gpu-arch="${CUDA_ARCHS[1]}" --cuda-host-only -nocudainc -nocudalib -D__CUDACC__ \
+    -I"${CUDA_STUB}" "${INC_CORE[@]}" -Isrc/core/cuda -Wall -Wextra -Wno-unused-parameter -Werror -fsyntax-only -
+printf '#include <cuda_runtime.h>\n#include "scar_model_layout.h"\nint _scar_b2b_probe(void){char b[64];return scar_cli_derive_best_sfield_path("a.sfield.scar",b,sizeof(b))+scar_cli_derive_best_uscar_path("a.uscar",b,sizeof(b))+scar_cli_should_update_best_cap(0.5f,0,1.0f)+(int)scar_cli_default_ckpt_every(100u)+(int)(scar_cli_warmup_cosine_lr_scale(1u,10u,2u,1,0.1f)>0.0f);}\n' | \
+  clang++ -std=c++20 -x cuda --cuda-gpu-arch="${CUDA_ARCHS[1]}" --cuda-host-only -nocudainc -nocudalib -D__CUDACC__ \
+    -I"${CUDA_STUB}" "${INC_TITAN[@]}" -Wall -Wextra -Wno-unused-parameter -Werror -fsyntax-only -
+echo "[OK] CUDA host passes verified (${#CU_FILES[@]}/${#CU_FILES[@]} TUs incl. PoC V1={0,1} + core/Titan CUDA headers)."
+for v1_flag in 0 1; do
+  clang -std=c11 -DSCAR_HAS_CUDA=1 -DSCAR_ENABLE_V1="${v1_flag}" "${INC_POC[@]}" -Itools/poc -Wall -Wextra -Wconversion -Wshadow -Werror -x c-header -fsyntax-only tools/poc/scar_qw4_tool_common.h
+  clang++ -std=c++20 -DSCAR_HAS_CUDA=1 -DSCAR_ENABLE_V1="${v1_flag}" "${INC_POC[@]}" -Itools/poc -Wall -Wextra -Wconversion -Wshadow -Werror -x c++-header -fsyntax-only tools/poc/scar_qw4_tool_common.h
+  for c_cuda_tu in tools/poc/scar_qw4_infer.c tools/poc/scar_qw4_serve.c tests/poc/test_qw4_cuda.c; do
+    if [[ ! -f "$c_cuda_tu" || -L "$c_cuda_tu" ]]; then
+      echo "[FAIL] Gate 2 missing required regular CUDA C11 TU: ${c_cuda_tu}!" >&2
+      exit 1
+    fi
+    case "$c_cuda_tu" in
+      tools/poc/*) c_cuda_inc=( "${INC_POC[@]}" -Itools/poc ) ;;
+      tests/poc/*) c_cuda_inc=( "${INC_POC[@]}" -Itests/core -Itests/poc ) ;;
+      *)           c_cuda_inc=( "${INC_POC[@]}" ) ;;
+    esac
+    clang -std=c11 -DSCAR_HAS_CUDA=1 -DSCAR_ENABLE_V1="${v1_flag}" "${c_cuda_inc[@]}" \
+      -Wall -Wextra -Wno-unused-parameter -Werror -fsyntax-only "$c_cuda_tu"
+  done
 done
 
 echo "=== [Gate 3/5] Static Sovereignty Audit (Zero-Autograd / Zero-Gaussian / Zero-Legacy) ==="
@@ -1118,6 +1149,56 @@ _g3_core_rc=0
 grep -inE 'qw4|qwen' include/core/scar_math_2e_core.inc || _g3_core_rc=$?
 if [[ "${_g3_core_rc}" -ne 1 ]]; then
   echo "[FAIL] Gate 3 core-layer purity violation: Qw4/Qwen identifier or grep error (rc=${_g3_core_rc}) in include/core/scar_math_2e_core.inc!" >&2
+  exit 1
+fi
+# Wave 2C v1/v2/v3 boundary guards (strictly fail-closed on grep errors rc > 1):
+#   (a) Never use #ifdef/#ifndef/defined(SCAR_ENABLE_V1) or `defined SCAR_ENABLE_V1` outside include/core/scar_math_2e_core.inc
+#   (b) Never gate codec/, titan/, Metal/CUDA shaders, scar_qw4_metal_priv.h, scar_qw4_metal.mm, or scar_qw4_metal_lru_stub.mm with #if SCAR_ENABLE_V1
+#   (c) Never reference V1 policy symbols inside include/codec/, src/codec/, include/ai/titan/, or src/ai/titan/
+_g3_v1_raw=""
+_g3_v1_rc=0
+_g3_v1_raw="$(grep -rnE '(^[[:space:]]*#[[:space:]]*(ifdef|ifndef)[[:space:]]+SCAR_ENABLE_V1\b|\bdefined([[:space:]]*\([[:space:]]*SCAR_ENABLE_V1[[:space:]]*\)|[[:space:]]+SCAR_ENABLE_V1\b))' include/ src/ tools/ tests/)" || _g3_v1_rc=$?
+if [[ "${_g3_v1_rc}" -gt 1 ]]; then
+  echo "[FAIL] Gate 3 SCAR_ENABLE_V1 guard grep error (rc=${_g3_v1_rc})!" >&2
+  exit 1
+fi
+_g3_v1_bad=""
+if [[ -n "${_g3_v1_raw}" ]]; then
+  _g3_v1_bad="$(printf '%s\n' "${_g3_v1_raw}" | grep -v '^include/core/scar_math_2e_core\.inc:')" || true
+fi
+if [[ -n "${_g3_v1_bad}" ]]; then
+  echo "[FAIL] Gate 3 SCAR_ENABLE_V1 guard violation: use #if SCAR_ENABLE_V1 or scar_core_v1_enabled() (never #ifdef/#ifndef/defined outside scar_math_2e_core.inc):" >&2
+  printf '%s\n' "${_g3_v1_bad}" >&2
+  exit 1
+fi
+_g3_iso_targets=(
+  include/codec src/codec include/ai/titan src/ai/titan
+  src/ai/poc/metal/scar_qw4_metal_priv.h
+  src/ai/poc/metal/scar_qw4_metal.mm
+  src/ai/poc/metal/scar_qw4_metal_lru_stub.mm
+  src/ai/poc/metal/scar_qw4_shaders.metal
+  src/ai/poc/cuda/scar_qw4_cuda.cu
+)
+for _iso_p in "${_g3_iso_targets[@]}"; do
+  if [[ ! -e "${_iso_p}" ]]; then
+    echo "[FAIL] Gate 3 Wave 2C isolation target missing: ${_iso_p}!" >&2
+    exit 1
+  fi
+done
+_g3_v1_leak=""
+_g3_v1_leak_rc=0
+_g3_v1_leak="$(grep -rnE '^[[:space:]]*#[[:space:]]*(if|elif)\b.*\bSCAR_ENABLE_V1\b' "${_g3_iso_targets[@]}")" || _g3_v1_leak_rc=$?
+if [[ "${_g3_v1_leak_rc}" -gt 1 || -n "${_g3_v1_leak}" ]]; then
+  echo "[FAIL] Gate 3 Wave 2C isolation violation (rc=${_g3_v1_leak_rc}): #if SCAR_ENABLE_V1 forbidden in codec/, titan/, Metal/CUDA shaders, scar_qw4_metal{_priv.h,.mm,_lru_stub.mm}:" >&2
+  printf '%s\n' "${_g3_v1_leak}" >&2
+  exit 1
+fi
+_g3_ct_leak=""
+_g3_ct_leak_rc=0
+_g3_ct_leak="$(grep -rnE '\b(SCAR_ENABLE_V1|scar_core_v1_enabled|scar_runtime_v1_enabled|scar_core_qw4_codec_enabled)\b' include/codec src/codec include/ai/titan src/ai/titan)" || _g3_ct_leak_rc=$?
+if [[ "${_g3_ct_leak_rc}" -gt 1 || -n "${_g3_ct_leak}" ]]; then
+  echo "[FAIL] Gate 3 Wave 2C domain violation (rc=${_g3_ct_leak_rc}): V1 policy symbol leaked into codec/ or titan/:" >&2
+  printf '%s\n' "${_g3_ct_leak}" >&2
   exit 1
 fi
 CUDA_LAW6_FILES=( (include|src|tools|tests)/**/*.(cu|cuh)(ND.) )
@@ -1776,17 +1857,18 @@ assert_cli_clean_reject() {
 }
 
 if [[ "${MODE}" == "--full" ]]; then
-  echo "=== [Gate 4/5] ASan + UBSan + Alignment + -Werror Build & Suite Execution ==="
-  cleanup_san() { rm -rf "${NATIVE_DIR}/build_san"; }
+  echo "=== [Gate 4/5] ASan + UBSan + Alignment + -Werror Dual-Mode (V1={0,1}) Build & Suite Execution ==="
+  cleanup_san() { rm -rf "${NATIVE_DIR}/build_san" "${NATIVE_DIR}/build_san_v1"; }
   trap cleanup_san EXIT
   trap 'cleanup_san; exit 130' INT
   trap 'cleanup_san; exit 143' TERM
-  rm -rf build_san
+  rm -rf build_san build_san_v1
   NCPU="$(sysctl -n hw.ncpu 2>/dev/null || nproc 2>/dev/null || echo 4)"
-  make -j"${NCPU}" BUILD=build_san SANITIZE=1 all check_dag
+  make -j"${NCPU}" BUILD=build_san SANITIZE=1 SCAR_ENABLE_V1=0 all check_dag
 
   # Force sanitizer crashes to abort / exit 134 (>= 126) so negative CLI tests never swallow ASan/UBSan exitcode=1 on Linux.
   (
+    export SCAR_TEST_BIN_DIR="${NATIVE_DIR}/build_san"
     export ASAN_OPTIONS="${ASAN_OPTIONS:+${ASAN_OPTIONS}:}abort_on_error=1:exitcode=134"
     export UBSAN_OPTIONS="${UBSAN_OPTIONS:+${UBSAN_OPTIONS}:}halt_on_error=1:abort_on_error=1:exitcode=134"
     ./build_san/test_c99_phase0
@@ -1822,13 +1904,42 @@ if [[ "${MODE}" == "--full" ]]; then
     fi
   )
   rm -rf build_san
+
+  # Gate 4B: Sanitized legacy v1 pass (exercises v1/scar_qw4_metal_lru_v1.mm & legacy codecs under ASan+UBSan+Alignment!)
+  make -j"${NCPU}" BUILD=build_san_v1 SANITIZE=1 SCAR_ENABLE_V1=1 all check_dag
+  (
+    export SCAR_TEST_BIN_DIR="${NATIVE_DIR}/build_san_v1"
+    export ASAN_OPTIONS="${ASAN_OPTIONS:+${ASAN_OPTIONS}:}abort_on_error=1:exitcode=134"
+    export UBSAN_OPTIONS="${UBSAN_OPTIONS:+${UBSAN_OPTIONS}:}halt_on_error=1:abort_on_error=1:exitcode=134"
+    ./build_san_v1/test_c99_phase0
+    if [[ "$(uname -s)" == "Darwin" ]]; then
+      run_gpu_cmd ./build_san_v1/test_metal_phase1
+    fi
+    ./build_san_v1/scar-qw4-convert --self-test
+    run_gpu_cmd ./build_san_v1/scar-qw4-infer --self-test
+    run_gpu_cmd ./build_san_v1/scar-qw4-serve --self-test
+  )
+  rm -rf build_san_v1
 fi
 
-echo "=== [Gate 5/5] Production -O3 Build, Acyclic DAG & Execution (${MODE}) ==="
+echo "=== [Gate 5/5] Production -O3 Dual-Mode (SCAR_ENABLE_V1={0,1}) Build, Acyclic DAG & 0.0-ULP Cross-Build Verification (${MODE}) ==="
 NCPU="$(sysctl -n hw.ncpu 2>/dev/null || nproc 2>/dev/null || echo 4)"
-make clean && make -j"${NCPU}" all && make check_dag && make test_c99
+_g5_c99_v0="/tmp/scar_gate5_c99_v0_$$.bin"
+_g5_c99_v1="/tmp/scar_gate5_c99_v1_$$.bin"
+_g5_mtl_v0="/tmp/scar_gate5_mtl_v0_$$.bin"
+_g5_mtl_v1="/tmp/scar_gate5_mtl_v1_$$.bin"
+cleanup_gate5() {
+  rm -rf "${NATIVE_DIR}/build_san" "${NATIVE_DIR}/build_san_v1" "${NATIVE_DIR}/build_v1" "${_g5_c99_v0}" "${_g5_c99_v1}" "${_g5_mtl_v0}" "${_g5_mtl_v1}"
+}
+trap cleanup_gate5 EXIT
+trap 'cleanup_gate5; exit 130' INT
+trap 'cleanup_gate5; exit 143' TERM
+
+# 5A: Default build (SCAR_ENABLE_V1=0 — active v2/v3 production surface)
+make clean && make -j"${NCPU}" SCAR_ENABLE_V1=0 all && make SCAR_ENABLE_V1=0 check_dag
+SCAR_WAVE2C_PARETO_DUMP_PATH="${_g5_c99_v0}" make SCAR_ENABLE_V1=0 test_c99
 if [[ "$(uname -s)" == "Darwin" ]]; then
-  run_gpu_cmd ./build/test_metal_phase1
+  SCAR_WAVE2C_METAL_PARETO_DUMP_PATH="${_g5_mtl_v0}" run_gpu_cmd ./build/test_metal_phase1
 fi
 run_gpu_cmd ./build/scar-physics-bench rfi-filter --n-ant 16 --jammer-amp 1000
 run_gpu_cmd ./build/scar-physics-bench codec-bench --rows 64 --cols 128 --iters 1
@@ -1836,9 +1947,37 @@ run_gpu_cmd ./build/scar-physics-bench codec-bench --rows 64 --cols 128 --iters 
 ./build/scar-qw4-convert --self-test
 run_gpu_cmd ./build/scar-qw4-infer --self-test
 run_gpu_cmd ./build/scar-qw4-serve --self-test
-if command -v nvcc >/dev/null 2>&1; then
-  make -j8 cuda
+
+# 5B: Isolated legacy v1 build (BUILD=build_v1 SCAR_ENABLE_V1=1 — Paper 2b / Wave-LRU compat; skips V1-invariant Titan/Codec C99 suites)
+rm -rf build_v1
+make -j"${NCPU}" BUILD=build_v1 SCAR_ENABLE_V1=1 all && make BUILD=build_v1 SCAR_ENABLE_V1=1 check_dag
+SCAR_TEST_BIN_DIR="${NATIVE_DIR}/build_v1" SCAR_WAVE2C_PARETO_DUMP_PATH="${_g5_c99_v1}" ./build_v1/test_c99_phase0
+if [[ "$(uname -s)" == "Darwin" ]]; then
+  SCAR_WAVE2C_METAL_PARETO_DUMP_PATH="${_g5_mtl_v1}" run_gpu_cmd ./build_v1/test_metal_phase1
 fi
+./build_v1/scar-qw4-convert --self-test
+run_gpu_cmd ./build_v1/scar-qw4-infer --self-test
+run_gpu_cmd ./build_v1/scar-qw4-serve --self-test
+
+# 5C: Cross-build 0.0-ULP bit-exact proof on Active-Pareto D=512 E2E (V1=0 == V1=1)
+if [[ ! -s "${_g5_c99_v0}" || ! -s "${_g5_c99_v1}" ]] || ! cmp -s "${_g5_c99_v0}" "${_g5_c99_v1}"; then
+  echo "[FAIL] Gate 5 cross-build 0.0-ULP C99 Active-Pareto D=512 mismatch between SCAR_ENABLE_V1=0 and SCAR_ENABLE_V1=1!" >&2
+  exit 1
+fi
+if [[ "$(uname -s)" == "Darwin" ]]; then
+  if [[ ! -s "${_g5_mtl_v0}" || ! -s "${_g5_mtl_v1}" ]] || ! cmp -s "${_g5_mtl_v0}" "${_g5_mtl_v1}"; then
+    echo "[FAIL] Gate 5 cross-build 0.0-ULP Metal Active-Pareto D=512 mismatch between SCAR_ENABLE_V1=0 and SCAR_ENABLE_V1=1!" >&2
+    exit 1
+  fi
+fi
+echo "[OK] Gate 5 cross-build 0.0-ULP Active-Pareto D=512 E2E verified bit-exact (V1=0 == V1=1)."
+rm -f "${_g5_c99_v0}" "${_g5_c99_v1}" "${_g5_mtl_v0}" "${_g5_mtl_v1}"
+
+if command -v nvcc >/dev/null 2>&1; then
+  make -j"${NCPU}" SCAR_ENABLE_V1=0 cuda
+  make -j"${NCPU}" BUILD=build_v1 SCAR_ENABLE_V1=1 cuda
+fi
+rm -rf build_v1
 find /tmp -maxdepth 1 -name 'scar_*' ! -name 'scar_mps_gpu.lock' -exec rm -rf {} + 2>/dev/null || true
 if [[ "${MODE}" == "--quick" ]]; then
   echo "=== QUICK NATIVE GATES PASSED 100% ==="

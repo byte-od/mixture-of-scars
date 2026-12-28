@@ -1708,10 +1708,10 @@ static void* serve_selftest_client_thread(void* arg) {
     }
 
     if (ca->phase == 8) {
-        /* Phase 8 (Wave 2D-3/2D-4): Elastic Bank-0 + Hier-Prune + Multi-Bucket Biorth (kb=2) + m_8 Auto-Temp + Reactive Brake */
+        /* Phase 8 (Wave 2D-3/2C): Elastic Bank-0 + retired hier_prune==false + Multi-Bucket Biorth (kb=2) + m_8 Auto-Temp + Reactive Brake */
         if (st_http_roundtrip(ca->port, "GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n", resp, sizeof(resp)) != 0 ||
             strstr(resp, "\"ring_elastic\":true") == NULL ||
-            strstr(resp, "\"hier_prune\":true") == NULL ||
+            strstr(resp, "\"hier_prune\":false") == NULL ||
             strstr(resp, "\"biorth_buckets\":2") == NULL ||
             strstr(resp, "\"reactive_anti_loop\":true") == NULL ||
             strstr(resp, "\"think_budget\":2") == NULL) {
@@ -2344,6 +2344,8 @@ static int serve_run_self_test(void) {
 
     int ok = 0;
     int lfd = -1;
+    ScarQw4SelfTestEnvGuard env_guard;
+    scar_qw4_tool_selftest_env_clear(&env_guard);
     ScarQw4ToolEngine te;
     memset(&te, 0, sizeof(te));
     ScarQw4ToolEngine te3;
@@ -2486,6 +2488,12 @@ static int serve_run_self_test(void) {
         opts8.cfg.auto_cap_gain      = 1.5f;
         opts8.cfg.reactive_anti_loop = 1;
         opts8.think_budget           = 2u;
+        /* Wave 2C fail-closed check: retired Exp-6 hier_prune=1 MUST be rejected by engine validator */
+        if (scar_qw4_tool_open_engine("scar-qw4-serve:", &opts8, &te8) == 0) {
+            scar_qw4_tool_close_engine(&te8);
+            goto cleanup;
+        }
+        opts8.cfg.hier_prune         = 0;
         if (scar_qw4_tool_open_engine("scar-qw4-serve:", &opts8, &te8) == 0) {
             ServeState st8;
             memset(&st8, 0, sizeof(st8));
@@ -2513,6 +2521,7 @@ cleanup:
     }
     scar_qw4_tool_close_engine(&te3);
     scar_qw4_tool_close_engine(&te);
+    scar_qw4_tool_selftest_env_restore(&env_guard);
     (void)rmdir(p_sdir6);
     (void)rmdir(p_sdir4);
     (void)rmdir(p_sdir);
@@ -2703,12 +2712,12 @@ int main(int argc, char** argv) {
     (void)sigaction(SIGTERM, &sigact, NULL);
 
     printf("[scar-qw4-serve] listening on http://%s:%u | backend=%s | model=%s | d=%u L=%u V=%u | "
-           "profile=%s (K=%u, ring_fp16=%u, biorth_fp16=%u, elastic=%u, hier=%u, kb=%u, cap_gain=%.2f, react=%u, tbud=%u) | SCache=%.2f MiB (O(1) delta_bytes=0) | snap=%.2f MiB | ram_cache=%u (%u MiB) | "
+           "profile=%s (K=%u, ring_fp16=%u, biorth_fp16=%u, elastic=%u, kb=%u, cap_gain=%.2f, react=%u, tbud=%u) | SCache=%.2f MiB (O(1) delta_bytes=0) | snap=%.2f MiB | ram_cache=%u (%u MiB) | "
            "disk_cache=%u (%u MiB, dir=%s) | uscar=%s\n",
            host_str, port_u32, st.ops.backend_name, model_name,
            st.info.d_model, st.info.num_layers, st.info.vocab_size,
            scar_qw4_ring_profile_name_from_banks(st.info.num_ring_banks, st.info.ring_banks),
-           st.info.num_ring_banks, st.info.ring_fp16, st.info.biorth_fp16, st.info.ring_elastic, st.info.hier_prune, st.info.biorth_buckets,
+           st.info.num_ring_banks, st.info.ring_fp16, st.info.biorth_fp16, st.info.ring_elastic, st.info.biorth_buckets,
            (double)st.auto_cap_gain, st.reactive_anti_loop ? 1u : 0u, st.think_budget,
            (double)st.ops.state_bytes(st.ops.ctx) / (1024.0 * 1024.0),
            (double)st.ops.state_snapshot_bytes(st.ops.ctx) / (1024.0 * 1024.0),

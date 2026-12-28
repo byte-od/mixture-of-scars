@@ -64,6 +64,7 @@
 | `msl_e8_octad_dot8_generic` | `native/src/core/metal/scar_metal_common.metal.inc` | MSL | Produto interno de octade `Gosset E8` templated `<SanitizeSrc, SrcPtr>` |
 | `msl_unscale_bilateral_2e_f32` | `native/src/core/metal/scar_metal_common.metal.inc` | MSL | Unscale bilateral 0-ULP FP64-equivalente `uint64` puro |
 | `msl_tg_cdf_tile_step` | `native/src/core/metal/scar_metal_common.metal.inc` | MSL | Passo cooperativo de varredura CDF por tile `Tsallis-1.5 + Noble-8 QMC` |
+| `SCAR_MTL_INTERNAL` | `native/src/core/metal/scar_metal_loader.h` | ObjC++ | Atributo `__attribute__((visibility("hidden")))` único para structs/helpers internos cross-TU dos 3 dylibs Metal |
 | `SCAR_METAL_GEMM_DIRECT_N_MAX` | `native/src/core/metal/scar_metal_loader.h` | ObjC++ | Limiar `64u` de linhas para despacho 2D + pré-estágio 1-TG Zero-Sync em `scar_metal_infer.mm` |
 | `SCAR_METAL_ZC_HARD_WIN_CAP_BYTES` | `native/src/core/metal/scar_metal_loader.h` | ObjC++ | Teto rígido `2 GiB` por janela `MTLBuffer bytesNoCopy` multi-janela `mmap` |
 | `SCAR_METAL_ZC_MAX_WINDOWS` | `native/src/core/metal/scar_metal_loader.h` | ObjC++ | Teto anti-DoS `4096u` de janelas `MTLBuffer` por arquivo mapeado |
@@ -86,7 +87,6 @@
 | `msl_tg_tsallis15_select_qmc_u32` | `native/src/core/metal/scar_metal_common.metal.inc` | MSL | Wrapper `device const float*` sobre `msl_tg_tsallis15_select_qmc_generic` (`k_head_tsallis15_readout` + fallback `k_qw4_tsallis15_stage3`) |
 | `msl_top8_insert_f32` | `native/src/core/metal/scar_metal_common.metal.inc` | MSL | Inserção ordenada Top-8 em registradores por thread (`msl_apply_cap_gain_and_zmax_dev`, `msl_top8_margin_tg_top8`, `k_qw4_tsallis15_stage1`) |
 | `msl_top8_extract_margin_f32` | `native/src/core/metal/scar_metal_common.metal.inc` | MSL | Extrator cooperativo overflow-safe de margem `m_8` sobre Top-8 local (`msl_apply_cap_gain_and_zmax_dev`, `msl_top8_margin_tg_top8`) |
-| `msl_tsallis15_probs_from_tau_generic` | `native/src/core/metal/scar_metal_common.metal.inc` | MSL | Template único de emissão de probabilidades `Tsallis-1.5` a partir de $\tau^*$ pré-bisseccionado |
 | `msl_sanitize_f32` | `native/src/core/metal/scar_metal_common.metal.inc` | `MSL` | Sanitizador MSL FP32 (`NaN -> 0`, `±Inf -> ±FLT_MAX`) |
 
 ### Estado 2 — Uso Único em Header/Shader Compartilhado (`<= 1` consumidor ativo)

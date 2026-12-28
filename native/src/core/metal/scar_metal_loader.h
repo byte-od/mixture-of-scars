@@ -31,6 +31,10 @@
 #include "scar_containers.h"
 #include "scar_codec_internal.h"
 
+#ifndef SCAR_MTL_INTERNAL
+#define SCAR_MTL_INTERNAL __attribute__((visibility("hidden")))
+#endif
+
 #define SCAR_METAL_GEMM_DIRECT_N_MAX     64u
 #define SCAR_METAL_ZC_HARD_WIN_CAP_BYTES (2ULL * 1024ULL * 1024ULL * 1024ULL) /* 2 GiB per mmap MTLBuffer window */
 #define SCAR_METAL_ZC_MAX_WINDOWS        4096u
@@ -709,18 +713,18 @@ static inline int scar_metal_encode_oblique_proj_into(
  *          (16 KiB Page-Aligned, ARC-Safe RAII, Never Splits a Tensor Span!)
  * ============================================================================ */
 
-struct ScarMetalZcSpan {
+struct SCAR_MTL_INTERNAL ScarMetalZcSpan {
     size_t off;
     size_t len;
 };
 
-struct ScarMetalZcWindow {
+struct SCAR_MTL_INTERNAL ScarMetalZcWindow {
     size_t        start_off = 0u;
     size_t        end_off   = 0u;
     id<MTLBuffer> buf       = nil;
 };
 
-struct ScarMetalZeroCopyFile {
+struct SCAR_MTL_INTERNAL ScarMetalZeroCopyFile {
     void*                          mmap_ptr       = nullptr;
     size_t                         file_len       = 0u;
     size_t                         aligned_len    = 0u;

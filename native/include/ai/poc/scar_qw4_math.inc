@@ -42,6 +42,28 @@ extern "C" {
 
 #define SCAR_MOE_MAX_TOPK                     8u
 #define SCAR_QW4_VACUUM_TOKEN_SENTINEL        0xFFFFFFFFu
+
+/* Wave 2C: Single-source PoC codec policy (SCAR_ENABLE_V1=0 allows Pareto v2/v3 frontier {1,2,5,6,7,9};
+ * SCAR_ENABLE_V1=1 also allows legacy PoC modes {0=D4_VQ4, 3=TWISTED_DUAL_E8, 4=RACE4_TWISTED_E8, 8=HOLO4_E8H_14B}).
+ * Paper 1 D4_VQ4 and libscar_codec scientific/Colab codecs remain 100% live in codec/. */
+SCAR_M2E_FN int scar_core_qw4_codec_enabled(SCAR_M2E_U32 codec_mode) {
+    if (codec_mode == (SCAR_M2E_U32)SCAR_SCI2D_CODEC_GOSSET_E8 ||
+        codec_mode == (SCAR_M2E_U32)SCAR_SCI2D_CODEC_INT4_BLK64 ||
+        codec_mode == (SCAR_M2E_U32)SCAR_SCI2D_CODEC_TWISTED_TRIPLE_E8 ||
+        codec_mode == (SCAR_M2E_U32)SCAR_SCI2D_CODEC_JOINT_RACE4_E8 ||
+        codec_mode == (SCAR_M2E_U32)SCAR_SCI2D_CODEC_E8H_12B ||
+        codec_mode == (SCAR_M2E_U32)SCAR_SCI2D_CODEC_E8H_14B_PURE) {
+        return 1;
+    }
+    if (scar_core_v1_enabled() &&
+        (codec_mode == (SCAR_M2E_U32)SCAR_SCI2D_CODEC_D4_VQ4 ||
+         codec_mode == (SCAR_M2E_U32)SCAR_SCI2D_CODEC_TWISTED_DUAL_E8 ||
+         codec_mode == (SCAR_M2E_U32)SCAR_SCI2D_CODEC_RACE4_TWISTED_E8 ||
+         codec_mode == (SCAR_M2E_U32)SCAR_SCI2D_CODEC_HOLO4_E8H_14B)) {
+        return 1;
+    }
+    return 0;
+}
 /* Deterministic 64-bit prime-multiplier N-gram hash for PLE/Engram O(1) lookup (zero div-by-zero). */
 SCAR_M2E_FN SCAR_M2E_U64 scar_core_engram_ngram_hash_u64(
     SCAR_M2E_U32 t0,
@@ -925,47 +947,10 @@ SCAR_M2E_FN SCAR_M2E_U32 scar_core_qw4_dn_v_tile(
     if (tg_size == (SCAR_M2E_U32)128u && kd <= (SCAR_M2E_U32)256u) return (SCAR_M2E_U32)4u;
     return (vd > (SCAR_M2E_U32)0u) ? vd : (SCAR_M2E_U32)1u;
 }
-/* Wave 2D-4 DRY: MasterCtrlRing -> SubRouteBank 2-Level Hierarchy & Cauchy-Schwarz exact pruning constants */
-#define SCAR_QW4_HIER_BLOCK_SHIFT           5u
-#define SCAR_QW4_HIER_BLOCK_SIZE            32u
-#define SCAR_QW4_HIER_BLOCK_MASK            31u
-#define SCAR_QW4_HIER_MAX_BLOCKS            64u    /* SCAR_QW4_MAX_RING_LEN / 32 */
-#define SCAR_QW4_HIER_BALL_META_FLOATS      4u     /* [0]=r_rot, [1]=r_nope, [2]=valid_f32 (0.0f|1.0f), [3]=c_norm; [4..hd+3]=c_B */
-#define SCAR_QW4_HIER_BALL_R_ROT_OFF        0u
-#define SCAR_QW4_HIER_BALL_R_NOPE_OFF       1u
-#define SCAR_QW4_HIER_BALL_VALID_OFF        2u
-#define SCAR_QW4_HIER_BALL_CNORM_OFF        3u
-#define SCAR_QW4_HIER_INV_BLOCK_F32         0.03125f /* Exact 2^-5 prescale for 32-slot centroid */
-#define SCAR_QW4_HIER_FP16_EXP_LIMIT        100    /* AGX-FTZ-immune ring_fp16 seal exponent bound: 2^-24 * 2^-100 = 2^-124 > 2^-126 */
-#define SCAR_QW4_HIER_MIN_NORM_BITS_U32     0x0D800000u /* 2^-100 AGX-FTZ-immune normal bit floor for FP32 ring seal */
-#define SCAR_QW4_HIT_BUF_WORDS              8u     /* [0..3]=last step, [4..7]=prefill accum; 16B-aligned stride */
+/* Persistent GPU .uscar v2 O(1) hit counter buffer layout (16B-aligned stride: [0..3]=last step, [4..7]=prefill accum) */
+#define SCAR_QW4_HIT_BUF_WORDS              8u
 #define SCAR_QW4_HIT_BUF_STRIDE             4u
 #define SCAR_QW4_HIT_BUF_USCAR_OFF          0u
-#define SCAR_QW4_HIT_BUF_PRUNED_OFF         1u
-SCAR_M2E_FN SCAR_M2E_U32 scar_core_qw4_hier_num_blocks(SCAR_M2E_U32 ring_len) {
-    if (ring_len < (SCAR_M2E_U32)SCAR_QW4_HIER_BLOCK_SIZE) return (SCAR_M2E_U32)0u;
-    SCAR_M2E_U32 nb = ring_len >> (SCAR_M2E_U32)SCAR_QW4_HIER_BLOCK_SHIFT;
-    return (nb > (SCAR_M2E_U32)SCAR_QW4_HIER_MAX_BLOCKS) ? (SCAR_M2E_U32)SCAR_QW4_HIER_MAX_BLOCKS : nb;
-}
-SCAR_M2E_FN SCAR_M2E_U32 scar_core_qw4_hier_ball_stride(SCAR_M2E_U32 hd) {
-    return hd + (SCAR_M2E_U32)SCAR_QW4_HIER_BALL_META_FLOATS;
-}
-/* Wave 2K-1 DRY: Single-source overflow-safe MasterCtrlRing bounding-ball seal trigger (C99 == Metal == CUDA).
- * Re-seals a full 32-slot block both on natural block-end writes ((gslot & 31) == 31) AND whenever elastic
- * eviction replaces an interior slot of an already-populated block (fixing Metal's inverted !elastic_evict). */
-SCAR_M2E_FN int scar_core_qw4_hier_should_seal_block(
-    SCAR_M2E_U32 gslot,
-    int elastic_evict,
-    SCAR_M2E_U32 s_lo,
-    SCAR_M2E_U32 s_hi,
-    SCAR_M2E_U32 b_off,
-    SCAR_M2E_U32 rval_now
-) {
-    int trigger = (((gslot & (SCAR_M2E_U32)SCAR_QW4_HIER_BLOCK_MASK) ==
-                    (SCAR_M2E_U32)SCAR_QW4_HIER_BLOCK_MASK) || (elastic_evict != 0)) ? 1 : 0;
-    if (!trigger || s_lo < b_off || s_hi <= s_lo) return 0;
-    return ((SCAR_M2E_U64)s_hi <= (SCAR_M2E_U64)b_off + (SCAR_M2E_U64)rval_now) ? 1 : 0;
-}
 /* Wave 2K-1 DRY: Single-source .uscar v2 GQA query/observation fold factor (C99 == Metal == CUDA).
  * Floor division o_in / d_model clamped >= 1u (guards d_model == 0 and o_in < d_model without ceiling OOB). */
 SCAR_M2E_FN SCAR_M2E_U32 scar_core_qw4_uscar_q_fold(SCAR_M2E_U32 o_in, SCAR_M2E_U32 d_model) {

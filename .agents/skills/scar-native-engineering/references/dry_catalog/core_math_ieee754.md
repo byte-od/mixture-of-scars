@@ -1,6 +1,6 @@
 # Catálogo DRY — Core — IEEE-754, `2^E` Sterbenz–Dekker, Normas, `0-ULP`, Cholesky/Jacobi & `Ruiz`
 
-> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `CORE1`** · **`148` Estado 1 + `18` Estado 2 = `166` símbolos (`0` Estado 3)**
+> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `CORE1`** · **`150` Estado 1 + `18` Estado 2 = `168` símbolos (`0` Estado 3)**
 
 ### Estado 1 — Canônico Compartilhado (`>= 2` usos ativos)
 
@@ -154,6 +154,8 @@
 | `SCAR_FP16_POS_MAX_BITS` | `native/include/core/scar_math_2e_core.inc` | `C11/C++20/CUDA/MSL` | Máximo finito positivo binary16 (`0x7BFFu`, `+65504`) |
 | `scar_core_c1_x_logistic_f32` | `native/include/core/scar_math_2e_core.inc` | `C11/C++20/CUDA/MSL` | Ativação auto-comportada $C^1$ `x * c1_logistic(x)` sem `libm`/`SiLU` |
 | `scar_core_signed_sqrt_f32` | `native/include/core/scar_math_2e_core.inc` | `C11/C++20/CUDA/MSL` | Raiz quadrada com sinal $2^E$ imune a FTZ (`sign(x)*sqrt(\|x\|)`) |
+| `SCAR_ENABLE_V1` | `native/include/core/scar_math_2e_core.inc` | `C11/C++20/CUDA/MSL` | Flag compile-time de fronteira `v1/v2/v3` (`0` padrão = v2/v3 ativo; `1` = legado v1 / Paper 2b) |
+| `scar_core_v1_enabled` | `native/include/core/scar_math_2e_core.inc` | `C11/C++20/CUDA/MSL` | Predicado inline canônico `0/1` de `SCAR_ENABLE_V1` compartilhado por todos os backends |
 
 ### Estado 2 — Uso Único em Header/Shader Compartilhado (`<= 1` consumidor ativo)
 

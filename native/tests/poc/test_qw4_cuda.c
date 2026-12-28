@@ -97,23 +97,29 @@ static void test_gate_c1_block_gemv(void) {
         C_CHECK(x != NULL && y_cpu != NULL && y_gpu != NULL, "C1: alloc vectors");
         if (x && y_cpu && y_gpu) {
             scar_test_qw4_fill_harmonic(x, 1u, cases[ci].cols, 500u + (uint32_t)ci, 0.8f);
-            C_CHECK(scar_qw4_cpu_block_gemv_f32(&bv, x, y_cpu) == 0, "C1: CPU block_gemv");
-            C_CHECK(scar_qw4_cuda_block_gemv_f32(&bv, x, y_gpu) == 0, "C1: CUDA block_gemv");
-            float diff = max_abs_diff_f32(y_cpu, y_gpu, cases[ci].rows);
-            C_CHECK(diff < 5.0e-4f, "C1: CPU vs CUDA block_gemv parity < 5e-4");
+            if (!scar_core_qw4_codec_enabled(cases[ci].codec)) {
+                C_CHECK(scar_qw4_cpu_block_gemv_f32(&bv, x, y_cpu) != 0 &&
+                        scar_qw4_cuda_block_gemv_f32(&bv, x, y_gpu) != 0,
+                        "C1: disabled v1 codec must fail closed in CPU & CUDA block_gemv");
+            } else {
+                C_CHECK(scar_qw4_cpu_block_gemv_f32(&bv, x, y_cpu) == 0, "C1: CPU block_gemv");
+                C_CHECK(scar_qw4_cuda_block_gemv_f32(&bv, x, y_gpu) == 0, "C1: CUDA block_gemv");
+                float diff = max_abs_diff_f32(y_cpu, y_gpu, cases[ci].rows);
+                C_CHECK(diff < 5.0e-4f, "C1: CPU vs CUDA block_gemv parity < 5e-4");
 
-            /* IEEE-754 extreme input resilience */
-            x[0] = 1.0e20f;
-            x[1] = -1.0e-35f;
-            x[2] = NAN;
-            x[3] = FLT_MAX;
-            C_CHECK(scar_qw4_cpu_block_gemv_f32(&bv, x, y_cpu) == 0, "C1: CPU block_gemv extreme");
-            C_CHECK(scar_qw4_cuda_block_gemv_f32(&bv, x, y_gpu) == 0, "C1: CUDA block_gemv extreme");
-            int all_fin = 1;
-            for (uint32_t r = 0u; r < cases[ci].rows; ++r) {
-                if (!scar_isfinite_f32(y_gpu[r])) { all_fin = 0; break; }
+                /* IEEE-754 extreme input resilience */
+                x[0] = 1.0e20f;
+                x[1] = -1.0e-35f;
+                x[2] = NAN;
+                x[3] = FLT_MAX;
+                C_CHECK(scar_qw4_cpu_block_gemv_f32(&bv, x, y_cpu) == 0, "C1: CPU block_gemv extreme");
+                C_CHECK(scar_qw4_cuda_block_gemv_f32(&bv, x, y_gpu) == 0, "C1: CUDA block_gemv extreme");
+                int all_fin = 1;
+                for (uint32_t r = 0u; r < cases[ci].rows; ++r) {
+                    if (!scar_isfinite_f32(y_gpu[r])) { all_fin = 0; break; }
+                }
+                C_CHECK(all_fin, "C1: CUDA block_gemv extreme outputs finite");
             }
-            C_CHECK(all_fin, "C1: CUDA block_gemv extreme outputs finite");
         }
         free(x);
         free(y_cpu);
@@ -187,11 +193,18 @@ static void test_gate_c1_block_gemv(void) {
                 uint8_t* blob = (need > 0u) ? (uint8_t*)malloc(need) : NULL;
                 ScarBlockViewV6 bv;
                 C_CHECK(blob != NULL && scar_sci2d_pack_precomputed_to_buf(&sp, blob, need) == need &&
-                        scar_block_view_v6_bind(blob, need, 1, &bv) == 0 &&
-                        scar_qw4_cpu_block_gemv_f32(&bv, x, y_cpu) == 0 &&
-                        scar_qw4_cuda_block_gemv_f32(&bv, x, y_gpu) == 0 &&
-                        max_abs_diff_f32(y_cpu, y_gpu, R) < 5.0e-4f,
-                        "C1-U2B: precomputed SCALE_TILE512 + (c1!=0,c2==0,m=2) + oi=255 CPU vs CUDA parity");
+                        scar_block_view_v6_bind(blob, need, 1, &bv) == 0,
+                        "C1-U2B: precomputed SCALE_TILE512 pack/bind");
+                if (scar_core_qw4_codec_enabled(cmode)) {
+                    C_CHECK(scar_qw4_cpu_block_gemv_f32(&bv, x, y_cpu) == 0 &&
+                            scar_qw4_cuda_block_gemv_f32(&bv, x, y_gpu) == 0 &&
+                            max_abs_diff_f32(y_cpu, y_gpu, R) < 5.0e-4f,
+                            "C1-U2B: precomputed SCALE_TILE512 + (c1!=0,c2==0,m=2) + oi=255 CPU vs CUDA parity");
+                } else {
+                    C_CHECK(scar_qw4_cpu_block_gemv_f32(&bv, x, y_cpu) != 0 &&
+                            scar_qw4_cuda_block_gemv_f32(&bv, x, y_gpu) != 0,
+                            "C1-U2B: disabled v1 HOLO4_E8H must fail closed in CPU & CUDA block_gemv");
+                }
                 free(blob);
             }
             free(codes);
@@ -260,7 +273,7 @@ static void test_gate_c2_to_c7_e2e(void) {
     cfg.biorth_slots = 4u;
     cfg.surp_thresh  = 0.0f;
 
-    /* Adversarial open rejection */
+    /* Adversarial open rejection (incl. retired hier_prune=1 & legacy v1 container under V1=0) */
     {
         ScarQw4CudaEngine* bad_eng = NULL;
         C_CHECK(scar_qw4_cuda_open(p_bad1, NULL, NULL, NULL, &cfg, &bad_eng) != 0 && bad_eng == NULL,
@@ -269,6 +282,20 @@ static void test_gate_c2_to_c7_e2e(void) {
                 "C2: reject FP16 qNaN weight");
         C_CHECK(scar_qw4_cuda_open(p_bad3, NULL, NULL, NULL, &cfg, &bad_eng) != 0 && bad_eng == NULL,
                 "C2: reject FP16 qNaN RAW_FP16 embed_tokens");
+        ScarQw4EngineConfig c_hier = cfg;
+        c_hier.hier_prune = 1;
+        C_CHECK(scar_qw4_cuda_open(p_m1, NULL, NULL, NULL, &c_hier, &bad_eng) != 0 && bad_eng == NULL,
+                "C2: reject retired Exp-6 hier_prune=1");
+#if !SCAR_ENABLE_V1
+        char p_v1[256];
+        snprintf(p_v1, sizeof(p_v1), "/tmp/scar_tqw4cu_%u_v1.qw4.scar", pid);
+        C_CHECK(scar_test_qw4_build_full_fixture_ex(p_v1, NULL, NULL, NULL, NULL,
+                                                    SCAR_TEST_QW4_FIX_LEGACY_V1_CODECS) == 0,
+                "C2: build legacy v1 fixture");
+        C_CHECK(scar_qw4_cuda_open(p_v1, NULL, NULL, NULL, &cfg, &bad_eng) != 0 && bad_eng == NULL,
+                "C2: V1=0 rejects legacy v1 container fail-closed");
+        unlink(p_v1);
+#endif
     }
 
     /* Apex RAW_FP16 heads + Twisted-E8 + HC-INT4 + Wave U2B (6/7/8) embed_tokens & MoE step/prefill parity */

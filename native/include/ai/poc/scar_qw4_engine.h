@@ -53,7 +53,7 @@ typedef struct {
     int      ring_elastic;   /* Wave 2D-3/2M-2: 0 = FIFO (default 0.0-ULP); 1 = 2-Zone Elastic Bank 0 + EPHEMERAL ThinkRing (cap >= 16) */
     float    auto_cap_gain;  /* Wave 2D-3: Component-7 m_8 adaptive inv_temp gain in [0.0f, 4.0f] (0 = off, 0.0-ULP) */
     int      reactive_anti_loop; /* Wave 2D-3: 0 = off; 1 = reactive exact suffix-cycle repulsion on recent_tokens */
-    int      hier_prune;     /* Wave 2D-4: 0 = off (default 0.0-ULP); 1 = 2-Level MasterCtrlRing Cauchy-Schwarz exact pruning */
+    int      hier_prune;     /* Reserved (must be 0; retired in Wave 2C / Exp 6: -7.5% decode regression) */
     int      biorth_fp16;    /* Wave 2H-2: 0 = FP32 Biorth K/V (default 0.0-ULP); 1 = 2^E-equilibrated FP16 Biorth K/V (-50% Biorth RAM/BW) */
     int32_t  moe_lru_budget_mb; /* Wave U2A.1: 0 = AUTO, -1 (SCAR_QW4_MOE_LRU_FORCE_OFF) = force Full-ZC, >0 = explicit Metal LRU MiB budget */
 } ScarQw4EngineConfig;
@@ -75,7 +75,7 @@ typedef struct {
     uint32_t ring_fp16;        /* 1 iff 2^E-equilibrated FP16 Ring K/V is active */
     uint32_t biorth_buckets;   /* Active Multi-Bucket Biorth count in {1,2,4,8,16,32,64,128} */
     uint32_t ring_elastic;     /* 1 iff 2-Zone Elastic Bank-0 + EPHEMERAL ThinkRing (cap >= 16) eviction is active */
-    uint32_t hier_prune;       /* 1 iff 2-Level MasterCtrlRing Cauchy-Schwarz exact pruning is active */
+    uint32_t hier_prune;       /* Reserved (0; retired in Wave 2C / Exp 6) */
     uint32_t biorth_fp16;      /* 1 iff 2^E-equilibrated FP16 Biorth K/V is active */
     uint32_t moe_lru_active;   /* Wave 2K-2: 1 iff SSD-streamed MoE S3-FIFO LRU is active (0 on Full-ZC / CPU / CUDA) */
 } ScarQw4ModelInfo;
@@ -92,7 +92,7 @@ typedef struct {
     uint64_t step_idx;         /* Monotonic token step index */
     uint64_t batch_uscar_hits; /* Total .uscar v2 recall hits across all tokens in prefill batch (or == uscar_hits on 1-token step) */
     float    cap_margin_m8;    /* Wave 2D-3/2M-3: Exact top-8 Tsallis cap margin m_8 (always computed across C99/Metal/CUDA; 0.0-ULP logit invariance when auto_cap_gain == 0.0f) */
-    uint32_t hier_pruned_blocks; /* Wave 2D-4: Sealed 32-slot ring blocks pruned across all (layer, head) on this step */
+    uint32_t hier_pruned_blocks; /* Reserved (0; retired in Wave 2C / Exp 6) */
 } ScarQw4StepMetrics;
 
 static inline void scar_qw4_default_engine_config(ScarQw4EngineConfig* cfg) {
@@ -629,12 +629,14 @@ static inline int scar_qw4_validate_engine_config(
         return -1;
     }
     if (out_cfg->reactive_anti_loop != 0 && out_cfg->reactive_anti_loop != 1) return -1;
-    if (out_cfg->hier_prune != 0 && out_cfg->hier_prune != 1) return -1;
+    if (out_cfg->hier_prune != 0) return -1;
     if (out_cfg->biorth_fp16 != 0 && out_cfg->biorth_fp16 != 1) return -1;
     if (out_cfg->moe_lru_budget_mb < SCAR_QW4_MOE_LRU_FORCE_OFF ||
         out_cfg->moe_lru_budget_mb > SCAR_QW4_MOE_LRU_MAX_BUDGET_MB) {
         return -1;
     }
+    if (scar_core_v1_enabled() != scar_runtime_v1_enabled()) return -1;
+    if (!scar_runtime_v1_enabled() && out_cfg->moe_lru_budget_mb > 0) return -1;
     /* Wave 2D-0/2D-3: Validate & canonicalize ScarRingBank partition (persisted banks strictly before ephemeral banks). */
     if (out_cfg->num_ring_banks == 0u) {
         memset(out_cfg->ring_banks, 0, sizeof(out_cfg->ring_banks));

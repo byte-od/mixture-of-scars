@@ -360,16 +360,16 @@ inline float msl_tsallis15_bisect_tau_generic(
     return 0.5f * (lo + hi);
 }
 template <typename ScoresPtr, typename ProbsPtr>
-inline void msl_tsallis15_probs_from_tau_generic(
+inline float msl_tsallis15_probs_generic(
     ScoresPtr scores,
     ProbsPtr probs,
     threadgroup float* s_red,
     float zmax,
-    float tau,
     uint V,
     uint tid,
     uint tg_size
 ) {
+    float tau = msl_tsallis15_bisect_tau_generic(scores, s_red, zmax, V, tid, tg_size);
     /* Pass 1 is strictly read-only on scores[] so scores == probs (in-place!) is 0.0-ULP safe with 0 extra barriers! */
     float lsum = 0.0f;
     for (uint i = tid; i < V; i += tg_size) {
@@ -397,19 +397,6 @@ inline void msl_tsallis15_probs_from_tau_generic(
             probs[i] = ((n_tie <= 0.0f) || (msl_sanitize_f32(scores[i]) == zmax)) ? u : 0.0f;
         }
     }
-}
-template <typename ScoresPtr, typename ProbsPtr>
-inline float msl_tsallis15_probs_generic(
-    ScoresPtr scores,
-    ProbsPtr probs,
-    threadgroup float* s_red,
-    float zmax,
-    uint V,
-    uint tid,
-    uint tg_size
-) {
-    float tau = msl_tsallis15_bisect_tau_generic(scores, s_red, zmax, V, tid, tg_size);
-    msl_tsallis15_probs_from_tau_generic(scores, probs, s_red, zmax, tau, V, tid, tg_size);
     return tau;
 }
 inline float msl_tsallis15_tg(

@@ -127,7 +127,7 @@ typedef struct ScarGpuQw4ScacheParams {
     SCAR_ABI_U32 bank_cfg;         /* scar_core_qw4_pack_bank_cfg(num_banks, write_bank, read_mask, biorth_buckets) */
     SCAR_ABI_U32 bank_ctrl_flags;  /* scar_core_qw4_pack_bank_ctrl(...) | scar_core_qw4_pack_sc_pre_ctrl(...) */
     SCAR_ABI_U32 write_tag;        /* Stage 2D-2 ArtifactRing FNV1a-32 tag (0 in 2D-0..1) */
-    SCAR_ABI_U32 hier_block_sz;    /* Stage 2D-4 MasterCtrlRing sealed block size (0 in 2D-0..3) */
+    SCAR_ABI_U32 hier_block_sz;    /* Reserved (0; retired in Wave 2C / Exp 6; keeps 96B ABI invariant) */
 } ScarGpuQw4ScacheParams;
 SCAR_ABI_STATIC_ASSERT(sizeof(ScarGpuQw4ScacheParams) == 96, "ScarGpuQw4ScacheParams must be 96 bytes");
 

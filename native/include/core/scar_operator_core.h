@@ -568,51 +568,8 @@ int scar_sfield_v9_validate_mos_bank(
 
 /* ============================================================================
  * 4. Deterministic Zero-Gaussian 2D Equilibrated Ternary Scar Factorizer
- *    (Used by Wave 3 2D .scar v6 & SZR6 Zarr v3 Codec)
+ *    (Bilateral Ruiz 2^E + FP16 & Per-Rank gamma_ranks; 1-axis v1 deleted in Wave 2C)
  * ============================================================================ */
-
-size_t scar_fit_2d_scratch_bytes(uint32_t rows, uint32_t cols, uint32_t max_scar_rank);
-
-int scar_fit_2d_equilibrated_scar_f32_with_arena(
-    const float* src,
-    uint32_t rows,
-    uint32_t cols,
-    uint32_t max_scar_rank,
-    uint16_t* out_deq_f16,      /* [cols] */
-    int16_t* out_col_exp2,      /* [cols] */
-    float* out_col_amax,        /* [cols] optional */
-    uint8_t* out_ta_2bit,       /* [max_scar_rank, (cols+3)>>2] when max_scar_rank > 0 */
-    uint8_t* out_tb_2bit,       /* [rows, (max_scar_rank+3)>>2] when max_scar_rank > 0 */
-    uint32_t* out_eff_rank,     /* <= max_scar_rank */
-    float* out_gamma_scar,
-    float* out_residual_eq,     /* [rows * cols] deflated equilibrated residual (0.0f on zero/NaN/Inf slots) */
-    ScarScratchArena* arena     /* Optional pre-allocated 64B arena (zero malloc!) */
-);
-
-int scar_fit_2d_equilibrated_scar_f32(
-    const float* src,
-    uint32_t rows,
-    uint32_t cols,
-    uint32_t max_scar_rank,
-    uint16_t* out_deq_f16,      /* [cols] */
-    int16_t* out_col_exp2,      /* [cols] */
-    float* out_col_amax,        /* [cols] optional */
-    uint8_t* out_ta_2bit,       /* [max_scar_rank, (cols+3)>>2] when max_scar_rank > 0 */
-    uint8_t* out_tb_2bit,       /* [rows, (max_scar_rank+3)>>2] when max_scar_rank > 0 */
-    uint32_t* out_eff_rank,     /* <= max_scar_rank */
-    float* out_gamma_scar,
-    float* out_residual_eq      /* [rows * cols] deflated equilibrated residual (0.0f on zero/NaN/Inf slots) */
-);
-
-void scar_eval_2d_ternary_scar_row_f32(
-    const uint8_t* ta_2bit,
-    const uint8_t* tb_2bit,
-    uint32_t row_idx,
-    uint32_t cols,
-    uint32_t eff_rank,
-    float gamma_scar,
-    float* out_row_f32          /* [cols] */
-);
 
 /* Bilateral Ruiz 2^E + FP16 & Per-Rank gamma_ranks[eff_rank] 2D Scar Factorizer (Stage A3 / SC2DSCAR v3) */
 size_t scar_fit_2d_bilateral_scratch_bytes(uint32_t rows, uint32_t cols, uint32_t max_scar_rank);

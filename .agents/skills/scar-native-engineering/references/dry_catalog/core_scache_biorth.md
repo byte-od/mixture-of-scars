@@ -133,8 +133,8 @@
 | `scar_core_adaptive_inv_temp_f32` | `native/include/core/scar_math_2e_core.inc` | All | Multiplicador Zero-Sync `1 + gain / (1 + 6 * m_8)` de auto-temperatura |
 | `SCAR_CS_BALL_EPS_F32` | `native/include/core/scar_math_2e_core.inc` | All | Margem relativa `1e-4f` de cota Cauchy-Schwarz e poda `Tsallis-1.5` |
 | `SCAR_CS_SAT_CEIL_F32` | `native/include/core/scar_math_2e_core.inc` | All | Teto finito anti-saturação `1.0e37f` em selagem e cota Cauchy-Schwarz |
-| `scar_core_cs_ball_upper_bound_f32` | `native/include/core/scar_math_2e_core.inc` | All | Cota superior fail-closed Cauchy-Schwarz com guarda `c_norm` anti-cancelamento (`Qw4 C99/MSL/CUDA` + `ScarPhysicalSCacheO1`) |
-| `scar_core_tsallis15_can_prune_f32` | `native/include/core/scar_math_2e_core.inc` | All | Predicado exato fail-closed de poda `Tsallis-1.5` `0.0-ULP` (`Qw4 C99/MSL/CUDA` + `ScarPhysicalSCacheO1`) |
+| `scar_core_cs_ball_upper_bound_f32` | `native/include/core/scar_math_2e_core.inc` | All | Cota superior fail-closed Cauchy-Schwarz com guarda `c_norm` anti-cancelamento (`ScarPhysicalSCacheO1`) |
+| `scar_core_tsallis15_can_prune_f32` | `native/include/core/scar_math_2e_core.inc` | All | Predicado exato fail-closed de poda `Tsallis-1.5` `0.0-ULP` (`ScarPhysicalSCacheO1`) |
 
 ### Estado 2 — Uso Único em Header/Shader Compartilhado (`<= 1` consumidor ativo)
 

@@ -49,6 +49,10 @@
 #include <arm_acle.h>
 #endif
 
+int scar_runtime_v1_enabled(void) {
+    return scar_core_v1_enabled();
+}
+
 /* ============================================================================
  * 1. IEEE 802.3 CRC32 (0xEDB88320) — Hardware ARMv8 CRC32 or 256-Entry Table
  * ============================================================================ */

@@ -1,6 +1,6 @@
 # Catálogo DRY — Core — `Gosset E8/E8H`, `D4 VQ4`, `FWHT-64`, Ternário $C^1$ `2-bit`, `UVV`, `Cayley`, `MoS` & `Point3D`
 
-> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `CORE4`** · **`160` Estado 1 + `29` Estado 2 = `189` símbolos (`0` Estado 3)**
+> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `CORE4`** · **`159` Estado 1 + `28` Estado 2 = `187` símbolos (`0` Estado 3)**
 
 ### Estado 1 — Canônico Compartilhado (`>= 2` usos ativos)
 
@@ -161,7 +161,6 @@
 | `scar_p3d_terminal_ot_loss_and_grad_f32` | `native/include/core/scar_math_2e.h` | C/C++/CUDA | Perda terminal suave `Tsallis-1.5` OT + gradiente exato de `PointScarFlow 3D` (zero `argmax`, `Lean/CUDA`) |
 | `scar_core_rademacher0_sign` | `native/include/core/scar_math_2e_core.inc` | All | Sinal Rademacher determinístico $\pm 1$ para `FWHT-512/1024` |
 | `scar_encode_d4_vec4` | `native/include/core/scar_codec_internal.h` | C/C++ | Quantizador 4D `D4 VQ4` delegando a `scar_encode_d4_vec4_soa` |
-| `scar_eval_2d_ternary_scar_row_f32` | `native/include/core/scar_operator_core.h` | C/C++ | Avaliador de linha inteira ternária 2D |
 | `scar_eval_2d_ternary_scar_row_ranks_f32` | `native/include/core/scar_operator_core.h` | C/C++ | Avaliador de linha inteira ternária 2D per-rank |
 | `scar_encode_e8_vec8` | `native/include/core/scar_math_2e.h` | `C11/C++20/CUDA` | Oráculo de referência 8D exercitado em `test_c99_phase0.c`/overlay `scar_b2b` |
 | `SCAR_P3D_FREQ_SILVER` | `native/include/core/scar_math_2e_core.inc` | `C11/C++20/CUDA/MSL` | Constante de razão de prata `2.41421356f` (`PointScarFlow 3D`) |
@@ -177,7 +176,6 @@
 | `SCAR_QUANT_E8_RMS_GAIN_F32` | `native/include/core/scar_math_2e_core.inc` | `1.15f`, `1×` interno em `scar_core_quant_build_cands3` |
 | `SCAR_QUANT_E8_RMS_LO_F32` | `native/include/core/scar_math_2e_core.inc` | `0.75f`, `1×` interno em `scar_core_quant_build_cands3` |
 | `scar_ternary_byte_has_invalid_11` | `native/include/core/scar_math_2e.h` | `1×` em `scar_operator_core.c` |
-| `scar_fit_2d_equilibrated_scar_f32` | `native/include/core/scar_operator_core.h` | Wrapper legado 1-eixo `SC2DSCAR v1`, `0` chamadores ativos |
 | `scar_core_ternary_tail_mask` | `native/include/core/scar_math_2e_core.inc` | `1×` delegado por `scar_ternary_tail_mask` |
 | `scar_core_ternary_byte_has_invalid_11` | `native/include/core/scar_math_2e_core.inc` | `1×` delegado por `scar_ternary_byte_has_invalid_11` |
 | `SCAR_P3D_HALF_PI_F32` | `native/include/core/scar_math_2e_core.inc` | `1.57079632679f`, `1×` em `Point3D` |

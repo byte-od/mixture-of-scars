@@ -67,7 +67,7 @@
 2. **`ScarScratchArena` 64B-Aligned Bump Allocator (`scar_api.h`, `scar_operator_core.c`):**
    - `scar_scratch_arena_init_external` exige `buf64 != NULL`, `((uintptr_t)buf64 & 63u) == 0u`, `cap_bytes > 0u` e `cap_bytes <= UINTPTR_MAX - (uintptr_t)buf64`.
    - `scar_scratch_arena_alloc64` valida alinhamento `64B` de `base`/`used` e `used <= cap`; `scar_scratch_arena_release` exige `mark <= arena->used && (mark & 63u) == 0u` (prevenindo UBSan alignment).
-   - `scar_v6_2d_scratch_bytes` e `scar_fit_2d_scratch_bytes` contabilizam 1:1 todos os slabs `SCAR_ALIGN64` (com `#if SIZE_MAX < UINT64_MAX`); todas as funções `*_with_arena` restauram `arena_mark` em caminhos de sucesso e erro (`0` alocações heap em regime permanente).
+   - `scar_v6_2d_scratch_bytes` e `scar_fit_2d_bilateral_scratch_bytes` contabilizam 1:1 todos os slabs `SCAR_ALIGN64` (com `#if SIZE_MAX < UINT64_MAX`); todas as funções `*_with_arena` restauram `arena_mark` em caminhos de sucesso e erro (`0` alocações heap em regime permanente).
 
 3. **Quantizadores SIMD `D4`/`E8`, Ternário 4-Wide, Gate G0 & Gather Limitado (`scar_codec_simd.c`):**
    - **Codebook `D4 VQ4` 100% Simétrico:** `scar_sci_build_default_d4_lut` (`249` pontos simétricos em reflexão/permutação + cascas finas `0.5`/`0.707` + vácuo `0x00`) e `scar_sci_build_default_signs64` são fonte única compartilhada por C11, Metal e CUDA.

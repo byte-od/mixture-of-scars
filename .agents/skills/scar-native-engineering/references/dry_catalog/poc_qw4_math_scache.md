@@ -1,6 +1,6 @@
-# Catálogo DRY — PoC Qwen4 (Paper 2b) — `scar_qw4_math.inc` (`SCache MH`, `ScarRingBank`, `Biorth`, `MasterCtrlRing`, Exp 5 & 2^E Math)
+# Catálogo DRY — PoC Qwen4 (Paper 2b) — `scar_qw4_math.inc` (`SCache MH`, `ScarRingBank`, `Biorth`, Exp 5 & 2^E Math)
 
-> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `POC1`** · **`217` Estado 1 + `19` Estado 2 = `236` símbolos (`0` Estado 3)**
+> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `POC1`** · **`202` Estado 1 + `19` Estado 2 = `221` símbolos (`0` Estado 3)**
 
 ### Estado 1 — Canônico Compartilhado (`>= 2` usos ativos)
 
@@ -189,25 +189,10 @@
 | `scar_core_qw4_bank_cfg_read_mask` | `native/include/ai/poc/scar_qw4_math.inc` | All | Extrator de `read_mask` (`0 -> 0xFF`) de `bank_cfg` |
 | `scar_core_qw4_bank_cfg_biorth_buckets` | `native/include/ai/poc/scar_qw4_math.inc` | All | Extrator de `biorth_buckets >= 1` de `bank_cfg` |
 | `scar_core_qw4_ring_birth_age_u32` | `native/include/ai/poc/scar_qw4_math.inc` | All | Idade global exata via `ring_birth[gslot]` para bancos não-consecutivos |
-| `SCAR_QW4_HIER_BLOCK_SHIFT` | `native/include/ai/poc/scar_qw4_math.inc` | All | Shift `5u` (`32` slots/bloco) da hierarquia `MasterCtrlRing` |
-| `SCAR_QW4_HIER_BLOCK_SIZE` | `native/include/ai/poc/scar_qw4_math.inc` | All | Tamanho fixo `32u` slots por bloco selado `MasterCtrlRing` |
-| `SCAR_QW4_HIER_BLOCK_MASK` | `native/include/ai/poc/scar_qw4_math.inc` | All | Máscara `31u` de fronteira de selagem de bloco `MasterCtrlRing` |
-| `SCAR_QW4_HIER_MAX_BLOCKS` | `native/include/ai/poc/scar_qw4_math.inc` | All | Teto `64u` blocos selados (`2048/32`) para `s_blk_elig`/`s_blk_pruned` |
-| `SCAR_QW4_HIER_BALL_META_FLOATS` | `native/include/ai/poc/scar_qw4_math.inc` | All | Cabeçalho 16B (`4u` floats: `r_rot, r_nope, valid_f32, c_norm`) alinhando `c_B` a `float4` |
-| `SCAR_QW4_HIER_BALL_R_ROT_OFF` | `native/include/ai/poc/scar_qw4_math.inc` | All | Offset `0u` de `r_rot` no cabeçalho de bola `MasterCtrlRing` |
-| `SCAR_QW4_HIER_BALL_R_NOPE_OFF` | `native/include/ai/poc/scar_qw4_math.inc` | All | Offset `1u` de `r_nope` no cabeçalho de bola `MasterCtrlRing` |
-| `SCAR_QW4_HIER_BALL_VALID_OFF` | `native/include/ai/poc/scar_qw4_math.inc` | All | Offset `2u` de `valid_f32` (`0.0f`/`1.0f`) no cabeçalho de bola |
-| `SCAR_QW4_HIER_BALL_CNORM_OFF` | `native/include/ai/poc/scar_qw4_math.inc` | All | Offset `3u` de `c_norm` no cabeçalho de bola |
-| `SCAR_QW4_HIER_INV_BLOCK_F32` | `native/include/ai/poc/scar_qw4_math.inc` | All | Fator exato `2^-5 = 0.03125f` de pré-escala do centroide de 32 slots |
-| `SCAR_QW4_HIER_FP16_EXP_LIMIT` | `native/include/ai/poc/scar_qw4_math.inc` | All | Limite `100` de `k_exp` FTZ-imune em selagem `ring_fp16` |
-| `SCAR_QW4_HIER_MIN_NORM_BITS_U32` | `native/include/ai/poc/scar_qw4_math.inc` | All | Piso normal `2^-100` (`0x0D800000u`) AGX-FTZ-imune para selagem FP32 |
+| `scar_core_qw4_codec_enabled` | `native/include/ai/poc/scar_qw4_math.inc` | All | Predicado único `v1/v2/v3` de codec PoC (`V1=0`: `{1,2,5,6,7,9}`; `V1=1`: `{0..9}`) |
 | `SCAR_QW4_HIT_BUF_WORDS` | `native/include/ai/poc/scar_qw4_math.inc` | All | Tamanho `8u` words (`32B`) do buffer `d_uscar_hits` |
 | `SCAR_QW4_HIT_BUF_STRIDE` | `native/include/ai/poc/scar_qw4_math.inc` | All | Stride `4u` words (`16B`) entre passo final e acumulador prefill em `d_uscar_hits` |
 | `SCAR_QW4_HIT_BUF_USCAR_OFF` | `native/include/ai/poc/scar_qw4_math.inc` | All | Offset `0u` de hits `.uscar v2` em `d_uscar_hits` |
-| `SCAR_QW4_HIT_BUF_PRUNED_OFF` | `native/include/ai/poc/scar_qw4_math.inc` | All | Offset `1u` de blocos podados `hier_pruned_blocks` em `d_uscar_hits` |
-| `scar_core_qw4_hier_num_blocks` | `native/include/ai/poc/scar_qw4_math.inc` | All | Contagem de blocos seláveis `ring_len >> 5` |
-| `scar_core_qw4_hier_ball_stride` | `native/include/ai/poc/scar_qw4_math.inc` | All | Stride `hd + 4u` floats por bola `MasterCtrlRing` |
-| `scar_core_qw4_hier_should_seal_block` | `native/include/ai/poc/scar_qw4_math.inc` | All | Gatilho único overflow-safe 64-bit de selagem/re-selagem `MasterCtrlRing` (`(gslot & 31) == 31 \|\| elastic_evict`, `C99 == MSL == CUDA`) |
 | `scar_core_qw4_uscar_q_fold` | `native/include/ai/poc/scar_qw4_math.inc` | All | Fator floor `>= 1u` de dobra GQA `o_in / d_model` sem OOB `o_in < d_model` para consulta/captura `.uscar v2` |
 | `scar_core_qw4_fold_mean_2e_f32` | `native/include/ai/poc/scar_qw4_math.inc` | All | Média dobrada `2^E` FTZ-imune em `q_fold` tiles de passo `D` para consulta/captura `.uscar v2` |
 | `SCAR_QW4_DEFAULT_CLI_MULTI_BANK_RING_LEN` | `native/include/ai/poc/scar_qw4_math.inc` | All | Comprimento aditivo CLI `1280u` para perfis multi-banco (`think`/`agent`/`agent-pro`) preservando `512u` no modo `single` |

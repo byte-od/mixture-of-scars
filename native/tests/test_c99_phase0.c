@@ -4444,16 +4444,21 @@ static int test_gate11_operator_core_and_2d_scar_codec(void) {
             uint8_t ta2[2] = { scar_pack_ternary4(1, 0, 0, 0), scar_pack_ternary4(1, 0, 0, 0) };
             uint8_t tb2[1] = { scar_pack_ternary4(1, 1, 0, 0) };
             float row_chk[2] = { 9.0f, 9.0f };
-            scar_eval_2d_ternary_scar_row_f32(ta2, tb2, 0u, 2u, 2u, (float)NAN, row_chk);
-            CHECK_TRUE(row_chk[0] == 0.0f && row_chk[1] == 0.0f, "Gate 11a: NaN gamma not zeroed");
-            scar_eval_2d_ternary_scar_row_f32(ta2, tb2, 0u, 2u, 2u, (float)INFINITY, row_chk);
-            CHECK_TRUE(row_chk[0] == 0.0f && row_chk[1] == 0.0f, "Gate 11a: +Inf gamma produced NaN/Inf");
-            scar_eval_2d_ternary_scar_row_f32(ta2, tb2, 0u, 2u, 2u, FLT_MAX, row_chk);
+            float g_nan[2] = { (float)NAN, (float)NAN };
+            float g_inf[2] = { (float)INFINITY, (float)INFINITY };
+            float g_max[2] = { FLT_MAX, FLT_MAX };
+            float g_neg[2] = { -1.0f, -1.0f };
+            scar_eval_2d_ternary_scar_row_ranks_f32(ta2, tb2, g_nan, 0u, 2u, 2u, row_chk);
+            CHECK_TRUE(row_chk[0] == 0.0f && row_chk[1] == 0.0f, "Gate 11a: NaN gamma_ranks not zeroed");
+            scar_eval_2d_ternary_scar_row_ranks_f32(ta2, tb2, g_inf, 0u, 2u, 2u, row_chk);
             CHECK_TRUE(scar_isfinite_f32(row_chk[0]) && row_chk[0] == FLT_MAX && row_chk[1] == 0.0f,
-                       "Gate 11a: FLT_MAX gamma overflowed to +Inf");
-            scar_eval_2d_ternary_scar_row_f32(ta2, tb2, 0u, 2u, 2u, -1.0f, row_chk);
+                       "Gate 11a: +Inf gamma_ranks produced NaN/Inf");
+            scar_eval_2d_ternary_scar_row_ranks_f32(ta2, tb2, g_max, 0u, 2u, 2u, row_chk);
+            CHECK_TRUE(scar_isfinite_f32(row_chk[0]) && row_chk[0] == FLT_MAX && row_chk[1] == 0.0f,
+                       "Gate 11a: FLT_MAX gamma_ranks overflowed to +Inf");
+            scar_eval_2d_ternary_scar_row_ranks_f32(ta2, tb2, g_neg, 0u, 2u, 2u, row_chk);
             CHECK_TRUE(row_chk[0] == -2.0f && scar_f32_to_bits(row_chk[1]) == 0x00000000u,
-                       "Gate 11a: negative gamma emitted -0.0f on zero column");
+                       "Gate 11a: negative gamma_ranks emitted -0.0f on zero column");
         }
 
         uint8_t good_r5[2] = { scar_pack_ternary4(1, -1, 0, 1), scar_pack_ternary4(-1, 0, 0, 0) };
@@ -11797,6 +11802,12 @@ static int test_gate29_marco3_qw4_c99_engine_and_cli(void) {
             for (uint32_t c = 64u; c < tc->cols; ++c) x_in[c] = 0.0f;
         }
 
+        if (!scar_core_qw4_codec_enabled(tc->codec)) {
+            CHECK_TRUE(scar_qw4_cpu_block_gemv_f32(&bv, x_in, y_gemv) != 0,
+                       "Gate 29: disabled v1 codec must fail closed in cpu block_gemv");
+            free(y_ref); free(y_gemv); free(x_in); free(w_dec); free(blob);
+            continue;
+        }
         CHECK_TRUE(scar_qw4_cpu_block_gemv_f32(&bv, x_in, y_gemv) == 0, "Gate 29: cpu block_gemv failed");
         double err2 = 0.0, ref2 = 0.0;
         for (uint32_t r = 0u; r < tc->rows; ++r) {
@@ -16224,7 +16235,7 @@ static int test_gate34_wave2d3_elastic_biorth_m8_reactive_brake(void) {
 }
 
 /* ============================================================================
- * Gate 35: Wave 2D-4 2-Level MasterCtrlRing Cauchy-Schwarz Exact 0.0-ULP Pruning
+ * Gate 35: Wave 2D-4 Cauchy-Schwarz Exact 0.0-ULP Pruning (Live in ScarPhysicalSCacheO1; Retired Exp-6 in Qw4 v3)
  * ============================================================================ */
 static int test_gate35_wave2d4_hier_prune_exact(void) {
     /* 1. Adversarial IEEE-754 checks on scar_core_cs_ball_upper_bound_f32 & scar_core_tsallis15_can_prune_f32 */
@@ -16256,188 +16267,14 @@ static int test_gate35_wave2d4_hier_prune_exact(void) {
         cbad.hier_prune = -1;
         CHECK_TRUE(scar_qw4_validate_engine_config(&cbad, &cout) != 0, "Gate 35: reject hier_prune=-1");
         cbad.hier_prune = 1;
-        CHECK_TRUE(scar_qw4_validate_engine_config(&cbad, &cout) == 0 && cout.hier_prune == 1,
-                   "Gate 35: accept hier_prune=1");
+        CHECK_TRUE(scar_qw4_validate_engine_config(&cbad, &cout) != 0,
+                   "Gate 35: reject retired Exp-6 hier_prune=1 fail-closed");
+        cbad.hier_prune = 0;
+        CHECK_TRUE(scar_qw4_validate_engine_config(&cbad, &cout) == 0 && cout.hier_prune == 0,
+                   "Gate 35: accept hier_prune=0");
     }
 
-    const unsigned long pid = (unsigned long)getpid();
-    char p_m[512], p_e[512], p_b[512], p_u[512];
-    CHECK_TRUE(scar_fmt_tmp_path(p_m, sizeof(p_m), "scar_g35_%lu.qw4.scar", pid) == 0 &&
-               scar_fmt_tmp_path(p_e, sizeof(p_e), "scar_g35_%lu.eng.scar", pid) == 0 &&
-               scar_fmt_tmp_path(p_b, sizeof(p_b), "scar_g35_%lu.bpe.scar", pid) == 0 &&
-               scar_fmt_tmp_path(p_u, sizeof(p_u), "scar_g35_%lu.uscar",    pid) == 0,
-               "Gate 35: tmp paths");
-    (void)unlink(p_m); (void)unlink(p_e); (void)unlink(p_b); (void)unlink(p_u);
-    uint64_t chash35 = 0ULL;
-    CHECK_TRUE(scar_test_qw4_build_full_fixture(p_m, p_e, p_b, p_u, &chash35) == 0,
-               "Gate 35: build full fixture");
-
-    /* 2. 0.0-ULP bit-exact memcmp==0 pruned vs unpruned across 3 regimes + cross-load SCARQW4S v2 */
-    const uint32_t V_MAX = 264u;
-    float lg0[264], lg1[264];
-
-    /* Regime A: K=1 single, ring_len=128, coherent 32-slot topic blocks + SCARQW4S v2 cross-load
-     * (so2_phase_dim=0 models the dominant NoPE geometry of Qwen4 hd=256/rot=64 on the d=64 fixture so
-     * sealed blocks have tight radii r_B and Cauchy-Schwarz genuinely prunes; Regimes B & C test rot_dim>0!) */
-    {
-        ScarQw4EngineConfig c0, c1;
-        scar_qw4_default_engine_config(&c0);
-        c0.ring_len = 128u; c0.sink_len = 4u; c0.biorth_slots = 16u;
-        c0.so2_phase_dim = 0u; c0.scache_ring_beta = 4.0f; c0.hier_prune = 0;
-        c1 = c0; c1.hier_prune = 1;
-        ScarQw4CpuEngine *e0 = NULL, *e1 = NULL;
-        CHECK_TRUE(scar_qw4_cpu_open(p_m, p_e, p_b, NULL, &c0, &e0) == 0 &&
-                   scar_qw4_cpu_open(p_m, p_e, p_b, NULL, &c1, &e1) == 0,
-                   "Gate 35A: open single hier 0 & 1");
-        ScarQw4ModelInfo i0, i1;
-        CHECK_TRUE(scar_qw4_cpu_get_info(e0, &i0) == 0 && scar_qw4_cpu_get_info(e1, &i1) == 0 &&
-                   i0.vocab_size <= V_MAX && i0.hier_prune == 0u && i1.hier_prune == 1u &&
-                   scar_qw4_cpu_state_geom_hash(e0) == scar_qw4_cpu_state_geom_hash(e1) &&
-                   scar_qw4_cpu_state_snapshot_bytes(e0) == scar_qw4_cpu_state_snapshot_bytes(e1),
-                   "Gate 35A: zero wire-format change (identical geom_hash & snapshot bytes)");
-        uint64_t tot_pruned = 0ULL;
-        ScarQw4StepMetrics m0, m1;
-        memset(lg0, 0, sizeof(lg0)); memset(lg1, 0, sizeof(lg1));
-        for (uint32_t s = 0u; s < 140u; ++s) {
-            uint32_t blk_id = (s >> 5u) & 3u;
-            uint32_t tok = (blk_id == 0u) ? 7u : ((blk_id == 1u) ? 29u : ((blk_id == 2u) ? 67u : 101u));
-            int need_lg = (s == 95u || s == 139u) ? 1 : 0;
-            CHECK_TRUE(scar_qw4_cpu_step_token_ex(e0, tok, 0u, need_lg ? lg0 : NULL, &m0) == 0 &&
-                       scar_qw4_cpu_step_token_ex(e1, tok, 0u, need_lg ? lg1 : NULL, &m1) == 0 &&
-                       m0.delta_bytes == 0 && m1.delta_bytes == 0 &&
-                       m0.hier_pruned_blocks == 0u && m0.chosen_token == m1.chosen_token,
-                       "Gate 35A: step exact parity & delta_bytes==0");
-            if (need_lg) {
-                CHECK_TRUE(memcmp(lg0, lg1, (size_t)i0.vocab_size * sizeof(float)) == 0,
-                           "Gate 35A: 0.0-ULP bit-exact logits memcmp==0");
-            }
-            tot_pruned += (uint64_t)m1.hier_pruned_blocks;
-        }
-        CHECK_TRUE(tot_pruned > 0ULL, "Gate 35A: Cauchy-Schwarz genuinely pruned sealed blocks (>0)");
-
-        /* Cross-load SCARQW4S v2 from hier=0 -> hier=1 (triggers lazy rebuild) and hier=1 -> hier=0 */
-        size_t ssz = scar_qw4_cpu_state_snapshot_bytes(e0);
-        uint8_t* snap0 = (uint8_t*)malloc(ssz);
-        uint8_t* snap1 = (uint8_t*)malloc(ssz);
-        size_t w0 = 0u, w1 = 0u;
-        CHECK_TRUE(snap0 && snap1 &&
-                   scar_qw4_cpu_save_state_mem(e0, snap0, ssz, &w0) == 0 && w0 == ssz &&
-                   scar_qw4_cpu_save_state_mem(e1, snap1, ssz, &w1) == 0 && w1 == ssz &&
-                   memcmp(snap0, snap1, ssz) == 0,
-                   "Gate 35A: SCARQW4S snapshots bit-identical between hier=0 and hier=1");
-        CHECK_TRUE(scar_qw4_cpu_reset_state(e1) == 0 &&
-                   scar_qw4_cpu_load_state_mem(e1, snap0, w0, 1) == 0 &&
-                   scar_qw4_cpu_step_token_ex(e0, 29u, 0u, lg0, &m0) == 0 &&
-                   scar_qw4_cpu_step_token_ex(e1, 29u, 0u, lg1, &m1) == 0 &&
-                   memcmp(lg0, lg1, (size_t)i0.vocab_size * sizeof(float)) == 0 &&
-                   m1.delta_bytes == 0,
-                   "Gate 35A: cross-load hier=0->1 lazy rebuild 0.0-ULP exact");
-        free(snap0); free(snap1);
-        scar_qw4_cpu_close(e0); scar_qw4_cpu_close(e1);
-    }
-
-    /* Regime B: ring_fp16 + ring_elastic (non-FIFO elastic evictions & re-seals) */
-    {
-        ScarQw4EngineConfig c0, c1;
-        scar_qw4_default_engine_config(&c0);
-        c0.ring_len = 96u; c0.sink_len = 4u; c0.biorth_slots = 16u;
-        c0.ring_fp16 = 1; c0.ring_elastic = 1; c0.scache_ring_beta = 3.0f; c0.hier_prune = 0;
-        c1 = c0; c1.hier_prune = 1;
-        ScarQw4CpuEngine *e0 = NULL, *e1 = NULL;
-        CHECK_TRUE(scar_qw4_cpu_open(p_m, p_e, p_b, NULL, &c0, &e0) == 0 &&
-                   scar_qw4_cpu_open(p_m, p_e, p_b, NULL, &c1, &e1) == 0,
-                   "Gate 35B: open fp16+elastic hier 0 & 1");
-        ScarQw4ModelInfo i0;
-        CHECK_TRUE(scar_qw4_cpu_get_info(e0, &i0) == 0, "Gate 35B: info");
-        ScarQw4StepMetrics m0, m1;
-        memset(lg0, 0, sizeof(lg0)); memset(lg1, 0, sizeof(lg1));
-        for (uint32_t s = 0u; s < 120u; ++s) {
-            uint32_t tok = 3u + ((s * 11u) % (i0.vocab_size - 6u));
-            int need_lg = (s == 119u) ? 1 : 0;
-            CHECK_TRUE(scar_qw4_cpu_step_token_ex(e0, tok, 0u, need_lg ? lg0 : NULL, &m0) == 0 &&
-                       scar_qw4_cpu_step_token_ex(e1, tok, 0u, need_lg ? lg1 : NULL, &m1) == 0 &&
-                       m1.delta_bytes == 0,
-                       "Gate 35B: fp16+elastic step");
-        }
-        CHECK_TRUE(memcmp(lg0, lg1, (size_t)i0.vocab_size * sizeof(float)) == 0,
-                   "Gate 35B: ring_fp16 + ring_elastic 0.0-ULP bit-exact memcmp==0");
-        scar_qw4_cpu_close(e0); scar_qw4_cpu_close(e1);
-    }
-
-    /* Regime C: agent-pro (K=5) + ring_fp16 + ring_elastic + kb=2 + SUPERSEDE + CLEAR + FREEZE_ONCE */
-    {
-        ScarQw4EngineConfig c0, c1;
-        scar_qw4_default_engine_config(&c0);
-        c0.ring_len = 160u; c0.sink_len = 4u; c0.biorth_slots = 16u; c0.biorth_buckets = 2u;
-        c0.ring_fp16 = 1; c0.ring_elastic = 1; c0.scache_ring_beta = 3.0f; c0.hier_prune = 0;
-        CHECK_TRUE(scar_qw4_apply_ring_profile(&c0, SCAR_QW4_RING_PROFILE_AGENT_PRO) == 0,
-                   "Gate 35C: apply agent-pro");
-        c1 = c0; c1.hier_prune = 1;
-        ScarQw4CpuEngine *e0 = NULL, *e1 = NULL;
-        CHECK_TRUE(scar_qw4_cpu_open(p_m, p_e, p_b, NULL, &c0, &e0) == 0 &&
-                   scar_qw4_cpu_open(p_m, p_e, p_b, NULL, &c1, &e1) == 0,
-                   "Gate 35C: open agent-pro hier 0 & 1");
-        ScarQw4ModelInfo i0;
-        CHECK_TRUE(scar_qw4_cpu_get_info(e0, &i0) == 0, "Gate 35C: info");
-        ScarQw4StepMetrics m0, m1;
-        memset(lg0, 0, sizeof(lg0)); memset(lg1, 0, sizeof(lg1));
-        CHECK_TRUE(scar_qw4_cpu_bank_set_tag(e0, 1u, 0xA1u, 0) == 0 &&
-                   scar_qw4_cpu_bank_set_tag(e1, 1u, 0xA1u, 0) == 0, "Gate 35C: set tag A1");
-        for (uint32_t s = 0u; s < 110u; ++s) {
-            uint32_t bank = (s < 36u) ? 1u : ((s < 56u) ? 2u : ((s < 76u) ? 3u : 0u));
-            if (s == 36u) {
-                CHECK_TRUE(scar_qw4_cpu_bank_set_tag(e0, 1u, 0xA1u, 1) == 0 &&
-                           scar_qw4_cpu_bank_set_tag(e1, 1u, 0xA1u, 1) == 0, "Gate 35C: supersede A1");
-            }
-            if (s == 56u) {
-                CHECK_TRUE(scar_qw4_cpu_bank_clear_mask(e0, 1u << 2) == 0 &&
-                           scar_qw4_cpu_bank_clear_mask(e1, 1u << 2) == 0, "Gate 35C: clear bank 2");
-            }
-            uint32_t tok = 5u + ((s * 13u) % (i0.vocab_size - 8u));
-            uint32_t sf  = scar_qw4_step_flags_pack_route_bank(bank);
-            int need_lg  = (s == 109u) ? 1 : 0;
-            CHECK_TRUE(scar_qw4_cpu_step_token_ex(e0, tok, sf, need_lg ? lg0 : NULL, &m0) == 0 &&
-                       scar_qw4_cpu_step_token_ex(e1, tok, sf, need_lg ? lg1 : NULL, &m1) == 0 &&
-                       m1.delta_bytes == 0,
-                       "Gate 35C: agent-pro step");
-        }
-        CHECK_TRUE(memcmp(lg0, lg1, (size_t)i0.vocab_size * sizeof(float)) == 0,
-                   "Gate 35C: agent-pro + SUPERSEDE + CLEAR + FREEZE_ONCE 0.0-ULP memcmp==0");
-        scar_qw4_cpu_close(e0); scar_qw4_cpu_close(e1);
-    }
-
-    /* Regime D (R1-P0 regression): non-multiple-of-32 ring_len=48 (tail slots 32..47 have blk == n_hier_blk!) */
-    {
-        ScarQw4EngineConfig c0, c1;
-        scar_qw4_default_engine_config(&c0);
-        c0.ring_len = 48u; c0.sink_len = 2u; c0.biorth_slots = 8u;
-        c0.so2_phase_dim = 0u; c0.scache_ring_beta = 4.0f; c0.hier_prune = 0;
-        c1 = c0; c1.hier_prune = 1;
-        ScarQw4CpuEngine *e0 = NULL, *e1 = NULL;
-        CHECK_TRUE(scar_qw4_cpu_open(p_m, p_e, p_b, NULL, &c0, &e0) == 0 &&
-                   scar_qw4_cpu_open(p_m, p_e, p_b, NULL, &c1, &e1) == 0,
-                   "Gate 35D: open non-mult32 ring_len=48 hier 0 & 1");
-        ScarQw4ModelInfo i0;
-        CHECK_TRUE(scar_qw4_cpu_get_info(e0, &i0) == 0, "Gate 35D: info");
-        ScarQw4StepMetrics m0, m1;
-        memset(lg0, 0, sizeof(lg0)); memset(lg1, 0, sizeof(lg1));
-        for (uint32_t s = 0u; s < 64u; ++s) {
-            uint32_t tok = (s < 32u) ? 7u : 101u;
-            int need_lg = (s == 47u || s == 63u) ? 1 : 0;
-            CHECK_TRUE(scar_qw4_cpu_step_token_ex(e0, tok, 0u, need_lg ? lg0 : NULL, &m0) == 0 &&
-                       scar_qw4_cpu_step_token_ex(e1, tok, 0u, need_lg ? lg1 : NULL, &m1) == 0 &&
-                       m1.delta_bytes == 0,
-                       "Gate 35D: non-mult32 ring_len=48 step");
-            if (need_lg) {
-                CHECK_TRUE(memcmp(lg0, lg1, (size_t)i0.vocab_size * sizeof(float)) == 0,
-                           "Gate 35D: non-mult32 ring_len=48 0.0-ULP memcmp==0");
-            }
-        }
-        scar_qw4_cpu_close(e0); scar_qw4_cpu_close(e1);
-    }
-
-    (void)unlink(p_m); (void)unlink(p_e); (void)unlink(p_b); (void)unlink(p_u);
-    printf("[PASS] Gate 35: Wave 2D-4 2-Level MasterCtrlRing Cauchy-Schwarz 0.0-ULP Exact Pruning & Cross-Load\n");
+    printf("[PASS] Gate 35: Core Cauchy-Schwarz Ball Upper Bound IEEE-754 Invariants & Retired hier_prune Fail-Closed\n");
     return 0;
 }
 
@@ -17143,17 +16980,6 @@ static int test_gate37_wave2e2_biorth_kb8_squared_energy_and_coherent_drain(void
         CHECK_TRUE(big_sc == 4294967296ULL, "Stage B-2: int4_blk64_scales_off 64-bit >4GiB exact");
         uint64_t big_sp = scar_core_col_spike_vals_rel_off(1073741825u); /* > 4 GiB */
         CHECK_TRUE(big_sp == 4294967360ULL, "Stage B-2: col_spike_vals_rel_off 64-bit >4GiB exact");
-
-        /* M4a scar_qw4_extract_bank_rvals */
-        uint32_t bstate[2u * SCAR_QW4_SC_META_BANK_WORDS];
-        memset(bstate, 0, sizeof(bstate));
-        bstate[0u * SCAR_QW4_SC_META_BANK_WORDS + SCAR_QW4_SC_META_BANK_RVAL_OFF] = 17u;
-        bstate[1u * SCAR_QW4_SC_META_BANK_WORDS + SCAR_QW4_SC_META_BANK_RVAL_OFF] = 9u;
-        uint32_t brv[SCAR_QW4_MAX_RING_BANKS];
-        scar_qw4_extract_bank_rvals(2u, bstate, 99u, brv);
-        CHECK_TRUE(brv[0] == 17u && brv[1] == 9u && brv[2] == 0u, "Stage B-2: extract_bank_rvals K=2");
-        scar_qw4_extract_bank_rvals(1u, NULL, 42u, brv);
-        CHECK_TRUE(brv[0] == 42u && brv[1] == 0u, "Stage B-2: extract_bank_rvals K=1");
 
         /* Stage A-1 (Wave 2H-1): packed 32-bit knorm + unit_row_2e_knorm extremes + biorth_all_full + streaming SCARQW4P */
         {
@@ -18386,18 +18212,8 @@ static int test_gate40_wave2k1_engram_reader_biorth_nope_and_dry(void) {
         (void)unlink(p_ok); (void)unlink(p_badcrc); (void)unlink(p_badhdr); (void)unlink(p_trunc);
     }
 
-    /* 2. Single-source cross-backend SCache / Biorth / MasterCtrlRing / validator helpers */
+    /* 2. Single-source cross-backend SCache / Biorth / validator helpers */
     {
-        /* scar_core_qw4_hier_should_seal_block: natural end, interior elastic, incomplete block, wrapped s_hi<=s_lo & 64-bit overflow */
-        CHECK_TRUE(scar_core_qw4_hier_should_seal_block(31u, 0, 0u, 32u, 0u, 32u) == 1 &&
-                   scar_core_qw4_hier_should_seal_block(5u,  0, 0u, 32u, 0u, 64u) == 0 &&
-                   scar_core_qw4_hier_should_seal_block(5u,  1, 0u, 32u, 0u, 64u) == 1 &&
-                   scar_core_qw4_hier_should_seal_block(5u,  1, 0u, 32u, 0u, 31u) == 0 &&
-                   scar_core_qw4_hier_should_seal_block(31u, 1, 0u, 32u, 16u, 64u) == 0 &&
-                   scar_core_qw4_hier_should_seal_block(0xFFFFFFFFu, 1, 0xFFFFFFE0u, 0u, 0xFFFFFFE0u, 0u) == 0 &&
-                   scar_core_qw4_hier_should_seal_block(0xFFFFFFFFu, 1, 0xFFFFFFE0u, 0xFFFFFFFFu, 0xFFFFFFE0u, 64u) == 1,
-                   "Gate 40b: scar_core_qw4_hier_should_seal_block elastic, wrapped s_hi<=s_lo & 64-bit overflow guards");
-
         /* scar_core_qw4_uscar_q_fold & scar_core_qw4_fold_mean_2e_f32: floor fold >= 1u, OOB tail guard & IEEE-754 extremes */
         CHECK_TRUE(scar_core_qw4_uscar_q_fold(0u, 0u) == 1u &&
                    scar_core_qw4_uscar_q_fold(128u, 256u) == 1u &&
@@ -19638,7 +19454,6 @@ static int test_gate44_wave2m1_row_tgs_scache_params_and_slab_alias(void) {
         cfg.ring_len       = 128u;
         cfg.biorth_slots   = 64u;
         cfg.biorth_buckets = 2u;
-        cfg.hier_prune     = 1;
         cfg.ring_fp16      = 1;
         cfg.biorth_fp16    = 1;
         cfg.num_ring_banks = 1u;
@@ -19647,35 +19462,35 @@ static int test_gate44_wave2m1_row_tgs_scache_params_and_slab_alias(void) {
         uint32_t tags[SCAR_QW4_MAX_RING_BANKS] = { 77u, 88u, 99u, 0u, 0u, 0u, 0u, 0u };
         ScarGpuQw4ScacheParams sp1, sp_null, sp_hi;
         memset(&sp_null, 0xA5, sizeof(sp_null));
-        scar_qw4_init_gpu_scache_params(NULL, 64u, 1u, 64u, 64u, 64u, 64u, 1u, 1u, 0u, 0u, 0u, &cfg, 0ULL, 0u, tags, 0u, 0);
-        scar_qw4_init_gpu_scache_params(&sp_null, 64u, 1u, 64u, 64u, 64u, 64u, 1u, 1u, 0u, 0u, 0u, NULL, 0ULL, 0u, tags, 0u, 0);
+        scar_qw4_init_gpu_scache_params(NULL, 64u, 1u, 64u, 64u, 64u, 64u, 1u, 1u, 0u, 0u, 0u, &cfg, 0ULL, 0u, tags, 0u);
+        scar_qw4_init_gpu_scache_params(&sp_null, 64u, 1u, 64u, 64u, 64u, 64u, 1u, 1u, 0u, 0u, 0u, NULL, 0ULL, 0u, tags, 0u);
         scar_qw4_init_gpu_scache_params(
             &sp1, 2048u, 8u, 4096u, 512u, 64u, 256u, 16u, 2u, 256u, 256u,
-            SCAR_QW4_SC_USCAR_BIT_DRAIN, &cfg, 42ULL, 5u, tags, SCAR_QW4_SC_CTRL_CHUNK_BIT, 1);
+            SCAR_QW4_SC_USCAR_BIT_DRAIN, &cfg, 42ULL, 5u, tags, SCAR_QW4_SC_CTRL_CHUNK_BIT);
         CHECK_TRUE(scar_qw4_banks_have_supersede(cfg.ring_banks, 1u) == 0 &&
                    sp_null.d_model == 0u && sp_null.ring_len == 0u &&
                    scar_core_qw4_bank_ctrl_has_tag(sp1.bank_ctrl_flags) == 0 &&
                    sp1.write_tag == 0u &&
                    scar_core_qw4_bank_cfg_write_bank(sp1.bank_cfg) == 0u &&
-                   sp1.hier_block_sz == SCAR_QW4_HIER_BLOCK_SIZE &&
+                   sp1.hier_block_sz == 0u &&
                    sp1.has_uscar == SCAR_QW4_SC_USCAR_BIT_DRAIN &&
                    scar_core_qw4_bank_ctrl_biorth_fp16(sp1.bank_ctrl_flags) == 1 &&
                    scar_core_qw4_sc_pre_ctrl_chunk(sp1.bank_ctrl_flags) == 1,
-                   "Gate 44b-1: single-bank nb==1 ignores SUPERSEDE tags, NULL guards zero & hier_block_sz sets");
+                   "Gate 44b-1: single-bank nb==1 ignores SUPERSEDE tags, NULL guards zero & reserved hier_block_sz==0");
 
         cfg.num_ring_banks = 2u;
         cfg.ring_banks[0].offset = 0u;  cfg.ring_banks[0].cap = 64u; cfg.ring_banks[0].policy_flags = SCAR_QW4_BANK_PROMOTE;
         cfg.ring_banks[1].offset = 64u; cfg.ring_banks[1].cap = 64u; cfg.ring_banks[1].policy_flags = SCAR_QW4_BANK_SUPERSEDE;
         ScarGpuQw4ScacheParams sp_b0, sp_b1, sp_oob;
-        scar_qw4_init_gpu_scache_params(&sp_b0, 2048u, 8u, 4096u, 512u, 64u, 256u, 16u, 2u, 0u, 0u, 0u, &cfg, 10ULL, 0u, tags, 0u, 0);
-        scar_qw4_init_gpu_scache_params(&sp_b1, 2048u, 8u, 4096u, 512u, 64u, 256u, 16u, 2u, 0u, 0u, 0u, &cfg, 10ULL, 1u, tags, 0u, 1);
-        scar_qw4_init_gpu_scache_params(&sp_oob, 2048u, 8u, 4096u, 512u, 64u, 256u, 16u, 2u, 0u, 0u, 0u, &cfg, 10ULL, 99u, tags, 0u, 1);
+        scar_qw4_init_gpu_scache_params(&sp_b0, 2048u, 8u, 4096u, 512u, 64u, 256u, 16u, 2u, 0u, 0u, 0u, &cfg, 10ULL, 0u, tags, 0u);
+        scar_qw4_init_gpu_scache_params(&sp_b1, 2048u, 8u, 4096u, 512u, 64u, 256u, 16u, 2u, 0u, 0u, 0u, &cfg, 10ULL, 1u, tags, 0u);
+        scar_qw4_init_gpu_scache_params(&sp_oob, 2048u, 8u, 4096u, 512u, 64u, 256u, 16u, 2u, 0u, 0u, 0u, &cfg, 10ULL, 99u, tags, 0u);
         cfg.num_ring_banks = 16u; /* adversarial > SCAR_QW4_MAX_RING_BANKS must clamp to 8 without 4-bit wrap! */
-        scar_qw4_init_gpu_scache_params(&sp_hi, 2048u, 8u, 4096u, 512u, 64u, 256u, 16u, 2u, 0u, 0u, 0u, &cfg, 10ULL, 3u, tags, 0u, 1);
+        scar_qw4_init_gpu_scache_params(&sp_hi, 2048u, 8u, 4096u, 512u, 64u, 256u, 16u, 2u, 0u, 0u, 0u, &cfg, 10ULL, 3u, tags, 0u);
         CHECK_TRUE(scar_qw4_banks_have_supersede(cfg.ring_banks, 2u) == 1 &&
                    scar_core_qw4_bank_ctrl_has_tag(sp_b0.bank_ctrl_flags) == 1 &&
                    sp_b0.write_tag == 0u && sp_b0.hier_block_sz == 0u &&
-                   sp_b1.write_tag == 88u && sp_b1.hier_block_sz == SCAR_QW4_HIER_BLOCK_SIZE &&
+                   sp_b1.write_tag == 88u && sp_b1.hier_block_sz == 0u &&
                    scar_core_qw4_bank_cfg_write_bank(sp_oob.bank_cfg) == 0u && sp_oob.write_tag == 0u &&
                    scar_core_qw4_bank_cfg_num_banks(sp_hi.bank_cfg) == SCAR_QW4_MAX_RING_BANKS &&
                    scar_core_qw4_bank_cfg_write_bank(sp_hi.bank_cfg) == 3u,
@@ -20163,26 +19978,31 @@ static int test_gate47_apex_twisted_e8_and_coupled2_int4_scar(void) {
             cos_vals[mi] = scar_test_cos_strict_f64(W, dec, (size_t)R * C);
 
             ScarBlockViewV6 bv;
-            CHECK_TRUE(scar_block_view_v6_bind(blob, need, 1, &bv) == 0 &&
-                       scar_qw4_cpu_block_gemv_f32(&bv, x, y_gemv) == 0,
-                       "Gate 47a: bind & CPU block_gemv Twisted-E8");
-            double max_e = 0.0;
-            for (uint32_t r = 0u; r < R; ++r) {
-                double ref = 0.0;
-                for (uint32_t c = 0u; c < C; ++c) ref += (double)dec[(size_t)r * C + c] * (double)x[c];
-                double e = fabs((double)y_gemv[r] - ref);
-                if (e > max_e) max_e = e;
-            }
-            CHECK_TRUE(max_e < 1.0e-4, "Gate 47a: CPU Twisted-E8 block_gemv == materialized decode (< 1e-4)");
+            CHECK_TRUE(scar_block_view_v6_bind(blob, need, 1, &bv) == 0, "Gate 47a: bind Twisted-E8");
+            if (scar_core_qw4_codec_enabled(modes[mi])) {
+                CHECK_TRUE(scar_qw4_cpu_block_gemv_f32(&bv, x, y_gemv) == 0,
+                           "Gate 47a: CPU block_gemv Twisted-E8");
+                double max_e = 0.0;
+                for (uint32_t r = 0u; r < R; ++r) {
+                    double ref = 0.0;
+                    for (uint32_t c = 0u; c < C; ++c) ref += (double)dec[(size_t)r * C + c] * (double)x[c];
+                    double e = fabs((double)y_gemv[r] - ref);
+                    if (e > max_e) max_e = e;
+                }
+                CHECK_TRUE(max_e < 1.0e-4, "Gate 47a: CPU Twisted-E8 block_gemv == materialized decode (< 1e-4)");
 
-            /* IEEE-754 extreme x input resilience */
-            float x_ext[512];
-            memcpy(x_ext, x, (size_t)C * sizeof(float));
-            x_ext[0] = FLT_MAX; x_ext[1] = -FLT_MAX; x_ext[2] = 1.0e-42f; x_ext[3] = -0.0f; x_ext[4] = NAN;
-            CHECK_TRUE(scar_qw4_cpu_block_gemv_f32(&bv, x_ext, y_gemv) == 0, "Gate 47a: extreme x block_gemv ok");
-            int fin_ok = 1;
-            for (uint32_t r = 0u; r < R; ++r) if (!scar_isfinite_f32(y_gemv[r])) fin_ok = 0;
-            CHECK_TRUE(fin_ok, "Gate 47a: extreme x Twisted-E8 block_gemv outputs all finite");
+                /* IEEE-754 extreme x input resilience */
+                float x_ext[512];
+                memcpy(x_ext, x, (size_t)C * sizeof(float));
+                x_ext[0] = FLT_MAX; x_ext[1] = -FLT_MAX; x_ext[2] = 1.0e-42f; x_ext[3] = -0.0f; x_ext[4] = NAN;
+                CHECK_TRUE(scar_qw4_cpu_block_gemv_f32(&bv, x_ext, y_gemv) == 0, "Gate 47a: extreme x block_gemv ok");
+                int fin_ok = 1;
+                for (uint32_t r = 0u; r < R; ++r) if (!scar_isfinite_f32(y_gemv[r])) fin_ok = 0;
+                CHECK_TRUE(fin_ok, "Gate 47a: extreme x Twisted-E8 block_gemv outputs all finite");
+            } else {
+                CHECK_TRUE(scar_qw4_cpu_block_gemv_f32(&bv, x, y_gemv) != 0,
+                           "Gate 47a: disabled v1 Twisted-E8 must fail closed in CPU block_gemv");
+            }
 
             /* 47a-3: Law-1 adversarial forged Twisted-E8 blobs (on di==0, Triple & Race4) */
             if (di == 0 && (modes[mi] == SCAR_SCI2D_CODEC_RACE4_TWISTED_E8 ||
@@ -20277,7 +20097,9 @@ static int test_gate47_apex_twisted_e8_and_coupled2_int4_scar(void) {
                        scar_sci2d_encode_extended_to_buf(W, R, C, &ec32, b32, n32) == n32 &&
                        scar_sci2d_decode_from_buf(b32, n32, NULL, dec, (size_t)R * C, &dr32, &dc32) == (size_t)R * C &&
                        scar_block_view_v6_bind(b32, n32, 1, &bv32) == 0 &&
-                       scar_qw4_cpu_block_gemv_f32(&bv32, x, y_gemv) == 0 &&
+                       (scar_core_v1_enabled()
+                           ? (scar_qw4_cpu_block_gemv_f32(&bv32, x, y_gemv) == 0)
+                           : (scar_qw4_cpu_block_gemv_f32(&bv32, x, y_gemv) != 0)) &&
                        scar_test_cos_strict_f64(W, dec, (size_t)R * C) > 0.94,
                        "Gate 47a: RACE4_TWISTED_E8 FP32-scale encode/decode/GEMV");
             free(b32);
@@ -20640,16 +20462,22 @@ static int test_gate48_wave_u1_tsallis_active_set_twisted_fixes_and_tile512(void
                        scar_block_view_v6_bind(blob, need, 1, &bv) == 0 &&
                        (bv.subflags2d & SCAR_SCI2D_SUBFLAG_SCALE_TILE512) != 0u &&
                        scar_sci2d_build_block_gemv_params(&bv, &gp) == 0 &&
-                       scar_sci2d_decode_from_buf(blob, need, NULL, dec, (size_t)R * C, NULL, NULL) == (size_t)R * C &&
-                       scar_qw4_cpu_block_gemv_f32(&bv, x, y_gemv) == 0,
-                       "Gate 48c: SCALE_TILE512 pack/bind/params/decode/GEMV failed");
+                       scar_sci2d_decode_from_buf(blob, need, NULL, dec, (size_t)R * C, NULL, NULL) == (size_t)R * C,
+                       "Gate 48c: SCALE_TILE512 pack/bind/params/decode failed");
 
-            for (uint32_t r = 0u; r < R; ++r) {
-                double acc = 0.0;
-                for (uint32_t c = 0u; c < C; ++c) acc += (double)dec[(size_t)r * C + c] * (double)x[c];
-                y_ref[r] = (float)acc;
-                CHECK_TRUE(fabsf(y_gemv[r] - y_ref[r]) <= 1.0e-3f * (1.0f + fabsf(y_ref[r])),
-                           "Gate 48c: SCALE_TILE512 CPU Block-GEMV diverged from decode reference");
+            if (scar_core_qw4_codec_enabled(cmode)) {
+                CHECK_TRUE(scar_qw4_cpu_block_gemv_f32(&bv, x, y_gemv) == 0,
+                           "Gate 48c: SCALE_TILE512 CPU Block-GEMV failed");
+                for (uint32_t r = 0u; r < R; ++r) {
+                    double acc = 0.0;
+                    for (uint32_t c = 0u; c < C; ++c) acc += (double)dec[(size_t)r * C + c] * (double)x[c];
+                    y_ref[r] = (float)acc;
+                    CHECK_TRUE(fabsf(y_gemv[r] - y_ref[r]) <= 1.0e-3f * (1.0f + fabsf(y_ref[r])),
+                               "Gate 48c: SCALE_TILE512 CPU Block-GEMV diverged from decode reference");
+                }
+            } else {
+                CHECK_TRUE(scar_qw4_cpu_block_gemv_f32(&bv, x, y_gemv) != 0,
+                           "Gate 48c: disabled v1 SCALE_TILE512 codec must fail closed in CPU Block-GEMV");
             }
             if (mi == 0) {
                 sample_blob = blob;
@@ -20778,9 +20606,14 @@ static int test_gate49_wave_u2a_full_zc_and_hc_int4(void) {
         const int32_t valid_b[5] = { SCAR_QW4_MOE_LRU_FORCE_OFF, 0, 1, 512, SCAR_QW4_MOE_LRU_MAX_BUDGET_MB };
         for (int i = 0; i < 5; ++i) {
             cfg.moe_lru_budget_mb = valid_b[i];
-            CHECK_TRUE(scar_qw4_validate_engine_config(&cfg, &out_cfg) == 0 &&
-                       out_cfg.moe_lru_budget_mb == valid_b[i],
-                       "Gate 49a: valid moe_lru_budget_mb rejected");
+            if (valid_b[i] > 0 && !scar_core_v1_enabled()) {
+                CHECK_TRUE(scar_qw4_validate_engine_config(&cfg, &out_cfg) != 0,
+                           "Gate 49a: V1=0 must reject positive moe_lru_budget_mb");
+            } else {
+                CHECK_TRUE(scar_qw4_validate_engine_config(&cfg, &out_cfg) == 0 &&
+                           out_cfg.moe_lru_budget_mb == valid_b[i],
+                           "Gate 49a: valid moe_lru_budget_mb rejected");
+            }
         }
         const int32_t bad_b[4] = { -2, -100, INT32_MIN, SCAR_QW4_MOE_LRU_MAX_BUDGET_MB + 1 };
         for (int i = 0; i < 4; ++i) {
@@ -20814,14 +20647,20 @@ static int test_gate49_wave_u2a_full_zc_and_hc_int4(void) {
 
         ScarQw4CpuEngine *e0 = NULL, *e_off = NULL, *e_mb = NULL;
         CHECK_TRUE(scar_qw4_cpu_open(p_mod, p_eng, p_bpe, NULL, &c0, &e0) == 0 && e0 != NULL &&
-                   scar_qw4_cpu_open(p_mod, p_eng, p_bpe, NULL, &c_off, &e_off) == 0 && e_off != NULL &&
-                   scar_qw4_cpu_open(p_mod, p_eng, p_bpe, NULL, &c_mb, &e_mb) == 0 && e_mb != NULL,
+                   scar_qw4_cpu_open(p_mod, p_eng, p_bpe, NULL, &c_off, &e_off) == 0 && e_off != NULL,
                    "Gate 49b: open CPU HC-INT4 engines failed");
+        if (scar_core_v1_enabled()) {
+            CHECK_TRUE(scar_qw4_cpu_open(p_mod, p_eng, p_bpe, NULL, &c_mb, &e_mb) == 0 && e_mb != NULL,
+                       "Gate 49b: open CPU HC-INT4 engine with moe_lru_budget_mb=512 failed");
+        } else {
+            CHECK_TRUE(scar_qw4_cpu_open(p_mod, p_eng, p_bpe, NULL, &c_mb, &e_mb) != 0 && e_mb == NULL,
+                       "Gate 49b: V1=0 must reject CPU open with moe_lru_budget_mb=512");
+        }
 
         uint64_t gh0 = scar_qw4_cpu_state_geom_hash(e0);
         CHECK_TRUE(gh0 != 0ULL &&
                    gh0 == scar_qw4_cpu_state_geom_hash(e_off) &&
-                   gh0 == scar_qw4_cpu_state_geom_hash(e_mb),
+                   (e_mb == NULL || gh0 == scar_qw4_cpu_state_geom_hash(e_mb)),
                    "Gate 49b: moe_lru_budget_mb must not alter state_geom_hash");
 
         const uint32_t B = 17u;
@@ -20853,7 +20692,7 @@ static int test_gate49_wave_u2a_full_zc_and_hc_int4(void) {
         size_t wr = 0u;
         CHECK_TRUE(snap != NULL &&
                    scar_qw4_cpu_save_state_mem(e0, snap, ssz, &wr) == 0 && wr == ssz &&
-                   scar_qw4_cpu_load_state_mem(e_mb, snap, wr, 1) == 0,
+                   scar_qw4_cpu_load_state_mem((e_mb != NULL) ? e_mb : e_off, snap, wr, 1) == 0,
                    "Gate 49b: cross-budget snapshot load failed");
         free(snap);
 
@@ -20993,23 +20832,29 @@ static int test_gate50_wave_u2b_joint_race4_and_e8h(void) {
                 cos_v[mi] = scar_test_cos_strict_f64(W, dec, (size_t)R * C);
 
                 ScarBlockViewV6 bv;
-                CHECK_TRUE(scar_block_view_v6_bind(blob, need, 1, &bv) == 0 &&
-                           scar_qw4_cpu_block_gemv_f32(&bv, x, y_gemv) == 0,
-                           "Gate 50b: bind & CPU block_gemv Wave U2B codec");
-                double max_e = 0.0;
-                for (uint32_t r = 0u; r < R; ++r) {
-                    double ref = 0.0;
-                    for (uint32_t c = 0u; c < C; ++c) ref += (double)dec[(size_t)r * C + c] * (double)x[c];
-                    double e = fabs((double)y_gemv[r] - ref);
-                    if (e > max_e) max_e = e;
-                }
-                CHECK_TRUE(max_e < 1.0e-4, "Gate 50b: CPU block_gemv == materialized decode (< 1e-4)");
+                CHECK_TRUE(scar_block_view_v6_bind(blob, need, 1, &bv) == 0,
+                           "Gate 50b: bind Wave U2B codec");
+                if (scar_core_qw4_codec_enabled(modes[mi])) {
+                    CHECK_TRUE(scar_qw4_cpu_block_gemv_f32(&bv, x, y_gemv) == 0,
+                               "Gate 50b: CPU block_gemv Wave U2B codec");
+                    double max_e = 0.0;
+                    for (uint32_t r = 0u; r < R; ++r) {
+                        double ref = 0.0;
+                        for (uint32_t c = 0u; c < C; ++c) ref += (double)dec[(size_t)r * C + c] * (double)x[c];
+                        double e = fabs((double)y_gemv[r] - ref);
+                        if (e > max_e) max_e = e;
+                    }
+                    CHECK_TRUE(max_e < 1.0e-4, "Gate 50b: CPU block_gemv == materialized decode (< 1e-4)");
 
-                float x_ext[512];
-                memcpy(x_ext, x, (size_t)C * sizeof(float));
-                x_ext[0] = FLT_MAX; x_ext[1] = -FLT_MAX; x_ext[2] = 1.0e-42f; x_ext[3] = -0.0f; x_ext[4] = NAN;
-                CHECK_TRUE(scar_qw4_cpu_block_gemv_f32(&bv, x_ext, y_gemv) == 0, "Gate 50b: extreme x ok");
-                for (uint32_t r = 0u; r < R; ++r) CHECK_TRUE(scar_isfinite_f32(y_gemv[r]), "Gate 50b: extreme x finite");
+                    float x_ext[512];
+                    memcpy(x_ext, x, (size_t)C * sizeof(float));
+                    x_ext[0] = FLT_MAX; x_ext[1] = -FLT_MAX; x_ext[2] = 1.0e-42f; x_ext[3] = -0.0f; x_ext[4] = NAN;
+                    CHECK_TRUE(scar_qw4_cpu_block_gemv_f32(&bv, x_ext, y_gemv) == 0, "Gate 50b: extreme x ok");
+                    for (uint32_t r = 0u; r < R; ++r) CHECK_TRUE(scar_isfinite_f32(y_gemv[r]), "Gate 50b: extreme x finite");
+                } else {
+                    CHECK_TRUE(scar_qw4_cpu_block_gemv_f32(&bv, x, y_gemv) != 0,
+                               "Gate 50b: disabled v1 Wave U2B codec must fail closed in CPU block_gemv");
+                }
                 free(blob);
             }
             CHECK_TRUE(cos_v[0] > 0.85 && cos_v[1] > cos_v[0] && cos_v[2] > cos_v[1],
@@ -21280,22 +21125,27 @@ static int test_gate51_wave_u2c1_e8h_14b_pure(void) {
             sqnr_db[mi] = 10.0 * log10(sig_e / (err_e + 1e-30));
 
             ScarBlockViewV6 bv;
-            CHECK_TRUE(scar_block_view_v6_bind(blob, wrote, 1, &bv) == 0 &&
-                       scar_qw4_cpu_block_gemv_f32(&bv, x, y_gemv) == 0, "Gate 51b: bind & CPU gemv");
-            double max_e = 0.0;
-            for (uint32_t r = 0u; r < R; ++r) {
-                double ref = 0.0;
-                for (uint32_t c = 0u; c < C; ++c) ref += (double)dec[(size_t)r * C + c] * (double)x[c];
-                double e = fabs(ref - (double)y_gemv[r]);
-                if (e > max_e) max_e = e;
-            }
-            CHECK_TRUE(max_e < 1.0e-4, "Gate 51b: CPU block_gemv == materialized decode (< 1e-4)");
+            CHECK_TRUE(scar_block_view_v6_bind(blob, wrote, 1, &bv) == 0, "Gate 51b: bind");
+            if (scar_core_qw4_codec_enabled(modes[mi])) {
+                CHECK_TRUE(scar_qw4_cpu_block_gemv_f32(&bv, x, y_gemv) == 0, "Gate 51b: CPU gemv");
+                double max_e = 0.0;
+                for (uint32_t r = 0u; r < R; ++r) {
+                    double ref = 0.0;
+                    for (uint32_t c = 0u; c < C; ++c) ref += (double)dec[(size_t)r * C + c] * (double)x[c];
+                    double e = fabs(ref - (double)y_gemv[r]);
+                    if (e > max_e) max_e = e;
+                }
+                CHECK_TRUE(max_e < 1.0e-4, "Gate 51b: CPU block_gemv == materialized decode (< 1e-4)");
 
-            float x_ext[512];
-            memcpy(x_ext, x, sizeof(x_ext));
-            x_ext[0] = 1.0e20f; x_ext[1] = -1.0e-35f; x_ext[2] = NAN; x_ext[3] = FLT_MAX;
-            CHECK_TRUE(scar_qw4_cpu_block_gemv_f32(&bv, x_ext, y_gemv) == 0, "Gate 51b: extreme x ok");
-            for (uint32_t r = 0u; r < R; ++r) CHECK_TRUE(scar_isfinite_f32(y_gemv[r]), "Gate 51b: extreme x finite");
+                float x_ext[512];
+                memcpy(x_ext, x, sizeof(x_ext));
+                x_ext[0] = 1.0e20f; x_ext[1] = -1.0e-35f; x_ext[2] = NAN; x_ext[3] = FLT_MAX;
+                CHECK_TRUE(scar_qw4_cpu_block_gemv_f32(&bv, x_ext, y_gemv) == 0, "Gate 51b: extreme x ok");
+                for (uint32_t r = 0u; r < R; ++r) CHECK_TRUE(scar_isfinite_f32(y_gemv[r]), "Gate 51b: extreme x finite");
+            } else {
+                CHECK_TRUE(scar_qw4_cpu_block_gemv_f32(&bv, x, y_gemv) != 0,
+                           "Gate 51b: disabled v1 HOLO4_E8H must fail closed in CPU gemv");
+            }
             free(blob);
         }
         CHECK_TRUE(sqnr_db[2] > sqnr_db[1] + 0.10 && sqnr_db[1] > sqnr_db[0],
@@ -21693,6 +21543,119 @@ static int test_gate51_wave_u2c1_e8h_14b_pure(void) {
     return 0;
 }
 
+/* ============================================================================
+ * Gate 52 (Wave 2C): v1/v2/v3 Edge-Dispatch Boundary + Active-Pareto D=512 E2E
+ *   52a: scar_core_v1_enabled() == scar_runtime_v1_enabled() == SCAR_ENABLE_V1 & codec truth table
+ *   52b: Legacy v1 container (D4/Dual/Race4/Holo4) fail-closed under V1=0, pass under V1=1
+ *   52c: Compact D=512, INTER=512 active-Pareto v2/v3 E2E (all 6 active codecs {1,2,5,6,7,9+TILE512}
+ *        + untied RAW_FP16 embed_tokens + HC-INT4 + SCache O(1) + .uscar v2 + Exp-5 Sovereign Readout
+ *        + optional SCAR_WAVE2C_PARETO_DUMP_PATH for cross-build 0.0-ULP V1=0 vs V1=1 memcmp!)
+ * ============================================================================ */
+static int test_gate52_wave2c_v1_v2_v3_boundary_and_active_pareto_e2e(void) {
+    /* 52a: Compile-time & runtime V1 flag parity + exact codec truth table */
+    CHECK_TRUE(scar_core_v1_enabled() == SCAR_ENABLE_V1 &&
+               scar_runtime_v1_enabled() == SCAR_ENABLE_V1,
+               "Gate 52a: scar_core_v1_enabled == scar_runtime_v1_enabled == SCAR_ENABLE_V1");
+    for (uint32_t cm = 0u; cm < 16u; ++cm) {
+        int exp_en = 0;
+        if (cm <= 9u) {
+            if (SCAR_ENABLE_V1) {
+                exp_en = 1;
+            } else {
+                exp_en = (cm == SCAR_SCI2D_CODEC_GOSSET_E8 ||
+                          cm == SCAR_SCI2D_CODEC_INT4_BLK64 ||
+                          cm == SCAR_SCI2D_CODEC_TWISTED_TRIPLE_E8 ||
+                          cm == SCAR_SCI2D_CODEC_JOINT_RACE4_E8 ||
+                          cm == SCAR_SCI2D_CODEC_E8H_12B ||
+                          cm == SCAR_SCI2D_CODEC_E8H_14B_PURE) ? 1 : 0;
+            }
+        }
+        CHECK_TRUE(scar_core_qw4_codec_enabled(cm) == exp_en,
+                   "Gate 52a: scar_core_qw4_codec_enabled truth table mismatch");
+    }
+
+    const unsigned long pid = (unsigned long)getpid();
+    char p_v1[512], p_v3[512], p_u3[512];
+    CHECK_TRUE(scar_fmt_tmp_path(p_v1, sizeof(p_v1), "scar_g52_v1_%lu.qw4.scar", pid) == 0 &&
+               scar_fmt_tmp_path(p_v3, sizeof(p_v3), "scar_g52_v3_%lu.qw4.scar", pid) == 0 &&
+               scar_fmt_tmp_path(p_u3, sizeof(p_u3), "scar_g52_v3_%lu.uscar",    pid) == 0,
+               "Gate 52: tmp paths");
+    (void)unlink(p_v1); (void)unlink(p_v3); (void)unlink(p_u3);
+
+    /* 52b: Real legacy v1 container built via libscar_codec (always supports 0..9!) */
+    CHECK_TRUE(scar_test_qw4_build_full_fixture_ex(
+                   p_v1, NULL, NULL, NULL, NULL, SCAR_TEST_QW4_FIX_LEGACY_V1_CODECS) == 0,
+               "Gate 52b: build legacy v1 container");
+    {
+        ScarQw4EngineConfig cfg;
+        scar_qw4_default_engine_config(&cfg);
+        cfg.ring_len = 8u; cfg.sink_len = 2u; cfg.biorth_slots = 4u;
+        ScarQw4CpuEngine* e_v1 = NULL;
+        if (SCAR_ENABLE_V1) {
+            float lg[128];
+            ScarQw4StepMetrics m;
+            CHECK_TRUE(scar_qw4_cpu_open(p_v1, NULL, NULL, NULL, &cfg, &e_v1) == 0 && e_v1 != NULL &&
+                       scar_qw4_cpu_step_token(e_v1, 5u, lg, &m) == 0 && m.delta_bytes == 0,
+                       "Gate 52b: V1=1 must open and step legacy v1 container");
+            scar_qw4_cpu_close(e_v1);
+        } else {
+            CHECK_TRUE(scar_qw4_cpu_open(p_v1, NULL, NULL, NULL, &cfg, &e_v1) != 0 && e_v1 == NULL,
+                       "Gate 52b: V1=0 must reject legacy v1 container fail-closed");
+        }
+    }
+
+    /* 52c: Compact D=512, INTER=512 active-Pareto v2/v3 E2E (all 6 active codecs + TILE512 + untied F16 embed + .uscar v2) */
+    uint64_t chash3 = 0ULL;
+    CHECK_TRUE(scar_test_qw4_build_active_pareto_v3_fixture(p_v3, p_u3, &chash3) == 0,
+               "Gate 52c: build active-Pareto D=512 v3 fixture");
+    {
+        ScarQw4EngineConfig cfg;
+        scar_qw4_default_engine_config(&cfg);
+        cfg.ring_len = 16u; cfg.sink_len = 2u; cfg.biorth_slots = 8u;
+        cfg.ring_fp16 = 1; cfg.ring_elastic = 1; cfg.biorth_buckets = 2u;
+        ScarQw4CpuEngine* e_seq = NULL;
+        ScarQw4CpuEngine* e_pre = NULL;
+        CHECK_TRUE(scar_qw4_cpu_open(p_v3, NULL, NULL, p_u3, &cfg, &e_seq) == 0 && e_seq != NULL &&
+                   scar_qw4_cpu_open(p_v3, NULL, NULL, p_u3, &cfg, &e_pre) == 0 && e_pre != NULL,
+                   "Gate 52c: open active-Pareto v3 CPU engines");
+        const uint32_t toks[10] = { 3u, 11u, 27u, 5u, 42u, 19u, 61u, 8u, 33u, 14u };
+        float lg_seq[64], lg_pre[64], lg_dec[64];
+        ScarQw4StepMetrics m_seq, m_pre, m_dec;
+        for (uint32_t i = 0u; i < 10u; ++i) {
+            uint32_t fl = (i + 1u < 10u) ? SCAR_QW4_STEP_SKIP_READOUT : 0u;
+            CHECK_TRUE(scar_qw4_cpu_step_token_ex(e_seq, toks[i], fl, (fl == 0u) ? lg_seq : NULL, &m_seq) == 0 &&
+                       m_seq.delta_bytes == 0,
+                       "Gate 52c: sequential active-Pareto step");
+        }
+        CHECK_TRUE(scar_qw4_cpu_prefill_tokens(e_pre, toks, 10u, 0u, lg_pre, &m_pre) == 0 &&
+                   m_pre.delta_bytes == 0 && m_pre.chosen_token == m_seq.chosen_token &&
+                   memcmp(lg_seq, lg_pre, sizeof(lg_seq)) == 0,
+                   "Gate 52c: active-Pareto prefill == sequential 0.0-ULP");
+        CHECK_TRUE(scar_qw4_cpu_step_token(e_pre, 21u, lg_dec, &m_dec) == 0 &&
+                   m_dec.delta_bytes == 0 &&
+                   (m_dec.chosen_token < 64u || m_dec.chosen_token == SCAR_QW4_VACUUM_TOKEN_SENTINEL),
+                   "Gate 52c: active-Pareto post-prefill decode step & Exp-5 sovereign readout");
+        for (uint32_t v = 0u; v < 64u; ++v) {
+            CHECK_TRUE(scar_isfinite_f32(lg_dec[v]), "Gate 52c: finite logits");
+        }
+        /* Optional binary dump for cross-build V1=0 vs V1=1 0.0-ULP bit-identity gate */
+        const char* dump_path = getenv("SCAR_WAVE2C_PARETO_DUMP_PATH");
+        if (dump_path != NULL && dump_path[0] != '\0') {
+            uint8_t out_buf[sizeof(lg_dec) + sizeof(uint32_t)];
+            memcpy(out_buf, lg_dec, sizeof(lg_dec));
+            scar_st_le32(out_buf + sizeof(lg_dec), m_dec.chosen_token);
+            CHECK_TRUE(scar_write_buffer_atomic(dump_path, out_buf, sizeof(out_buf)) == 0,
+                       "Gate 52c: write cross-build 0.0-ULP Pareto digest");
+        }
+        scar_qw4_cpu_close(e_pre);
+        scar_qw4_cpu_close(e_seq);
+    }
+
+    (void)unlink(p_v1); (void)unlink(p_v3); (void)unlink(p_u3);
+    printf("[PASS] Gate 52: Wave 2C v1/v2/v3 Edge-Dispatch Boundary (SCAR_ENABLE_V1=%d) & Active-Pareto D=512 E2E\n", SCAR_ENABLE_V1);
+    return 0;
+}
+
 int main(void) {
     printf("=== Sovereign Native C99/C11 Phase 0 & Phase 4 Verification Suite ===\n");
     if (test_gate1_math_2e_and_tsallis() != 0) return 1;
@@ -21746,6 +21709,7 @@ int main(void) {
     if (test_gate49_wave_u2a_full_zc_and_hc_int4() != 0) return 1;
     if (test_gate50_wave_u2b_joint_race4_and_e8h() != 0) return 1;
     if (test_gate51_wave_u2c1_e8h_14b_pure() != 0) return 1;
-    printf("=== ALL 51 SOVEREIGN C99 PHASE 0 & PHASE 4 GATES PASSED 100%% ===\n");
+    if (test_gate52_wave2c_v1_v2_v3_boundary_and_active_pareto_e2e() != 0) return 1;
+    printf("=== ALL 52 SOVEREIGN C99 PHASE 0 & PHASE 4 GATES PASSED 100%% ===\n");
     return 0;
 }

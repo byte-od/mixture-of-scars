@@ -854,6 +854,7 @@ static int qw4_prof_uses_moe_calib(Qw4Profile prof, int has_cal) {
 static uint32_t qw4_resolve_hot_d4_count(Qw4Profile prof, uint32_t num_experts, int has_override, uint32_t override_val) {
     if (prof != QW4_PROF_COMPACT || num_experts == 0u) return 0u;
     if (has_override) return (override_val < num_experts) ? override_val : num_experts;
+    if (!scar_runtime_v1_enabled() || !scar_core_v1_enabled()) return 0u;
     return (num_experts >= 64u) ? QW4_COMPACT_DEFAULT_HOT_D4 : (num_experts >> 2);
 }
 
@@ -1028,7 +1029,7 @@ static int qw4_sc2d_blob_matches_cfg(
     ScarBlockViewV6 bv;
     ScarGpuBlockGemvParams gp;
     if (scar_block_view_v6_bind(blob, len, 1, &bv) != 0) return 0;
-    if (scar_sci2d_build_block_gemv_params(&bv, &gp) != 0) return 0;
+    if (scar_qw4_build_block_gemv_params(&bv, &gp) != 0) return 0;
     if (gp.rows != exp_rows || gp.cols != exp_cols) return 0;
     if ((gp.subflags2d & (SCAR_SCI2D_SUBFLAG_RAW_BYPASS | SCAR_SCI2D_SUBFLAG_SCALE_TILE512 | SCAR_SCI2D_SUBFLAG_BIORTH_DUAL)) != 0u) return 0;
     if (gp.codec_mode != cfg->codec_mode) return 0;
@@ -1228,6 +1229,10 @@ static int qw4_encode_f32_to_sc2d_alloc(
 ) {
     *out_blob = NULL;
     *out_len = 0u;
+    if (cfg == NULL || scar_core_v1_enabled() != scar_runtime_v1_enabled() ||
+        !scar_core_qw4_codec_enabled(cfg->codec_mode)) {
+        return -1;
+    }
     size_t need = scar_sci2d_encode_extended_to_buf(mat, rows, cols, cfg, NULL, 0u);
     if (need == 0u) return -1;
     uint8_t* buf = (uint8_t*)malloc(need);
@@ -1987,7 +1992,40 @@ static int qw4_validate_transcode_tensor_desc(
     }
 }
 
+static int qw4_validate_v1_convert_policy(const Qw4ConvertOpts* opts, int has_expert_codec) {
+    if (opts == NULL) return -1;
+    if (scar_core_v1_enabled() != scar_runtime_v1_enabled()) {
+        fprintf(stderr, "scar-qw4-convert: SCAR_ENABLE_V1 mismatch between binary (%d) and libscar_core (%d).\n",
+                scar_core_v1_enabled(), scar_runtime_v1_enabled());
+        return -1;
+    }
+    if (!scar_runtime_v1_enabled()) {
+        if (opts->profile == QW4_PROF_HQ) {
+            fprintf(stderr, "scar-qw4-convert: --profile hq (legacy v1 D4_VQ4) is disabled in SCAR_ENABLE_V1=0 build "
+                            "(rebuild with `make -C native SCAR_ENABLE_V1=1 poc`).\n");
+            return -1;
+        }
+        if (opts->profile == QW4_PROF_COMPACT && opts->has_moe_hot_d4 && opts->moe_hot_d4 > 0u) {
+            fprintf(stderr, "scar-qw4-convert: --moe-hot-d4 > 0 (legacy v1 D4_VQ4) is disabled in SCAR_ENABLE_V1=0 build "
+                            "(use --moe-hot-d4 0 or rebuild with `make -C native SCAR_ENABLE_V1=1 poc`).\n");
+            return -1;
+        }
+        if (opts->profile == QW4_PROF_APEX && (has_expert_codec || opts->expert_codec != 0u)) {
+            const uint32_t eff_cm = qw4_resolve_apex_expert_codec(opts->expert_codec);
+            if (!scar_core_qw4_codec_enabled(eff_cm)) {
+                fprintf(stderr, "scar-qw4-convert: legacy v1 --expert-codec (codec_mode=%u) is disabled in SCAR_ENABLE_V1=0 build "
+                                "(use triple-e8|joint-race4-e8|e8h-12b|e8h-14b-pure|int4, or rebuild with `make -C native SCAR_ENABLE_V1=1 poc`).\n",
+                        eff_cm);
+                return -1;
+            }
+        }
+    }
+    return 0;
+}
+
 static int qw4_transcode_from_qw4(const Qw4ConvertOpts* opts) {
+    if (opts == NULL || opts->from_qw4 == NULL || opts->out_model == NULL) return -1;
+    if (qw4_validate_v1_convert_policy(opts, opts->expert_codec != 0u) != 0) return -1;
     if (opts->out_engram != NULL || opts->out_bpe != NULL) {
         fprintf(stderr, "scar-qw4-convert: --from-qw4 transcodes SCARQW41 only (omit --out-engram / --out-bpe)\n");
         return -1;
@@ -2209,7 +2247,9 @@ static int qw4_transcode_from_qw4(const Qw4ConvertOpts* opts) {
                     const uint8_t* s_ptr = t_ptr + sh_ents[s].rel_offset;
                     const size_t   s_len = (size_t)sh_ents[s].byte_len;
                     ScarBlockViewV6 sbv;
-                    if (scar_qw4_validate_shared_expert_blob(s_ptr, s_len, 2u + s, D, 1, &sh_inter, &sbv, NULL) != 0) {
+                    /* Uniform offline v1->v2/v3 source validation via libscar_codec (matches routed/dense/head slots);
+                     * output copy-through & re-encoding remain strictly gated by scar_core_qw4_codec_enabled(). */
+                    if (scar_qw4_validate_shared_expert_blob_ex(s_ptr, s_len, 2u + s, D, 1, 1, &sh_inter, &sbv, NULL) != 0) {
                         slab_ok = 0; break;
                     }
                     uint32_t exp_sr = (s < 2u) ? sh_inter : D;
@@ -2349,6 +2389,8 @@ done:
 }
 
 static int qw4_convert_model(const Qw4ConvertOpts* opts) {
+    if (opts == NULL || opts->model_dir == NULL || opts->out_model == NULL) return -1;
+    if (qw4_validate_v1_convert_policy(opts, opts->expert_codec != 0u) != 0) return -1;
     /* 1. Strict path aliasing validation (output vs output, output vs model_dir) */
     const char* out_names[3];
     const char* out_paths[3];
@@ -3225,7 +3267,7 @@ static int qw4_run_self_test(void) {
                 memcpy(&ent4, slab_ptr + sh4.entries_offset, sizeof(ent4));
                 if (ent4.proj_kind != 0u ||
                     scar_block_view_v6_bind(slab_ptr + ent4.rel_offset, ent4.byte_len, 1, &bv4) != 0 ||
-                    scar_sci2d_build_block_gemv_params(&bv4, &gp4) != 0 ||
+                    scar_qw4_build_block_gemv_params(&bv4, &gp4) != 0 ||
                     gp4.codec_mode != SCAR_SCI2D_CODEC_INT4_BLK64) {
                     fprintf(stderr, "scar-qw4-convert --self-test: QW4_PROF_INT4 expert codec mismatch\n");
                     ok = 0;
@@ -3257,11 +3299,21 @@ static int qw4_run_self_test(void) {
                 fprintf(stderr, "scar-qw4-convert --self-test: SCARQW4C atomic write failed\n");
                 ok = 0;
             } else {
+#if SCAR_ENABLE_V1
                 Qw4ConvertOpts tr_opts = { NULL, p_out_m, p_cal, p_cmp, NULL, NULL, QW4_PROF_COMPACT, 0u, 2u, 1, 1, 0u, 0 };
-                if (qw4_transcode_from_qw4(&tr_opts) != 0 || scar_mmap_open(p_cmp, 0, &mm_m) != 0) {
+#else
+                /* Under SCAR_ENABLE_V1=0, Hot-D4 (>0) must fail closed without creating output; pure calibrated E8-MS (hot=0) passes. */
+                Qw4ConvertOpts bad_d4_opts = { NULL, p_out_m, p_cal, p_cmp, NULL, NULL, QW4_PROF_COMPACT, 0u, 2u, 1, 1, 0u, 0 };
+                if (qw4_transcode_from_qw4(&bad_d4_opts) == 0 || !scar_file_is_absent_enoent(p_cmp)) {
+                    fprintf(stderr, "scar-qw4-convert --self-test: V1=0 failed to reject --moe-hot-d4 2\n");
+                    ok = 0;
+                }
+                Qw4ConvertOpts tr_opts = { NULL, p_out_m, p_cal, p_cmp, NULL, NULL, QW4_PROF_COMPACT, 0u, 0u, 1, 1, 0u, 0 };
+#endif
+                if (ok && (qw4_transcode_from_qw4(&tr_opts) != 0 || scar_mmap_open(p_cmp, 0, &mm_m) != 0)) {
                     fprintf(stderr, "scar-qw4-convert --self-test: --from-qw4 compact transcode failed\n");
                     ok = 0;
-                } else {
+                } else if (ok) {
                     ScarQw4View qvc;
                     ScarQw4TensorDescV1 d_moec, d_lmc, d_dnac;
                     ScarMoeSlabHeaderV1 shc;
@@ -3274,7 +3326,6 @@ static int qw4_run_self_test(void) {
                         fprintf(stderr, "scar-qw4-convert --self-test: compact SCARQW41 validation failed\n");
                         ok = 0;
                     } else {
-                        /* cal_exp ranked experts 1 (3.5) & 3 (1.8) as top-2 Hot-D4, and 0 & 2 as Cold-E8-MS! */
                         const uint8_t* sp = qvc.base_ptr + d_moec.byte_offset;
                         uint32_t d4_cnt = 0u, e8_cnt = 0u;
                         for (uint32_t ei = 0u; ei < shc.num_entries; ++ei) {
@@ -3283,6 +3334,7 @@ static int qw4_run_self_test(void) {
                             if (ent.proj_kind <= 1u) {
                                 ScarBlockViewV6 ebv;
                                 if (scar_block_view_v6_bind(sp + ent.rel_offset, ent.byte_len, 1, &ebv) != 0) { ok = 0; break; }
+#if SCAR_ENABLE_V1
                                 if (ent.expert_id == 1u || ent.expert_id == 3u) {
                                     if (ebv.hdr.codec_mode != SCAR_SCI2D_CODEC_D4_VQ4) ok = 0;
                                     d4_cnt++;
@@ -3291,13 +3343,26 @@ static int qw4_run_self_test(void) {
                                         (ebv.subflags2d & SCAR_SCI2D_SUBFLAG_E8_MULTISHELL) == 0u) ok = 0;
                                     e8_cnt++;
                                 }
+#else
+                                if (ebv.hdr.codec_mode != SCAR_SCI2D_CODEC_GOSSET_E8 ||
+                                    (ebv.subflags2d & SCAR_SCI2D_SUBFLAG_E8_MULTISHELL) == 0u) ok = 0;
+                                e8_cnt++;
+#endif
                             }
                         }
+#if SCAR_ENABLE_V1
                         if (d4_cnt != 4u || e8_cnt != 4u) {
                             fprintf(stderr, "scar-qw4-convert --self-test: Pareto Hot-D4/Cold-E8-MS split mismatch (%u/%u)\n",
                                     d4_cnt, e8_cnt);
                             ok = 0;
                         }
+#else
+                        if (d4_cnt != 0u || e8_cnt != 8u) {
+                            fprintf(stderr, "scar-qw4-convert --self-test: V1=0 pure E8-MS compact split mismatch (%u/%u)\n",
+                                    d4_cnt, e8_cnt);
+                            ok = 0;
+                        }
+#endif
                     }
                     scar_mmap_close(&mm_m);
 
@@ -3316,7 +3381,7 @@ static int qw4_run_self_test(void) {
                             if (scar_qw4_calib_write_file_atomic(p_bad_cal, 2u, 64u, 4u, 16u, cal_gu, cal_exp) != 0) {
                                 ok = 0;
                             } else {
-                                Qw4ConvertOpts bad_cal_opts = { NULL, p_out_m, p_bad_cal, p_bad_out, NULL, NULL, QW4_PROF_COMPACT, 0u, 2u, 1, 1, 0u, 0 };
+                                Qw4ConvertOpts bad_cal_opts = { NULL, p_out_m, p_bad_cal, p_bad_out, NULL, NULL, QW4_PROF_COMPACT, 0u, 0u, 1, 1, 0u, 0 };
                                 if (qw4_transcode_from_qw4(&bad_cal_opts) == 0 ||
                                     !scar_file_is_absent_enoent(p_bad_out)) {
                                     fprintf(stderr, "scar-qw4-convert --self-test: mismatched --calib-stats was not rejected\n");
@@ -3531,7 +3596,7 @@ static int qw4_run_self_test(void) {
         }
     }
     if (ok) {
-        /* 3. Full APEX (--model-dir triple-e8 -> --from-qw4 race4-e8 -> --from-qw4 int4 round-trip) */
+        /* 3. Full APEX (--model-dir triple-e8 -> --from-qw4 joint-race4-e8/race4-e8 -> --from-qw4 int4 round-trip) */
         char p_apx3[640], p_apx4[640], p_rt_i4[640];
         int na3 = snprintf(p_apx3,  sizeof(p_apx3),  "%s/scar_qw4_selftest_%ld.apex3.qw4.scar", tmp_base, (long)getpid());
         int na4 = snprintf(p_apx4,  sizeof(p_apx4),  "%s/scar_qw4_selftest_%ld.apex4.qw4.scar", tmp_base, (long)getpid());
@@ -3542,6 +3607,31 @@ static int qw4_run_self_test(void) {
             ok = 0;
         } else {
             unlink(p_apx3); unlink(p_apx4); unlink(p_rt_i4);
+            const uint32_t a4_cm = scar_core_v1_enabled()
+                ? (uint32_t)SCAR_SCI2D_CODEC_RACE4_TWISTED_E8
+                : (uint32_t)SCAR_SCI2D_CODEC_JOINT_RACE4_E8;
+            const uint32_t hc_cm = scar_core_v1_enabled()
+                ? (uint32_t)SCAR_SCI2D_CODEC_HOLO4_E8H_14B
+                : (uint32_t)SCAR_SCI2D_CODEC_E8H_12B;
+#if !SCAR_ENABLE_V1
+            /* Under SCAR_ENABLE_V1=0, legacy v1 profiles/codecs must fail closed with zero output file created. */
+            {
+                const Qw4ConvertOpts rej_cases[4] = {
+                    { .model_dir = tmp_dir, .out_model = p_apx4, .profile = QW4_PROF_HQ,   .verify_crc = 1 },
+                    { .model_dir = tmp_dir, .out_model = p_apx4, .profile = QW4_PROF_APEX, .verify_crc = 1, .expert_codec = SCAR_SCI2D_CODEC_TWISTED_DUAL_E8 },
+                    { .model_dir = tmp_dir, .out_model = p_apx4, .profile = QW4_PROF_APEX, .verify_crc = 1, .expert_codec = SCAR_SCI2D_CODEC_RACE4_TWISTED_E8 },
+                    { .model_dir = tmp_dir, .out_model = p_apx4, .profile = QW4_PROF_APEX, .verify_crc = 1, .expert_codec = SCAR_SCI2D_CODEC_HOLO4_E8H_14B }
+                };
+                for (int ri = 0; ri < 4; ++ri) {
+                    unlink(p_apx4);
+                    if (qw4_convert_model(&rej_cases[ri]) == 0 || !scar_file_is_absent_enoent(p_apx4)) {
+                        fprintf(stderr, "scar-qw4-convert --self-test: V1=0 failed to reject legacy case %d\n", ri);
+                        ok = 0;
+                        break;
+                    }
+                }
+            }
+#endif
             Qw4ConvertOpts a3_opts = {
                 .model_dir = tmp_dir, .out_model = p_apx3,
                 .profile = QW4_PROF_APEX, .verify_crc = 1,
@@ -3550,7 +3640,7 @@ static int qw4_run_self_test(void) {
             Qw4ConvertOpts a4_opts = {
                 .from_qw4 = p_out_m, .calib_stats = (p_cal[0] != '\0') ? p_cal : NULL,
                 .out_model = p_apx4, .profile = QW4_PROF_APEX, .verify_crc = 1,
-                .expert_codec = SCAR_SCI2D_CODEC_RACE4_TWISTED_E8, .hc_int4 = 1
+                .expert_codec = a4_cm, .hc_int4 = 1
             };
             Qw4ConvertOpts rt_opts = {
                 .from_qw4 = p_apx4, .out_model = p_rt_i4,
@@ -3561,10 +3651,10 @@ static int qw4_run_self_test(void) {
                 .profile = QW4_PROF_APEX, .verify_crc = 1,
                 .expert_codec = SCAR_SCI2D_CODEC_TWISTED_TRIPLE_E8, .hc_int4 = 1
             };
-            if (qw4_convert_model(&a3_opts) != 0 ||
+            if (ok && (qw4_convert_model(&a3_opts) != 0 ||
                 qw4_transcode_from_qw4(&a4_opts) != 0 ||
-                qw4_transcode_from_qw4(&rt_opts) != 0) {
-                fprintf(stderr, "scar-qw4-convert --self-test: APEX triple-e8 / race4-e8 / round-trip failed\n");
+                qw4_transcode_from_qw4(&rt_opts) != 0)) {
+                fprintf(stderr, "scar-qw4-convert --self-test: APEX triple-e8 / expert-codec / round-trip failed\n");
                 ok = 0;
             }
             if (ok && scar_mmap_open(p_apx3, 0, &mm_m) == 0) {
@@ -3580,7 +3670,7 @@ static int qw4_run_self_test(void) {
                     scar_qw4_view_find_tensor(&qva, scar_qw4_make_tensor_id(0u, SCAR_QW4_SUB_MOE_SLAB), &d_moe) != 0 ||
                     d_emb.kind != SCAR_QW4_TKIND_RAW_FP16 || d_lm.kind != SCAR_QW4_TKIND_RAW_FP16 ||
                     scar_block_view_v6_bind(qva.base_ptr + d_qq.byte_offset, (size_t)d_qq.byte_len, 1, &bq) != 0 ||
-                    scar_sci2d_build_block_gemv_params(&bq, &gq) != 0 ||
+                    scar_qw4_build_block_gemv_params(&bq, &gq) != 0 ||
                     gq.codec_mode != SCAR_SCI2D_CODEC_INT4_BLK64 ||
                     (gq.subflags2d & SCAR_SCI2D_SUBFLAG_INT4_SCAR) == 0u ||
                     gq.scar_rank != 8u || gq.num_col_spikes != 8u ||
@@ -3594,7 +3684,7 @@ static int qw4_run_self_test(void) {
                         memcpy(&ent, sp + sha.entries_offset + (size_t)ei * sizeof(ent), sizeof(ent));
                         ScarBlockViewV6 ebv; ScarGpuBlockGemvParams egp;
                         if (scar_block_view_v6_bind(sp + ent.rel_offset, ent.byte_len, 1, &ebv) != 0 ||
-                            scar_sci2d_build_block_gemv_params(&ebv, &egp) != 0) { ok = 0; break; }
+                            scar_qw4_build_block_gemv_params(&ebv, &egp) != 0) { ok = 0; break; }
                         if (ent.proj_kind <= 1u) {
                             if (egp.codec_mode != SCAR_SCI2D_CODEC_TWISTED_TRIPLE_E8 ||
                                 egp.scar_rank != 0u || egp.num_col_spikes != 0u) { ok = 0; break; }
@@ -3632,7 +3722,7 @@ static int qw4_run_self_test(void) {
                     const uint8_t* sp = qva4.base_ptr + d_moe4.byte_offset;
                     memcpy(&ent4, sp + sha4.entries_offset, sizeof(ent4));
                     if (scar_block_view_v6_bind(sp + ent4.rel_offset, ent4.byte_len, 1, &ebv4) != 0 ||
-                        ebv4.hdr.codec_mode != SCAR_SCI2D_CODEC_RACE4_TWISTED_E8) {
+                        ebv4.hdr.codec_mode != a4_cm) {
                         ok = 0;
                     }
                 }
@@ -3656,11 +3746,11 @@ static int qw4_run_self_test(void) {
             } else if (ok) {
                 ok = 0;
             }
-            /* Also exercise --model-dir with --hc-int4 directly + HOLO4_E8H_14B routed experts */
+            /* Also exercise --model-dir with --hc-int4 directly + E8H routed experts (HOLO4_E8H under V1=1, E8H_12B under V1=0) */
             if (ok) {
-                hc_dir_opts.expert_codec = SCAR_SCI2D_CODEC_HOLO4_E8H_14B;
+                hc_dir_opts.expert_codec = hc_cm;
                 if (qw4_convert_model(&hc_dir_opts) != 0 || scar_mmap_open(p_rt_i4, 0, &mm_m) != 0) {
-                    fprintf(stderr, "scar-qw4-convert --self-test: --model-dir --hc-int4 + holo4-e8h failed\n");
+                    fprintf(stderr, "scar-qw4-convert --self-test: --model-dir --hc-int4 + e8h failed\n");
                     ok = 0;
                 } else {
                     ScarQw4View qvhd;
@@ -3677,16 +3767,16 @@ static int qw4_run_self_test(void) {
                         d_fhd.kind != SCAR_QW4_TKIND_SC2D_BLOB || d_hcd.kind != SCAR_QW4_TKIND_SC2D_BLOB ||
                         d_hci.kind != SCAR_QW4_TKIND_RAW_FP16 ||
                         scar_qw4_validate_moe_slab(qvhd.base_ptr + d_mhd.byte_offset, (size_t)d_mhd.byte_len, &shhd) != 0) {
-                        fprintf(stderr, "scar-qw4-convert --self-test: --model-dir --hc-int4 + holo4-e8h container check failed\n");
+                        fprintf(stderr, "scar-qw4-convert --self-test: --model-dir --hc-int4 + e8h container check failed\n");
                         ok = 0;
                     } else {
                         const uint8_t* sp = qvhd.base_ptr + d_mhd.byte_offset;
                         memcpy(&enthd, sp + shhd.entries_offset, sizeof(enthd));
                         if (scar_block_view_v6_bind(sp + enthd.rel_offset, enthd.byte_len, 1, &ebvhd) != 0 ||
-                            scar_sci2d_build_block_gemv_params(&ebvhd, &gphd) != 0 ||
-                            gphd.codec_mode != SCAR_SCI2D_CODEC_HOLO4_E8H_14B ||
+                            scar_qw4_build_block_gemv_params(&ebvhd, &gphd) != 0 ||
+                            gphd.codec_mode != hc_cm ||
                             gphd.scar_rank != 0u || gphd.num_col_spikes != 0u) {
-                            fprintf(stderr, "scar-qw4-convert --self-test: holo4-e8h routed expert check failed\n");
+                            fprintf(stderr, "scar-qw4-convert --self-test: e8h routed expert check failed\n");
                             ok = 0;
                         }
                     }
@@ -3719,6 +3809,7 @@ cleanup:
  * ============================================================================ */
 
 static void qw4_print_usage(void) {
+    const int v1_on = (scar_core_v1_enabled() && scar_runtime_v1_enabled()) ? 1 : 0;
     printf(
         "Usage: scar-qw4-convert --model-dir <dir> --out-model <file.qw4.scar> [options]\n"
         "       scar-qw4-convert --from-qw4 <src.qw4.scar> --out-model <file.qw4.scar> [options]\n"
@@ -3728,18 +3819,19 @@ static void qw4_print_usage(void) {
         "  --model-dir <dir>         HuggingFace checkpoint dir (config.json + safetensors)\n"
         "  --from-qw4 <path>         Transcode directly from an existing SCARQW41 (.qw4.scar)\n"
         "  --calib-stats <path>      Optional empirical SCARQW4C table from scar-qw4-infer --collect-calib\n"
-        "  --moe-hot-d4 <0..4096>    Top-K Pareto Hot-D4 experts/layer in compact profile (default: 48)\n"
+        "  --moe-hot-d4 <0..4096>    Top-K Pareto Hot-D4 experts/layer in compact profile (default: %u; >0 requires SCAR_ENABLE_V1=1)\n"
         "  --no-verify-crc           Skip upfront full-file CRC32 on --from-qw4 (per-tensor CRC32 remains on)\n"
         "  --out-model <path>        Output SCARQW41 container (.qw4.scar)\n"
         "  --out-engram <path>       Optional output SCARENG1 PLE table (.eng.scar)\n"
         "  --out-bpe <path>          Optional output SCARBPE1 binary tokenizer (.bpe.scar)\n"
-        "  --profile <name>          balanced (default) | compact | hq | int4 | apex\n"
-        "  --expert-codec <name>     APEX routed expert codec: triple-e8 (default) | race4-e8 | joint-race4-e8 | dual-e8 | e8h-12b | holo4-e8h | e8h-14b-pure | int4\n"
+        "  --profile <name>          balanced (default) | compact | hq [SCAR_ENABLE_V1=1] | int4 | apex\n"
+        "  --expert-codec <name>     APEX routed expert codec: triple-e8 (default) | joint-race4-e8 | e8h-12b | e8h-14b-pure | int4 | race4-e8|dual-e8|holo4-e8h [SCAR_ENABLE_V1=1]\n"
         "  --hc-int4                 Quantize Hyper-Connections down/up mixers to INT4_BLK64 SC2D_BLOB (default: RAW_FP16)\n"
         "  --threads <1..16>         Worker thread cap\n"
         "  --max-layers <1..1024>    Optional layer cap for fast smoke conversions\n"
         "  --self-test               Run built-in multi-shard synthetic round-trip test\n"
-        "  -h, --help                Show this help\n"
+        "  -h, --help                Show this help\n",
+        v1_on ? (unsigned)QW4_COMPACT_DEFAULT_HOT_D4 : 0u
     );
 }
 
@@ -3792,7 +3884,7 @@ int main(int argc, char** argv) {
             else if (strcmp(p, "int4") == 0)     opts.profile = QW4_PROF_INT4;
             else if (strcmp(p, "apex") == 0)     opts.profile = QW4_PROF_APEX;
             else {
-                fprintf(stderr, "scar-qw4-convert: unknown --profile '%s' (expected balanced|compact|hq|int4|apex)\n", p);
+                fprintf(stderr, "scar-qw4-convert: unknown --profile '%s' (expected balanced|compact|hq[SCAR_ENABLE_V1=1]|int4|apex)\n", p);
                 return 1;
             }
             has_profile = 1;
@@ -3808,7 +3900,7 @@ int main(int argc, char** argv) {
             else if (strcmp(ec, "e8h-14b-pure") == 0)   opts.expert_codec = SCAR_SCI2D_CODEC_E8H_14B_PURE;
             else if (strcmp(ec, "int4") == 0)           opts.expert_codec = SCAR_SCI2D_CODEC_INT4_BLK64;
             else {
-                fprintf(stderr, "scar-qw4-convert: unknown --expert-codec '%s' (expected triple-e8|race4-e8|joint-race4-e8|dual-e8|e8h-12b|holo4-e8h|e8h-14b-pure|int4)\n", ec);
+                fprintf(stderr, "scar-qw4-convert: unknown --expert-codec '%s' (expected triple-e8|joint-race4-e8|e8h-12b|e8h-14b-pure|int4|race4-e8|dual-e8|holo4-e8h[SCAR_ENABLE_V1=1])\n", ec);
                 return 1;
             }
             has_expert_codec = 1;
@@ -3854,6 +3946,9 @@ int main(int argc, char** argv) {
     }
     if (opts.calib_stats != NULL && !qw4_prof_uses_moe_calib(opts.profile, 1)) {
         fprintf(stderr, "scar-qw4-convert: --calib-stats requires --profile compact or apex\n");
+        return 1;
+    }
+    if (qw4_validate_v1_convert_policy(&opts, has_expert_codec) != 0) {
         return 1;
     }
     if (opts.from_qw4 != NULL) {
