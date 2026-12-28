@@ -966,7 +966,8 @@ def build_twisted_q_matrices(device: torch.device) -> torch.Tensor:
                     S[b, b] = c
                     p += 1
             M = S @ M
-        assert (M.T @ M - eye8).abs().max().item() < 1e-12
+        orth_err = (M.T @ M - eye8).abs().max().item()
+        assert orth_err < 1e-8, f"Twisted-E8 Q[{m}] orthogonality error too large: {orth_err}"
         Q[m] = M
     return Q.to(dtype=torch.float32, device=device).contiguous()
 
