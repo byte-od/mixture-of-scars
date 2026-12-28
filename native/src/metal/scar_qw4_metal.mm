@@ -782,10 +782,11 @@ struct ScarQw4MetalEngine {
     id<MTLBuffer>         d_cal_exp_me      = nil; /* [L * 2 * max(E, 1)] float/int32 (m, e) */
 
     /* Constant canonical LUTs uploaded once */
-    id<MTLBuffer>         d_e8_lut  = nil;
-    id<MTLBuffer>         d_d4_lut  = nil;
-    id<MTLBuffer>         d_signs64 = nil;
-    id<MTLBuffer>         d_dummy   = nil; /* 64 B dummy buffer for optional unused bindings */
+    id<MTLBuffer>         d_e8_lut    = nil;
+    id<MTLBuffer>         d_d4_lut    = nil;
+    id<MTLBuffer>         d_e8h10_lut = nil;
+    id<MTLBuffer>         d_signs64   = nil;
+    id<MTLBuffer>         d_dummy     = nil; /* 64 B dummy buffer for optional unused bindings */
 
     /* Global model tensors */
     Qw4MtlMatSlot         embed_tokens;
@@ -996,10 +997,29 @@ static inline bool qw4_drain_cb(__strong id<MTLCommandBuffer>& cb_ref) {
     return ok;
 }
 
+static inline bool qw4_metal_alloc_sci_luts(ScarQw4MetalEngine* eng) {
+    if (eng == nullptr || eng->device == nil) return false;
+    scar_ensure_global_luts();
+    MTLResourceOptions shr = MTLResourceStorageModeShared;
+    eng->d_e8_lut    = [eng->device newBufferWithBytes:scar_get_canonical_e8_lut()
+                                                length:256u * 8u * sizeof(float) options:shr];
+    eng->d_d4_lut    = [eng->device newBufferWithBytes:scar_sci_get_default_d4_lut()
+                                                length:256u * 4u * sizeof(float) options:shr];
+    eng->d_e8h10_lut = [eng->device newBufferWithBytes:scar_get_canonical_e8h10_orbits_u16()
+                                                length:SCAR_E8H10_LUT_LEN * sizeof(uint16_t) options:shr];
+    eng->d_signs64   = [eng->device newBufferWithBytes:scar_sci_get_default_signs64()
+                                                length:64u * sizeof(float) options:shr];
+    eng->d_dummy     = [eng->device newBufferWithLength:64u options:shr];
+    if (!eng->d_e8_lut || !eng->d_d4_lut || !eng->d_e8h10_lut || !eng->d_signs64 || !eng->d_dummy) return false;
+    memset([eng->d_dummy contents], 0, 64u);
+    return true;
+}
+
 static inline bool qw4_gp_can_use_prep_blk64(const ScarGpuBlockGemvParams& gp) {
     return ((gp.subflags2d & SCAR_SCI2D_SUBFLAG_FWHT_WIDE) == 0u) &&
            (scar_core_sci2d_code_stride(gp.codec_mode) != 0u) &&
            (scar_core_sci2d_twisted_extra_planes(gp.codec_mode) == 0u) &&
+           (scar_core_sci2d_is_e8h10(gp.codec_mode) == 0) &&
            (scar_core_qw4_gemv_tile_w(gp.subflags2d, gp.fwht_width) == 64u);
 }
 
@@ -1015,8 +1035,8 @@ static inline bool qw4_gp_needs_x_col(
     return (eff_tg == 0u) || (tile_w > eff_tg * 4u);
 }
 
-/* Stage 2F-2 / Wave 2J-4 / Wave U2B: Single-source Apple7+ simdgroup_matrix eligibility for SC2DSCAR v2
- * (ALL codecs 0..8: D4_VQ4, GOSSET_E8 [+E8-MS], INT4_BLK64, Twisted-E8 [3..6], E8H [7..8], FWHT_WIDE,
+/* Stage 2F-2 / Wave 2J-4 / Wave U2B / Wave U2C-1: Single-source Apple7+ simdgroup_matrix eligibility for SC2DSCAR v2
+ * (ALL codecs 0..9: D4_VQ4, GOSSET_E8 [+E8-MS], INT4_BLK64, Twisted-E8 [3..6], E8H [7..9], FWHT_WIDE,
  *  COL_SPIKE_FP16, and 2-bit/INT4_SCAR r <= 64; requires rows >= 16 and blocks_per_row >= 4). */
 static inline bool qw4_gp_can_use_i4_sgm(const ScarGpuBlockGemvParams& gp) {
     return (scar_core_sci2d_code_stride(gp.codec_mode) != 0u) &&
@@ -1267,6 +1287,7 @@ static void qw4_encode_block_gemv(
     [enc setBuffer:eng->d_dummy offset:0 atIndex:14];
     [enc setBuffer:eng->d_dummy offset:0 atIndex:15];
     [enc setBuffer:eng->d_dummy offset:0 atIndex:16];
+    [enc setBuffer:eng->d_e8h10_lut offset:0 atIndex:19];
     [enc dispatchThreadgroups:MTLSizeMake(row_tgs, 1, 1)
         threadsPerThreadgroup:MTLSizeMake(128u, 1, 1)];
 }
@@ -1354,6 +1375,7 @@ static void qw4_encode_block_gemm(
     [enc setBuffer:eng->d_dummy offset:0 atIndex:16];
     [enc setBuffer:eng->d_dummy offset:0 atIndex:17];
     [enc setBuffer:eng->d_dummy offset:0 atIndex:18];
+    [enc setBuffer:eng->d_e8h10_lut offset:0 atIndex:19];
     [enc dispatchThreadgroups:MTLSizeMake(row_tgs, num_chunks, 1)
         threadsPerThreadgroup:MTLSizeMake(128u, 1, 1)];
 }
@@ -1441,6 +1463,7 @@ static void qw4_encode_moe_slot_gemv(
     [enc setBuffer:b1 offset:0 atIndex:14];
     [enc setBuffer:b2 offset:0 atIndex:15];
     [enc setBuffer:b3 offset:0 atIndex:16];
+    [enc setBuffer:eng->d_e8h10_lut offset:0 atIndex:19];
     [enc dispatchThreadgroups:MTLSizeMake(row_tgs, n_slots, 1)
         threadsPerThreadgroup:MTLSizeMake(128u, 1, 1)];
 }
@@ -1559,6 +1582,7 @@ static void qw4_encode_moe_grouped_gemm(
         [enc setBuffer:b3 offset:0 atIndex:16];
         [enc setBuffer:dst_buf offset:0 atIndex:17];
         [enc setBuffer:meta_buf offset:0 atIndex:18];
+        [enc setBuffer:eng->d_e8h10_lut offset:0 atIndex:19];
         if (use_indirect) {
             [enc dispatchThreadgroupsWithIndirectBuffer:eng->d_moe_indirect
                                    indirectBufferOffset:(NSUInteger)(SCAR_QW4_MOE_IND_GU * sizeof(ScarGpuIndirectArgs))
@@ -1656,6 +1680,7 @@ static void qw4_encode_moe_grouped_gemm(
         [enc setBuffer:b3 offset:0 atIndex:16];
         [enc setBuffer:dst_buf offset:0 atIndex:17];
         [enc setBuffer:meta_buf offset:0 atIndex:18];
+        [enc setBuffer:eng->d_e8h10_lut offset:0 atIndex:19];
         if (use_indirect) {
             [enc dispatchThreadgroupsWithIndirectBuffer:eng->d_moe_indirect
                                    indirectBufferOffset:(NSUInteger)(SCAR_QW4_MOE_IND_DN * sizeof(ScarGpuIndirectArgs))
@@ -3285,7 +3310,6 @@ int scar_qw4_metal_block_gemv_f32(
         id<MTLDevice> dev = tmp.device;
         id<MTLCommandQueue> q = tmp.queue;
 
-        scar_ensure_global_luts();
         uint32_t padded_cols = gp.blocks_per_row << 6;
         uint32_t n_tiles = qw4_gemv_num_tiles(gp);
         tmp.gemv_scratch_stride = padded_cols;
@@ -3295,10 +3319,9 @@ int scar_qw4_metal_block_gemv_f32(
         id<MTLBuffer> b_blob = [dev newBufferWithBytes:view->base_ptr length:(NSUInteger)view->byte_len options:shr];
         id<MTLBuffer> b_x    = [dev newBufferWithBytes:in_x length:(NSUInteger)((size_t)gp.cols * sizeof(float)) options:shr];
         id<MTLBuffer> b_y    = [dev newBufferWithLength:(NSUInteger)((size_t)gp.rows * sizeof(float)) options:shr];
-        tmp.d_e8_lut  = [dev newBufferWithBytes:scar_get_canonical_e8_lut() length:256u * 8u * sizeof(float) options:shr];
-        tmp.d_d4_lut  = [dev newBufferWithBytes:scar_sci_get_default_d4_lut() length:256u * 4u * sizeof(float) options:shr];
-        tmp.d_signs64 = [dev newBufferWithBytes:scar_sci_get_default_signs64() length:64u * sizeof(float) options:shr];
-        tmp.d_dummy   = [dev newBufferWithLength:64u options:shr];
+        if (!qw4_metal_alloc_sci_luts(&tmp)) {
+            return -1;
+        }
         size_t x_rot_bytes = 0u;
         const size_t x_rot_planes = (size_t)(1u + scar_core_sci2d_twisted_extra_planes(gp.codec_mode));
         if (scar_checked_mul3_sz(x_rot_planes, (size_t)padded_cols, sizeof(float), &x_rot_bytes) != 0) return -1;
@@ -3309,8 +3332,8 @@ int scar_qw4_metal_block_gemv_f32(
         tmp.d_z_scar  = [dev newBufferWithLength:64u * sizeof(float) options:shr];
         tmp.d_z_e     = [dev newBufferWithLength:64u * sizeof(int32_t) options:shr];
 
-        if (!b_blob || !b_x || !b_y || !tmp.d_e8_lut || !tmp.d_d4_lut || !tmp.d_signs64 ||
-            !tmp.d_dummy || !tmp.d_x_col_m || !tmp.d_x_col_e || !tmp.d_x_rot || !tmp.d_tile_e ||
+        if (!b_blob || !b_x || !b_y ||
+            !tmp.d_x_col_m || !tmp.d_x_col_e || !tmp.d_x_rot || !tmp.d_tile_e ||
             !tmp.d_z_scar || !tmp.d_z_e) {
             return -1;
         }
@@ -3695,17 +3718,10 @@ int scar_qw4_metal_open(
         }
 
         /* 5. Upload canonical LUTs once */
-        scar_ensure_global_luts();
         MTLResourceOptions shr = MTLResourceStorageModeShared;
-        eng->d_e8_lut  = [eng->device newBufferWithBytes:scar_get_canonical_e8_lut()
-                                                  length:256u * 8u * sizeof(float) options:shr];
-        eng->d_d4_lut  = [eng->device newBufferWithBytes:scar_sci_get_default_d4_lut()
-                                                  length:256u * 4u * sizeof(float) options:shr];
-        eng->d_signs64 = [eng->device newBufferWithBytes:scar_sci_get_default_signs64()
-                                                  length:64u * sizeof(float) options:shr];
-        eng->d_dummy   = [eng->device newBufferWithLength:64u options:shr];
-        if (!eng->d_e8_lut || !eng->d_d4_lut || !eng->d_signs64 || !eng->d_dummy) goto fail;
-        memset([eng->d_dummy contents], 0, 64u);
+        if (!qw4_metal_alloc_sci_luts(eng)) {
+            goto fail;
+        }
 
         /* 6. Bind all model descriptors & build per-layer ScarGpuMoeExpertSlot[] / LRU metadata tables */
         eng->layers.resize(h->num_layers);
@@ -5116,7 +5132,7 @@ void scar_qw4_metal_close(ScarQw4MetalEngine* eng) {
         eng->lm_head.clear();
         eng->uscar_buf = nil;
         eng->d_cap_qy = nil;
-        eng->d_e8_lut = nil; eng->d_d4_lut = nil; eng->d_signs64 = nil; eng->d_dummy = nil;
+        eng->d_e8_lut = nil; eng->d_d4_lut = nil; eng->d_e8h10_lut = nil; eng->d_signs64 = nil; eng->d_dummy = nil;
         eng->d_h_state = nil; eng->d_recent_tokens = nil;
         eng->d_batch_h_state = nil; eng->d_batch_token_ids = nil;
         eng->d_x_col_m = nil; eng->d_x_col_e = nil; eng->d_x_rot = nil;
@@ -6405,6 +6421,7 @@ static void qw4_encode_embed_lookup(
     [enc setBuffer:dst_h_buf offset:0 atIndex:5];
     [enc setBytes:&ep length:sizeof(ep) atIndex:6];
     [enc setBuffer:tok_buf offset:0 atIndex:7];
+    [enc setBuffer:eng->d_e8h10_lut offset:0 atIndex:8];
     [enc dispatchThreadgroups:MTLSizeMake(n_tiles, (NSUInteger)batch_size, 1)
         threadsPerThreadgroup:MTLSizeMake(scar_metal_clamped_tg_256(eng->pso_embed), 1, 1)];
 }

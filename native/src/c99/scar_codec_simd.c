@@ -61,6 +61,7 @@
 
 SCAR_ALIGN32 static float g_scar_e8_lut[256][8];
 SCAR_ALIGN32 static uint16_t g_scar_e8h_orbits_u16[256];
+SCAR_ALIGN32 static uint16_t g_scar_e8h10_orbits_u16[SCAR_E8H10_LUT_LEN];
 SCAR_ALIGN32 static float g_scar_tern_lut4[256][4];
 SCAR_ALIGN32 static float g_scar_d4_lut256[256][4];
 SCAR_ALIGN32 static float g_scar_d4_half_n2[256];
@@ -77,6 +78,22 @@ void scar_ensure_global_luts(void) {
         scar_build_canonical_e8_lut256(g_scar_e8_lut);
         for (uint32_t oi = 0u; oi < 256u; ++oi) {
             g_scar_e8h_orbits_u16[oi] = (uint16_t)scar_core_e8h_orbit_pack_u16(oi);
+        }
+        /* Canonical 10-bit S8-isotropic Construction-A E8H orbit table (1019 active orbits in n2<=64,
+         * exact 0.000% S8 anisotropy, vacuum=0 & forbidden 1020..1023 -> 0xFFFFu; golden CRC32 0x9EE80AEFu). */
+        for (uint32_t i = 0u; i < SCAR_E8H10_LUT_LEN; ++i) g_scar_e8h10_orbits_u16[i] = 0xFFFFu;
+        uint32_t e8h10_cur[8];
+        for (uint32_t sh = 0u; sh < 8u; ++sh) e8h10_cur[sh] = scar_core_e8h_shell_edge_u32(sh);
+        for (uint32_t pk = 0u; pk < 65536u; ++pk) {
+            uint32_t c3 = 0u, c5 = 0u, c7 = 0u;
+            for (uint32_t k = 0u; k < 8u; ++k) {
+                uint32_t d = (pk >> (k * 2u)) & 3u;
+                c3 += (d == 1u); c5 += (d == 2u); c7 += (d == 3u);
+            }
+            uint32_t sh = c3 + 3u * c5 + 6u * c7;
+            if (sh <= 6u || (sh == 7u && (c7 == 1u || c5 == 2u))) {
+                g_scar_e8h10_orbits_u16[e8h10_cur[sh]++] = (uint16_t)pk;
+            }
         }
         for (int pk = 0; pk < 256; ++pk) {
             for (int k = 0; k < 4; ++k) {
@@ -151,6 +168,11 @@ const float (*scar_get_canonical_e8_lut(void))[8] {
 const uint16_t* scar_get_canonical_e8h_orbits_u16(void) {
     scar_ensure_global_luts();
     return g_scar_e8h_orbits_u16;
+}
+
+const uint16_t* scar_get_canonical_e8h10_orbits_u16(void) {
+    scar_ensure_global_luts();
+    return g_scar_e8h10_orbits_u16;
 }
 
 const float (*scar_get_d4_lut256(void))[4] {

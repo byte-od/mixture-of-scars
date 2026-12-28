@@ -487,6 +487,13 @@ SCAR_DEV void qw4_cu_twisted_decode_octad(
     out_lv1->x = w8[4]; out_lv1->y = w8[5]; out_lv1->z = w8[6]; out_lv1->w = w8[7];
 }
 
+/* Law-6 pure .shared 2 KiB E8H / E8H-10b orbit table union (128 threads x uint4 coalesced load; 0 generic .shared ptrs). */
+union alignas(16) Qw4CuE8hLutSmem {
+    uint4    u4[128];
+    uint16_t u16[SCAR_E8H10_LUT_LEN];
+};
+static_assert(sizeof(Qw4CuE8hLutSmem) == 2048u, "Qw4CuE8hLutSmem must be 2048 B");
+
 SCAR_DEV void qw4_cu_e8h_octad_from_pack(
     uint32_t pk,
     uint32_t h4,
@@ -494,15 +501,9 @@ SCAR_DEV void qw4_cu_e8h_octad_from_pack(
     float4* out_lv0,
     float4* out_lv1
 ) {
-    uint32_t hm = scar_core_e8h_hamming84_mask(h4);
     float w8[8];
-    #pragma unroll
-    for (uint32_t k = 0u; k < 8u; ++k) {
-        int s = scar_core_e8h_digit_to_signed_i32((pk >> (k * 2u)) & 3u);
-        if (((hm >> k) & 1u) != 0u) s = -s;
-        w8[k] = (float)s * 0.5f;
-    }
-    if (rot_m > 0u) {
+    scar_core_e8h10_decode_pack_octad_f32(pk, h4, w8);
+    if ((pk & 0xFFFFu) != 0xFFFFu && rot_m > 0u) {
         scar_core_twisted_e8_butterfly_inplace_f32(rot_m - 1u, 0, w8);
     }
     out_lv0->x = w8[0]; out_lv0->y = w8[1]; out_lv0->z = w8[2]; out_lv0->w = w8[3];
@@ -549,6 +550,7 @@ __global__ void k_qw4_embed_lookup(
     const uint8_t* blob,
     const float* e8_lut,
     const float* d4_lut,
+    const uint16_t* e8h10_lut,
     const float* signs64,
     float* h_state,
     ScarGpuQw4ElemParams ep,
@@ -628,9 +630,12 @@ __global__ void k_qw4_embed_lookup(
             s_tile[oct * 8u + 4u] = lv1.x; s_tile[oct * 8u + 5u] = lv1.y;
             s_tile[oct * 8u + 6u] = lv1.z; s_tile[oct * 8u + 7u] = lv1.w;
         }
-    } else if (scar_core_sci2d_is_e8h(gp.codec_mode) != 0) {
+    } else if (scar_core_sci2d_is_e8h(gp.codec_mode) != 0 ||
+               scar_core_sci2d_is_e8h10(gp.codec_mode) != 0) {
         uint32_t n_octs = tile_w >> 3;
+        int is_10b   = scar_core_sci2d_is_e8h10(gp.codec_mode);
         int is_holo4 = (gp.codec_mode == SCAR_SCI2D_CODEC_HOLO4_E8H_14B) ? 1 : 0;
+        uint32_t max_oi = is_10b ? SCAR_E8H10_MAX_ORBIT : 255u;
         for (uint32_t oct = tid; oct < n_octs; oct += 256u) {
             uint32_t blk_loc = oct >> 3;
             uint32_t g       = oct & 7u;
@@ -642,15 +647,19 @@ __global__ void k_qw4_embed_lookup(
                 float bm = qw4_cu_frexp_ieee_bits(bs_u, &be);
                 float bs_scaled = qw4_cu_ldexp_2e_safe(bm, be - max_be);
                 size_t coff = (size_t)gp.codes_offset + (size_t)blk * 12u;
-                uint8_t oi = blob[coff + (size_t)g];
-                if (oi != 0u) {
+                uint32_t lo8   = (uint32_t)blob[coff + (size_t)g];
+                uint16_t aux16 = (is_holo4 || is_10b)
+                    ? qw4_cu_ld_u16(blob, (size_t)gp.shells_offset + (size_t)blk * 2u) : 0u;
+                uint32_t oi = is_10b ? scar_core_e8h10_unpack_oi(lo8, (uint32_t)aux16, g) : lo8;
+                if (oi != 0u && oi <= max_oi) {
                     uint32_t h4 = scar_core_e8h_unpack_h4((uint32_t)blob[coff + 8u + (size_t)(g >> 1)], g);
-                    uint32_t rm = 0u;
-                    if (is_holo4) {
-                        uint16_t rot16 = qw4_cu_ld_u16(blob, (size_t)gp.shells_offset + (size_t)blk * 2u);
-                        rm = scar_core_e8_ms_unpack_octad((uint32_t)rot16, g);
+                    if (is_10b) {
+                        uint32_t pk = (e8h10_lut != nullptr) ? (uint32_t)e8h10_lut[oi] : 0xFFFFu;
+                        scar_core_e8h10_decode_pack_octad_f32(pk, h4, w8);
+                    } else {
+                        uint32_t rm = is_holo4 ? scar_core_e8_ms_unpack_octad((uint32_t)aux16, g) : 0u;
+                        scar_core_e8h_decode_octad_f32(oi, h4, rm, w8);
                     }
-                    scar_core_e8h_decode_octad_f32((uint32_t)oi, h4, rm, w8);
                     for (uint32_t k = 0u; k < 8u; ++k) w8[k] *= bs_scaled;
                 }
             }
@@ -1104,6 +1113,7 @@ __global__ void k_qw4_block_gemv(
     const int32_t* z_e_buf,
     const float* e8_lut,
     const float* d4_lut,
+    const uint16_t* e8h10_lut,
     float* out_y,
     ScarGpuQw4ElemParams ep
 ) {
@@ -1129,6 +1139,7 @@ __global__ void k_qw4_block_gemv(
     int use_e8_ms   = ((gp.subflags2d & SCAR_SCI2D_SUBFLAG_E8_MULTISHELL) != 0u) ? 1 : 0;
     int is_twisted  = scar_core_sci2d_is_twisted_e8(gp.codec_mode);
     int is_e8h      = scar_core_sci2d_is_e8h(gp.codec_mode);
+    int is_e8h10    = scar_core_sci2d_is_e8h10(gp.codec_mode);
     int is_holo4    = (gp.codec_mode == SCAR_SCI2D_CODEC_HOLO4_E8H_14B) ? 1 : 0;
     size_t twist_pstride_f4 = ((size_t)gridDim.y * (size_t)ep.dim) >> 2;
     int use_i4_scar = ((gp.subflags2d & SCAR_SCI2D_SUBFLAG_INT4_SCAR) != 0u) ? 1 : 0;
@@ -1142,12 +1153,12 @@ __global__ void k_qw4_block_gemv(
     const float4* e8_lut4 = (const float4*)e8_lut;
     const float4* d4_lut4 = (const float4*)d4_lut;
 
-    __shared__ float    s_z_scar[64];
-    __shared__ int      s_z_e[64];
-    __shared__ float    s_tb_sc[64];
-    __shared__ uint16_t s_e8h_orb[256];
+    __shared__ float           s_z_scar[64];
+    __shared__ int             s_z_e[64];
+    __shared__ float           s_tb_sc[64];
+    __shared__ Qw4CuE8hLutSmem s_e8h_lut;
     uint32_t sr_cache = qw4_cu_min_u32(gp.scar_rank, 64u);
-    if (sr_cache > 0u || is_e8h) {
+    if (sr_cache > 0u || is_e8h || is_e8h10) {
         if (tid < sr_cache) {
             size_t z_idx  = (size_t)slot_y * 64u + (size_t)tid;
             s_z_scar[tid] = z_scar[z_idx];
@@ -1155,7 +1166,14 @@ __global__ void k_qw4_block_gemv(
         }
         if (is_e8h) {
             for (uint32_t oi = tid; oi < 256u; oi += 128u) {
-                s_e8h_orb[oi] = (uint16_t)scar_core_e8h_orbit_pack_u16(oi);
+                s_e8h_lut.u16[oi] = (uint16_t)scar_core_e8h_orbit_pack_u16(oi);
+            }
+        } else if (is_e8h10) {
+            if (e8h10_lut != nullptr) {
+                const uint4* lut4 = (const uint4*)e8h10_lut;
+                s_e8h_lut.u4[tid] = lut4[tid];
+            } else {
+                s_e8h_lut.u4[tid] = {0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu};
             }
         }
         __syncthreads();
@@ -1266,20 +1284,24 @@ __global__ void k_qw4_block_gemv(
                                         }
                                     }
                                 }
-                            } else if (is_e8h) {
-                                uint16_t orb2 = qw4_cu_ld_u16(blob, coff + (size_t)sub4 * 2u);
-                                if (orb2 != 0u) {
-                                    uint8_t  hp    = blob[coff + 8u + (size_t)sub4];
-                                    uint16_t rot16 = is_holo4
-                                        ? qw4_cu_ld_u16(blob, (size_t)gp.shells_offset + (size_t)blk * 2u) : 0u;
+                            } else if (is_e8h || is_e8h10) {
+                                uint16_t orb2  = qw4_cu_ld_u16(blob, coff + (size_t)sub4 * 2u);
+                                uint16_t aux16 = (is_holo4 || is_e8h10)
+                                    ? qw4_cu_ld_u16(blob, (size_t)gp.shells_offset + (size_t)blk * 2u) : 0u;
+                                uint32_t hi4 = is_e8h10 ? (((uint32_t)aux16 >> (sub4 * 4u)) & 0xFu) : 0u;
+                                if (((uint32_t)orb2 | hi4) != 0u) {
+                                    uint8_t  hp     = blob[coff + 8u + (size_t)sub4];
+                                    uint32_t max_oi = is_e8h10 ? SCAR_E8H10_MAX_ORBIT : 255u;
                                     for (uint32_t og = 0u; og < 2u; ++og) {
-                                        uint8_t oi = (uint8_t)((orb2 >> (og * 8u)) & 0xFFu);
-                                        if (oi == 0u) continue;
-                                        uint32_t g  = sub4 * 2u + og;
+                                        uint32_t g   = sub4 * 2u + og;
+                                        uint32_t lo8 = ((uint32_t)orb2 >> (og * 8u)) & 0xFFu;
+                                        uint32_t oi  = is_e8h10
+                                            ? scar_core_e8h10_unpack_oi(lo8, (uint32_t)aux16, g) : lo8;
+                                        if (oi == 0u || oi > max_oi) continue;
                                         uint32_t h4 = scar_core_e8h_unpack_h4((uint32_t)hp, og);
-                                        uint32_t rm = scar_core_e8_ms_unpack_octad((uint32_t)rot16, g);
+                                        uint32_t rm = is_holo4 ? scar_core_e8_ms_unpack_octad((uint32_t)aux16, g) : 0u;
                                         const float4* xt = xblk4 + (size_t)rm * twist_pstride_f4 + (size_t)(g * 2u);
-                                        pdot += qw4_cu_e8h_octad_dot((uint32_t)s_e8h_orb[oi], h4, xt[0], xt[1]);
+                                        pdot += qw4_cu_e8h_octad_dot((uint32_t)s_e8h_lut.u16[oi], h4, xt[0], xt[1]);
                                     }
                                 }
                             } else if (gp.codec_mode == SCAR_SCI2D_CODEC_D4_VQ4) {
@@ -1441,6 +1463,7 @@ __global__ void k_qw4_block_gemm(
     const int32_t* z_e_buf,
     const float* e8_lut,
     const float* d4_lut,
+    const uint16_t* e8h10_lut,
     float* out_y,
     ScarGpuQw4ElemParams ep
 ) {
@@ -1491,11 +1514,19 @@ __global__ void k_qw4_block_gemm(
     const float4* e8_lut4 = (const float4*)e8_lut;
     const float4* d4_lut4 = (const float4*)d4_lut;
     int is_e8h_gm   = scar_core_sci2d_is_e8h(gp.codec_mode);
+    int is_e8h10_gm = scar_core_sci2d_is_e8h10(gp.codec_mode);
     int is_holo4_gm = (gp.codec_mode == SCAR_SCI2D_CODEC_HOLO4_E8H_14B) ? 1 : 0;
-    __shared__ uint16_t s_e8h_orb[256];
-    if (is_e8h_gm) {
-        for (uint32_t oi = tid; oi < 256u; oi += 128u) {
-            s_e8h_orb[oi] = (uint16_t)scar_core_e8h_orbit_pack_u16(oi);
+    __shared__ Qw4CuE8hLutSmem s_e8h_lut;
+    if (is_e8h_gm || is_e8h10_gm) {
+        if (is_e8h_gm) {
+            for (uint32_t oi = tid; oi < 256u; oi += 128u) {
+                s_e8h_lut.u16[oi] = (uint16_t)scar_core_e8h_orbit_pack_u16(oi);
+            }
+        } else if (e8h10_lut != nullptr) {
+            const uint4* lut4 = (const uint4*)e8h10_lut;
+            s_e8h_lut.u4[tid] = lut4[tid];
+        } else {
+            s_e8h_lut.u4[tid] = {0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu};
         }
         __syncthreads();
     }
@@ -1597,20 +1628,24 @@ __global__ void k_qw4_block_gemm(
                             }
                         }
                     }
-                } else if (is_e8h_gm) {
-                    uint16_t orb2 = qw4_cu_ld_u16(blob, coff + (size_t)sub4 * 2u);
-                    if (orb2 != 0u) {
-                        uint8_t  hp    = blob[coff + 8u + (size_t)sub4];
-                        uint16_t rot16 = is_holo4_gm
-                            ? qw4_cu_ld_u16(blob, (size_t)gp.shells_offset + (size_t)blk * 2u) : 0u;
+                } else if (is_e8h_gm || is_e8h10_gm) {
+                    uint16_t orb2  = qw4_cu_ld_u16(blob, coff + (size_t)sub4 * 2u);
+                    uint16_t aux16 = (is_holo4_gm || is_e8h10_gm)
+                        ? qw4_cu_ld_u16(blob, (size_t)gp.shells_offset + (size_t)blk * 2u) : 0u;
+                    uint32_t hi4 = is_e8h10_gm ? (((uint32_t)aux16 >> (sub4 * 4u)) & 0xFu) : 0u;
+                    if (((uint32_t)orb2 | hi4) != 0u) {
+                        uint8_t  hp     = blob[coff + 8u + (size_t)sub4];
+                        uint32_t max_oi = is_e8h10_gm ? SCAR_E8H10_MAX_ORBIT : 255u;
                         for (uint32_t og = 0u; og < 2u; ++og) {
-                            uint8_t oi = (uint8_t)((orb2 >> (og * 8u)) & 0xFFu);
-                            if (oi == 0u) continue;
-                            uint32_t g  = sub4 * 2u + og;
+                            uint32_t g   = sub4 * 2u + og;
+                            uint32_t lo8 = ((uint32_t)orb2 >> (og * 8u)) & 0xFFu;
+                            uint32_t oi  = is_e8h10_gm
+                                ? scar_core_e8h10_unpack_oi(lo8, (uint32_t)aux16, g) : lo8;
+                            if (oi == 0u || oi > max_oi) continue;
                             uint32_t h4 = scar_core_e8h_unpack_h4((uint32_t)hp, og);
-                            uint32_t rm = scar_core_e8_ms_unpack_octad((uint32_t)rot16, g);
+                            uint32_t rm = is_holo4_gm ? scar_core_e8_ms_unpack_octad((uint32_t)aux16, g) : 0u;
                             float4 lv0, lv1;
-                            qw4_cu_e8h_octad_from_pack((uint32_t)s_e8h_orb[oi], h4, rm, &lv0, &lv1);
+                            qw4_cu_e8h_octad_from_pack((uint32_t)s_e8h_lut.u16[oi], h4, rm, &lv0, &lv1);
                             size_t xb4 = (size_t)cb * 16u + (size_t)g * 2u;
                             for (uint32_t t = 0u; t < t_cnt; ++t) {
                                 if (te_v[t] <= SCAR_QW4_EMPTY_EXP_FLOOR) continue;
@@ -5745,10 +5780,11 @@ struct ScarQw4CudaEngine {
     std::vector<Qw4CudaLayer> layers;
 
     /* Canonical LUTs & dummy device buffer */
-    float*                d_e8_lut  = nullptr;
-    float*                d_d4_lut  = nullptr;
-    float*                d_signs64 = nullptr;
-    uint8_t*              d_dummy   = nullptr;
+    float*                d_e8_lut    = nullptr;
+    float*                d_d4_lut    = nullptr;
+    uint16_t*             d_e8h10_lut = nullptr;
+    float*                d_signs64   = nullptr;
+    uint8_t*              d_dummy     = nullptr;
 
     /* Strictly O(1) persistent global recurrent state */
     float*                d_h_state       = nullptr;
@@ -6006,7 +6042,7 @@ static void qw4_cu_launch_block_gemv(
     k_qw4_block_gemv<<<dim3(row_ctas, 1u, 1u), 128u, 0, eng->stream>>>(
         mat.gp, mat.d_ptr, nullptr, nullptr,
         eng->d_x_col_m, eng->d_x_col_e, eng->d_x_rot, eng->d_tile_e,
-        eng->d_z_scar, eng->d_z_e, eng->d_e8_lut, eng->d_d4_lut, d_y, ep);
+        eng->d_z_scar, eng->d_z_e, eng->d_e8_lut, eng->d_d4_lut, eng->d_e8h10_lut, d_y, ep);
 }
 
 static void qw4_cu_launch_embed_lookup(
@@ -6032,7 +6068,7 @@ static void qw4_cu_launch_embed_lookup(
     uint32_t n_tiles = scar_core_qw4_gemv_num_tiles(
         eng->embed_tokens.gp.blocks_per_row, eng->embed_tokens.gp.subflags2d, eng->embed_tokens.gp.fwht_width);
     k_qw4_embed_lookup<<<dim3(n_tiles, batch_size, 1u), 256u, 0, eng->stream>>>(
-        eng->embed_tokens.gp, eng->embed_tokens.d_ptr, eng->d_e8_lut, eng->d_d4_lut,
+        eng->embed_tokens.gp, eng->embed_tokens.d_ptr, eng->d_e8_lut, eng->d_d4_lut, eng->d_e8h10_lut,
         eng->d_signs64, d_h_dst, ep, batch_toks);
 }
 
@@ -6076,7 +6112,7 @@ static void qw4_cu_launch_block_gemm(
     k_qw4_block_gemm<<<dim3(row_ctas, num_chunks, 1u), 128u, 0, eng->stream>>>(
         mat.gp, mat.d_ptr, nullptr, nullptr, nullptr, nullptr,
         eng->d_x_col_m, eng->d_x_col_e, eng->d_x_rot, eng->d_tile_e,
-        eng->d_z_scar, eng->d_z_e, eng->d_e8_lut, eng->d_d4_lut, d_y, ep);
+        eng->d_z_scar, eng->d_z_e, eng->d_e8_lut, eng->d_d4_lut, eng->d_e8h10_lut, d_y, ep);
 }
 
 static void qw4_cu_launch_rms_2e(
@@ -6908,6 +6944,7 @@ int scar_qw4_cuda_block_gemv_f32(
     int32_t* d_te = nullptr;
     float* d_zs = nullptr;
     int32_t* d_ze = nullptr;
+    uint16_t* d_e8h10 = nullptr;
     int rc = -1;
     size_t xrot_bytes = 0u;
 
@@ -6919,6 +6956,7 @@ int scar_qw4_cuda_block_gemv_f32(
         cudaMalloc((void**)&d_y, (size_t)gp.rows * sizeof(float)) != cudaSuccess ||
         cudaMalloc((void**)&d_e8, 256u * 8u * sizeof(float)) != cudaSuccess ||
         cudaMalloc((void**)&d_d4, 256u * 4u * sizeof(float)) != cudaSuccess ||
+        cudaMalloc((void**)&d_e8h10, SCAR_E8H10_LUT_LEN * sizeof(uint16_t)) != cudaSuccess ||
         cudaMalloc((void**)&d_s64, 64u * sizeof(float)) != cudaSuccess ||
         cudaMalloc((void**)&d_xcm, (size_t)padded_cols * sizeof(float)) != cudaSuccess ||
         cudaMalloc((void**)&d_xce, (size_t)padded_cols * sizeof(int32_t)) != cudaSuccess ||
@@ -6930,7 +6968,7 @@ int scar_qw4_cuda_block_gemv_f32(
     }
 
     scar_ensure_global_luts();
-    if (scar_cuda_upload_sci_luts_async(d_e8, d_d4, d_s64, st) != cudaSuccess ||
+    if (scar_cuda_upload_sci_luts_async(d_e8, d_d4, d_s64, st, d_e8h10) != cudaSuccess ||
         cudaMemcpyAsync(d_blob, view->base_ptr, view->byte_len, cudaMemcpyHostToDevice, st) != cudaSuccess ||
         cudaMemcpyAsync(d_x, in_x, (size_t)gp.cols * sizeof(float), cudaMemcpyHostToDevice, st) != cudaSuccess) {
         goto bg_done;
@@ -6950,7 +6988,7 @@ int scar_qw4_cuda_block_gemv_f32(
         }
         uint32_t row_ctas = scar_core_qw4_row_tgs_u32(gp.rows, scar_core_qw4_block_gemv_rows_per_tg(gp.rows, 1u));
         k_qw4_block_gemv<<<dim3(row_ctas, 1u, 1u), 128u, 0, st>>>(
-            gp, d_blob, nullptr, nullptr, d_xcm, d_xce, d_xrot, d_te, d_zs, d_ze, d_e8, d_d4, d_y, ep);
+            gp, d_blob, nullptr, nullptr, d_xcm, d_xce, d_xrot, d_te, d_zs, d_ze, d_e8, d_d4, d_e8h10, d_y, ep);
         if (cudaGetLastError() != cudaSuccess) goto bg_done;
         if (cudaMemcpyAsync(out_y, d_y, (size_t)gp.rows * sizeof(float), cudaMemcpyDeviceToHost, st) != cudaSuccess) {
             goto bg_done;
@@ -6960,15 +6998,16 @@ int scar_qw4_cuda_block_gemv_f32(
 
 bg_done:
     if (rc != 0 && st != nullptr) (void)cudaStreamSynchronize(st);
-    if (d_ze)   (void)cudaFree(d_ze);
-    if (d_zs)   (void)cudaFree(d_zs);
-    if (d_te)   (void)cudaFree(d_te);
-    if (d_xrot) (void)cudaFree(d_xrot);
-    if (d_xce)  (void)cudaFree(d_xce);
-    if (d_xcm)  (void)cudaFree(d_xcm);
-    if (d_s64)  (void)cudaFree(d_s64);
-    if (d_d4)   (void)cudaFree(d_d4);
-    if (d_e8)   (void)cudaFree(d_e8);
+    if (d_ze)    (void)cudaFree(d_ze);
+    if (d_zs)    (void)cudaFree(d_zs);
+    if (d_te)    (void)cudaFree(d_te);
+    if (d_xrot)  (void)cudaFree(d_xrot);
+    if (d_xce)   (void)cudaFree(d_xce);
+    if (d_xcm)   (void)cudaFree(d_xcm);
+    if (d_s64)   (void)cudaFree(d_s64);
+    if (d_e8h10) (void)cudaFree(d_e8h10);
+    if (d_d4)    (void)cudaFree(d_d4);
+    if (d_e8)    (void)cudaFree(d_e8);
     if (d_y)    (void)cudaFree(d_y);
     if (d_x)    (void)cudaFree(d_x);
     if (d_blob) (void)cudaFree(d_blob);
@@ -7081,11 +7120,12 @@ int scar_qw4_cuda_open(
 
         /* 5. Upload canonical LUTs via shared scar_cuda_upload_sci_luts_async */
         scar_ensure_global_luts();
-        if (cudaMalloc((void**)&eng->d_e8_lut,  256u * 8u * sizeof(float)) != cudaSuccess ||
-            cudaMalloc((void**)&eng->d_d4_lut,  256u * 4u * sizeof(float)) != cudaSuccess ||
-            cudaMalloc((void**)&eng->d_signs64, 64u * sizeof(float)) != cudaSuccess ||
+        if (cudaMalloc((void**)&eng->d_e8_lut,    256u * 8u * sizeof(float)) != cudaSuccess ||
+            cudaMalloc((void**)&eng->d_d4_lut,    256u * 4u * sizeof(float)) != cudaSuccess ||
+            cudaMalloc((void**)&eng->d_e8h10_lut, SCAR_E8H10_LUT_LEN * sizeof(uint16_t)) != cudaSuccess ||
+            cudaMalloc((void**)&eng->d_signs64,   64u * sizeof(float)) != cudaSuccess ||
             qw4_cu_alloc_zero((void**)&eng->d_dummy, 64u, eng->stream) != cudaSuccess ||
-            scar_cuda_upload_sci_luts_async(eng->d_e8_lut, eng->d_d4_lut, eng->d_signs64, eng->stream) != cudaSuccess) {
+            scar_cuda_upload_sci_luts_async(eng->d_e8_lut, eng->d_d4_lut, eng->d_signs64, eng->stream, eng->d_e8h10_lut) != cudaSuccess) {
             goto fail;
         }
 
@@ -7840,6 +7880,7 @@ void scar_qw4_cuda_close(ScarQw4CudaEngine* eng) {
     if (eng->d_uscar_buf)      (void)cudaFree(eng->d_uscar_buf);
     if (eng->d_e8_lut)         (void)cudaFree(eng->d_e8_lut);
     if (eng->d_d4_lut)         (void)cudaFree(eng->d_d4_lut);
+    if (eng->d_e8h10_lut)      (void)cudaFree(eng->d_e8h10_lut);
     if (eng->d_signs64)        (void)cudaFree(eng->d_signs64);
     if (eng->d_dummy)          (void)cudaFree(eng->d_dummy);
     if (eng->d_h_state)        (void)cudaFree(eng->d_h_state);
@@ -8312,7 +8353,7 @@ int scar_qw4_cuda_step_token_ex(
             k_qw4_block_gemv<<<dim3(scar_core_qw4_row_tgs_u32(2u * ly.moe_inter, gu_rptg), K, 1u), 128u, 0, eng->stream>>>(
                 dummy_gp, ly.d_moe_slab, ly.d_moe_slots, eng->d_moe_topk_ids,
                 eng->d_x_col_m, eng->d_x_col_e, eng->d_x_rot, eng->d_tile_e,
-                eng->d_z_scar, eng->d_z_e, eng->d_e8_lut, eng->d_d4_lut, eng->d_moe_gu, ep_gu);
+                eng->d_z_scar, eng->d_z_e, eng->d_e8_lut, eng->d_d4_lut, eng->d_e8h10_lut, eng->d_moe_gu, ep_gu);
 
             ScarGpuQw4ElemParams aep = {};
             aep.dim  = ly.moe_inter;
@@ -8339,7 +8380,7 @@ int scar_qw4_cuda_step_token_ex(
             k_qw4_block_gemv<<<dim3(scar_core_qw4_row_tgs_u32(D, dn_rptg), K, 1u), 128u, 0, eng->stream>>>(
                 dummy_gp, ly.d_moe_slab, ly.d_moe_slots, eng->d_moe_topk_ids,
                 eng->d_x_col_m, eng->d_x_col_e, eng->d_x_rot, eng->d_tile_e,
-                eng->d_z_scar, eng->d_z_e, eng->d_e8_lut, eng->d_d4_lut, eng->d_moe_exp_out, ep_dn);
+                eng->d_z_scar, eng->d_z_e, eng->d_e8_lut, eng->d_d4_lut, eng->d_e8h10_lut, eng->d_moe_exp_out, ep_dn);
 
             ScarGpuQw4ElemParams mep = {};
             mep.dim        = D;
@@ -8650,7 +8691,7 @@ static int qw4_cu_prefill_chunk_async(
             k_qw4_block_gemm<<<dim3(scar_core_qw4_row_tgs_u32(2u * ly.moe_inter, SCAR_QW4_GEMM_ROWS_PER_TG), max_assign, 1u), 128u, 0, eng->stream>>>(
                 dummy_gp, ly.d_moe_slab, ly.d_moe_slots, eng->d_moe_chunks, eng->d_moe_assign_dst, eng->d_moe_meta,
                 eng->d_x_col_m, eng->d_x_col_e, eng->d_x_rot, eng->d_tile_e,
-                eng->d_z_scar, eng->d_z_e, eng->d_e8_lut, eng->d_d4_lut, eng->d_moe_gu, ep_gu);
+                eng->d_z_scar, eng->d_z_e, eng->d_e8_lut, eng->d_d4_lut, eng->d_e8h10_lut, eng->d_moe_gu, ep_gu);
 
             /* C^1 gated mul */
             ScarGpuQw4ElemParams aep = {};
@@ -8679,7 +8720,7 @@ static int qw4_cu_prefill_chunk_async(
             k_qw4_block_gemm<<<dim3(scar_core_qw4_row_tgs_u32(D, SCAR_QW4_GEMM_ROWS_PER_TG), max_assign, 1u), 128u, 0, eng->stream>>>(
                 dummy_gp, ly.d_moe_slab, ly.d_moe_slots, eng->d_moe_chunks, eng->d_moe_assign_dst, eng->d_moe_meta,
                 eng->d_x_col_m, eng->d_x_col_e, eng->d_x_rot, eng->d_tile_e,
-                eng->d_z_scar, eng->d_z_e, eng->d_e8_lut, eng->d_d4_lut, eng->d_moe_exp_out, ep_dn);
+                eng->d_z_scar, eng->d_z_e, eng->d_e8_lut, eng->d_d4_lut, eng->d_e8h10_lut, eng->d_moe_exp_out, ep_dn);
 
             ScarGpuQw4ElemParams mep = {};
             mep.dim        = D;

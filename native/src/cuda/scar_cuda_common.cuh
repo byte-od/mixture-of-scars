@@ -131,12 +131,13 @@ static inline cudaError_t scar_cuda_free_async(void* ptr, cudaStream_t stream) {
 #endif
 }
 
-/* Stateless async upload of SC2DSCAR / Route-1 LUTs (canonical E8 + scientific D4/signs64; zero VRAM globals). */
+/* Stateless async upload of SC2DSCAR / Route-1 LUTs (canonical E8 + scientific D4/signs64 + optional E8H-10b; zero VRAM globals). */
 static inline cudaError_t scar_cuda_upload_sci_luts_async(
     float* d_e8_lut,
     float* d_d4_lut,
     float* d_signs64,
-    cudaStream_t stream
+    cudaStream_t stream,
+    uint16_t* d_e8h10_lut_opt = nullptr
 ) {
     if (!d_e8_lut || !d_d4_lut || !d_signs64) return cudaErrorInvalidValue;
     const float (*h_e8)[8] = scar_get_canonical_e8_lut();
@@ -146,7 +147,14 @@ static inline cudaError_t scar_cuda_upload_sci_luts_async(
     if (err != cudaSuccess) return err;
     err = cudaMemcpyAsync(d_d4_lut, h_d4, 256u * 4u * sizeof(float), cudaMemcpyHostToDevice, stream);
     if (err != cudaSuccess) return err;
-    return cudaMemcpyAsync(d_signs64, h_sg, 64u * sizeof(float), cudaMemcpyHostToDevice, stream);
+    err = cudaMemcpyAsync(d_signs64, h_sg, 64u * sizeof(float), cudaMemcpyHostToDevice, stream);
+    if (err != cudaSuccess) return err;
+    if (d_e8h10_lut_opt != nullptr) {
+        const uint16_t* h_e8h10 = scar_get_canonical_e8h10_orbits_u16();
+        err = cudaMemcpyAsync(d_e8h10_lut_opt, h_e8h10,
+                              SCAR_E8H10_LUT_LEN * sizeof(uint16_t), cudaMemcpyHostToDevice, stream);
+    }
+    return err;
 }
 
 #define SCAR_FULL_WARP_MASK 0xffffffffu

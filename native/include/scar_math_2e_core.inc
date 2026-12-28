@@ -64,6 +64,9 @@
 #define SCAR_SCI2D_CODEC_JOINT_RACE4_E8       6u /* 16 B/blk64 codes [c1[8],c2[8]] + 2 B shells_offset rot_sel_u16 + 2 B scale (4 co-rotated planes (I,Q0)..(Q2,Q3)) */
 #define SCAR_SCI2D_CODEC_E8H_12B              7u /* 12 B/blk64 split-planar [oi[8],h4_pack[4]] + 2 B scale (Construction-A [8,4,4] E8H, 1.531 bpw w/ TILE512) */
 #define SCAR_SCI2D_CODEC_HOLO4_E8H_14B        8u /* 12 B/blk64 [oi[8],h4_pack[4]] + 2 B shells_offset rot_sel_u16 + 2 B scale (4 orientations I,Q0..Q2, 1.781 bpw w/ TILE512) */
+#define SCAR_SCI2D_CODEC_E8H_14B_PURE         9u /* 12 B/blk64 [oi_lo8[8],h4_pack[4]] + 2 B shells_offset oi_hi2_u16 + 2 B scale (1019 S8-isotropic odd orbits, FWHT_WIDE mandatory, 1.781 bpw w/ TILE512) */
+#define SCAR_E8H10_MAX_ORBIT                  1019u /* Max valid 10-bit S8-isotropic odd orbit index (oi=0 vacuum, 1..1019 active, 1020..1023 forbidden) */
+#define SCAR_E8H10_LUT_LEN                    1024u /* 1024 x uint16_t = 2048 B canonical E8H-10b orbit table (0 extra SRAM in Qw4LatLutSmem) */
 #define SCAR_TWISTED_E8_RHO1_F32              0.5625f /* Exact dyadic 9/16 (2^-1 + 2^-4) for Leaf-2 twisted residual */
 #define SCAR_TWISTED_E8_RHO2_F32              0.3125f /* Exact dyadic 5/16 (2^-2 + 2^-4) for Leaf-3 twisted residual */
 #define SCAR_TWISTED_E8_NUM_ORIENTS           4u      /* Discrete orientation choices m in {0..3} for RACE4 / JOINT_RACE4 / HOLO4_E8H */
@@ -2766,6 +2769,7 @@ SCAR_M2E_FN SCAR_M2E_U32 scar_core_sci2d_code_stride(SCAR_M2E_U32 codec_mode) {
     if (codec_mode == (SCAR_M2E_U32)SCAR_SCI2D_CODEC_JOINT_RACE4_E8)   return (SCAR_M2E_U32)16u;
     if (codec_mode == (SCAR_M2E_U32)SCAR_SCI2D_CODEC_E8H_12B)          return (SCAR_M2E_U32)12u;
     if (codec_mode == (SCAR_M2E_U32)SCAR_SCI2D_CODEC_HOLO4_E8H_14B)    return (SCAR_M2E_U32)12u;
+    if (codec_mode == (SCAR_M2E_U32)SCAR_SCI2D_CODEC_E8H_14B_PURE)     return (SCAR_M2E_U32)12u;
     return (SCAR_M2E_U32)0u;
 }
 
@@ -2777,10 +2781,15 @@ SCAR_M2E_FN int scar_core_sci2d_is_twisted_e8(SCAR_M2E_U32 codec_mode) {
             codec_mode == (SCAR_M2E_U32)SCAR_SCI2D_CODEC_JOINT_RACE4_E8) ? 1 : 0;
 }
 
-/* Construction-A Extended Hamming [8,4,4] odd-orbit codecs (12 B/blk64 split-planar [oi[8],h4_pack[4]]). */
+/* Construction-A Extended Hamming [8,4,4] 8-bit odd-orbit codecs (12 B/blk64 split-planar [oi[8],h4_pack[4]]). */
 SCAR_M2E_FN int scar_core_sci2d_is_e8h(SCAR_M2E_U32 codec_mode) {
     return (codec_mode == (SCAR_M2E_U32)SCAR_SCI2D_CODEC_E8H_12B ||
             codec_mode == (SCAR_M2E_U32)SCAR_SCI2D_CODEC_HOLO4_E8H_14B) ? 1 : 0;
+}
+
+/* Construction-A Extended Hamming [8,4,4] 10-bit S8-isotropic odd-orbit codec (12 B + 2 B oi_hi2_u16 sidecar, FWHT_WIDE mandatory). */
+SCAR_M2E_FN int scar_core_sci2d_is_e8h10(SCAR_M2E_U32 codec_mode) {
+    return (codec_mode == (SCAR_M2E_U32)SCAR_SCI2D_CODEC_E8H_14B_PURE) ? 1 : 0;
 }
 
 /* Single-source predicate for 2-bit per-octad rotation selector sidecar at shells_offset (RACE4/JOINT_RACE4/HOLO4_E8H). */
@@ -2792,10 +2801,14 @@ SCAR_M2E_FN int scar_core_sci2d_has_rot_sel_u16(SCAR_M2E_U32 codec_mode) {
 
 /* Single-source predicate for co-located uint16_t[num_blocks] sidecar at codes_offset + align64(raw_codes_bytes):
  *   - GOSSET_E8 + E8_MULTISHELL            : 2-bit radial shell index per octad
- *   - RACE4 / JOINT_RACE4 / HOLO4_E8H_14B  : 2-bit orthogonal orientation m in {0..3} per octad */
+ *   - RACE4 / JOINT_RACE4 / HOLO4_E8H_14B  : 2-bit orthogonal orientation m in {0..3} per octad
+ *   - E8H_14B_PURE                         : 2-bit high orbit index oi_hi2 per octad (oi = lo8 | (hi2 << 8)) */
 SCAR_M2E_FN int scar_core_sci2d_has_aux_u16(SCAR_M2E_U32 codec_mode, SCAR_M2E_U32 subflags2d) {
     if (codec_mode == (SCAR_M2E_U32)SCAR_SCI2D_CODEC_GOSSET_E8 &&
         (subflags2d & (SCAR_M2E_U32)SCAR_SCI2D_SUBFLAG_E8_MULTISHELL) != (SCAR_M2E_U32)0u) {
+        return 1;
+    }
+    if (scar_core_sci2d_is_e8h10(codec_mode) != 0) {
         return 1;
     }
     return scar_core_sci2d_has_rot_sel_u16(codec_mode);
@@ -5094,8 +5107,8 @@ SCAR_M2E_FN float scar_core_d4_canon_inv_shell_mul_f32(SCAR_M2E_U32 code) {
     return SCAR_D4_CANON_SQRT2_F32;
 }
 
-/* Wave 2J-4 / U2B DRY: Exact per-codec Law-7 L_inf lattice upper-bound multiplier for SGM Holder sub-half guard
- * (all codecs 0..8 strictly <= 8.0f, preserving SCAR_QW4_SGM_F16_SCALE_EXP_MAX = 26u with 0 FP16 overflow):
+/* Wave 2J-4 / U2B / U2C-1 DRY: Exact per-codec Law-7 L_inf lattice upper-bound multiplier for SGM Holder sub-half guard
+ * (all codecs 0..9 strictly <= 8.0f, preserving SCAR_QW4_SGM_F16_SCALE_EXP_MAX = 26u with 0 FP16 overflow):
  *   - INT4_BLK64       : max |q| = 8.0f
  *   - D4_VQ4           : max |d4| = 5 * 0.5f = 2.5f
  *   - GOSSET_E8        : 2.0f * 1.625f = 3.25f under E8_MULTISHELL, else 2.0f
@@ -5103,7 +5116,8 @@ SCAR_M2E_FN float scar_core_d4_canon_inv_shell_mul_f32(SCAR_M2E_U32 code) {
  *   - TWISTED_TRIPLE   : exact max 4.213287 -> 4.5f
  *   - JOINT_RACE4_E8   : exact max 3.952717 (4-plane) -> 4.0f
  *   - E8H_12B          : exact max 5 * 0.5f = 2.5f
- *   - HOLO4_E8H_14B    : exact max 3.290442 (<= sqrt(12)) -> 3.5f */
+ *   - HOLO4_E8H_14B    : exact max 3.290442 (<= sqrt(12)) -> 3.5f
+ *   - E8H_14B_PURE     : exact max 7 * 0.5f = 3.5f */
 SCAR_M2E_FN float scar_core_qw4_sgm_row_mw_mul_f32(SCAR_M2E_U32 codec_mode, SCAR_M2E_U32 subflags2d) {
     if (codec_mode == (SCAR_M2E_U32)SCAR_SCI2D_CODEC_INT4_BLK64)       return 8.0f;
     if (codec_mode == (SCAR_M2E_U32)SCAR_SCI2D_CODEC_D4_VQ4)           return 2.5f;
@@ -5112,7 +5126,8 @@ SCAR_M2E_FN float scar_core_qw4_sgm_row_mw_mul_f32(SCAR_M2E_U32 codec_mode, SCAR
     if (codec_mode == (SCAR_M2E_U32)SCAR_SCI2D_CODEC_TWISTED_TRIPLE_E8)return 4.5f;
     if (codec_mode == (SCAR_M2E_U32)SCAR_SCI2D_CODEC_JOINT_RACE4_E8)   return 4.0f;
     if (codec_mode == (SCAR_M2E_U32)SCAR_SCI2D_CODEC_E8H_12B)          return 2.5f;
-    if (codec_mode == (SCAR_M2E_U32)SCAR_SCI2D_CODEC_HOLO4_E8H_14B)    return 3.5f;
+    if (codec_mode == (SCAR_M2E_U32)SCAR_SCI2D_CODEC_HOLO4_E8H_14B ||
+        codec_mode == (SCAR_M2E_U32)SCAR_SCI2D_CODEC_E8H_14B_PURE)     return 3.5f;
     if ((subflags2d & (SCAR_M2E_U32)SCAR_SCI2D_SUBFLAG_E8_MULTISHELL) != (SCAR_M2E_U32)0u) {
         return 2.0f * SCAR_E8_MS_SHELL3_F32;
     }
@@ -5337,6 +5352,58 @@ SCAR_M2E_FN SCAR_M2E_U32 scar_core_e8h_orbit_pack_u16(SCAR_M2E_U32 oi) {
     }
 }
 
+/* 2-bit E8H-10b orbit digit -> Construction-A h=0 signed coordinate in 2*E8 (all 4 digits == +1 mod 4):
+ *   0 -> +1, 1 -> -3, 2 -> +5, 3 -> -7 (vacuum oi==0 and forbidden oi>=1020 use explicit 0xFFFFu sentinel). */
+SCAR_M2E_FN int scar_core_e8h10_digit_to_signed_i32(SCAR_M2E_U32 d2) {
+    int mag = (int)(((d2 & (SCAR_M2E_U32)3u) << (SCAR_M2E_U32)1u) | (SCAR_M2E_U32)1u);
+    return ((d2 & (SCAR_M2E_U32)1u) != (SCAR_M2E_U32)0u) ? (-mag) : mag;
+}
+
+/* Single-source Construction-A E8H / E8H-10b shell-start index boundaries (sh in 0..8 -> n2 = 8*(sh+1); 0u out of range). */
+SCAR_M2E_FN SCAR_M2E_U32 scar_core_e8h_shell_edge_u32(SCAR_M2E_U32 sh) {
+    switch (sh) {
+        case 0u: return (SCAR_M2E_U32)1u;
+        case 1u: return (SCAR_M2E_U32)2u;
+        case 2u: return (SCAR_M2E_U32)10u;
+        case 3u: return (SCAR_M2E_U32)38u;
+        case 4u: return (SCAR_M2E_U32)102u;
+        case 5u: return (SCAR_M2E_U32)228u;
+        case 6u: return (SCAR_M2E_U32)452u;
+        case 7u: return (SCAR_M2E_U32)796u;
+        case 8u: return (SCAR_M2E_U32)1020u;
+        default: return (SCAR_M2E_U32)0u;
+    }
+}
+
+/* Single-source 10-bit E8H orbit index unpacker (combines lo8 code byte with 2-bit hi field in shells_offset uint16). */
+SCAR_M2E_FN SCAR_M2E_U32 scar_core_e8h10_unpack_oi(
+    SCAR_M2E_U32 lo8,
+    SCAR_M2E_U32 hi16,
+    SCAR_M2E_U32 octad_idx
+) {
+    return (lo8 & (SCAR_M2E_U32)0xFFu) |
+           (scar_core_e8_ms_unpack_octad(hi16, octad_idx) << (SCAR_M2E_U32)8u);
+}
+
+/* Single-source Construction-A E8H / E8H-10b octad decode from canonical uint16 orbit pack at 0.5f scale.
+ * Fail-closed: pk == 0xFFFFu (vacuum oi==0 or forbidden oi>=1020) always decodes to exact zero. */
+SCAR_M2E_FN void scar_core_e8h10_decode_pack_octad_f32(
+    SCAR_M2E_U32 pk,
+    SCAR_M2E_U32 h4,
+    SCAR_M2E_THR_PTR(float) out8
+) {
+    if ((pk & (SCAR_M2E_U32)0xFFFFu) == (SCAR_M2E_U32)0xFFFFu) {
+        for (int k = 0; k < 8; ++k) out8[k] = 0.0f;
+        return;
+    }
+    SCAR_M2E_U32 hm = scar_core_e8h_hamming84_mask(h4);
+    for (int k = 0; k < 8; ++k) {
+        int s = scar_core_e8h10_digit_to_signed_i32((pk >> (SCAR_M2E_U32)(k * 2)) & (SCAR_M2E_U32)3u);
+        if (((hm >> (SCAR_M2E_U32)k) & (SCAR_M2E_U32)1u) != (SCAR_M2E_U32)0u) s = -s;
+        out8[k] = (float)s * 0.5f;
+    }
+}
+
 /* Single-source Construction-A E8H octad decode at canonical 0.5f scale (RMS ~ 1.0) with optional outer P_m (0=I, 1..3=Q_{0..2}). */
 SCAR_M2E_FN void scar_core_e8h_decode_octad_f32(
     SCAR_M2E_U32 oi,
@@ -5349,13 +5416,7 @@ SCAR_M2E_FN void scar_core_e8h_decode_octad_f32(
         for (int k = 0; k < 8; ++k) out8[k] = 0.0f;
         return;
     }
-    SCAR_M2E_U32 pk = scar_core_e8h_orbit_pack_u16(idx);
-    SCAR_M2E_U32 hm = scar_core_e8h_hamming84_mask(h4);
-    for (int k = 0; k < 8; ++k) {
-        int s = scar_core_e8h_digit_to_signed_i32((pk >> (SCAR_M2E_U32)(k * 2)) & (SCAR_M2E_U32)3u);
-        if (((hm >> (SCAR_M2E_U32)k) & (SCAR_M2E_U32)1u) != (SCAR_M2E_U32)0u) s = -s;
-        out8[k] = (float)s * 0.5f;
-    }
+    scar_core_e8h10_decode_pack_octad_f32(scar_core_e8h_orbit_pack_u16(idx), h4, out8);
     SCAR_M2E_U32 rm = rot_m & (SCAR_M2E_U32)3u;
     if (rm != (SCAR_M2E_U32)0u) {
         scar_core_twisted_e8_butterfly_inplace_f32(rm - (SCAR_M2E_U32)1u, 0, out8);

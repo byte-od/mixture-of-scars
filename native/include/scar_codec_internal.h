@@ -533,6 +533,20 @@ void scar_atomic_file_abort(ScarAtomicFile* af);
 void scar_ensure_global_luts(void);
 const float (*scar_get_canonical_e8_lut(void))[8];
 const uint16_t* scar_get_canonical_e8h_orbits_u16(void);
+const uint16_t* scar_get_canonical_e8h10_orbits_u16(void);
+
+/* Single-source bit-exact 24-op 8-point FWHT for RM(1,3) [8,4,4] antipodal inner search
+ * (PERM={7,4,5,2,6,1,0,3} matches scar_core_e8h_hamming84_mask(0..7) with 0 ULP error). */
+static inline void scar_e8h_rm13_fwht8_f64(const double z[8], double out_t[8]) {
+    double a0 = z[7] + z[4], a1 = z[7] - z[4];
+    double a2 = z[5] + z[2], a3 = z[5] - z[2];
+    double a4 = z[6] + z[1], a5 = z[6] - z[1];
+    double a6 = z[0] + z[3], a7 = z[0] - z[3];
+    double b0 = a0 + a2, b1 = a1 + a3, b2 = a0 - a2, b3 = a1 - a3;
+    double b4 = a4 + a6, b5 = a5 + a7, b6 = a4 - a6, b7 = a5 - a7;
+    out_t[0] = b0 + b4; out_t[1] = b1 + b5; out_t[2] = b2 + b6; out_t[3] = b3 + b7;
+    out_t[4] = b0 - b4; out_t[5] = b1 - b5; out_t[6] = b2 - b6; out_t[7] = b3 - b7;
+}
 const float (*scar_get_d4_lut256(void))[4];
 const float*  scar_get_canonical_signs64(void);
 const float (*scar_sci_get_default_d4_lut(void))[4];

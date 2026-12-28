@@ -76,6 +76,7 @@ static void test_gate_c1_block_gemv(void) {
         {  96u, 512u, SCAR_SCI2D_CODEC_JOINT_RACE4_E8,    4u, 2u, 1, 0, 1, 1 },
         {  96u, 128u, SCAR_SCI2D_CODEC_E8H_12B,           0u, 0u, 1, 0, 0, 0 },
         {  96u, 512u, SCAR_SCI2D_CODEC_HOLO4_E8H_14B,     4u, 2u, 1, 0, 1, 1 },
+        {  96u, 512u, SCAR_SCI2D_CODEC_E8H_14B_PURE,      4u, 2u, 1, 0, 1, 1 },
     };
     const size_t n_cases = sizeof(cases) / sizeof(cases[0]);
     for (size_t ci = 0u; ci < n_cases; ++ci) {
@@ -120,28 +121,31 @@ static void test_gate_c1_block_gemv(void) {
         free(blob);
     }
 
-    /* Precomputed SCALE_TILE512 + JOINT_RACE4 (c1!=0,c2==0,m=2) + E8H oi=255 parity for Wave U2B modes 6, 7, 8 */
+    /* Precomputed SCALE_TILE512 + JOINT_RACE4 (c1!=0,c2==0,m=2) + E8H oi=255 + E8H_14B_PURE anti-zero-skip parity */
     {
         const uint32_t R = 64u, C = 512u, bpr = 8u, nb = R * bpr;
-        const uint32_t u2b_modes[3] = {
+        const uint32_t u2b_modes[4] = {
             SCAR_SCI2D_CODEC_JOINT_RACE4_E8,
             SCAR_SCI2D_CODEC_E8H_12B,
-            SCAR_SCI2D_CODEC_HOLO4_E8H_14B
+            SCAR_SCI2D_CODEC_HOLO4_E8H_14B,
+            SCAR_SCI2D_CODEC_E8H_14B_PURE
         };
+        static const uint16_t k_p9_ois[8] = { 0u, 1u, 255u, 256u, 512u, 768u, 1019u, 452u };
         uint16_t rm[64], cm[512], sc_t512[64];
         int16_t  re[64], ce[512];
         float    x[512], y_cpu[64], y_gpu[64];
         for (uint32_t i = 0u; i < 64u; ++i) { rm[i] = SCAR_FP16_ONE_BITS; re[i] = 0; sc_t512[i] = scar_core_f32_to_f16_bits(0.25f + 0.05f * (float)(i & 7u)); }
         for (uint32_t i = 0u; i < 512u; ++i) { cm[i] = SCAR_FP16_ONE_BITS; ce[i] = 0; }
         scar_test_qw4_fill_harmonic(x, 1u, C, 991u, 0.85f);
-        for (int mi = 0; mi < 3; ++mi) {
+        for (int mi = 0; mi < 4; ++mi) {
             uint32_t cmode  = u2b_modes[mi];
             uint32_t stride = scar_core_sci2d_code_stride(cmode);
             int has_rot     = scar_core_sci2d_has_rot_sel_u16(cmode);
+            int has_aux     = scar_core_sci2d_has_aux_u16(cmode, 0u);
             uint8_t*  codes = (uint8_t*)calloc((size_t)nb * stride, 1u);
-            uint16_t* rots  = has_rot ? (uint16_t*)calloc(nb, sizeof(uint16_t)) : NULL;
-            C_CHECK(codes != NULL && (!has_rot || rots != NULL), "C1-U2B: alloc");
-            if (codes && (!has_rot || rots)) {
+            uint16_t* rots  = has_aux ? (uint16_t*)calloc(nb, sizeof(uint16_t)) : NULL;
+            C_CHECK(codes != NULL && (!has_aux || rots != NULL), "C1-U2B: alloc");
+            if (codes && (!has_aux || rots)) {
                 for (uint32_t b = 0u; b < nb; ++b) {
                     uint16_t r16 = 0u;
                     if (scar_core_sci2d_is_e8h(cmode) != 0) {
@@ -151,6 +155,14 @@ static void test_gate_c1_block_gemv(void) {
                             codes[(size_t)b * 12u + g] = oi;
                             codes[(size_t)b * 12u + 8u + (g >> 1)] |= (uint8_t)((g & 1u) ? (h4 << 4u) : h4);
                             if (has_rot && oi != 0u) r16 |= (uint16_t)(((b + g) & 3u) << (2u * g));
+                        }
+                    } else if (scar_core_sci2d_is_e8h10(cmode) != 0) {
+                        for (uint32_t g = 0u; g < 8u; ++g) {
+                            uint16_t oi = (b == 0u) ? k_p9_ois[g] : (uint16_t)(1u + ((b * 97u + g * 131u + 255u) % SCAR_E8H10_MAX_ORBIT));
+                            uint8_t  h4 = (oi == 0u) ? 0u : (uint8_t)((b * 5u + g * 7u + 1u) & 15u);
+                            codes[(size_t)b * 12u + g] = (uint8_t)(oi & 0xFFu);
+                            codes[(size_t)b * 12u + 8u + (g >> 1)] |= (uint8_t)((g & 1u) ? (h4 << 4u) : h4);
+                            r16 |= (uint16_t)(((oi >> 8u) & 3u) << (2u * g));
                         }
                     } else {
                         for (uint32_t g = 0u; g < 8u; ++g) {

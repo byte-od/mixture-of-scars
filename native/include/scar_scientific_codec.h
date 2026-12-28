@@ -186,8 +186,8 @@ typedef struct {
     const uint8_t*             col_exp2;           /* int16_t[cols] */
     const uint8_t*             ta_2bit;            /* [scar_rank, (cols+3)>>2] */
     const uint8_t*             tb_2bit;            /* [rows, (scar_rank+3)>>2] */
-    const uint8_t*             codes_u8;           /* E8 [8B], E8H/HOLO4_E8H [12B], D4/TwistedDual/Race4/JointRace4 [16B], TwistedTriple [24B], INT4_BLK64 [32B] per blk64 */
-    const uint8_t*             e8_shells_u16;      /* Optional uint16_t[num_blocks] co-located after codes_u8 (E8_MULTISHELL or RACE4/JOINT_RACE4/HOLO4_E8H rot_sel) */
+    const uint8_t*             codes_u8;           /* E8 [8B], E8H/HOLO4_E8H/E8H_14B_PURE [12B], D4/TwistedDual/Race4/JointRace4 [16B], TwistedTriple [24B], INT4_BLK64 [32B] per blk64 */
+    const uint8_t*             e8_shells_u16;      /* Optional uint16_t[num_blocks] co-located after codes_u8 (E8_MULTISHELL, RACE4/JOINT_RACE4/HOLO4_E8H rot_sel, or E8H_14B_PURE oi_hi2) */
     const uint8_t*             block_scales;       /* float[num_blocks], uint16_t[num_blocks] if FP16_SCALES, or uint16_t[num_blocks>>3] if SCALE_TILE512 */
     const uint8_t*             d4_lut256;          /* Optional adaptive float[256][4] or NULL */
     const uint8_t*             block_means_f16;    /* Optional uint16_t[num_blocks] inside scales_offset or NULL */
@@ -375,6 +375,8 @@ static inline int scar_sci2d_build_block_gemv_params(
     if ((view->subflags2d & SCAR_SCI2D_SUBFLAG_FWHT_WIDE) != 0u) {
         fwht_w = scar_core_sci2d_fwht_wide_width(view->cols);
         if (fwht_w == 0u) return -1;
+    } else if (scar_core_sci2d_is_e8h10(view->hdr.codec_mode) != 0) {
+        return -1; /* E8H_14B_PURE mandates FWHT_WIDE (cols % 512 == 0) */
     }
     const int has_tile512 = ((view->subflags2d & SCAR_SCI2D_SUBFLAG_SCALE_TILE512) != 0u) ? 1 : 0;
     if (has_tile512) {
@@ -707,7 +709,7 @@ static inline int scar_sci2d_validate_gather_args(
 typedef struct {
     uint32_t        rows;
     uint32_t        cols;
-    uint32_t        codec_mode;          /* 0=D4_VQ4, 1=GOSSET_E8, 2=INT4_BLK64, 3=TWISTED_DUAL_E8, 4=RACE4_TWISTED_E8, 5=TWISTED_TRIPLE_E8, 6=JOINT_RACE4_E8, 7=E8H_12B, 8=HOLO4_E8H_14B */
+    uint32_t        codec_mode;          /* 0=D4_VQ4, 1=GOSSET_E8, 2=INT4_BLK64, 3=TWISTED_DUAL_E8, 4=RACE4_TWISTED_E8, 5=TWISTED_TRIPLE_E8, 6=JOINT_RACE4_E8, 7=E8H_12B, 8=HOLO4_E8H_14B, 9=E8H_14B_PURE */
     uint32_t        subflags2d;          /* BILATERAL_DEQ + optional FP16_SCALES/E8_MULTISHELL/INT4_SCAR/FWHT_WIDE/COL_SPIKE_FP16/SCALE_TILE512 */
     uint32_t        scar_rank;           /* 0..64 */
     const uint16_t* row_m_f16;           /* [rows] */
@@ -715,7 +717,7 @@ typedef struct {
     const uint16_t* col_m_f16;           /* [cols] */
     const int16_t*  col_exp2;            /* [cols] */
     const uint8_t*  codes_u8;            /* [num_blocks * code_stride] */
-    const uint16_t* e8_shells_u16;       /* [num_blocks] iff E8_MULTISHELL or RACE4/JOINT_RACE4/HOLO4_E8H rot_sel */
+    const uint16_t* e8_shells_u16;       /* [num_blocks] iff E8_MULTISHELL, RACE4/JOINT_RACE4/HOLO4_E8H rot_sel, or E8H_14B_PURE oi_hi2 */
     const void*     block_scales;        /* uint16_t[num_blocks>>3] if SCALE_TILE512, uint16_t[num_blocks] if FP16_SCALES, else float[num_blocks] */
     const float*    gamma_ranks;         /* [scar_rank] iff scar_rank > 0 */
     const uint8_t*  ta_slab;             /* 2-bit [r, (cols+3)>>2] or INT4-B64 slab [r, cols] iff scar_rank > 0 */
@@ -735,7 +737,7 @@ size_t scar_sci2d_pack_precomputed_to_buf(
 
 /* Extended SC2DSCAR v2 encoder configuration (E8-MultiShell / INT4-B64 / FWHT-Wide / INT4_SCAR / COL_SPIKE_FP16 / Calibrated Ruiz & 2-Pass Coupled Scar). */
 typedef struct {
-    uint32_t     codec_mode;          /* 0=D4_VQ4, 1=GOSSET_E8, 2=INT4_BLK64, 3=TWISTED_DUAL_E8, 4=RACE4_TWISTED_E8, 5=TWISTED_TRIPLE_E8, 6=JOINT_RACE4_E8, 7=E8H_12B, 8=HOLO4_E8H_14B */
+    uint32_t     codec_mode;          /* 0=D4_VQ4, 1=GOSSET_E8, 2=INT4_BLK64, 3=TWISTED_DUAL_E8, 4=RACE4_TWISTED_E8, 5=TWISTED_TRIPLE_E8, 6=JOINT_RACE4_E8, 7=E8H_12B, 8=HOLO4_E8H_14B, 9=E8H_14B_PURE */
     uint32_t     use_fp16_scales;     /* 1 = FP16 block scales, 0 = FP32 */
     uint32_t     use_e8_multishell;   /* 1 = E8-MultiShell (requires GOSSET_E8) */
     uint32_t     use_fwht_wide;       /* 1 = FWHT-512/1024 pre-rotation (auto-disabled if cols % 512 != 0 when auto) */

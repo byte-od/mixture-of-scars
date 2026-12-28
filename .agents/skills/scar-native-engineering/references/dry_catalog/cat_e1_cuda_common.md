@@ -92,7 +92,7 @@
 | `SCAR_E8_EPI_MAX_RFAST` | `native/src/cuda/scar_cuda_common.cuh` | CUDA | Teto `r_fast = 16` do staging low-rank em SMEM (`64x64` & `128x128`) |
 | `SCAR_E8_EPI_XA_LDM` | `native/src/cuda/scar_cuda_common.cuh` | CUDA | Stride `33` (`r_tot + 1`) bank-conflict-free de `xa_ep` em SMEM |
 | `SCAR_E8_EPI_B_U8_MAX` | `native/src/cuda/scar_cuda_common.cuh` | CUDA | Largura `8` bytes (`r_s/4`) de `b_u8` em SMEM |
-| `scar_cuda_upload_sci_luts_async` | `native/src/cuda/scar_cuda_common.cuh` | CUDA | Upload assíncrono stateless de LUTs canônicas `E8`/`D4`/`signs64` (zero globais em VRAM) |
+| `scar_cuda_upload_sci_luts_async` | `native/src/cuda/scar_cuda_common.cuh` | CUDA | Upload assíncrono stateless de LUTs canônicas `E8`/`D4`/`signs64` + opcional `E8H-10b` (`d_e8h10_lut_opt = nullptr`; zero globais em VRAM) |
 | `scar_dev_coop256_reduce_max_u32` | `native/src/cuda/scar_cuda_common.cuh` | CUDA | Redução cooperativa `max_u32` 256T em `.shared` puro Law-6 |
 | `scar_dev_coop128_reduce_max_u32` | `native/src/cuda/scar_cuda_common.cuh` | CUDA | Redução cooperativa `max_u32` 128T em `.shared` puro Law-6 |
 | `scar_dev_coop256_reduce_max_i32` | `native/src/cuda/scar_cuda_common.cuh` | CUDA | Redução cooperativa `max_i32` 256T em `.shared` puro Law-6 |

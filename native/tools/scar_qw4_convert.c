@@ -860,7 +860,8 @@ static uint32_t qw4_resolve_hot_d4_count(Qw4Profile prof, uint32_t num_experts, 
 static uint32_t qw4_resolve_apex_expert_codec(uint32_t req_codec) {
     if (req_codec == SCAR_SCI2D_CODEC_INT4_BLK64 ||
         scar_core_sci2d_is_twisted_e8(req_codec) != 0 ||
-        scar_core_sci2d_is_e8h(req_codec) != 0) {
+        scar_core_sci2d_is_e8h(req_codec) != 0 ||
+        scar_core_sci2d_is_e8h10(req_codec) != 0) {
         return req_codec;
     }
     return SCAR_SCI2D_CODEC_TWISTED_TRIPLE_E8;
@@ -3453,6 +3454,8 @@ static int qw4_run_self_test(void) {
         ScarSci2DExtConfig ca_ex6 = qw4_make_sc2d_cfg_ex(QW4_PROF_APEX, QW4_SC2D_ROLE_EXPERT,        128u, 128u, SCAR_SCI2D_CODEC_JOINT_RACE4_E8);
         ScarSci2DExtConfig ca_ex7 = qw4_make_sc2d_cfg_ex(QW4_PROF_APEX, QW4_SC2D_ROLE_EXPERT,        128u, 128u, SCAR_SCI2D_CODEC_E8H_12B);
         ScarSci2DExtConfig ca_ex8 = qw4_make_sc2d_cfg_ex(QW4_PROF_APEX, QW4_SC2D_ROLE_EXPERT,        128u, 128u, SCAR_SCI2D_CODEC_HOLO4_E8H_14B);
+        ScarSci2DExtConfig ca_ex9_ok  = qw4_make_sc2d_cfg_ex(QW4_PROF_APEX, QW4_SC2D_ROLE_EXPERT,    128u, 512u, SCAR_SCI2D_CODEC_E8H_14B_PURE);
+        ScarSci2DExtConfig ca_ex9_bad = qw4_make_sc2d_cfg_ex(QW4_PROF_APEX, QW4_SC2D_ROLE_EXPERT,    128u, 128u, SCAR_SCI2D_CODEC_E8H_14B_PURE);
         ScarSci2DExtConfig ca_hc  = qw4_make_sc2d_cfg_ex(QW4_PROF_APEX, QW4_SC2D_ROLE_HC,            128u, 128u, 0u);
         ScarSci2DExtConfig ca_hc_sm = qw4_make_sc2d_cfg_ex(QW4_PROF_APEX, QW4_SC2D_ROLE_HC,          16u,  256u, 0u);
         if (ca_den.codec_mode != SCAR_SCI2D_CODEC_INT4_BLK64 || ca_den.use_int4_scar != 1u ||
@@ -3466,6 +3469,11 @@ static int qw4_run_self_test(void) {
             ca_ex6.codec_mode != SCAR_SCI2D_CODEC_JOINT_RACE4_E8 || ca_ex6.scar_rank != 0u || ca_ex6.num_col_spikes != 0u ||
             ca_ex7.codec_mode != SCAR_SCI2D_CODEC_E8H_12B || ca_ex7.scar_rank != 0u || ca_ex7.num_col_spikes != 0u ||
             ca_ex8.codec_mode != SCAR_SCI2D_CODEC_HOLO4_E8H_14B || ca_ex8.scar_rank != 0u || ca_ex8.num_col_spikes != 0u ||
+            ca_ex9_ok.codec_mode != SCAR_SCI2D_CODEC_E8H_14B_PURE || ca_ex9_ok.use_fwht_wide != 1u ||
+            ca_ex9_ok.scar_rank != 0u || ca_ex9_ok.num_col_spikes != 0u ||
+            ca_ex9_bad.codec_mode != SCAR_SCI2D_CODEC_E8H_14B_PURE || ca_ex9_bad.use_fwht_wide != 0u ||
+            scar_sci2d_encode_extended_to_buf(NULL, 128u, 512u, &ca_ex9_ok, NULL, 0u) == 0u ||
+            scar_sci2d_encode_extended_to_buf(NULL, 128u, 128u, &ca_ex9_bad, NULL, 0u) != 0u ||
             qw4_should_promote_raw_f16(QW4_PROF_APEX, SCAR_QW4_SUB_EMBED_TOKENS, 0) != 1 ||
             qw4_should_promote_raw_f16(QW4_PROF_APEX, SCAR_QW4_SUB_LM_HEAD, 0) != 1 ||
             qw4_should_promote_raw_f16(QW4_PROF_APEX, SCAR_QW4_SUB_DN_IN_A, 0) != 1 ||
@@ -3726,7 +3734,7 @@ static void qw4_print_usage(void) {
         "  --out-engram <path>       Optional output SCARENG1 PLE table (.eng.scar)\n"
         "  --out-bpe <path>          Optional output SCARBPE1 binary tokenizer (.bpe.scar)\n"
         "  --profile <name>          balanced (default) | compact | hq | int4 | apex\n"
-        "  --expert-codec <name>     APEX routed expert codec: triple-e8 (default) | race4-e8 | joint-race4-e8 | dual-e8 | e8h-12b | holo4-e8h | int4\n"
+        "  --expert-codec <name>     APEX routed expert codec: triple-e8 (default) | race4-e8 | joint-race4-e8 | dual-e8 | e8h-12b | holo4-e8h | e8h-14b-pure | int4\n"
         "  --hc-int4                 Quantize Hyper-Connections down/up mixers to INT4_BLK64 SC2D_BLOB (default: RAW_FP16)\n"
         "  --threads <1..16>         Worker thread cap\n"
         "  --max-layers <1..1024>    Optional layer cap for fast smoke conversions\n"
@@ -3797,9 +3805,10 @@ int main(int argc, char** argv) {
             else if (strcmp(ec, "dual-e8") == 0)        opts.expert_codec = SCAR_SCI2D_CODEC_TWISTED_DUAL_E8;
             else if (strcmp(ec, "e8h-12b") == 0)        opts.expert_codec = SCAR_SCI2D_CODEC_E8H_12B;
             else if (strcmp(ec, "holo4-e8h") == 0)      opts.expert_codec = SCAR_SCI2D_CODEC_HOLO4_E8H_14B;
+            else if (strcmp(ec, "e8h-14b-pure") == 0)   opts.expert_codec = SCAR_SCI2D_CODEC_E8H_14B_PURE;
             else if (strcmp(ec, "int4") == 0)           opts.expert_codec = SCAR_SCI2D_CODEC_INT4_BLK64;
             else {
-                fprintf(stderr, "scar-qw4-convert: unknown --expert-codec '%s' (expected triple-e8|race4-e8|joint-race4-e8|dual-e8|e8h-12b|holo4-e8h|int4)\n", ec);
+                fprintf(stderr, "scar-qw4-convert: unknown --expert-codec '%s' (expected triple-e8|race4-e8|joint-race4-e8|dual-e8|e8h-12b|holo4-e8h|e8h-14b-pure|int4)\n", ec);
                 return 1;
             }
             has_expert_codec = 1;

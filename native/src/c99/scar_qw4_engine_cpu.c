@@ -150,7 +150,7 @@ typedef struct {
     const double*          sp_x_mant;     /* [num_col_spikes] or NULL */
     const int*             sp_x_exp;      /* [num_col_spikes] or NULL */
     const float (*e8_lut)[8];
-    const uint16_t*        e8h_orbs;      /* [256] canonical E8H orbits */
+    const uint16_t*        e8h_orbs;      /* [256] or [1024] canonical E8H orbits */
     const float (*d4_lut)[4];
     float*                 out_y;         /* [rows] */
 } Qw4GemvRowCtx;
@@ -243,25 +243,31 @@ static void qw4_block_gemv_row_worker(size_t chunk_idx, size_t total_chunks, voi
                     }
                 }
             }
-        } else if (scar_core_sci2d_is_e8h(p->codec_mode) != 0) {
+        } else if (scar_core_sci2d_is_e8h(p->codec_mode) != 0 ||
+                   scar_core_sci2d_is_e8h10(p->codec_mode) != 0) {
+            const int is_10b     = scar_core_sci2d_is_e8h10(p->codec_mode);
             const int is_holo4   = (p->codec_mode == SCAR_SCI2D_CODEC_HOLO4_E8H_14B) ? 1 : 0;
-            const uint16_t rot16 = is_holo4 ? scar_ld_u16(view->e8_shells_u16 + (size_t)blk * 2u) : 0u;
+            const uint16_t aux16 = (is_holo4 || is_10b) ? scar_ld_u16(view->e8_shells_u16 + (size_t)blk * 2u) : 0u;
             const uint16_t* e8h_orbs = ctx->e8h_orbs;
-            const size_t p_stride = (size_t)(bpr << 6);
-            const size_t cb_off   = (size_t)cb * 64u;
+            const uint32_t max_oi    = is_10b ? SCAR_E8H10_MAX_ORBIT : 255u;
+            const size_t p_stride    = (size_t)(bpr << 6);
+            const size_t cb_off      = (size_t)cb * 64u;
             for (uint32_t g = 0u; g < 8u; ++g) {
-                uint8_t oi = cptr[g];
-                if (oi == 0u) continue;
+                uint32_t oi = is_10b
+                    ? scar_core_e8h10_unpack_oi((uint32_t)cptr[g], (uint32_t)aux16, g)
+                    : (uint32_t)cptr[g];
+                if (oi == 0u || oi > max_oi) continue;
                 uint32_t h4 = scar_core_e8h_unpack_h4((uint32_t)cptr[8u + (g >> 1)], g);
-                uint32_t rm = scar_core_e8_ms_unpack_octad((uint32_t)rot16, g);
+                uint32_t rm = is_holo4 ? scar_core_e8_ms_unpack_octad((uint32_t)aux16, g) : 0u;
                 const float* xg = (rm > 0u && ctx->x_rot_twist != NULL)
                     ? (ctx->x_rot_twist + (size_t)(rm - 1u) * p_stride + cb_off + (size_t)g * 8u)
                     : (xblk + (size_t)g * 8u);
                 uint32_t pk = (uint32_t)e8h_orbs[oi];
+                if (pk == 0xFFFFu) continue;
                 uint32_t hm = scar_core_e8h_hamming84_mask(h4);
                 double gd = 0.0;
                 for (uint32_t k = 0u; k < 8u; ++k) {
-                    int s = scar_core_e8h_digit_to_signed_i32((pk >> (k * 2u)) & 3u);
+                    int s = scar_core_e8h10_digit_to_signed_i32((pk >> (k * 2u)) & 3u);
                     if (((hm >> k) & 1u) != 0u) s = -s;
                     gd += (double)s * (double)xg[k];
                 }
@@ -565,7 +571,9 @@ static int qw4_cpu_block_gemv_with_scratch_f32(
     ctx.sp_x_mant     = sp_m;
     ctx.sp_x_exp      = sp_e;
     ctx.e8_lut        = scar_get_canonical_e8_lut();
-    ctx.e8h_orbs      = scar_get_canonical_e8h_orbits_u16();
+    ctx.e8h_orbs      = (scar_core_sci2d_is_e8h10(p.codec_mode) != 0)
+        ? scar_get_canonical_e8h10_orbits_u16()
+        : scar_get_canonical_e8h_orbits_u16();
     ctx.d4_lut        = scar_sci_get_default_d4_lut();
     ctx.out_y         = out_y;
     scar_parallel_chunks_run((size_t)rows, 256u, qw4_block_gemv_row_worker, &ctx);

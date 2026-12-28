@@ -43,6 +43,10 @@ SCAR_SCI2D_CODEC_TWISTED_TRIPLE_E8 = 5
 SCAR_SCI2D_CODEC_JOINT_RACE4_E8    = 6
 SCAR_SCI2D_CODEC_E8H_12B           = 7
 SCAR_SCI2D_CODEC_HOLO4_E8H_14B     = 8
+SCAR_SCI2D_CODEC_E8H_14B_PURE      = 9
+SCAR_E8H10_MAX_ORBIT               = 1019
+SCAR_E8H10_LUT_LEN                 = 1024
+SCAR_E8H10_GOLDEN_CRC32            = 0x9EE80AEF
 
 # Keep TWISTED_E8_CODEC_MODES scoped to {3,4,5} until Wave U2C updates twisted_e8_gpu.py!
 TWISTED_E8_CODEC_MODES = frozenset({
@@ -54,6 +58,10 @@ TWISTED_E8_CODEC_MODES = frozenset({
 E8H_CODEC_MODES = frozenset({
     SCAR_SCI2D_CODEC_E8H_12B,
     SCAR_SCI2D_CODEC_HOLO4_E8H_14B,
+})
+
+E8H10_CODEC_MODES = frozenset({
+    SCAR_SCI2D_CODEC_E8H_14B_PURE,
 })
 
 ROT_SEL_CODEC_MODES = frozenset({
@@ -333,6 +341,7 @@ def scar_sci2d_code_stride(codec_mode: int) -> int:
         SCAR_SCI2D_CODEC_JOINT_RACE4_E8: 16,
         SCAR_SCI2D_CODEC_E8H_12B: 12,
         SCAR_SCI2D_CODEC_HOLO4_E8H_14B: 12,
+        SCAR_SCI2D_CODEC_E8H_14B_PURE: 12,
     }
     if codec_mode not in strides:
         raise ValueError(f"Unknown codec_mode={codec_mode}")
@@ -341,6 +350,8 @@ def scar_sci2d_code_stride(codec_mode: int) -> int:
 
 def scar_sci2d_has_aux_u16(codec_mode: int, subflags2d: int) -> bool:
     if codec_mode == SCAR_SCI2D_CODEC_GOSSET_E8 and (subflags2d & SCAR_SCI2D_SUBFLAG_E8_MULTISHELL) != 0:
+        return True
+    if codec_mode in E8H10_CODEC_MODES:
         return True
     return codec_mode in ROT_SEL_CODEC_MODES
 
@@ -1121,10 +1132,24 @@ class ScarCodecLib:
         lib.scar_get_canonical_e8h_orbits_u16.argtypes = []
         lib.scar_get_canonical_e8h_orbits_u16.restype = ctypes.POINTER(ctypes.c_uint16)
 
+        lib.scar_get_canonical_e8h10_orbits_u16.argtypes = []
+        lib.scar_get_canonical_e8h10_orbits_u16.restype = ctypes.POINTER(ctypes.c_uint16)
+
     def extract_canonical_e8h_orbits_u16(self) -> List[int]:
         """Pull the exact single-source 256-entry Construction-A E8H orbit table from libscar_codec (0=0xFFFF vacuum)."""
         ptr = self.lib.scar_get_canonical_e8h_orbits_u16()
         return [int(ptr[i]) for i in range(256)]
+
+    def extract_canonical_e8h10_orbits_u16(self) -> List[int]:
+        """Pull the exact single-source 1024-entry S8-isotropic E8H-10b orbit table & verify golden ABI CRC32."""
+        ptr = self.lib.scar_get_canonical_e8h10_orbits_u16()
+        out = [int(ptr[i]) for i in range(SCAR_E8H10_LUT_LEN)]
+        crc = zlib.crc32(struct.pack(f"<{SCAR_E8H10_LUT_LEN}H", *out)) & 0xFFFFFFFF
+        if crc != SCAR_E8H10_GOLDEN_CRC32:
+            raise RuntimeError(
+                f"Canonical E8H-10b orbit LUT CRC32 mismatch: got 0x{crc:08X}, expected 0x{SCAR_E8H10_GOLDEN_CRC32:08X}"
+            )
+        return out
 
     def validate_raw_tensor_bytes(self, data: Any, rows: int, cols: int, kind: int, nbytes: Optional[int] = None) -> None:
         """Fail-closed C11 Law-1 raw-tensor IEEE-754 finiteness + byte-length check (DRY via `_buf_nbytes`)."""
@@ -1220,6 +1245,11 @@ class ScarCodecLib:
         c_stride = scar_sci2d_code_stride(codec_mode)
         sc_elem = 2 if (subflags2d & SCAR_SCI2D_SUBFLAG_FP16_SCALES) else 4
         has_tile512 = (subflags2d & SCAR_SCI2D_SUBFLAG_SCALE_TILE512) != 0
+        if codec_mode in E8H10_CODEC_MODES:
+            if ((subflags2d & SCAR_SCI2D_SUBFLAG_FWHT_WIDE) == 0) or scar_sci2d_fwht_wide_width(cols) == 0:
+                raise ValueError(
+                    f"pack_precomputed_sc2d E8H_14B_PURE requires FWHT_WIDE and cols%512==0 (got cols={cols}, subflags=0x{subflags2d:x})"
+                )
         if has_tile512:
             if (cols < 512) or ((cols & 511) != 0) or ((subflags2d & SCAR_SCI2D_SUBFLAG_FP16_SCALES) == 0):
                 raise ValueError(f"pack_precomputed_sc2d SCALE_TILE512 requires cols>=512, cols%512==0 and FP16_SCALES (got cols={cols})")
@@ -1510,8 +1540,9 @@ class ScarCodecLib:
         """
         Parse and C11 Law-1-validate an SC2DSCAR v2 blob (runs full C11 `scar_sci2d_decode_from_buf(..., None, 0)`
         which invokes `scar_block_view_v6_bind(..., verify_crc=1)`, checking CRCs, span bounds, codec-specific
-        invariants (Twisted-E8 `codes <= 240` & active-rot rules; E8H `oi==0 => h4==0 & rot==0`), valid FP16
-        deq scales/exps, and exact block counts!).
+        invariants (Twisted-E8 `codes <= 240` & active-rot rules; E8H `oi==0 => h4==0 & rot==0`;
+        E8H-10b `oi <= 1019`, `oi==0 => h4==0`, & mandatory `FWHT_WIDE`), valid FP16 deq scales/exps,
+        and exact block counts!).
         """
         blen = _buf_nbytes(blob)
         if blen is None or blen < SCAR_SCI2D_HDR_BYTES:
@@ -2081,6 +2112,96 @@ def run_bridge_self_test(lib_path: Optional[str] = None) -> None:
         assert (dr, dc) == (rows, cols)
         max_diff = max(abs(dec[i] - expected[i]) for i in range(rows * cols))
         assert max_diff < 2e-6, f"E8H mode={mode} decode parity mismatch: max_diff={max_diff}"
+
+    # 1a3. Verify Construction-A E8H_14B_PURE (9): golden CRC32, anti-zero-skip oi in {256,512,768,1019},
+    # FWHT_WIDE & FWHT_WIDE|SCALE_TILE512 parity, plus Law-1 fail-closed rejects!
+    e8h10_orbs = codec.extract_canonical_e8h10_orbits_u16()
+    assert len(e8h10_orbs) == SCAR_E8H10_LUT_LEN
+    assert e8h10_orbs[0] == 0xFFFF and e8h10_orbs[1] == 0x0000 and e8h10_orbs[1019] == 0xD000 and e8h10_orbs[1020] == 0xFFFF
+    d2s10 = (1, -3, 5, -7)
+    p9_rows, p9_cols = 2, 512
+    p9_bpr = p9_cols // 64
+    p9_codes = bytearray(p9_rows * p9_bpr * 12)
+    p9_hi16 = array.array("H", [0] * (p9_rows * p9_bpr))
+    p9_scales_blk = array.array("H", [SCAR_FP16_ONE_BITS] * (p9_rows * p9_bpr))
+    p9_scales_t512 = array.array("H", [float_to_f16_finite_u16(0.5), float_to_f16_finite_u16(1.5)])
+    p9_exp = [0.0] * (p9_rows * p9_cols)
+    rad512_p9 = scar_rademacher0_signs(512)
+    special_ois = (0, 1, 255, 256, 512, 768, 1019, 452)
+    for r in range(p9_rows):
+        row_lat = [0.0] * p9_cols
+        for blk in range(p9_bpr):
+            b_idx = r * p9_bpr + blk
+            hi16 = 0
+            for g in range(8):
+                oi = special_ois[g] if (r == 0 and blk == 0) else (1 + ((r * 211 + blk * 97 + g * 131 + 255) % SCAR_E8H10_MAX_ORBIT))
+                h4 = 0 if oi == 0 else ((r * 7 + blk * 3 + g * 5 + 1) & 15)
+                p9_codes[b_idx * 12 + g] = oi & 0xFF
+                if (g & 1) == 0:
+                    p9_codes[b_idx * 12 + 8 + (g >> 1)] |= (h4 & 0xF)
+                else:
+                    p9_codes[b_idx * 12 + 8 + (g >> 1)] |= ((h4 & 0xF) << 4)
+                hi16 |= ((oi >> 8) & 3) << (2 * g)
+                if oi != 0:
+                    pk = e8h10_orbs[oi]
+                    hm = scar_e8h_hamming84_mask(h4)
+                    for k in range(8):
+                        sv = d2s10[(pk >> (k * 2)) & 3]
+                        if (hm >> k) & 1:
+                            sv = -sv
+                        row_lat[blk * 64 + g * 8 + k] = 0.5 * float(sv)
+            p9_hi16[b_idx] = hi16
+        fw_row = codec.fwht_wide_inplace(row_lat, 512)
+        for c in range(p9_cols):
+            p9_exp[r * p9_cols + c] = fw_row[c] * rad512_p9[c]
+    p9_rm = array.array("H", [SCAR_FP16_ONE_BITS] * p9_rows)
+    p9_re = array.array("h", [0] * p9_rows)
+    p9_cm = array.array("H", [SCAR_FP16_ONE_BITS] * p9_cols)
+    p9_ce = array.array("h", [0] * p9_cols)
+    for use_t512 in (False, True):
+        sf9 = (SCAR_SCI2D_SUBFLAG_BILATERAL_DEQ | SCAR_SCI2D_SUBFLAG_FP16_SCALES | SCAR_SCI2D_SUBFLAG_FWHT_WIDE
+               | (SCAR_SCI2D_SUBFLAG_SCALE_TILE512 if use_t512 else 0))
+        blob9 = codec.pack_precomputed_sc2d(
+            rows=p9_rows, cols=p9_cols, codec_mode=SCAR_SCI2D_CODEC_E8H_14B_PURE, subflags2d=sf9,
+            row_m_f16=p9_rm, row_exp2=p9_re, col_m_f16=p9_cm, col_exp2=p9_ce,
+            codes_u8=p9_codes, block_scales=(p9_scales_t512 if use_t512 else p9_scales_blk),
+            e8_shells_u16=p9_hi16,
+        )
+        hdr9 = codec.parse_sc2d_header(memoryview(blob9).toreadonly(), verify_law1=True)
+        assert hdr9["codec_mode"] == SCAR_SCI2D_CODEC_E8H_14B_PURE and hdr9["code_stride"] == 12 and hdr9["shells_offset"] > 0
+        dec9, dr9, dc9 = codec.decode_sc2d(memoryview(blob9).toreadonly())
+        assert (dr9, dc9) == (p9_rows, p9_cols)
+        exp9 = [p9_exp[i] * ((0.5 if (i // p9_cols) == 0 else 1.5) if use_t512 else 1.0) for i in range(p9_rows * p9_cols)]
+        assert max(abs(dec9[i] - exp9[i]) for i in range(p9_rows * p9_cols)) < 2e-6
+    # Law-1 fail-closed rejects for E8H_14B_PURE: missing FWHT_WIDE, cols%512!=0, oi=1020, oi=0&h4!=0
+    p9_base_kw = dict(
+        rows=p9_rows, cols=p9_cols, codec_mode=SCAR_SCI2D_CODEC_E8H_14B_PURE,
+        subflags2d=SCAR_SCI2D_SUBFLAG_BILATERAL_DEQ | SCAR_SCI2D_SUBFLAG_FP16_SCALES | SCAR_SCI2D_SUBFLAG_FWHT_WIDE,
+        row_m_f16=p9_rm, row_exp2=p9_re, col_m_f16=p9_cm, col_exp2=p9_ce,
+        codes_u8=p9_codes, block_scales=p9_scales_blk, e8_shells_u16=p9_hi16,
+    )
+    bad_c_1020, bad_h_1020 = bytearray(p9_codes), array.array("H", p9_hi16)
+    bad_c_1020[0] = 1020 & 0xFF
+    bad_h_1020[0] = (bad_h_1020[0] & ~3) | (1020 >> 8)
+    bad_c_vac = bytearray(p9_codes)
+    bad_c_vac[8] |= 1  # octad 0 has oi=0, set h4=1 -> Law-1 reject!
+    p9_rejects = {
+        "no_fwht": dict(subflags2d=SCAR_SCI2D_SUBFLAG_BILATERAL_DEQ | SCAR_SCI2D_SUBFLAG_FP16_SCALES),
+        "bad_cols": dict(
+            cols=128, col_m_f16=array.array("H", [SCAR_FP16_ONE_BITS] * 128),
+            col_exp2=array.array("h", [0] * 128), codes_u8=bytearray(4 * 12),
+            block_scales=array.array("H", [SCAR_FP16_ONE_BITS] * 4), e8_shells_u16=array.array("H", [0] * 4),
+        ),
+        "oi_1020": dict(codes_u8=bad_c_1020, e8_shells_u16=bad_h_1020),
+        "vac_h4": dict(codes_u8=bad_c_vac),
+    }
+    for bad_case, ov in p9_rejects.items():
+        threw = False
+        try:
+            codec.pack_precomputed_sc2d(**{**p9_base_kw, **ov})
+        except (ValueError, RuntimeError):
+            threw = True
+        assert threw, f"E8H_14B_PURE Law-1 case '{bad_case}' was not rejected"
 
     # 1b. Verify FWHT_WIDE (512) + rademacher0_sign exact parity on RACE4_TWISTED_E8
     w_rows, w_cols = 2, 512

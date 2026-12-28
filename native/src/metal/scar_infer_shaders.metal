@@ -8389,11 +8389,13 @@ inline void msl_qw4_scar_add_term_2e(
     }
 }
 
-/* Wave 2J-4 DRY: Single-source 2 KiB 0.0-ULP on-chip SRAM lattice LUT union shared by
+/* Wave 2J-4 / U2C-1 DRY: Single-source 2 KiB 0.0-ULP on-chip SRAM lattice LUT union shared by
  * k_qw4_block_gemv, k_qw4_block_gemm, and k_qw4_block_gemm_i4_sgm (eliminates 4.02 GiB/tok DRAM scatter-gathers). */
 union alignas(16) Qw4LatLutSmem {
-    char4 e8_2x[512]; /* 256 octads x 2 char4: 2*e8 in {-4..+4} (E8/Twisted) or 2*e8h orbit in {-3,0,+1,+5} (0.0-ULP exact!) */
-    char4 d4_q[256];  /* 256 quads  x 1 char4: d4_f32 * inv_shell_mul in {-5..+5} (0.0-ULP exact!) */
+    char4  e8_2x[512];   /* 256 octads x 2 char4: 2*e8 in {-4..+4} (E8/Twisted) */
+    char4  d4_q[256];    /* 256 quads  x 1 char4: d4_f32 * inv_shell_mul in {-5..+5} */
+    ushort e8h_u16[SCAR_E8H10_LUT_LEN]; /* 256 (modes 7/8) or 1024 (mode 9) packed 2-bit E8H orbits */
+    uint4  e8h_u4[128];  /* 128 x 16B coalesced load alias for E8H-10b orbit table (0 B extra SRAM!) */
 };
 static_assert(sizeof(Qw4LatLutSmem) == 2048u, "Qw4LatLutSmem must be 2048 B");
 
@@ -8455,28 +8457,34 @@ inline void msl_qw4_twisted_decode_octad_f32(
     out_lv1 = float4(w8[4], w8[5], w8[6], w8[7]);
 }
 
-/* Single-source SRAM Construction-A E8H octad decode (reuses 2 KiB Qw4LatLutSmem.e8_2x, 0 B extra SRAM!). */
+/* Single-source branchless algebraic SRAM Construction-A E8H octad decode for modes 7, 8 & 9
+ * (reuses 2 KiB Qw4LatLutSmem.e8h_u16, 4x less SRAM load BW, 0 B extra SRAM, fail-closed on 0xFFFFu). */
 inline void msl_qw4_e8h_sram_octad_f32(
     threadgroup const Qw4LatLutSmem& s_lut,
-    uchar                            oi,
+    uint                             oi,
     uint                             h4,
     uint                             rot_m,
     thread float4&                   out_lv0,
     thread float4&                   out_lv1
 ) {
-    if (oi == 0u) {
+    if (oi == 0u || oi >= SCAR_E8H10_LUT_LEN) {
         out_lv0 = float4(0.0f);
         out_lv1 = float4(0.0f);
         return;
     }
-    uint loff = uint(oi) * 2u;
-    uint hm   = scar_core_e8h_hamming84_mask(h4);
-    float4 a  = float4(s_lut.e8_2x[loff + 0u]) * float4(
-        ((hm & 1u)  != 0u) ? -0.5f : 0.5f, ((hm & 2u)  != 0u) ? -0.5f : 0.5f,
-        ((hm & 4u)  != 0u) ? -0.5f : 0.5f, ((hm & 8u)  != 0u) ? -0.5f : 0.5f);
-    float4 b  = float4(s_lut.e8_2x[loff + 1u]) * float4(
-        ((hm & 16u) != 0u) ? -0.5f : 0.5f, ((hm & 32u) != 0u) ? -0.5f : 0.5f,
-        ((hm & 64u) != 0u) ? -0.5f : 0.5f, ((hm & 128u)!= 0u) ? -0.5f : 0.5f);
+    uint pk = uint(s_lut.e8h_u16[oi]);
+    if (pk == 0xFFFFu) {
+        out_lv0 = float4(0.0f);
+        out_lv1 = float4(0.0f);
+        return;
+    }
+    uint hm = scar_core_e8h_hamming84_mask(h4);
+    uint4 d0 = (uint4(pk) >> uint4(0u, 2u, 4u, 6u)) & 3u;
+    uint4 d1 = (uint4(pk) >> uint4(8u, 10u, 12u, 14u)) & 3u;
+    uint4 h0 = (uint4(hm) >> uint4(0u, 1u, 2u, 3u)) & 1u;
+    uint4 h1 = (uint4(hm) >> uint4(4u, 5u, 6u, 7u)) & 1u;
+    float4 a = as_type<float4>(as_type<uint4>(float4(d0) + 0.5f) | (((d0 ^ h0) & 1u) << 31u));
+    float4 b = as_type<float4>(as_type<uint4>(float4(d1) + 0.5f) | (((d1 ^ h1) & 1u) << 31u));
     if (rot_m != 0u) {
         float w8[8] = { a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w };
         scar_core_twisted_e8_butterfly_inplace_f32(rot_m - 1u, 0, w8);
@@ -8490,7 +8498,7 @@ inline void msl_qw4_e8h_sram_octad_f32(
 
 inline float msl_qw4_e8h_octad_dot_f32(
     threadgroup const Qw4LatLutSmem& s_lut,
-    uchar                            oi,
+    uint                             oi,
     uint                             h4,
     float4                           x0,
     float4                           x1,
@@ -8503,7 +8511,7 @@ inline float msl_qw4_e8h_octad_dot_f32(
 
 /* Kernel QW4-1: O(1) single- or batched-row SC2DSCAR v2 embed_tokens lookup replicated to h_state[B * hc_count * D].
  * ep.mode == 0u: single token row = ep.aux0; ep.mode == 1u: batched row = token_ids[tg_pos.y].
- * Grid = (n_tiles, B, 1), tg_size = 256 (<= 4.1 KiB SRAM, handles FWHT-64/512/1024 + all codecs 0..8 + scars + col spikes). */
+ * Grid = (n_tiles, B, 1), tg_size = 256 (<= 4.1 KiB SRAM, handles FWHT-64/512/1024 + all codecs 0..9 + scars + col spikes). */
 kernel void k_qw4_embed_lookup(
     constant ScarGpuBlockGemvParams& gp   [[buffer(0)]],
     device const uchar*              blob [[buffer(1)]],
@@ -8513,6 +8521,7 @@ kernel void k_qw4_embed_lookup(
     device float*                    h_state [[buffer(5)]],
     constant ScarGpuQw4ElemParams&   ep   [[buffer(6)]], /* mode: 0=aux0, 1=token_ids[b]; aux0=token_id; aux1=hc_count */
     device const uint*               token_ids [[buffer(7)]],
+    device const ushort*             e8h10_lut [[buffer(8)]],
     uint2 tg_pos   [[threadgroup_position_in_grid]],
     uint  tid      [[thread_index_in_threadgroup]],
     uint2 tg_size2 [[threads_per_threadgroup]]
@@ -8589,9 +8598,12 @@ kernel void k_qw4_embed_lookup(
             s_tile[oct * 8u + 4u] = lv1.x; s_tile[oct * 8u + 5u] = lv1.y;
             s_tile[oct * 8u + 6u] = lv1.z; s_tile[oct * 8u + 7u] = lv1.w;
         }
-    } else if (scar_core_sci2d_is_e8h(gp.codec_mode) != 0) {
-        uint n_octs  = tile_w >> 3;
+    } else if (scar_core_sci2d_is_e8h(gp.codec_mode) != 0 ||
+               scar_core_sci2d_is_e8h10(gp.codec_mode) != 0) {
+        uint n_octs   = tile_w >> 3;
+        bool is_10b   = (scar_core_sci2d_is_e8h10(gp.codec_mode) != 0);
         bool is_holo4 = (gp.codec_mode == SCAR_SCI2D_CODEC_HOLO4_E8H_14B);
+        uint max_oi   = is_10b ? SCAR_E8H10_MAX_ORBIT : 255u;
         for (uint oct = tid; oct < n_octs; oct += tg_size) {
             uint blk_loc = oct >> 3;
             uint g       = oct & 7u;
@@ -8603,15 +8615,18 @@ kernel void k_qw4_embed_lookup(
                 float bm = msl_frexp_ieee_bits(bs_u, be);
                 float bs_scaled = msl_ldexp_2e_ftz_safe(bm, be - max_be);
                 ulong coff = ulong(gp.codes_offset) + ulong(blk) * 12UL;
-                uchar oi = blob[coff + ulong(g)];
-                if (oi != 0u) {
+                uint lo8   = uint(blob[coff + ulong(g)]);
+                ushort aux16 = (is_holo4 || is_10b)
+                    ? msl_qw4_ld_u16(blob, ulong(gp.shells_offset) + ulong(blk) * 2UL) : ushort(0u);
+                uint oi = is_10b ? scar_core_e8h10_unpack_oi(lo8, uint(aux16), g) : lo8;
+                if (oi != 0u && oi <= max_oi) {
                     uint h4 = scar_core_e8h_unpack_h4(uint(blob[coff + 8UL + ulong(g >> 1)]), g);
-                    uint rm = 0u;
-                    if (is_holo4) {
-                        ushort rot16 = msl_qw4_ld_u16(blob, ulong(gp.shells_offset) + ulong(blk) * 2UL);
-                        rm = scar_core_e8_ms_unpack_octad(uint(rot16), g);
+                    if (is_10b) {
+                        scar_core_e8h10_decode_pack_octad_f32(uint(e8h10_lut[oi]), h4, w8);
+                    } else {
+                        uint rm = is_holo4 ? scar_core_e8_ms_unpack_octad(uint(aux16), g) : 0u;
+                        scar_core_e8h_decode_octad_f32(oi, h4, rm, w8);
                     }
-                    scar_core_e8h_decode_octad_f32(uint(oi), h4, rm, w8);
                     for (uint k = 0u; k < 8u; ++k) w8[k] *= bs_scaled;
                 }
             }
@@ -9598,6 +9613,7 @@ inline void msl_qw4_init_lat_lut_smem(
     uint                       codec_mode,
     device const float4*       e8_lut4,
     device const float4*       d4_lut4,
+    device const uint4*        e8h10_lut4,
     threadgroup Qw4LatLutSmem& s_lut,
     uint                       tid,
     uint                       tg_size
@@ -9609,17 +9625,12 @@ inline void msl_qw4_init_lat_lut_smem(
         threadgroup_barrier(mem_flags::mem_threadgroup);
     } else if (scar_core_sci2d_is_e8h(codec_mode) != 0) {
         for (uint oi = tid; oi < 256u; oi += tg_size) {
-            uint pk = scar_core_e8h_orbit_pack_u16(oi);
-            s_lut.e8_2x[oi * 2u + 0u] = char4(
-                scar_core_e8h_digit_to_signed_i32((pk >> 0u) & 3u),
-                scar_core_e8h_digit_to_signed_i32((pk >> 2u) & 3u),
-                scar_core_e8h_digit_to_signed_i32((pk >> 4u) & 3u),
-                scar_core_e8h_digit_to_signed_i32((pk >> 6u) & 3u));
-            s_lut.e8_2x[oi * 2u + 1u] = char4(
-                scar_core_e8h_digit_to_signed_i32((pk >> 8u)  & 3u),
-                scar_core_e8h_digit_to_signed_i32((pk >> 10u) & 3u),
-                scar_core_e8h_digit_to_signed_i32((pk >> 12u) & 3u),
-                scar_core_e8h_digit_to_signed_i32((pk >> 14u) & 3u));
+            s_lut.e8h_u16[oi] = ushort(scar_core_e8h_orbit_pack_u16(oi));
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    } else if (scar_core_sci2d_is_e8h10(codec_mode) != 0) {
+        for (uint i = tid; i < 128u; i += tg_size) {
+            s_lut.e8h_u4[i] = e8h10_lut4[i];
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     } else if (codec_mode == SCAR_SCI2D_CODEC_D4_VQ4) {
@@ -9658,7 +9669,7 @@ inline float msl_qw4_d4_quad_dot_f32(
     return dot(msl_qw4_d4_unpack_quad_f32x4(s_lut, code), x0);
 }
 
-/* Wave 2J-4 / U2B DRY: Single-source 16-column sub4 block dot across INT4_BLK64, GOSSET_E8 (+E8-MS), E8H_12B & D4_VQ4. */
+/* Wave 2J-4 / U2B / U2C-1 DRY: Single-source 16-column sub4 block dot across INT4_BLK64, GOSSET_E8 (+E8-MS), E8H_12B, E8H_14B_PURE & D4_VQ4. */
 inline float msl_qw4_block_sub4_dot(
     device const uchar*                  blob,
     thread const ScarGpuBlockGemvParams& gp,
@@ -9699,14 +9710,31 @@ inline float msl_qw4_block_sub4_dot(
         ushort orb2 = *(reinterpret_cast<device const ushort*>(blob + coff + ulong(sub4) * 2UL));
         if (orb2 != 0u) {
             uchar hp = blob[coff + 8UL + ulong(sub4)];
-            uchar oi0 = uchar(orb2 & 0xFFu);
+            uint oi0 = uint(orb2 & 0xFFu);
             if (oi0 != 0u) {
                 uint g0 = sub4 * 2u;
                 pd = msl_qw4_e8h_octad_dot_f32(s_lut, oi0, scar_core_e8h_unpack_h4(uint(hp), 0u), xblk4[g0 * 2u + 0u], xblk4[g0 * 2u + 1u], pd);
             }
-            uchar oi1 = uchar(orb2 >> 8u);
+            uint oi1 = uint(orb2 >> 8u);
             if (oi1 != 0u) {
                 uint g1 = sub4 * 2u + 1u;
+                pd = msl_qw4_e8h_octad_dot_f32(s_lut, oi1, scar_core_e8h_unpack_h4(uint(hp), 1u), xblk4[g1 * 2u + 0u], xblk4[g1 * 2u + 1u], pd);
+            }
+        }
+    } else if (scar_core_sci2d_is_e8h10(gp.codec_mode) != 0) {
+        ushort orb2 = *(reinterpret_cast<device const ushort*>(blob + coff + ulong(sub4) * 2UL));
+        ushort hi16 = *(reinterpret_cast<device const ushort*>(blob + ulong(gp.shells_offset) + ulong(blk) * 2UL));
+        uint hi4 = (uint(hi16) >> (sub4 * 4u)) & 0xFu;
+        if ((uint(orb2) | hi4) != 0u) {
+            uchar hp  = blob[coff + 8UL + ulong(sub4)];
+            uint  g0  = sub4 * 2u;
+            uint  oi0 = scar_core_e8h10_unpack_oi(uint(orb2), uint(hi16), g0);
+            if (oi0 != 0u && oi0 <= SCAR_E8H10_MAX_ORBIT) {
+                pd = msl_qw4_e8h_octad_dot_f32(s_lut, oi0, scar_core_e8h_unpack_h4(uint(hp), 0u), xblk4[g0 * 2u + 0u], xblk4[g0 * 2u + 1u], pd);
+            }
+            uint  g1  = g0 + 1u;
+            uint  oi1 = scar_core_e8h10_unpack_oi(uint(orb2) >> 8u, uint(hi16), g1);
+            if (oi1 != 0u && oi1 <= SCAR_E8H10_MAX_ORBIT) {
                 pd = msl_qw4_e8h_octad_dot_f32(s_lut, oi1, scar_core_e8h_unpack_h4(uint(hp), 1u), xblk4[g1 * 2u + 0u], xblk4[g1 * 2u + 1u], pd);
             }
         }
@@ -9814,7 +9842,7 @@ inline float msl_qw4_block_sub4_dot_twisted_gemv(
     return pd;
 }
 
-/* Wave U2B DRY: Single-source direct octad-decode sub4 dot for ALL codecs 0..8 (no extra x_rot planes required).
+/* Wave U2B / U2C-1 DRY: Single-source direct octad-decode sub4 dot for ALL codecs 0..9 (no extra x_rot planes required).
  * Shared by k_qw4_block_gemm slow path AND k_qw4_block_gemm_i4_sgm Step C exact 2^E fallback (ep.beta == 0.0f). */
 inline float msl_qw4_block_sub4_dot_direct(
     device const uchar*                  blob,
@@ -10130,7 +10158,8 @@ kernel void k_qw4_gemv_prep_tiles_blk64(
     bool use_fwht_w = ((gp.subflags2d & SCAR_SCI2D_SUBFLAG_FWHT_WIDE) != 0u);
     uint tile_w = scar_core_qw4_gemv_tile_w(gp.subflags2d, gp.fwht_width);
     bool codec_ok = (scar_core_sci2d_code_stride(gp.codec_mode) != 0u) &&
-                    (scar_core_sci2d_twisted_extra_planes(gp.codec_mode) == 0u);
+                    (scar_core_sci2d_twisted_extra_planes(gp.codec_mode) == 0u) &&
+                    (scar_core_sci2d_is_e8h10(gp.codec_mode) == 0);
     if (use_fwht_w || !codec_ok || tile_w != 64u) return;
 
     uint n_tiles  = gp.blocks_per_row;
@@ -10341,6 +10370,7 @@ kernel void k_qw4_block_gemv(
     device const uchar*                blob_base1    [[buffer(14)]],
     device const uchar*                blob_base2    [[buffer(15)]],
     device const uchar*                blob_base3    [[buffer(16)]],
+    device const uint4*                e8h10_lut4    [[buffer(19)]],
     uint2 tg_pos   [[threadgroup_position_in_grid]],
     uint2 num_tgs  [[threadgroups_per_grid]],
     uint  tid      [[thread_index_in_threadgroup]],
@@ -10380,7 +10410,7 @@ kernel void k_qw4_block_gemv(
     device const float4* e8_lut4 = reinterpret_cast<device const float4*>(e8_lut);
     device const float4* d4_lut4 = reinterpret_cast<device const float4*>(d4_lut);
     threadgroup Qw4LatLutSmem s_lut;
-    msl_qw4_init_lat_lut_smem(gp.codec_mode, e8_lut4, d4_lut4, s_lut, tid, tg_size);
+    msl_qw4_init_lat_lut_smem(gp.codec_mode, e8_lut4, d4_lut4, e8h10_lut4, s_lut, tid, tg_size);
 
     /* Cooperative SRAM cache for tile_e/tile_scale[0..63] (covers n_tiles <= 64 incl. d_model=2048/4096 FWHT-64, -16 GPRs!)
      * and z_scar/z_e[0..63] + INT4_SCAR tb_sc[0..63] (total SRAM = 3,328 B <= 4,096 B -> 8/8 TGs/core!). */
@@ -10630,6 +10660,7 @@ kernel void k_qw4_block_gemm(
     device const uchar*                blob_base3    [[buffer(16)]],
     device const uint*                 assign_dst    [[buffer(17)]], /* used iff ep.mode == 2u */
     device const uint*                 moe_meta      [[buffer(18)]], /* [1]=num_chunks (used iff ep.num_groups != 0u) */
+    device const uint4*                e8h10_lut4    [[buffer(19)]],
     uint2 tg_pos   [[threadgroup_position_in_grid]],
     uint2 num_tgs  [[threadgroups_per_grid]],
     uint  tid      [[thread_index_in_threadgroup]],
@@ -10669,7 +10700,7 @@ kernel void k_qw4_block_gemm(
     device const float4* e8_lut4 = reinterpret_cast<device const float4*>(e8_lut);
     device const float4* d4_lut4 = reinterpret_cast<device const float4*>(d4_lut);
     threadgroup Qw4LatLutSmem s_lut;
-    msl_qw4_init_lat_lut_smem(gp.codec_mode, e8_lut4, d4_lut4, s_lut, tid, tg_size);
+    msl_qw4_init_lat_lut_smem(gp.codec_mode, e8_lut4, d4_lut4, e8h10_lut4, s_lut, tid, tg_size);
 
     int  t_max_e[SCAR_QW4_GEMM_TM];
     uint fast_ok_mask = 0u;
@@ -10777,20 +10808,25 @@ kernel void k_qw4_block_gemm(
                                 }
                             }
                         }
-                    } else if (scar_core_sci2d_is_e8h(gp.codec_mode) != 0) {
-                        ushort orb2 = *(reinterpret_cast<device const ushort*>(blob + coff + ulong(sub4) * 2UL));
-                        if (orb2 != 0u) {
-                            uchar  hp       = blob[coff + 8UL + ulong(sub4)];
-                            bool   is_holo4 = (gp.codec_mode == SCAR_SCI2D_CODEC_HOLO4_E8H_14B);
-                            ushort rot16    = is_holo4
-                                ? *(reinterpret_cast<device const ushort*>(blob + ulong(gp.shells_offset) + ulong(blk) * 2UL))
-                                : ushort(0u);
+                    } else if (scar_core_sci2d_is_e8h(gp.codec_mode) != 0 ||
+                               scar_core_sci2d_is_e8h10(gp.codec_mode) != 0) {
+                        ushort orb2     = *(reinterpret_cast<device const ushort*>(blob + coff + ulong(sub4) * 2UL));
+                        bool   is_10b   = (scar_core_sci2d_is_e8h10(gp.codec_mode) != 0);
+                        bool   is_holo4 = (gp.codec_mode == SCAR_SCI2D_CODEC_HOLO4_E8H_14B);
+                        ushort aux16    = (is_holo4 || is_10b)
+                            ? *(reinterpret_cast<device const ushort*>(blob + ulong(gp.shells_offset) + ulong(blk) * 2UL))
+                            : ushort(0u);
+                        uint hi4 = is_10b ? ((uint(aux16) >> (sub4 * 4u)) & 0xFu) : 0u;
+                        if ((uint(orb2) | hi4) != 0u) {
+                            uchar hp     = blob[coff + 8UL + ulong(sub4)];
+                            uint  max_oi = is_10b ? SCAR_E8H10_MAX_ORBIT : 255u;
                             for (uint og = 0u; og < 2u; ++og) {
-                                uchar oi = uchar((orb2 >> (og * 8u)) & 0xFFu);
-                                if (oi == 0u) continue;
-                                uint g  = sub4 * 2u + og;
+                                uint g   = sub4 * 2u + og;
+                                uint lo8 = (uint(orb2) >> (og * 8u)) & 0xFFu;
+                                uint oi  = is_10b ? scar_core_e8h10_unpack_oi(lo8, uint(aux16), g) : lo8;
+                                if (oi == 0u || oi > max_oi) continue;
                                 uint h4 = scar_core_e8h_unpack_h4(uint(hp), og);
-                                uint rm = scar_core_e8_ms_unpack_octad(uint(rot16), g);
+                                uint rm = is_holo4 ? scar_core_e8_ms_unpack_octad(uint(aux16), g) : 0u;
                                 float4 lv0, lv1;
                                 msl_qw4_e8h_sram_octad_f32(s_lut, oi, h4, rm, lv0, lv1);
                                 ulong xb4 = ulong(cb) * 16UL + ulong(g) * 2UL;
@@ -10905,14 +10941,14 @@ kernel void k_qw4_block_gemm(
 }
 
 #if (!defined(SCAR_MSL_ENABLE_SGM) || (SCAR_MSL_ENABLE_SGM != 0)) && defined(__METAL_VERSION__) && (__METAL_VERSION__ >= 230)
-/* Kernel QW4-2e (Stage 2F-2 / Wave 2J-4 / Wave U2B): Unified Apple7+ simdgroup_matrix<half,8,8> SRAM-Tiled SC2DSCAR v2 Prefill GEMM.
- * Supports ALL codecs 0..8 (D4_VQ4, GOSSET_E8 [+E8-MS], INT4_BLK64, Twisted-E8 [3..6], E8H [7..8]), FWHT_WIDE,
+/* Kernel QW4-2e (Stage 2F-2 / Wave 2J-4 / Wave U2B / Wave U2C-1): Unified Apple7+ simdgroup_matrix<half,8,8> SRAM-Tiled SC2DSCAR v2 Prefill GEMM.
+ * Supports ALL codecs 0..9 (D4_VQ4, GOSSET_E8 [+E8-MS], INT4_BLK64, Twisted-E8 [3..6], E8H [7..9]), FWHT_WIDE,
  * COL_SPIKE_FP16, SCALE_TILE512, AND low-rank scar (2-bit & INT4_SCAR, r <= 64).
  * 64 rows/TG x up to 64 tokens/TG (4 SGs x 32x32 when t_cnt>32, 4x1 16x32 half-skip when t_cnt<=32),
  * 21,616 B SRAM (<= 21,840 B, 3 TG/core on M2), OUT_STRIDE=68 (0-byte bank-conflict padding), MTLMathModeSafe.
  * Strict Law-7 guarantees: per-token tile_e span<=8, positive-normal FP16 block scale [2^-14..2^12) (INT4) / [2^-12..2^12) (lattice),
  * pre- & post-(scar+spike) per-cell Holder guard (X + rotated-W s_row_wsub) + bijective 0x7FC00000u cold-cell handoff to Step C (0 WAW race!).
- * Buffer slots match k_qw4_block_gemm identically (0..18).
+ * Buffer slots match k_qw4_block_gemm identically (0..19).
  * Grid = (min((rows+63)/64, 32768), num_chunks, 1), tg_size = 128. */
 kernel void k_qw4_block_gemm_i4_sgm(
     constant ScarGpuBlockGemvParams&   standalone_gp [[buffer(0)]],
@@ -10934,6 +10970,7 @@ kernel void k_qw4_block_gemm_i4_sgm(
     device const uchar*                blob_base3    [[buffer(16)]],
     device const uint*                 assign_dst    [[buffer(17)]],
     device const uint*                 moe_meta      [[buffer(18)]],
+    device const uint4*                e8h10_lut4    [[buffer(19)]],
     uint2 tg_pos   [[threadgroup_position_in_grid]],
     uint2 num_tgs  [[threadgroups_per_grid]],
     uint  tid      [[thread_index_in_threadgroup]],
@@ -10975,7 +11012,7 @@ kernel void k_qw4_block_gemm_i4_sgm(
 
     device const float4* e8_lut4 = reinterpret_cast<device const float4*>(e8_lut);
     device const float4* d4_lut4 = reinterpret_cast<device const float4*>(d4_lut);
-    msl_qw4_init_lat_lut_smem(gp.codec_mode, e8_lut4, d4_lut4, s_lut, tid, tg_size);
+    msl_qw4_init_lat_lut_smem(gp.codec_mode, e8_lut4, d4_lut4, e8h10_lut4, s_lut, tid, tg_size);
 
     uint sg_id = tid >> 5;
     uint lane  = tid & 31u;
@@ -11166,25 +11203,30 @@ kernel void k_qw4_block_gemm_i4_sgm(
                                         if (pass == 0u) row_ws0 += ws_step;
                                         else            row_ws1 += ws_step;
                                     }
-                                } else if (scar_core_sci2d_is_e8h(gp.codec_mode) != 0) {
-                                    ushort orb2 = *(reinterpret_cast<device const ushort*>(blob + coff + ulong(sub4) * 2UL));
-                                    if (orb2 == 0u) {
+                                } else if (scar_core_sci2d_is_e8h(gp.codec_mode) != 0 ||
+                                           scar_core_sci2d_is_e8h10(gp.codec_mode) != 0) {
+                                    ushort orb2   = *(reinterpret_cast<device const ushort*>(blob + coff + ulong(sub4) * 2UL));
+                                    bool   is_10b = (scar_core_sci2d_is_e8h10(gp.codec_mode) != 0);
+                                    ushort aux16  = (has_wsub || is_10b)
+                                        ? *(reinterpret_cast<device const ushort*>(blob + ulong(gp.shells_offset) + ulong(blk) * 2UL))
+                                        : ushort(0u);
+                                    uint hi4 = is_10b ? ((uint(aux16) >> (sub4 * 4u)) & 0xFu) : 0u;
+                                    if ((uint(orb2) | hi4) == 0u) {
                                         w_valid = false;
                                     } else {
-                                        uchar  hp    = blob[coff + 8UL + ulong(sub4)];
-                                        ushort rot16 = has_wsub
-                                            ? *(reinterpret_cast<device const ushort*>(blob + ulong(gp.shells_offset) + ulong(blk) * 2UL))
-                                            : ushort(0u);
+                                        uchar hp     = blob[coff + 8UL + ulong(sub4)];
+                                        uint  max_oi = is_10b ? SCAR_E8H10_MAX_ORBIT : 255u;
                                         float ws_step = 0.0f;
                                         for (uint og = 0u; og < 2u; ++og) {
-                                            uchar oi = uchar((orb2 >> (og * 8u)) & 0xFFu);
-                                            if (oi == 0u) {
+                                            uint g   = sub4 * 2u + og;
+                                            uint lo8 = (uint(orb2) >> (og * 8u)) & 0xFFu;
+                                            uint oi  = is_10b ? scar_core_e8h10_unpack_oi(lo8, uint(aux16), g) : lo8;
+                                            if (oi == 0u || oi > max_oi) {
                                                 w4[og * 2u + 0u] = half4(0.0h);
                                                 w4[og * 2u + 1u] = half4(0.0h);
                                             } else {
-                                                uint g  = sub4 * 2u + og;
                                                 uint h4 = scar_core_e8h_unpack_h4(uint(hp), og);
-                                                uint rm = scar_core_e8_ms_unpack_octad(uint(rot16), g);
+                                                uint rm = has_wsub ? scar_core_e8_ms_unpack_octad(uint(aux16), g) : 0u;
                                                 float4 lv0, lv1;
                                                 msl_qw4_e8h_sram_octad_f32(s_lut, oi, h4, rm, lv0, lv1);
                                                 float4 fv0 = lv0 * sc_f;

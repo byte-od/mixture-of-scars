@@ -1969,6 +1969,7 @@ size_t scar_sci2d_pack_precomputed_to_buf(
     if (((subflags & SCAR_SCI2D_SUBFLAG_PER_RANK_GAMMA) != 0u) != (spec->scar_rank > 0u)) return 0u;
     if (has_i4_scar && spec->scar_rank == 0u) return 0u;
     if (has_e8_ms && spec->codec_mode != SCAR_SCI2D_CODEC_GOSSET_E8) return 0u;
+    if (scar_core_sci2d_is_e8h10(spec->codec_mode) != 0 && !has_fwht_w) return 0u;
     if (has_fwht_w && scar_core_sci2d_fwht_wide_width(spec->cols) == 0u) return 0u;
     if (has_tile512 && (!has_f16_sc || scar_core_sci2d_fwht_wide_width(spec->cols) == 0u)) return 0u;
     if (has_col_sp && (spec->num_col_spikes == 0u || spec->num_col_spikes > spec->cols)) return 0u;
@@ -2122,7 +2123,7 @@ void scar_sci2d_default_ext_config(ScarSci2DExtConfig* cfg, uint32_t codec_mode)
     cfg->codec_mode        = codec_mode;
     cfg->use_fp16_scales   = 1u;
     cfg->use_e8_multishell = (codec_mode == SCAR_SCI2D_CODEC_GOSSET_E8) ? 1u : 0u;
-    cfg->use_fwht_wide     = 0u;
+    cfg->use_fwht_wide     = (scar_core_sci2d_is_e8h10(codec_mode) != 0) ? 1u : 0u;
     cfg->scar_rank         = 0u;
     cfg->use_int4_scar     = 0u;
     cfg->num_col_spikes    = 0u;
@@ -2632,15 +2633,15 @@ static void scar_ext_quant_twisted_e8_blk64(
     if (out_sc_f16) *out_sc_f16 = use_fp16_sc ? best_sc_h : 0u;
 }
 
-/* Exact scale-invariant shell-hoisted Construction-A E8H Block-64 quantizer (unified E8H_12B & HOLO4_E8H_14B).
- * Collapses orientations into 6 norm-shell winners per octad (||P_m v||^2 independent of m), exploits antipodal
- * symmetry h in 0..7 (2x faster Hamming search), applies LS FP16 polish, and enforces Law-1 canonical vacuum. */
+/* Exact scale-invariant shell-hoisted Construction-A E8H Block-64 quantizer (unified E8H_12B, HOLO4_E8H_14B & E8H_14B_PURE).
+ * Uses compile-time shell ranges, bit-exact 8-point FWHT for RM(1,3) antipodal search (24 vs 64 flops/orbit),
+ * LS FP16 polish, and Law-1 canonical vacuum enforcement. */
 static void scar_ext_quant_e8h_blk64(
     const float blk[64],
     uint32_t codec_mode,
     int use_fp16_sc,
     uint8_t* out_codes,
-    uint16_t* out_rot_u16_opt,
+    uint16_t* out_aux_u16_opt,
     float* out_sc_f32,
     uint16_t* out_sc_f16,
     float* out_rec_opt
@@ -2649,45 +2650,34 @@ static void scar_ext_quant_e8h_blk64(
     double amax = 0.0, inv_amax = 0.0, rms_u = 0.0;
     if (!scar_ext_blk64_normalize_f64(blk, u_norm, &amax, &inv_amax, &rms_u)) {
         memset(out_codes, 0, 12u);
-        if (out_rot_u16_opt) *out_rot_u16_opt = 0u;
+        if (out_aux_u16_opt) *out_aux_u16_opt = 0u;
         if (out_sc_f32) *out_sc_f32 = 0.0f;
         if (out_sc_f16) *out_sc_f16 = 0u;
         if (out_rec_opt) memset(out_rec_opt, 0, 64u * sizeof(float));
         return;
     }
 
+    const int is_10b   = scar_core_sci2d_is_e8h10(codec_mode);
     const int is_holo4 = (codec_mode == SCAR_SCI2D_CODEC_HOLO4_E8H_14B) ? 1 : 0;
-    const uint32_t n_orient = is_holo4 ? SCAR_TWISTED_E8_NUM_ORIENTS : 1u;
-    const uint16_t* e8h_orbs = scar_get_canonical_e8h_orbits_u16();
-    /* First 8 RM(1,3) codewords from single-source scar_core_e8h_hamming84_mask (antipodal symmetry h^15 halves search). */
-    uint8_t h8_half[8];
-    for (uint32_t h = 0u; h < 8u; ++h) h8_half[h] = (uint8_t)scar_core_e8h_hamming84_mask(h);
-    /* Precompute shell index (n2 >> 3) - 1 in 0..5 once per orbit (depends only on oi). */
-    uint8_t oi_sh[256];
-    oi_sh[0] = 0u;
-    for (uint32_t oi = 1u; oi < 256u; ++oi) {
-        uint32_t pk = (uint32_t)e8h_orbs[oi];
-        uint32_t n2 = 0u;
-        for (uint32_t k = 0u; k < 8u; ++k) {
-            int s = scar_core_e8h_digit_to_signed_i32((pk >> (k * 2u)) & 3u);
-            n2 += (uint32_t)(s * s);
-        }
-        oi_sh[oi] = (uint8_t)((n2 >> 3) - 1u);
-    }
+    const uint32_t n_orient   = is_holo4 ? SCAR_TWISTED_E8_NUM_ORIENTS : 1u;
+    const uint32_t n_shells   = is_10b ? 8u : 6u;
+    const uint32_t max_oi_end = is_10b ? (SCAR_E8H10_MAX_ORBIT + 1u) : 256u;
+    const uint16_t* e8h_orbs  = is_10b
+        ? scar_get_canonical_e8h10_orbits_u16()
+        : scar_get_canonical_e8h_orbits_u16();
 
-    /* Collapse across orientations m into 6 norm-shell winners per octad (4x smaller stack & 4x faster scale search). */
-    double  sh_dot[8][6];
-    uint8_t sh_oi[8][6];
-    uint8_t sh_h4[8][6];
-    uint8_t sh_m[8][6];
-    double  oct_sq[8];
+    double   sh_dot[8][8];
+    uint16_t sh_oi[8][8];
+    uint8_t  sh_h4[8][8];
+    uint8_t  sh_m[8][8];
+    double   oct_sq[8];
 
     for (uint32_t g = 0u; g < 8u; ++g) {
         const double* xg = u_norm + (size_t)g * 8u;
         double osq = 0.0;
         for (int k = 0; k < 8; ++k) osq += xg[k] * xg[k];
         oct_sq[g] = osq;
-        for (int sh = 0; sh < 6; ++sh) {
+        for (uint32_t sh = 0u; sh < n_shells; ++sh) {
             sh_dot[g][sh] = -1.0;
             sh_oi[g][sh]  = 0u;
             sh_h4[g][sh]  = 0u;
@@ -2703,50 +2693,57 @@ static void scar_ext_quant_e8h_blk64(
                 scar_core_twisted_e8_butterfly_inplace_f32(m - 1u, 1, ym);
                 for (int k = 0; k < 8; ++k) ymd[k] = (double)ym[k];
             }
-            for (uint32_t oi = 1u; oi < 256u; ++oi) {
-                uint32_t pk = (uint32_t)e8h_orbs[oi];
-                uint32_t sh = (uint32_t)oi_sh[oi];
-                double z[8];
-                for (int k = 0; k < 8; ++k) {
-                    int s = scar_core_e8h_digit_to_signed_i32((pk >> (uint32_t)(k * 2)) & 3u);
-                    z[k] = (double)s * ymd[k];
-                }
-                double best_d2 = sh_dot[g][sh]; /* stored unscaled (2 * dot) until end of orient loop */
-                uint8_t best_h = 0u;
-                int improved = 0;
-                for (uint32_t h = 0u; h < 8u; ++h) {
-                    uint8_t hm = h8_half[h];
-                    double d = 0.0;
-                    for (int k = 0; k < 8; ++k) d += ((hm >> k) & 1u) ? -z[k] : z[k];
-                    double ad = fabs(d);
-                    if (ad > best_d2) {
-                        best_d2  = ad;
-                        best_h   = (d >= 0.0) ? (uint8_t)h : (uint8_t)(h ^ 15u);
-                        improved = 1;
+            for (uint32_t sh = 0u; sh < n_shells; ++sh) {
+                uint32_t oi_lo = scar_core_e8h_shell_edge_u32(sh);
+                uint32_t oi_hi = scar_core_e8h_shell_edge_u32(sh + 1u);
+                if (oi_hi > max_oi_end) oi_hi = max_oi_end;
+                double   best_d2 = sh_dot[g][sh]; /* unscaled (2 * dot) until end of orient loop */
+                uint16_t best_oi_sh = 0u;
+                uint8_t  best_h_sh  = 0u;
+                int      improved_sh = 0;
+                for (uint32_t oi = oi_lo; oi < oi_hi; ++oi) {
+                    uint32_t pk = (uint32_t)e8h_orbs[oi];
+                    double z[8];
+                    for (int k = 0; k < 8; ++k) {
+                        int s = scar_core_e8h10_digit_to_signed_i32((pk >> (uint32_t)(k * 2)) & 3u);
+                        z[k] = (double)s * ymd[k];
+                    }
+                    double t[8];
+                    scar_e8h_rm13_fwht8_f64(z, t);
+                    for (uint32_t h = 0u; h < 8u; ++h) {
+                        double d = t[h];
+                        double ad = fabs(d);
+                        if (ad > best_d2) {
+                            best_d2     = ad;
+                            best_oi_sh  = (uint16_t)oi;
+                            best_h_sh   = (d >= 0.0) ? (uint8_t)h : (uint8_t)(h ^ 15u);
+                            improved_sh = 1;
+                        }
                     }
                 }
-                if (improved) {
+                if (improved_sh) {
                     sh_dot[g][sh] = best_d2;
-                    sh_oi[g][sh]  = (uint8_t)oi;
-                    sh_h4[g][sh]  = best_h;
+                    sh_oi[g][sh]  = best_oi_sh;
+                    sh_h4[g][sh]  = best_h_sh;
                     sh_m[g][sh]   = (uint8_t)m;
                 }
             }
         }
-        for (int sh = 0; sh < 6; ++sh) {
+        for (uint32_t sh = 0u; sh < n_shells; ++sh) {
             if (sh_oi[g][sh] != 0u) sh_dot[g][sh] *= 0.5;
         }
     }
 
-    const double base_sc = (amax * rms_u) / 0.85;
+    const double base_sc = (amax * rms_u) / (is_10b ? 1.08 : 0.85);
     static const double k_sc_mults[5] = { 0.65, 0.80, 0.95, 1.12, 1.32 };
     int      found       = 0;
     double   best_mse    = 0.0;
     float    best_sc_eff = 0.0f;
     uint16_t best_sc_h   = 0u;
     float    prev_sc_eff = -1.0f;
-    uint8_t  best_oi[8]  = {0}, best_h4[8] = {0};
-    uint16_t best_rot16  = 0u;
+    uint16_t best_oi[8]  = {0};
+    uint8_t  best_h4[8]  = {0};
+    uint16_t best_aux16  = 0u;
 
     for (int si = 0; si < 5; ++si) {
         double sc_d = base_sc * k_sc_mults[si];
@@ -2763,17 +2760,19 @@ static void scar_ext_quant_e8h_blk64(
         if (!(s_u > 0.0) || !scar_isfinite_f64(s_u)) continue;
         const double s2 = s_u * s_u;
 
-        uint8_t  cand_oi[8] = {0}, cand_h4[8] = {0};
-        uint16_t cand_rot16 = 0u;
+        uint16_t cand_oi[8] = {0};
+        uint8_t  cand_h4[8] = {0};
+        uint16_t cand_aux16 = 0u;
         double   mse = 0.0;
 
         for (uint32_t g = 0u; g < 8u; ++g) {
-            double   best_oe = oct_sq[g]; /* exact vacuum oi=0, h4=0, m=0 */
-            uint8_t  boi = 0u, bh4 = 0u;
+            double   best_oe = oct_sq[g]; /* exact vacuum oi=0, h4=0, aux=0 */
+            uint16_t boi = 0u;
+            uint8_t  bh4 = 0u;
             uint32_t bm  = 0u;
-            for (int sh = 0; sh < 6; ++sh) {
+            for (uint32_t sh = 0u; sh < n_shells; ++sh) {
                 if (sh_oi[g][sh] == 0u || !(sh_dot[g][sh] > 0.0)) continue;
-                double oe = oct_sq[g] + s2 * (2.0 * (double)(sh + 1)) - 2.0 * s_u * sh_dot[g][sh];
+                double oe = oct_sq[g] + s2 * (2.0 * (double)(sh + 1u)) - 2.0 * s_u * sh_dot[g][sh];
                 if (oe < 0.0) oe = 0.0;
                 if (oe < best_oe) {
                     best_oe = oe;
@@ -2784,7 +2783,11 @@ static void scar_ext_quant_e8h_blk64(
             }
             cand_oi[g] = boi;
             cand_h4[g] = (boi != 0u) ? bh4 : 0u;
-            if (is_holo4 && boi != 0u) cand_rot16 |= (uint16_t)((bm & 3u) << (2u * g));
+            if (is_holo4 && boi != 0u) {
+                cand_aux16 |= (uint16_t)((bm & 3u) << (2u * g));
+            } else if (is_10b && boi != 0u) {
+                cand_aux16 |= (uint16_t)(((boi >> 8u) & 3u) << (2u * g));
+            }
             mse += best_oe;
         }
 
@@ -2793,15 +2796,15 @@ static void scar_ext_quant_e8h_blk64(
             best_mse    = mse;
             best_sc_eff = sc_eff;
             best_sc_h   = sc_h;
-            best_rot16  = cand_rot16;
-            memcpy(best_oi, cand_oi, 8u);
-            memcpy(best_h4, cand_h4, 8u);
+            best_aux16  = cand_aux16;
+            memcpy(best_oi, cand_oi, sizeof(best_oi));
+            memcpy(best_h4, cand_h4, sizeof(best_h4));
         }
     }
 
     if (!found) {
         memset(out_codes, 0, 12u);
-        if (out_rot_u16_opt) *out_rot_u16_opt = 0u;
+        if (out_aux_u16_opt) *out_aux_u16_opt = 0u;
         if (out_sc_f32) *out_sc_f32 = 0.0f;
         if (out_sc_f16) *out_sc_f16 = 0u;
         if (out_rec_opt) memset(out_rec_opt, 0, 64u * sizeof(float));
@@ -2813,8 +2816,12 @@ static void scar_ext_quant_e8h_blk64(
     const double best_su = (double)best_sc_eff * inv_amax;
     for (uint32_t g = 0u; g < 8u; ++g) {
         float w8[8];
-        uint32_t rm = scar_core_e8_ms_unpack_octad((uint32_t)best_rot16, g);
-        scar_core_e8h_decode_octad_f32((uint32_t)best_oi[g], (uint32_t)best_h4[g], rm, w8);
+        uint32_t pk = (uint32_t)e8h_orbs[best_oi[g]];
+        scar_core_e8h10_decode_pack_octad_f32(pk, (uint32_t)best_h4[g], w8);
+        if (is_holo4 && best_oi[g] != 0u) {
+            uint32_t rm = scar_core_e8_ms_unpack_octad((uint32_t)best_aux16, g);
+            if (rm != 0u) scar_core_twisted_e8_butterfly_inplace_f32(rm - 1u, 0, w8);
+        }
         for (int j = 0; j < 8; ++j) {
             double qv = (double)w8[j];
             best_q[(size_t)g * 8u + (size_t)j] = qv;
@@ -2826,11 +2833,13 @@ static void scar_ext_quant_e8h_blk64(
     scar_ext_blk64_ls_polish_and_rec(
         u_norm, best_q, amax, inv_amax, best_mse, use_fp16_sc, &best_sc_eff, &best_sc_h, out_rec_opt);
 
-    memcpy(out_codes, best_oi, 8u);
+    for (uint32_t g = 0u; g < 8u; ++g) {
+        out_codes[g] = (uint8_t)(best_oi[g] & 0xFFu);
+    }
     for (uint32_t k = 0u; k < 4u; ++k) {
         out_codes[8u + k] = (uint8_t)((best_h4[k * 2u] & 0x0Fu) | ((best_h4[k * 2u + 1u] & 0x0Fu) << 4u));
     }
-    if (out_rot_u16_opt) *out_rot_u16_opt = is_holo4 ? best_rot16 : 0u;
+    if (out_aux_u16_opt) *out_aux_u16_opt = (is_holo4 || is_10b) ? best_aux16 : 0u;
     if (out_sc_f32) *out_sc_f32 = best_sc_eff;
     if (out_sc_f16) *out_sc_f16 = use_fp16_sc ? best_sc_h : 0u;
 }
@@ -2964,21 +2973,22 @@ static inline void scar_ext_quant_twisted_e8_store_blk64(
     float* r_dst
 ) {
     float sc_f = 0.0f;
-    uint16_t sc_h = 0u, rot16 = 0u;
-    const int has_rot = scar_core_sci2d_has_rot_sel_u16(ctx->codec_mode);
-    if (scar_core_sci2d_is_e8h(ctx->codec_mode) != 0) {
+    uint16_t sc_h = 0u, aux16 = 0u;
+    const int has_aux = scar_core_sci2d_has_aux_u16(ctx->codec_mode, 0u);
+    if (scar_core_sci2d_is_e8h(ctx->codec_mode) != 0 ||
+        scar_core_sci2d_is_e8h10(ctx->codec_mode) != 0) {
         scar_ext_quant_e8h_blk64(
             in64, ctx->codec_mode, ctx->use_f16_sc,
-            c_dst, has_rot ? &rot16 : NULL, &sc_f, &sc_h, r_dst);
+            c_dst, has_aux ? &aux16 : NULL, &sc_f, &sc_h, r_dst);
     } else {
         scar_ext_quant_twisted_e8_blk64(
             in64, ctx->codec_mode, ctx->use_f16_sc,
-            c_dst, has_rot ? &rot16 : NULL, &sc_f, &sc_h, r_dst);
+            c_dst, has_aux ? &aux16 : NULL, &sc_f, &sc_h, r_dst);
     }
     if (ctx->use_f16_sc) ctx->out_scales_f16_opt[blk] = sc_h;
     else                 ctx->out_scales_f32_opt[blk] = sc_f;
-    if (has_rot && ctx->out_shells_opt != NULL) {
-        ctx->out_shells_opt[blk] = rot16;
+    if (has_aux && ctx->out_shells_opt != NULL) {
+        ctx->out_shells_opt[blk] = aux16;
     }
 }
 
@@ -3025,7 +3035,8 @@ static void scar_ext_quant_row_worker(size_t chunk_idx, size_t total_chunks, voi
                     if (ctx->use_f16_sc) ctx->out_scales_f16_opt[blk] = sc_h;
                     else                 ctx->out_scales_f32_opt[blk] = sc_f;
                 } else if (scar_core_sci2d_is_twisted_e8(ctx->codec_mode) != 0 ||
-                           scar_core_sci2d_is_e8h(ctx->codec_mode) != 0) {
+                           scar_core_sci2d_is_e8h(ctx->codec_mode) != 0 ||
+                           scar_core_sci2d_is_e8h10(ctx->codec_mode) != 0) {
                     scar_ext_quant_twisted_e8_store_blk64(ctx, blk, tile + tb * 64u, c_dst, r_dst);
                 } else {
                     int use_e8 = (ctx->codec_mode == SCAR_SCI2D_CODEC_GOSSET_E8) ? 1 : 0;
@@ -3368,6 +3379,7 @@ size_t scar_sci2d_encode_extended_to_buf(
     uint32_t fwht_w = (cfg->use_fwht_wide != 0u) ? scar_core_sci2d_fwht_wide_width(cols) : 0u;
     int use_fwht_w  = (fwht_w != 0u) ? 1 : 0;
     if (cfg->use_fwht_wide != 0u && !use_fwht_w) return 0u;
+    if (scar_core_sci2d_is_e8h10(cfg->codec_mode) != 0 && !use_fwht_w) return 0u;
     if (use_e8_ms && cfg->codec_mode != SCAR_SCI2D_CODEC_GOSSET_E8) return 0u;
     if (cfg->num_col_spikes > cols) return 0u;
 
@@ -3886,6 +3898,7 @@ int scar_block_view_v6_bind(
     int has_e8_ms     = ((subflags & SCAR_SCI2D_SUBFLAG_E8_MULTISHELL) != 0u) ? 1 : 0;
     int is_twisted    = scar_core_sci2d_is_twisted_e8(hdr.codec_mode);
     int is_e8h        = scar_core_sci2d_is_e8h(hdr.codec_mode);
+    int is_e8h10      = scar_core_sci2d_is_e8h10(hdr.codec_mode);
     int has_aux_u16   = scar_core_sci2d_has_aux_u16(hdr.codec_mode, subflags);
     int has_i4_scar   = ((subflags & SCAR_SCI2D_SUBFLAG_INT4_SCAR) != 0u) ? 1 : 0;
     int has_fwht_wide = ((subflags & SCAR_SCI2D_SUBFLAG_FWHT_WIDE) != 0u) ? 1 : 0;
@@ -3903,7 +3916,10 @@ int scar_block_view_v6_bind(
     if (has_adapt_d4 && hdr.codec_mode != SCAR_SCI2D_CODEC_D4_VQ4) return -1;
     if (has_f16_sc && (has_adapt_d4 || has_blk_mean)) return -1;
     if (has_e8_ms && (hdr.codec_mode != SCAR_SCI2D_CODEC_GOSSET_E8 || has_adapt_d4)) return -1;
-    if ((is_twisted || is_e8h) && (subflags & ~SCAR_SCI2D_SUBFLAG_GEMV_SUPPORTED_MASK) != 0u) {
+    if ((is_twisted || is_e8h || is_e8h10) && (subflags & ~SCAR_SCI2D_SUBFLAG_GEMV_SUPPORTED_MASK) != 0u) {
+        return -1;
+    }
+    if (is_e8h10 && !has_fwht_wide) {
         return -1;
     }
     if (has_tile512) {
@@ -4138,6 +4154,18 @@ int scar_block_view_v6_bind(
                     }
                 }
             }
+        } else if (is_e8h10) {
+            if (is_g0) return -1;
+            const uint8_t* cb_p = out_view->codes_u8 + (size_t)b * 12u;
+            uint16_t hi16 = scar_ld_u16(out_view->e8_shells_u16 + (size_t)b * 2u);
+            for (uint32_t o = 0u; o < 8u; ++o) {
+                uint32_t oi = scar_core_e8h10_unpack_oi((uint32_t)cb_p[o], (uint32_t)hi16, o);
+                if (oi > SCAR_E8H10_MAX_ORBIT) return -1;
+                if (oi == 0u) {
+                    uint32_t h4 = scar_core_e8h_unpack_h4((uint32_t)cb_p[8u + (o >> 1)], o);
+                    if (h4 != 0u) return -1;
+                }
+            }
         }
         if (has_blk_mean) {
             uint16_t mh = scar_ld_u16(out_view->block_means_f16 + (size_t)b * 2u);
@@ -4310,6 +4338,17 @@ static void scar_sci2d_decode_raw_lattice64(
             uint32_t h4 = scar_core_e8h_unpack_h4((uint32_t)cb[8u + (o >> 1)], o);
             uint32_t rm = scar_core_e8_ms_unpack_octad((uint32_t)rot16, o);
             scar_core_e8h_decode_octad_f32((uint32_t)oi, h4, rm, lat + (size_t)o * 8u);
+        }
+    } else if (scar_core_sci2d_is_e8h10(view->hdr.codec_mode) != 0) {
+        const uint16_t* e8h10_orbs = scar_get_canonical_e8h10_orbits_u16();
+        const uint8_t* cb   = view->codes_u8 + (size_t)blk * 12u;
+        const uint16_t hi16 = (view->e8_shells_u16 != NULL)
+            ? scar_ld_u16(view->e8_shells_u16 + (size_t)blk * 2u) : 0u;
+        for (uint32_t o = 0u; o < 8u; ++o) {
+            uint32_t oi = scar_core_e8h10_unpack_oi((uint32_t)cb[o], (uint32_t)hi16, o);
+            uint32_t h4 = scar_core_e8h_unpack_h4((uint32_t)cb[8u + (o >> 1)], o);
+            uint32_t pk = (oi <= SCAR_E8H10_MAX_ORBIT) ? (uint32_t)e8h10_orbs[oi] : 0xFFFFu;
+            scar_core_e8h10_decode_pack_octad_f32(pk, h4, lat + (size_t)o * 8u);
         }
     } else if (view->hdr.codec_mode == SCAR_SCI2D_CODEC_D4_VQ4) {
         const uint8_t* d4_base = view->d4_lut256;
