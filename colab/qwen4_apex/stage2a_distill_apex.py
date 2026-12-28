@@ -1181,7 +1181,8 @@ def main() -> None:
 
     torch.set_grad_enabled(False)
     if torch.cuda.is_available():
-        torch.backends.cuda.matmul.allow_tf32 = True
+        torch.backends.cuda.matmul.allow_tf32 = False
+        torch.backends.cudnn.allow_tf32 = False
 
     if args.self_test:
         run_stage2a_self_test(args.lib_path)

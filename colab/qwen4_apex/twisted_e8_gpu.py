@@ -946,14 +946,14 @@ def moe_route_topk_tsallis15_gpu(z: torch.Tensor, top_k: int) -> Tuple[torch.Ten
 
 @torch.no_grad()
 def build_twisted_q_matrices(device: torch.device) -> torch.Tensor:
-    """Build exact [4, 8, 8] FP32 orthogonal matrices Q_m = S_2 S_1 S_0 matching scar_math_2e_core.inc."""
-    Q = torch.zeros((4, 8, 8), dtype=torch.float32, device=device)
-    eye8 = torch.eye(8, dtype=torch.float32, device=device)
+    """Build exact [4, 8, 8] FP32 orthogonal matrices Q_m = S_2 S_1 S_0 in FP64 (TF32-immune) matching scar_math_2e_core.inc."""
+    Q = torch.zeros((4, 8, 8), dtype=torch.float64)
+    eye8 = torch.eye(8, dtype=torch.float64)
     for m in range(4):
         M = eye8.clone()
         for stage in range(3):
             c, s, neg_mask = TWISTED_E8_STAGE_PARAMS[stage][m]
-            S = torch.zeros((8, 8), dtype=torch.float32, device=device)
+            S = torch.zeros((8, 8), dtype=torch.float64)
             stride = 1 << stage
             p = 0
             for i in range(0, 8, stride << 1):
@@ -966,16 +966,18 @@ def build_twisted_q_matrices(device: torch.device) -> torch.Tensor:
                     S[b, b] = c
                     p += 1
             M = S @ M
-        assert (M.T @ M - eye8).abs().max().item() < 1e-5
+        assert (M.T @ M - eye8).abs().max().item() < 1e-12
         Q[m] = M
-    return Q
+    return Q.to(dtype=torch.float32, device=device).contiguous()
 
 
 @torch.no_grad()
 def precompute_twisted_dictionaries(e8_lut: torch.Tensor, Q_mats: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
-    """Precompute U2_raw [4, 241, 8] and U3_raw [241, 8] once."""
-    U2_raw = SCAR_TWISTED_E8_RHO1_F32 * torch.matmul(e8_lut.unsqueeze(0), Q_mats.transpose(-1, -2))
-    U3_raw = SCAR_TWISTED_E8_RHO2_F32 * (e8_lut @ Q_mats[1].T)
+    """Precompute U2_raw [4, 241, 8] and U3_raw [241, 8] once in exact FP64 (immune to TF32)."""
+    e8_64 = e8_lut.to(torch.float64)
+    q_64 = Q_mats.to(torch.float64)
+    U2_raw = (float(SCAR_TWISTED_E8_RHO1_F32) * torch.matmul(e8_64.unsqueeze(0), q_64.transpose(-1, -2))).to(torch.float32)
+    U3_raw = (float(SCAR_TWISTED_E8_RHO2_F32) * (e8_64 @ q_64[1].T)).to(torch.float32)
     return U2_raw.contiguous(), U3_raw.contiguous()
 
 
@@ -997,7 +999,7 @@ def build_lattice_gpu_ctx(codec: ScarCodecLib, device: torch.device) -> Dict[str
     U2_raw, U3_raw = precompute_twisted_dictionaries(e8_lut, Q_mats)
     eye8 = torch.eye(8, dtype=torch.float32, device=device)
     R_holo = torch.cat((eye8.unsqueeze(0), Q_mats[:3]), dim=0).contiguous()  # [4, 8, 8]: I, Q0, Q1, Q2
-    U1_joint = torch.matmul(e8_lut.unsqueeze(0), R_holo.transpose(-1, -2)).contiguous()  # [4, 241, 8]
+    U1_joint = torch.matmul(e8_lut.to(torch.float64).unsqueeze(0), R_holo.to(torch.float64).transpose(-1, -2)).to(torch.float32).contiguous()  # [4, 241, 8]
     pos_u8, neg_u8 = _get_e8_antipodal_half_indices(e8_lut)
     pos_l = pos_u8.long()
 

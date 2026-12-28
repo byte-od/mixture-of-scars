@@ -3518,10 +3518,12 @@ def main() -> None:
     ap.add_argument("--lib-path", default=None)
     args = ap.parse_args()
 
-    # Process-wide zero-autograd & A100/Blackwell TF32 matmul enablement
+    # Process-wide zero-autograd & exact IEEE-754 FP32 matmuls (keep BF16 Tensor Cores + Triton tf32x3 fast,
+    # while blocking 10-bit TF32 truncation in FP32 Hessian/LDLQ/Schur algebra on Ampere+ GPUs!)
     torch.set_grad_enabled(False)
     if torch.cuda.is_available():
-        torch.backends.cuda.matmul.allow_tf32 = True
+        torch.backends.cuda.matmul.allow_tf32 = False
+        torch.backends.cudnn.allow_tf32 = False
 
     ncpu = os.cpu_count() or 4
     pack_w = _default_pack_workers()
