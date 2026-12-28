@@ -3191,8 +3191,8 @@ static const Qw4MetalSharedCtx* qw4_get_shared_metal_ctx(void) {
                 [req addObject:@"k_qw4_block_gemm_i4_sgm"];
                 [req addObject:@"k_qw4_raw_f16_gemm_sgm"];
             }
-            c->lib = scar_metal_load_library_common(
-                c->device, (const void*)&scar_qw4_metal_anchor_symbol, "ScarQw4Metal", req);
+            c->lib = scar_metal_load_library_domain(
+                c->device, (const void*)&scar_qw4_metal_anchor_symbol, "ScarQw4Metal", "scar_qw4", req);
             if (c->lib == nil) { delete c; return; }
 
             c->pso_embed            = scar_metal_make_pso_common(c->device, c->lib, "k_qw4_embed_lookup", "ScarQw4Metal");
@@ -3288,10 +3288,7 @@ static int qw4_load_psos(ScarQw4MetalEngine* eng) {
 extern "C" {
 
 int scar_qw4_metal_is_available(void) {
-    @autoreleasepool {
-        id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
-        return (dev != nil) ? 1 : 0;
-    }
+    return scar_metal_probe_device_available();
 }
 
 int scar_qw4_metal_block_gemv_f32(

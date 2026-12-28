@@ -2,9 +2,9 @@
  * native/include/scar_api.h
  *
  * Unified Stable C ABI ("extern C") across all 4 Sovereign Native Layers:
- *   1. libscar_codec       (C99/C11 + Arm NEON + AVX2/FMA + Zarr v3 + Containers + Reference CPU Infer)
- *   2. libscar_corpus      (C99/C++20 .scarshard DMA + PPMI-1.5 Jacobi-SVD Seed + Suffix-Automaton Forensic)
- *   3. libscar_metal_infer (ObjC++ + Metal AOT/JIT + MTLBuffer bytesNoCopy crystal_only < 1.5 GiB Mac)
+ *   1. libscar_core/codec  (C99/C11 + Arm NEON + AVX2/FMA + Zarr v3 + Containers + Scientific Codec)
+ *   2. libscar_titan       (C99/C++20 .sfield.scar v9/10 + .scarshard + PPMI-1.5 + Reference CPU Infer)
+ *   3. libscar_{codec,titan,qw4}_metal (ObjC++ + 3 Domain Metal AOT/JIT + MTLBuffer bytesNoCopy Zero-Copy)
  *   4. libscar_titan_cuda  (C++20 + CUDA C++/PTX/WMMA Unpruned Titan Training & Inference)
  *
  * Strictly Zero-PyTorch, Zero-Python, Zero-NumPy, Zero-Autograd, Zero-Gaussian, Zero-Sync.
@@ -571,7 +571,7 @@ typedef struct {
 void scar_auto_grow_default_config(ScarAutoGrowConfig* cfg, uint32_t d_model_init, uint32_t total_steps);
 
 /* ============================================================================
- * 3. Phase 1: libscar_metal_infer (Apple Silicon Zero-Copy bytesNoCopy Crystal-Only)
+ * 3. Phase 1: libscar_{titan,codec}_metal (Apple Silicon Zero-Copy bytesNoCopy Crystal-Only)
  * ============================================================================ */
 
 typedef struct ScarMetalEngine ScarMetalEngine;
@@ -583,6 +583,7 @@ size_t scar_metal_allocated_bytes(const ScarMetalEngine* eng);
 int  scar_metal_is_zero_copy_verified(const ScarMetalEngine* eng);
 
 int  scar_metal_is_available(void);
+int  scar_titan_metal_is_available(void);
 int  scar_metal_bus_state_init(const ScarMetalEngine* eng, uint32_t batch_size, ScarBusStateO1* out_st);
 void scar_metal_bus_state_free(ScarBusStateO1* st);
 

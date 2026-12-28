@@ -19,10 +19,10 @@ body:
     attributes:
       label: Component
       options:
-        - "libscar_codec (C11/SIMD & Containers)"
+        - "libscar_core / libscar_codec / libscar_titan / libscar_qw4 (C11/SIMD & Containers)"
         - "Scientific Codec (SC2DSCAR / SCARNDv1 / SZR6 v2 / Oblique)"
         - "SCache O(1) & .uscar v2"
-        - "Apple Metal Zero-Copy (libscar_metal_infer)"
+        - "Apple Metal Zero-Copy (libscar_{codec,titan,qw4}_metal)"
         - "NVIDIA CUDA 80GB (libscar_titan_cuda / scar_train)"
         - "CLI (scar-cli / scar_lean / scar-physics-bench)"
         - "Build / CI / Documentation"

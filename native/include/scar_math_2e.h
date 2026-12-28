@@ -1763,13 +1763,6 @@ SCAR_HD float scar_p3d_terminal_ot_loss_and_grad_f32(
     return scar_clamp_f64_to_f32(fmin(loss_k, SCAR_TSALLIS15_LOSS_CAP_F64) * inv_n);
 }
 
-/* Wave 2K-1 R2 DRY: UBSan float-cast-overflow-safe FP64 -> FP32 !ginv_ok Biorth fallback wrapper (C99 == CUDA).
- * Guards qNaN/sNaN/+-Inf via bit-level scar_isfinite_f64 and |g_val| >= 1.0 (incl. |g_val| > FLT_MAX) BEFORE float cast. */
-SCAR_HD float scar_qw4_biorth_fallback_g2_f64(double g_val) {
-    if (!scar_isfinite_f64(g_val) || g_val <= -1.0 || g_val >= 1.0) return 1.0f;
-    return scar_core_qw4_biorth_fallback_g2_f32((float)g_val);
-}
-
 #ifdef __cplusplus
 }
 #endif

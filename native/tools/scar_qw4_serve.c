@@ -2,7 +2,7 @@
  * native/tools/scar_qw4_serve.c
  *
  * Route 1 PoC (Qwen4-35B-SCache, Paper 2b) Sovereign Native C11 POSIX HTTP/1.1 Server:
- *   - Zero external dependencies (pure C11 POSIX sockets + libscar_codec [+ libscar_metal_infer])
+ *   - Zero external dependencies (pure C11 POSIX sockets + libscar_{qw4,codec,core} [+ libscar_qw4_metal])
  *   - Localhost 127.0.0.1 default fail-closed binding with strict header/body caps & timeouts
  *   - OpenAI-compatible endpoints:
  *       * GET  /health
@@ -19,6 +19,7 @@
 #endif
 
 #include "scar_qw4_tool_common.h"
+#include "scar_qw4_internal.h"
 
 #include <arpa/inet.h>
 #include <ctype.h>

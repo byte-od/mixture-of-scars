@@ -1,8 +1,8 @@
 """
 colab/qwen4_apex/scar_codec_bridge.py
 
-Zero-dependency (stdlib-only) ctypes bridge to sovereign `libscar_codec`
-(`native/build/libscar_codec.so` on Linux, `.dylib` on macOS).
+Zero-dependency (stdlib-only) ctypes bridge to sovereign `libscar_{core,codec,qw4}`
+(`native/build/libscar_{core,codec,qw4}.so` on Linux, `.dylib` on macOS).
 
 Guarantees 100% Law-1 container integrity:
   - True read-only zero-copy `scar_mmap_open` + `memoryview_at` with active-view
@@ -137,7 +137,7 @@ SCAR_EXP2_HORNER_C6_F32            = 0.00017071
 SCAR_APEX_COL_IMP_ALPHA_F32        = 0.5   # LDLQ-paired Ruiz exponent (softer than RTN C11 default 0.75)
 SCAR_QW4_MAX_PLE_SHARDS            = 4096
 SCAR_QW4_MAX_EXPERTS               = 4096  # Mirror of scar_qw4_containers.h SCAR_QW4_MAX_EXPERTS
-SCAR_MOE_MAX_TOPK                  = 8     # Mirror of scar_math_2e_core.inc SCAR_MOE_MAX_TOPK
+SCAR_MOE_MAX_TOPK                  = 8     # Mirror of scar_qw4_math.inc SCAR_MOE_MAX_TOPK
 SCAR_MOE_MAX_SLAB_ENTRIES          = 16384 # Mirror of scar_qw4_containers.c scar_qw4_validate_moe_slab
 
 SCAR_TWISTED_E8_RHO1_F32           = 0.5625   # Exact dyadic 9/16
@@ -1298,25 +1298,88 @@ def _as_c_ptr(obj: Any) -> Tuple[int, Any]:
 
 
 # =============================================================================
-# libscar_codec Bridge
+# libscar_{core,codec,qw4} Bridge
 # =============================================================================
+
+class _ModularLibProxy:
+    """Routes each ctypes symbol to its exact owning shared library (macOS two-level namespace + Linux ELF safe)."""
+
+    def __init__(self, core_lib: ctypes.CDLL, codec_lib: ctypes.CDLL, qw4_lib: ctypes.CDLL):
+        self._libs = (qw4_lib, codec_lib, core_lib)
+        self._cache: Dict[str, Any] = {}
+
+    def __getattr__(self, name: str) -> Any:
+        if name.startswith("__") and name.endswith("__"):
+            raise AttributeError(name)
+        cached = self._cache.get(name)
+        if cached is not None:
+            return cached
+        for h in self._libs:
+            try:
+                fn = h[name]
+            except AttributeError:
+                continue
+            self._cache[name] = fn
+            return fn
+        raise AttributeError(f"Symbol '{name}' not found in libscar_{{qw4,codec,core}}")
+
 
 class ScarCodecLib:
     def __init__(self, lib_path: Optional[str] = None):
+        repo_root = Path(__file__).resolve().parents[2]
+        ext = "dylib" if sys.platform == "darwin" else "so"
+        alt_ext = "so" if ext == "dylib" else "dylib"
+
+        candidate_dirs: List[Path] = []
+        explicit_file: Optional[Path] = None
         if lib_path is None:
-            repo_root = Path(__file__).resolve().parents[2]
-            names = ("libscar_codec.dylib", "libscar_codec.so") if sys.platform == "darwin" else ("libscar_codec.so", "libscar_codec.dylib")
-            for nm in names:
-                c = repo_root / "native" / "build" / nm
-                if c.is_file():
-                    lib_path = str(c)
+            candidate_dirs.append(repo_root / "native" / "build")
+        else:
+            p = Path(lib_path)
+            if p.is_dir():
+                candidate_dirs.append(p)
+            elif p.is_file():
+                explicit_file = p
+                candidate_dirs.append(p.parent)
+                resolved_parent = p.resolve().parent
+                if resolved_parent != p.parent:
+                    candidate_dirs.append(resolved_parent)
+            else:
+                raise FileNotFoundError(
+                    f"Scar native shared library path not found: {lib_path}. "
+                    "Build via `make -C native CC=gcc build/libscar_qw4.so`."
+                )
+
+        p_core = p_codec = p_qw4 = None
+        for d in candidate_dirs:
+            for e in (ext, alt_ext):
+                c0 = d / f"libscar_core.{e}"
+                c1 = d / f"libscar_codec.{e}"
+                c2 = d / f"libscar_qw4.{e}"
+                if c0.is_file() and c1.is_file() and c2.is_file():
+                    p_core, p_codec, p_qw4 = c0, c1, c2
                     break
-        if lib_path is None or not os.path.isfile(lib_path):
+            if p_core is not None:
+                break
+
+        if p_core is not None and p_codec is not None and p_qw4 is not None:
+            # Topological load order (core -> codec -> qw4) with explicit per-owner symbol dispatch
+            self._core_lib  = ctypes.CDLL(str(p_core))
+            self._codec_lib = ctypes.CDLL(str(p_codec))
+            self._qw4_lib   = ctypes.CDLL(str(p_qw4))
+            self.lib_path   = str(p_qw4)
+            lib: Any = _ModularLibProxy(self._core_lib, self._codec_lib, self._qw4_lib)
+        elif explicit_file is not None:
+            # Legacy single-monolith fallback when explicitly passed an old monolithic libscar_codec
+            mono = ctypes.CDLL(str(explicit_file))
+            self._core_lib = self._codec_lib = self._qw4_lib = mono
+            self.lib_path = str(explicit_file)
+            lib = mono
+        else:
             raise FileNotFoundError(
-                "libscar_codec shared library not found. Build it first via `make -C native CC=gcc build/libscar_codec.so`."
+                "Modular native libraries (libscar_core, libscar_codec, libscar_qw4) not found in "
+                f"{candidate_dirs[0]}. Build them first via `make -C native CC=gcc build/libscar_qw4.so`."
             )
-        self.lib_path = lib_path
-        lib = ctypes.CDLL(lib_path)
         self.lib = lib
 
         # scar_mmap_open / scar_mmap_close (true read-only MAP_PRIVATE zero-copy!)
@@ -2922,6 +2985,17 @@ def run_bridge_self_test(lib_path: Optional[str] = None) -> None:
         assert leaked_mv is not None and bytes(leaked_mv[:8]) == bytes(slab[:8])
         leaked_mv.release()
         del leaked_mv
+
+        # Verify _ModularLibProxy rejects CDLL builtin attribute shadowing & resolves symlinks
+        if isinstance(codec.lib, _ModularLibProxy):
+            for bad_attr in ("_name", "_handle", "_FuncPtr", "__bogus_dunder__"):
+                assert not hasattr(codec.lib, bad_attr), f"_ModularLibProxy leaked '{bad_attr}'"
+            sym_p = Path(td) / Path(codec.lib_path).name
+            sym_p.symlink_to(Path(codec.lib_path).resolve())
+            sym_codec = ScarCodecLib(str(sym_p))
+            assert isinstance(sym_codec.lib, _ModularLibProxy)
+            assert len(sym_codec.extract_canonical_e8h_orbits_u16()) == 256
+            sym_codec.validate_raw_tensor_bytes(struct.pack("<2f", 1.0, 2.0), 1, 2, SCAR_QW4_TKIND_RAW_FP32)
 
     print(f"[scar_codec_bridge] --self-test PASS (lib={codec.lib_path}, E8=241, Dual/Race4/Triple+FWHT512 <2e-6, Law1-SC2D+Slab+ForgedCRC+refcounted-mmap OK)")
 

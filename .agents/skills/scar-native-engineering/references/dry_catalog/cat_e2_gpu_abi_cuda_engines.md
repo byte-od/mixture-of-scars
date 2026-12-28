@@ -35,36 +35,36 @@
 | `ScarGpuSzr6UnpackParams` | `native/include/scar_gpu_abi_structs.inc` | All | ABI unpack 14-dtype & patches `SZR6 v2` (`32B`) |
 | `ScarGpuObliqueProjParams` | `native/include/scar_gpu_abi_structs.inc` | All | ABI projetor oblíquo `Behrens–Scharf` em GPU (`16B`) |
 | `ScarGpuBlockGemvParams` | `native/include/scar_gpu_abi_structs.inc` | All | ABI `64B` Block-GEMV estendido `SC2DSCAR v2` |
-| `ScarGpuMoeRouteParams` | `native/include/scar_gpu_abi_structs.inc` | All | ABI `32B` roteamento MoE Top-K `<= 8` `Tsallis-1.5` |
-| `ScarGpuDeltaNetStepParams` | `native/include/scar_gpu_abi_structs.inc` | All | ABI `48B` passo recorrente `Gated DeltaNet` $\mathcal{O}(1)$ zero-`eps` |
-| `ScarGpuEngramFuseParams` | `native/include/scar_gpu_abi_structs.inc` | All | ABI `32B` fusão Layer-1 PLE/Engram `SCARENG1` |
-| `ScarGpuQw4SampleParams` | `native/include/scar_gpu_abi_structs.inc` | All | ABI `48B` amostragem `Tsallis-1.5` + `m_8` auto-temp + reativo + `0xFFFFFFFFu` vácuo + `Noble-8 QMC` |
-| `ScarGpuMoeExpertSlot` | `native/include/scar_gpu_abi_structs.inc` | All | ABI `80B` slot pré-indexado de especialista (`pool_idx` multi-pool `0..3`) em `LayerMoESlab` para despacho GPU-only Zero-Sync |
-| `ScarGpuQw4ScacheParams` | `native/include/scar_gpu_abi_structs.inc` | All | ABI `96B` passo `SCache MH` $\mathcal{O}(1)$ (`W_fast` + `ScarRingBank` + `Pinned Sinks` + `BiorthDualWheel` LOO + fase `SO(2)` + `bank_cfg`) |
-| `ScarGpuQw4ElemParams` | `native/include/scar_gpu_abi_structs.inc` | All | ABI `32B` unificada para `2^E` RMS, porta $C^1$, residual, acumulação MoE, SCache, `CALIB_ACCUM`, `MOE_WARM_COUNT` e `RAW_ACT` |
-| `ScarGpuMoeGemmChunk` | `native/include/scar_gpu_abi_structs.inc` | All | ABI `16B` descritor de micro-chunk MoE (`slot_idx`, `start_assign`, `t_cnt`, `flags`) emitido por `k_qw4_moe_group_sort` |
-| `ScarGpuMoeGroupSortParams` | `native/include/scar_gpu_abi_structs.inc` | All | ABI `48B` parâmetros de agrupamento bitônico GPU-side + geração de `ScarGpuIndirectArgs[7]` |
-| `SCAR_QW4_ELEM_MODE_RMS_2E` | `native/include/scar_math_2e_core.inc` | All | Modo `0u` de `k_qw4_elem_op` (`2^E` RMS) |
-| `SCAR_QW4_ELEM_MODE_C1_GATE_MUL` | `native/include/scar_math_2e_core.inc` | All | Modo `1u` de `k_qw4_elem_op` (porta $C^1$ MoE) |
-| `SCAR_QW4_ELEM_MODE_RES_ADD` | `native/include/scar_math_2e_core.inc` | All | Modo `2u` de `k_qw4_elem_op` (soma residual HC) |
-| `SCAR_QW4_ELEM_MODE_MOE_ACCUM` | `native/include/scar_math_2e_core.inc` | All | Modo `3u` de `k_qw4_elem_op` (acumulação Top-K + shared) |
-| `SCAR_QW4_ELEM_MODE_HC_COLLAPSE` | `native/include/scar_math_2e_core.inc` | All | Modo `4u` de `k_qw4_elem_op` (colapso médio HC) |
-| `SCAR_QW4_ELEM_MODE_SCACHE_FINISH` | `native/include/scar_math_2e_core.inc` | All | Modo `5u` de `k_qw4_elem_op` (injeção `.uscar` + porta Q) |
-| `SCAR_QW4_ELEM_MODE_HC_CONTRACT` | `native/include/scar_math_2e_core.inc` | All | Modo `6u` de `k_qw4_elem_op` (contração $2^E$ HC) |
-| `SCAR_QW4_ELEM_MODE_QSA_DEINTERLEAVE` | `native/include/scar_math_2e_core.inc` | All | Modo `7u` de `k_qw4_elem_op` (deinterleave Q+gate) |
-| `SCAR_QW4_ELEM_MODE_USCAR_CAP_OBS` | `native/include/scar_math_2e_core.inc` | All | Modo `8u` de `k_qw4_elem_op` (captura Online RRR) |
-| `SCAR_QW4_ELEM_MODE_DN_PREP_QK` | `native/include/scar_math_2e_core.inc` | All | Modo `9u` de `k_qw4_elem_op` (normalização `SatL2` Q/K + `rsqrt(kd)` DeltaNet hoisted) |
-| `SCAR_QW4_ELEM_MODE_SCACHE_PREP_Q_SO2` | `native/include/scar_math_2e_core.inc` | All | Modo `10u` de `k_qw4_elem_op` (empacotamento + rotação `SO(2)` de `Q` em `d_work_d` preservando `q_raw`) |
-| `scar_core_qw4_pack_rms_aux0` | `native/include/scar_math_2e_core.inc` | All | Empacotador retrocompatível `(has_w, skip_rms, apply_z_gate, row_stride)` em `ep.aux0` |
-| `scar_core_qw4_rms_aux0_has_w` | `native/include/scar_math_2e_core.inc` | All | Extrator `has_w` de `ep.aux0` |
-| `scar_core_qw4_rms_aux0_skip_rms` | `native/include/scar_math_2e_core.inc` | All | Extrator `skip_rms` de `ep.aux0` |
-| `scar_core_qw4_rms_aux0_apply_z_gate` | `native/include/scar_math_2e_core.inc` | All | Extrator `apply_z_gate` de `ep.aux0` |
-| `scar_core_qw4_rms_aux0_row_stride` | `native/include/scar_math_2e_core.inc` | All | Extrator `row_stride` explícito por token de `ep.aux0` |
-| `SCAR_QW4_ENGRAM_FLAG_HAS_CONV` | `native/include/scar_math_2e_core.inc` | All | Bit `0x01u` de `ScarGpuEngramFuseParams.flags` |
-| `SCAR_QW4_ENGRAM_FLAG_HAS_NORM_KEY` | `native/include/scar_math_2e_core.inc` | All | Bit `0x02u` de `ScarGpuEngramFuseParams.flags` |
-| `SCAR_QW4_ENGRAM_FLAG_HAS_NORM_QUERY` | `native/include/scar_math_2e_core.inc` | All | Bit `0x04u` de `ScarGpuEngramFuseParams.flags` |
-| `SCAR_QW4_ENGRAM_FLAG_HAS_NORM_CONV` | `native/include/scar_math_2e_core.inc` | All | Bit `0x08u` de `ScarGpuEngramFuseParams.flags` |
-| `SCAR_QW4_ENGRAM_FLAG_BATCH_CONV_ONLY` | `native/include/scar_math_2e_core.inc` | All | Bit `0x10u` de `ScarGpuEngramFuseParams.flags` para Fase 2 causal stackless em lote `k_qw4_engram_fuse` |
+| `ScarGpuMoeRouteParams` | `native/include/scar_qw4_gpu_abi.inc` | All | ABI `32B` roteamento MoE Top-K `<= 8` `Tsallis-1.5` |
+| `ScarGpuDeltaNetStepParams` | `native/include/scar_qw4_gpu_abi.inc` | All | ABI `48B` passo recorrente `Gated DeltaNet` $\mathcal{O}(1)$ zero-`eps` |
+| `ScarGpuEngramFuseParams` | `native/include/scar_qw4_gpu_abi.inc` | All | ABI `32B` fusão Layer-1 PLE/Engram `SCARENG1` |
+| `ScarGpuQw4SampleParams` | `native/include/scar_qw4_gpu_abi.inc` | All | ABI `48B` amostragem `Tsallis-1.5` + `m_8` auto-temp + reativo + `0xFFFFFFFFu` vácuo + `Noble-8 QMC` |
+| `ScarGpuMoeExpertSlot` | `native/include/scar_qw4_gpu_abi.inc` | All | ABI `80B` slot pré-indexado de especialista (`pool_idx` multi-pool `0..3`) em `LayerMoESlab` para despacho GPU-only Zero-Sync |
+| `ScarGpuQw4ScacheParams` | `native/include/scar_qw4_gpu_abi.inc` | All | ABI `96B` passo `SCache MH` $\mathcal{O}(1)$ (`W_fast` + `ScarRingBank` + `Pinned Sinks` + `BiorthDualWheel` LOO + fase `SO(2)` + `bank_cfg`) |
+| `ScarGpuQw4ElemParams` | `native/include/scar_qw4_gpu_abi.inc` | All | ABI `32B` unificada para `2^E` RMS, porta $C^1$, residual, acumulação MoE, SCache, `CALIB_ACCUM`, `MOE_WARM_COUNT` e `RAW_ACT` |
+| `ScarGpuMoeGemmChunk` | `native/include/scar_qw4_gpu_abi.inc` | All | ABI `16B` descritor de micro-chunk MoE (`slot_idx`, `start_assign`, `t_cnt`, `flags`) emitido por `k_qw4_moe_group_sort` |
+| `ScarGpuMoeGroupSortParams` | `native/include/scar_qw4_gpu_abi.inc` | All | ABI `48B` parâmetros de agrupamento bitônico GPU-side + geração de `ScarGpuIndirectArgs[7]` |
+| `SCAR_QW4_ELEM_MODE_RMS_2E` | `native/include/scar_qw4_math.inc` | All | Modo `0u` de `k_qw4_elem_op` (`2^E` RMS) |
+| `SCAR_QW4_ELEM_MODE_C1_GATE_MUL` | `native/include/scar_qw4_math.inc` | All | Modo `1u` de `k_qw4_elem_op` (porta $C^1$ MoE) |
+| `SCAR_QW4_ELEM_MODE_RES_ADD` | `native/include/scar_qw4_math.inc` | All | Modo `2u` de `k_qw4_elem_op` (soma residual HC) |
+| `SCAR_QW4_ELEM_MODE_MOE_ACCUM` | `native/include/scar_qw4_math.inc` | All | Modo `3u` de `k_qw4_elem_op` (acumulação Top-K + shared) |
+| `SCAR_QW4_ELEM_MODE_HC_COLLAPSE` | `native/include/scar_qw4_math.inc` | All | Modo `4u` de `k_qw4_elem_op` (colapso médio HC) |
+| `SCAR_QW4_ELEM_MODE_SCACHE_FINISH` | `native/include/scar_qw4_math.inc` | All | Modo `5u` de `k_qw4_elem_op` (injeção `.uscar` + porta Q) |
+| `SCAR_QW4_ELEM_MODE_HC_CONTRACT` | `native/include/scar_qw4_math.inc` | All | Modo `6u` de `k_qw4_elem_op` (contração $2^E$ HC) |
+| `SCAR_QW4_ELEM_MODE_QSA_DEINTERLEAVE` | `native/include/scar_qw4_math.inc` | All | Modo `7u` de `k_qw4_elem_op` (deinterleave Q+gate) |
+| `SCAR_QW4_ELEM_MODE_USCAR_CAP_OBS` | `native/include/scar_qw4_math.inc` | All | Modo `8u` de `k_qw4_elem_op` (captura Online RRR) |
+| `SCAR_QW4_ELEM_MODE_DN_PREP_QK` | `native/include/scar_qw4_math.inc` | All | Modo `9u` de `k_qw4_elem_op` (normalização `SatL2` Q/K + `rsqrt(kd)` DeltaNet hoisted) |
+| `SCAR_QW4_ELEM_MODE_SCACHE_PREP_Q_SO2` | `native/include/scar_qw4_math.inc` | All | Modo `10u` de `k_qw4_elem_op` (empacotamento + rotação `SO(2)` de `Q` em `d_work_d` preservando `q_raw`) |
+| `scar_core_qw4_pack_rms_aux0` | `native/include/scar_qw4_math.inc` | All | Empacotador retrocompatível `(has_w, skip_rms, apply_z_gate, row_stride)` em `ep.aux0` |
+| `scar_core_qw4_rms_aux0_has_w` | `native/include/scar_qw4_math.inc` | All | Extrator `has_w` de `ep.aux0` |
+| `scar_core_qw4_rms_aux0_skip_rms` | `native/include/scar_qw4_math.inc` | All | Extrator `skip_rms` de `ep.aux0` |
+| `scar_core_qw4_rms_aux0_apply_z_gate` | `native/include/scar_qw4_math.inc` | All | Extrator `apply_z_gate` de `ep.aux0` |
+| `scar_core_qw4_rms_aux0_row_stride` | `native/include/scar_qw4_math.inc` | All | Extrator `row_stride` explícito por token de `ep.aux0` |
+| `SCAR_QW4_ENGRAM_FLAG_HAS_CONV` | `native/include/scar_qw4_math.inc` | All | Bit `0x01u` de `ScarGpuEngramFuseParams.flags` |
+| `SCAR_QW4_ENGRAM_FLAG_HAS_NORM_KEY` | `native/include/scar_qw4_math.inc` | All | Bit `0x02u` de `ScarGpuEngramFuseParams.flags` |
+| `SCAR_QW4_ENGRAM_FLAG_HAS_NORM_QUERY` | `native/include/scar_qw4_math.inc` | All | Bit `0x04u` de `ScarGpuEngramFuseParams.flags` |
+| `SCAR_QW4_ENGRAM_FLAG_HAS_NORM_CONV` | `native/include/scar_qw4_math.inc` | All | Bit `0x08u` de `ScarGpuEngramFuseParams.flags` |
+| `SCAR_QW4_ENGRAM_FLAG_BATCH_CONV_ONLY` | `native/include/scar_qw4_math.inc` | All | Bit `0x10u` de `ScarGpuEngramFuseParams.flags` para Fase 2 causal stackless em lote `k_qw4_engram_fuse` |
 | `scar_qw4_validate_and_build_routed_slot` | `native/include/scar_qw4_internal.h` | C/C++/CUDA | Validador Law-1 e construtor único de `ScarGpuMoeExpertSlot` |
 | `ScarQw4CudaEngine` | `native/include/scar_qw4_engine.h` | C/C++/CUDA | Handle opaco do motor NVIDIA CUDA residente em HBM |
 | `ScarQw4CudaStats` | `native/include/scar_qw4_engine.h` | C/C++/CUDA | Telemetria de dispositivo/VRAM do motor CUDA |
@@ -100,10 +100,10 @@
 ### Estado 2 — Uso Único (`<= 1` uso direto ou `1` TU local, Alvo de Promoção Definido)
 | Símbolo (`<= 1` / Local) | Local Atual | Alvo de Promoção no 2º Consumidor |
 | :--- | :--- | :--- |
-| `SCAR_QW4_RMS_AUX0_HAS_W_BIT` | `native/include/scar_math_2e_core.inc` | Bit `0x01u` `has_w` em `ep.aux0` |
-| `SCAR_QW4_RMS_AUX0_SKIP_RMS_BIT` | `native/include/scar_math_2e_core.inc` | Bit `0x02u` `skip_rms` em `ep.aux0` |
-| `SCAR_QW4_RMS_AUX0_Z_GATE_BIT` | `native/include/scar_math_2e_core.inc` | Bit `0x04u` `apply_z_gate` em `ep.aux0` |
-| `SCAR_QW4_RMS_AUX0_STRIDE_SHIFT` | `native/include/scar_math_2e_core.inc` | Shift `3u` de `row_stride` em `ep.aux0` |
+| `SCAR_QW4_RMS_AUX0_HAS_W_BIT` | `native/include/scar_qw4_math.inc` | Bit `0x01u` `has_w` em `ep.aux0` |
+| `SCAR_QW4_RMS_AUX0_SKIP_RMS_BIT` | `native/include/scar_qw4_math.inc` | Bit `0x02u` `skip_rms` em `ep.aux0` |
+| `SCAR_QW4_RMS_AUX0_Z_GATE_BIT` | `native/include/scar_qw4_math.inc` | Bit `0x04u` `apply_z_gate` em `ep.aux0` |
+| `SCAR_QW4_RMS_AUX0_STRIDE_SHIFT` | `native/include/scar_qw4_math.inc` | Shift `3u` de `row_stride` em `ep.aux0` |
 
 ### Estado 3 — Dívida DRY Aberta
 - **0 itens.**

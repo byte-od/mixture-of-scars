@@ -7,10 +7,10 @@
 ### Estado 1 — Canônico Compartilhado (Reuso Obrigatório, Zero Bypass)
 | Símbolo Canônico | Fonte Única | Alvos | Contrato / Papel |
 | :--- | :--- | :--- | :--- |
-| `SCAR_QW4_MIN_RING_LEN` | `native/include/scar_math_2e_core.inc` | All | Piso canônico `4u` da capacidade do `SlidingRing` SCache Qw4 |
-| `SCAR_QW4_MAX_RING_LEN` | `native/include/scar_math_2e_core.inc` | All | Teto canônico `2048u` da capacidade do `SlidingRing` SCache Qw4 |
-| `SCAR_QW4_MAX_BIORTH_SLOTS` | `native/include/scar_math_2e_core.inc` | All | Teto canônico `256u` da roda dupla biortogonal SCache Qw4 |
-| `SCAR_QW4_MAX_HEAD_DIM` | `native/include/scar_math_2e_core.inc` | All | Teto canônico `1024u` de `head_dim` QSA/SCache GQA |
+| `SCAR_QW4_MIN_RING_LEN` | `native/include/scar_qw4_math.inc` | All | Piso canônico `4u` da capacidade do `SlidingRing` SCache Qw4 |
+| `SCAR_QW4_MAX_RING_LEN` | `native/include/scar_qw4_math.inc` | All | Teto canônico `2048u` da capacidade do `SlidingRing` SCache Qw4 |
+| `SCAR_QW4_MAX_BIORTH_SLOTS` | `native/include/scar_qw4_math.inc` | All | Teto canônico `256u` da roda dupla biortogonal SCache Qw4 |
+| `SCAR_QW4_MAX_HEAD_DIM` | `native/include/scar_qw4_math.inc` | All | Teto canônico `1024u` de `head_dim` QSA/SCache GQA |
 | `ScarQw4EngineConfig` | `native/include/scar_qw4_engine.h` | C/C++ | Configuração pública unificada dos motores Qwen4-SCache C99, Apple Metal Zero-Copy e CUDA |
 | `ScarQw4ModelInfo` | `native/include/scar_qw4_engine.h` | C/C++ | Metadados públicos de topologia (DeltaNet, SCache MH, MoE, HC, PLE, `.uscar v2`) dos motores Qwen4-SCache |
 | `ScarQw4StepMetrics` | `native/include/scar_qw4_engine.h` | C/C++ | Telemetria pública por token (`chosen_token`, `is_vacuum`, `uscar_hits`, `delta_bytes == 0`, `uint64_t step_idx`) |
@@ -65,7 +65,7 @@
 | `scar_qw4_step_flags_pack_route_bank` | `native/include/scar_qw4_engine.h` | C/C++/CUDA | Empacotador simétrico `(bank << SCAR_QW4_STEP_ROUTE_SHIFT) & SCAR_QW4_STEP_ROUTE_MASK` |
 | `scar_qw4_validate_ring_banks` | `native/include/scar_qw4_engine.h` | C/C++/CUDA | Validador único fail-closed de partição `ScarRingBank` (`K=1 => PROMOTE`, ordem canônica, `persisted`, `min_prom_cap`, `min_prom_evict_step`) |
 | `scar_qw4_validate_bank_clear_mask` | `native/include/scar_qw4_engine.h` | C/C++/CUDA | Validador único fail-closed de `bank_clear_mask` preservando invariantes `SCARQW4S v1` em `K=1` |
-| `scar_qw4_write_bank_specs_to_meta` | `native/include/scar_codec_internal.h` | C/C++/CUDA | Escritor único do espelho `bank_spec[0..nb-1]` em `d_sc_meta` |
+| `scar_qw4_write_bank_specs_to_meta` | `native/include/scar_qw4_internal.h` | C/C++/CUDA | Escritor único do espelho `bank_spec[0..nb-1]` em `d_sc_meta` |
 | `scar_qw4_scache_clear_banks_host` | `native/include/scar_qw4_internal.h` | C/C++ | Limpeza seletiva O(1) host/UMA de `ScarRingBank` |
 | `scar_qw4_validate_step_flags_ex` | `native/include/scar_qw4_engine.h` | C/C++/CUDA | Validador fail-closed de `step_flags` + `route_bank < num_banks` |
 | `scar_qw4_validate_prefill_args_ex` | `native/include/scar_qw4_engine.h` | C/C++/CUDA | Pré-validador atômico de prefill com `num_banks` |

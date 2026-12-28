@@ -1,7 +1,7 @@
 /*
  * native/src/corpus/scar_corpus_ppmi.c
  *
- * Sovereign Zero-GIL Data Pipeline, Tsallis-1.5 Bipartite PPMI Spectral Seed, & Suffix Automaton:
+ * Sovereign Zero-GIL Data Pipeline & Tsallis-1.5 Bipartite PPMI Spectral Seed (libscar_titan):
  *   1. scar_shard_pack_utf8 & scar_shard_sample_batch:
  *      64B-aligned .scarshard ("SCSHARD1") mmap byte shards supporting 2K..32K+ SCache horizons,
  *      UTF-8 continuation-safe segmentation, and SplitMix64 deterministic sampling.
@@ -9,9 +9,7 @@
  *      Tsallis-1.5 algebraic PPMI max(0, 2 * (sqrt(p_ij / (p_i * p_j)) - 1)) with ZERO log(),
  *      One-Sided Jacobi SVD, and orthogonal projector P_perp = I - U_form_top U_form_top^T
  *      enforcing bipartite orthographic/semantic separation (S_form perp S_world).
- *   3. scar_forensic_longest_common_substring_c99:
- *      True linear-time O(|corpus| + |gen|) Suffix Automaton in pure C99 using open-addressed
- *      edge hashing + per-state outgoing edge lists (zero 256-way alphabet blowup).
+ *   (Linear O(|corpus| + |gen|) Suffix Automaton LCS lives in scar_operator_core.c / libscar_core.)
  */
 
 #if !defined(_POSIX_C_SOURCE) || _POSIX_C_SOURCE < 200809L
@@ -21,12 +19,9 @@
 #include "scar_codec_internal.h"
 #include "scar_model_layout.h"
 
-#include <fcntl.h>
-#include <float.h>
 #include <math.h>
 #include <stddef.h>
 #include <stdint.h>
-#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
@@ -814,200 +809,3 @@ void scar_ppmi15_bipartite_frames_c99(
     free(u_f); free(s_f); free(u_w); free(s_w);
 }
 
-/* ============================================================================
- * 3. Linear-Time Suffix Automaton O(|corpus| + |gen|) Forensic LCS Detector
- * ============================================================================ */
-
-typedef struct {
-    uint32_t to;
-    int32_t  next_edge;
-    uint8_t  ch;
-} ScarSamEdge;
-
-typedef struct {
-    uint32_t*    len;
-    int32_t*     link;
-    int32_t*     head_edge;
-    ScarSamEdge* edges;
-    uint64_t*    ht_keys;    /* ((uint64_t)state << 9) | ((uint64_t)ch << 1) | 1ULL (0 = empty) */
-    uint32_t*    ht_vals;
-    size_t       ht_mask;
-    uint32_t     num_states;
-    uint32_t     num_edges;
-    int32_t      last;
-} ScarSuffixAutomaton;
-
-static inline size_t scar_sam_hash(uint64_t key, size_t mask) {
-    uint64_t h = key * 0x9E3779B97F4A7C15ULL;
-    h ^= h >> 33;
-    return (size_t)h & mask;
-}
-
-static inline int32_t scar_sam_get_edge(const ScarSuffixAutomaton* sam, uint32_t st, uint8_t ch) {
-    uint64_t key = ((uint64_t)st << 9) | ((uint64_t)ch << 1) | 1ULL;
-    size_t slot = scar_sam_hash(key, sam->ht_mask);
-    for (;;) {
-        uint64_t k = sam->ht_keys[slot];
-        if (k == key) {
-            return (int32_t)sam->ht_vals[slot];
-        }
-        if (k == 0ULL) {
-            return -1;
-        }
-        slot = (slot + 1u) & sam->ht_mask;
-    }
-}
-
-static inline void scar_sam_set_edge(ScarSuffixAutomaton* sam, uint32_t st, uint8_t ch, uint32_t target) {
-    uint64_t key = ((uint64_t)st << 9) | ((uint64_t)ch << 1) | 1ULL;
-    size_t slot = scar_sam_hash(key, sam->ht_mask);
-    for (;;) {
-        uint64_t k = sam->ht_keys[slot];
-        if (k == key) {
-            sam->ht_vals[slot] = target;
-            /* Also update linked list entry for state st */
-            for (int32_t e = sam->head_edge[st]; e >= 0; e = sam->edges[e].next_edge) {
-                if (sam->edges[e].ch == ch) {
-                    sam->edges[e].to = target;
-                    break;
-                }
-            }
-            return;
-        }
-        if (k == 0ULL) {
-            sam->ht_keys[slot] = key;
-            sam->ht_vals[slot] = target;
-            uint32_t e_idx = sam->num_edges++;
-            sam->edges[e_idx].to = target;
-            sam->edges[e_idx].ch = ch;
-            sam->edges[e_idx].next_edge = sam->head_edge[st];
-            sam->head_edge[st] = (int32_t)e_idx;
-            return;
-        }
-        slot = (slot + 1u) & sam->ht_mask;
-    }
-}
-
-static void scar_sam_extend(ScarSuffixAutomaton* sam, uint8_t c) {
-    uint32_t cur = sam->num_states++;
-    sam->len[cur] = sam->len[sam->last] + 1u;
-    sam->head_edge[cur] = -1;
-
-    int32_t p = sam->last;
-    while (p >= 0 && scar_sam_get_edge(sam, (uint32_t)p, c) < 0) {
-        scar_sam_set_edge(sam, (uint32_t)p, c, cur);
-        p = sam->link[p];
-    }
-    if (p < 0) {
-        sam->link[cur] = 0;
-    } else {
-        uint32_t q = (uint32_t)scar_sam_get_edge(sam, (uint32_t)p, c);
-        if (sam->len[p] + 1u == sam->len[q]) {
-            sam->link[cur] = (int32_t)q;
-        } else {
-            uint32_t clone = sam->num_states++;
-            sam->len[clone] = sam->len[p] + 1u;
-            sam->link[clone] = sam->link[q];
-            sam->head_edge[clone] = -1;
-            for (int32_t e = sam->head_edge[q]; e >= 0; e = sam->edges[e].next_edge) {
-                scar_sam_set_edge(sam, clone, sam->edges[e].ch, sam->edges[e].to);
-            }
-            while (p >= 0 && scar_sam_get_edge(sam, (uint32_t)p, c) == (int32_t)q) {
-                scar_sam_set_edge(sam, (uint32_t)p, c, clone);
-                p = sam->link[p];
-            }
-            sam->link[q] = (int32_t)clone;
-            sam->link[cur] = (int32_t)clone;
-        }
-    }
-    sam->last = (int32_t)cur;
-}
-
-uint32_t scar_forensic_longest_common_substring_c99(
-    const uint8_t* generated,
-    size_t gen_len,
-    const uint8_t* corpus,
-    size_t corpus_len
-) {
-    if (generated == NULL || corpus == NULL || gen_len == 0u || corpus_len == 0u) {
-        return 0u;
-    }
-
-    /* Build SAM on the shorter sequence and stream the longer sequence in O(1) extra space! */
-    const uint8_t* s_build = (gen_len <= corpus_len) ? generated : corpus;
-    size_t n_build = (gen_len <= corpus_len) ? gen_len : corpus_len;
-    const uint8_t* s_query = (gen_len <= corpus_len) ? corpus : generated;
-    size_t n_query = (gen_len <= corpus_len) ? corpus_len : gen_len;
-
-    if (n_build > 0x1FFFFFFFULL) {
-        n_build = 0x1FFFFFFFULL;
-    }
-
-    size_t max_states = 2u * n_build + 2u;
-    size_t max_edges  = 3u * n_build + 8u;
-    if (max_edges > SIZE_MAX / 2u) {
-        return 0u;
-    }
-    size_t ht_cap = 16u;
-    while (ht_cap < max_edges * 2u) {
-        if (ht_cap > SIZE_MAX / 2u) {
-            return 0u;
-        }
-        ht_cap <<= 1;
-    }
-
-    ScarSuffixAutomaton sam;
-    memset(&sam, 0, sizeof(sam));
-    sam.len       = (uint32_t*)malloc(max_states * sizeof(uint32_t));
-    sam.link      = (int32_t*)malloc(max_states * sizeof(int32_t));
-    sam.head_edge = (int32_t*)malloc(max_states * sizeof(int32_t));
-    sam.edges     = (ScarSamEdge*)malloc(max_edges * sizeof(ScarSamEdge));
-    sam.ht_keys   = (uint64_t*)calloc(ht_cap, sizeof(uint64_t));
-    sam.ht_vals   = (uint32_t*)malloc(ht_cap * sizeof(uint32_t));
-    sam.ht_mask   = ht_cap - 1u;
-
-    if (!sam.len || !sam.link || !sam.head_edge || !sam.edges || !sam.ht_keys || !sam.ht_vals) {
-        free(sam.len); free(sam.link); free(sam.head_edge);
-        free(sam.edges); free(sam.ht_keys); free(sam.ht_vals);
-        return 0u;
-    }
-
-    sam.num_states = 1u;
-    sam.num_edges = 0u;
-    sam.len[0] = 0u;
-    sam.link[0] = -1;
-    sam.head_edge[0] = -1;
-    sam.last = 0;
-
-    for (size_t i = 0; i < n_build; ++i) {
-        scar_sam_extend(&sam, s_build[i]);
-    }
-
-    uint32_t v = 0u;
-    uint32_t cur_l = 0u;
-    uint32_t best_l = 0u;
-    for (size_t i = 0; i < n_query; ++i) {
-        uint8_t c = s_query[i];
-        int32_t nxt = scar_sam_get_edge(&sam, v, c);
-        while (v != 0u && nxt < 0) {
-            v = (uint32_t)sam.link[v];
-            cur_l = sam.len[v];
-            nxt = scar_sam_get_edge(&sam, v, c);
-        }
-        if (nxt >= 0) {
-            v = (uint32_t)nxt;
-            ++cur_l;
-        }
-        if (cur_l > best_l) {
-            best_l = cur_l;
-        }
-    }
-
-    free(sam.len);
-    free(sam.link);
-    free(sam.head_edge);
-    free(sam.edges);
-    free(sam.ht_keys);
-    free(sam.ht_vals);
-    return best_l;
-}

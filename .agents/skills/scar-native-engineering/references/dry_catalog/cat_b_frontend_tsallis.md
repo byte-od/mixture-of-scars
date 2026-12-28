@@ -94,7 +94,7 @@
 | `SCAR_F2_FIR_DECAY_F32` | `native/include/scar_math_2e_core.inc` | `1×` interno em `scar_core_f2_boundary_step_f32`; promover no 2º uso direto |
 | `SCAR_TSALLIS15_BISECT_ITERS_F64` | `native/include/scar_math_2e_core.inc` | `36` iterações; `1×` em `scar_dev_coop_tsallis15_bisect_fn_f64` |
 | `SCAR_TSALLIS15_BISECT_ITERS_EVAL` | `native/include/scar_math_2e_core.inc` | `52` iterações máx.; `1×` em `scar_tsallis15_solve_tau_shift_f64` |
-| `scar_core_adaptive_cap_temp_f32` | `native/include/scar_math_2e_core.inc` | `1×` em `scar_infer_shaders.metal`; promover no 2º uso direto |
+| `scar_core_adaptive_cap_temp_f32` | `native/include/scar_math_2e_core.inc` | `1×` em `scar_titan_shaders.metal`; promover no 2º uso direto |
 | `scar_head_scalar_default_v9` | `native/include/scar_model_layout.h` | `1×` em `scar_container.c`; promover no 2º construtor v9 |
 | `SCAR_SCOUTS_VALUE_SHOCK_W_F32` | `native/include/scar_math_2e_core.inc` | Núcleo aberto (`<=1` uso externo pós-separação Titan B2B) |
 | `SCAR_SCOUTS_WSAL_MAX_F32` | `native/include/scar_math_2e_core.inc` | Núcleo aberto (`<=1` uso externo pós-separação Titan B2B) |

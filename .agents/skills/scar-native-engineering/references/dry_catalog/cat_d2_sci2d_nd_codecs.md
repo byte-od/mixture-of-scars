@@ -159,7 +159,7 @@
 | `scar_zarr3_nd_validate_gpu_decode_args` | `native/include/scar_scientific_codec.h` | Validador Lei 1 de `SZR6 v2`, `1×` interno em `scar_zarr3_nd_prepare_gpu_plan` |
 | `SCAR_SCI2D_SUBFLAG_KNOWN_MASK` | `native/include/scar_math_2e_core.inc` | Máscara `0xFFFFu` de validação `SC2DSCAR v2`; `scar_scientific_2d.c` |
 | `SCAR_SCI2D_SUBFLAG_LEGACY_MASK` | `native/include/scar_math_2e_core.inc` | Máscara `0x03FFu` de subflags legados para guarda fail-closed GPU; `scar_scientific_codec.h` |
-| `scar_core_sci2d_blkmean_eval_dc_f32` | `native/include/scar_math_2e_core.inc` | Avaliador FP32 de energia DC por bloco + Q8 `[0..256]`; `1×` em `scar_infer_shaders.metal` |
+| `scar_core_sci2d_blkmean_eval_dc_f32` | `native/include/scar_math_2e_core.inc` | Avaliador FP32 de energia DC por bloco + Q8 `[0..256]`; `1×` em `scar_codec_shaders.metal` |
 
 ### Estado 3 — Dívida DRY Aberta
 - **0 itens.**

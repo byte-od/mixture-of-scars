@@ -1582,7 +1582,7 @@ static int cmd_bench(int argc, char** argv) {
 
 #ifdef SCAR_HAS_METAL
     {
-        if (!scar_metal_is_available()) {
+        if (!scar_titan_metal_is_available()) {
             if (getenv("GITHUB_ACTIONS") != NULL && getenv("SCAR_REQUIRE_METAL") == NULL) {
                 printf(" [5] Apple Metal Zero-Copy Parity: [SKIP] virtualized CI runner without Metal device\n");
             } else {

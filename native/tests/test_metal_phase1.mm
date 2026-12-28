@@ -2855,6 +2855,20 @@ int main(void) {
                 ScarMetalEngine* em53 = nullptr;
                 int rc_c53 = scar_cpu_engine_load_mmap(f_r53_prm.path, nullptr, &ec53);
                 int rc_m53 = scar_metal_engine_load_zero_copy(f_r53_prm.path, nullptr, &em53);
+                /* Phase 1: also exercise nested runtime MSL JIT (scar_metal_common.metal.inc + scar_qw4_*.inc)
+                 * on Codec and Qw4 domains under MTLMathModeSafe! */
+                @autoreleasepool {
+                    id<MTLDevice> dev_jit = MTLCreateSystemDefaultDevice();
+                    id<MTLLibrary> lib_jit_codec = (dev_jit != nil) ? scar_metal_load_library_domain(
+                        dev_jit, (const void*)&scar_metal_is_available, "Gate15a-CodecJIT", "scar_codec",
+                        @[@"scar_metal_sci2d_decode_kernel", @"scar_metal_oblique_proj_apply_kernel"]) : nil;
+                    id<MTLLibrary> lib_jit_qw4 = (dev_jit != nil) ? scar_metal_load_library_domain(
+                        dev_jit, (const void*)&scar_qw4_metal_is_available, "Gate15a-Qw4JIT", "scar_qw4",
+                        @[@"k_qw4_block_gemv", @"k_uscar_v2_query_o1", @"k_qw4_tsallis15_stage1"]) : nil;
+                    if (dev_jit == nil || lib_jit_codec == nil || lib_jit_qw4 == nil) {
+                        ok_15a = false;
+                    }
+                }
                 unsetenv("SCAR_METAL_FORCE_JIT");
                 if (rc_c53 != 0 || rc_m53 != 0 || ec53 == nullptr || em53 == nullptr) {
                     ok_15a = false;
@@ -4089,8 +4103,8 @@ int main(void) {
         {
             int gate21_rc = 0;
             @autoreleasepool {
-                id<MTLLibrary> lib_ms = scar_metal_load_library_common(
-                    dev, (const void*)&scar_metal_engine_load_zero_copy, "Gate21",
+                id<MTLLibrary> lib_ms = scar_metal_load_library_domain(
+                    dev, (const void*)&scar_metal_is_available, "Gate21", "scar_codec",
                     @[@"scar_metal_e8_ms_encode_decode_block64_kernel"]);
                 id<MTLComputePipelineState> pso_ms = (lib_ms != nil)
                     ? scar_metal_make_pso_common(dev, lib_ms, "scar_metal_e8_ms_encode_decode_block64_kernel", "Gate21")
@@ -4414,19 +4428,21 @@ int main(void) {
             bool ok_23b = false, ok_23c = false, ok_23d = false;
             double cos_mix = 0.0, cos_sub = 0.0, cos_r0 = 0.0, cos_obl = 0.0, speedup_6b = 0.0;
             @autoreleasepool {
-                id<MTLLibrary> lib6b = scar_metal_load_library_common(
-                    dev, (const void*)&scar_metal_engine_load_zero_copy, "Gate23",
-                    @[@"k_e8_fwht64_gemm_prestage", @"k_e8_fwht64_ternary_gemm_pre", @"k_e8_fwht64_ternary_gemm",
-                      @"scar_metal_oblique_proj_apply_kernel", @"scar_metal_oblique_proj_apply_tiled32_r16_kernel",
+                id<MTLLibrary> lib6b_titan = scar_metal_load_library_domain(
+                    dev, (const void*)&scar_metal_engine_load_zero_copy, "Gate23-Titan", "scar_titan",
+                    @[@"k_e8_fwht64_gemm_prestage", @"k_e8_fwht64_ternary_gemm_pre", @"k_e8_fwht64_ternary_gemm"]);
+                id<MTLLibrary> lib6b_codec = scar_metal_load_library_domain(
+                    dev, (const void*)&scar_metal_is_available, "Gate23-Codec", "scar_codec",
+                    @[@"scar_metal_oblique_proj_apply_kernel", @"scar_metal_oblique_proj_apply_tiled32_r16_kernel",
                       @"scar_metal_oblique_proj_apply_tiled32_kernel"]);
                 id<MTLCommandQueue> q6b = [dev newCommandQueue];
-                if (lib6b != nil && q6b != nil) {
-                    id<MTLComputePipelineState> pso_pre  = scar_metal_make_pso_common(dev, lib6b, "k_e8_fwht64_gemm_prestage", "Gate23");
-                    id<MTLComputePipelineState> pso_cons = scar_metal_make_pso_common(dev, lib6b, "k_e8_fwht64_ternary_gemm_pre", "Gate23");
-                    id<MTLComputePipelineState> pso_fus  = scar_metal_make_pso_common(dev, lib6b, "k_e8_fwht64_ternary_gemm", "Gate23");
-                    id<MTLComputePipelineState> pso_ofb  = scar_metal_make_pso_common(dev, lib6b, "scar_metal_oblique_proj_apply_kernel", "Gate23");
-                    id<MTLComputePipelineState> pso_o16  = scar_metal_make_pso_common(dev, lib6b, "scar_metal_oblique_proj_apply_tiled32_r16_kernel", "Gate23");
-                    id<MTLComputePipelineState> pso_o64  = scar_metal_make_pso_common(dev, lib6b, "scar_metal_oblique_proj_apply_tiled32_kernel", "Gate23");
+                if (lib6b_titan != nil && lib6b_codec != nil && q6b != nil) {
+                    id<MTLComputePipelineState> pso_pre  = scar_metal_make_pso_common(dev, lib6b_titan, "k_e8_fwht64_gemm_prestage", "Gate23");
+                    id<MTLComputePipelineState> pso_cons = scar_metal_make_pso_common(dev, lib6b_titan, "k_e8_fwht64_ternary_gemm_pre", "Gate23");
+                    id<MTLComputePipelineState> pso_fus  = scar_metal_make_pso_common(dev, lib6b_titan, "k_e8_fwht64_ternary_gemm", "Gate23");
+                    id<MTLComputePipelineState> pso_ofb  = scar_metal_make_pso_common(dev, lib6b_codec, "scar_metal_oblique_proj_apply_kernel", "Gate23");
+                    id<MTLComputePipelineState> pso_o16  = scar_metal_make_pso_common(dev, lib6b_codec, "scar_metal_oblique_proj_apply_tiled32_r16_kernel", "Gate23");
+                    id<MTLComputePipelineState> pso_o64  = scar_metal_make_pso_common(dev, lib6b_codec, "scar_metal_oblique_proj_apply_tiled32_kernel", "Gate23");
 
                     if (pso_pre && pso_cons && pso_fus && pso_ofb && pso_o16 && pso_o64) {
                         /* 23b: O=3072 (12 tiles), I=1280 (>1024), r_s=265 (>256 & %4!=0), N=6 adversarial rows */
@@ -5131,8 +5147,8 @@ int main(void) {
             double cos_pre_ms = 0.0, cos_fus_ms = 0.0, cos_e2e_ms = 0.0;
             @autoreleasepool {
                 id<MTLDevice> dev26 = MTLCreateSystemDefaultDevice();
-                id<MTLLibrary> lib26 = dev26 ? scar_metal_load_library_common(
-                    dev26, (const void*)&scar_metal_engine_load_zero_copy, "Gate26",
+                id<MTLLibrary> lib26 = dev26 ? scar_metal_load_library_domain(
+                    dev26, (const void*)&scar_metal_engine_load_zero_copy, "Gate26", "scar_titan",
                     @[@"k_e8_fwht64_gemm_prestage", @"k_e8_fwht64_ternary_gemm_pre", @"k_e8_fwht64_ternary_gemm"]) : nil;
                 id<MTLCommandQueue> q26 = dev26 ? [dev26 newCommandQueue] : nil;
                 if (dev26 && lib26 && q26) {
@@ -6018,8 +6034,7 @@ int main(void) {
                                     @"k_qw4_tsallis15_stage2",
                                     @"k_qw4_tsallis15_stage3"
                                 ];
-                                id<MTLLibrary> lib_b = (dev_b != nil) ? scar_metal_load_library_common(
-                                    dev_b, (const void*)&scar_metal_engine_load_zero_copy, "Gate27g", req_b) : nil;
+                                id<MTLLibrary> lib_b = (dev_b != nil) ? scar_metal_load_library_domain(dev_b, (const void*)&scar_qw4_metal_is_available, "Gate27g", "scar_qw4", req_b) : nil;
                                 id<MTLComputePipelineState> p_raw = (lib_b != nil) ? scar_metal_make_pso_common(dev_b, lib_b, "k_qw4_raw_f16_gemv", "Gate27g") : nil;
                                 id<MTLComputePipelineState> p_s1  = (lib_b != nil) ? scar_metal_make_pso_common(dev_b, lib_b, "k_qw4_tsallis15_stage1", "Gate27g") : nil;
                                 id<MTLComputePipelineState> p_s2  = (lib_b != nil) ? scar_metal_make_pso_common(dev_b, lib_b, "k_qw4_tsallis15_stage2", "Gate27g") : nil;
@@ -6422,8 +6437,7 @@ int main(void) {
                                     @"k_qw4_block_gemm",
                                     @"k_qw4_raw_f16_gemm"
                                 ];
-                                id<MTLLibrary> lib_c = (dev_c != nil) ? scar_metal_load_library_common(
-                                    dev_c, (const void*)&scar_metal_engine_load_zero_copy, "Gate27h", req_c) : nil;
+                                id<MTLLibrary> lib_c = (dev_c != nil) ? scar_metal_load_library_domain(dev_c, (const void*)&scar_qw4_metal_is_available, "Gate27h", "scar_qw4", req_c) : nil;
                                 id<MTLComputePipelineState> p_pt  = (lib_c != nil) ? scar_metal_make_pso_common(dev_c, lib_c, "k_qw4_gemv_prep_tiles", "Gate27h") : nil;
                                 id<MTLComputePipelineState> p_ps  = (lib_c != nil) ? scar_metal_make_pso_common(dev_c, lib_c, "k_qw4_gemv_prep_scar",  "Gate27h") : nil;
                                 id<MTLComputePipelineState> p_bg  = (lib_c != nil) ? scar_metal_make_pso_common(dev_c, lib_c, "k_qw4_block_gemm",      "Gate27h") : nil;
@@ -7189,7 +7203,7 @@ int main(void) {
                                 @"k_qw4_block_gemm"
                             ];
                             id<MTLLibrary> lib_b1 = (dev_b1 != nil)
-                                ? scar_metal_load_library_common(dev_b1, (const void*)&scar_metal_engine_load_zero_copy, "Gate27m", req_b1)
+                                ? scar_metal_load_library_domain(dev_b1, (const void*)&scar_qw4_metal_is_available, "Gate27m", "scar_qw4", req_b1)
                                 : nil;
                             id<MTLComputePipelineState> p_pt  = (lib_b1 != nil) ? scar_metal_make_pso_common(dev_b1, lib_b1, "k_qw4_gemv_prep_tiles", "Gate27m") : nil;
                             id<MTLComputePipelineState> p_pt64= (lib_b1 != nil) ? scar_metal_make_pso_common(dev_b1, lib_b1, "k_qw4_gemv_prep_tiles_blk64", "Gate27m") : nil;
@@ -7613,7 +7627,7 @@ int main(void) {
                                 id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
                                 NSArray<NSString*>* req_b2 = @[ @"k_qw4_raw_f16_gemv", @"k_qw4_raw_f16_gemm" ];
                                 id<MTLLibrary> lib = (dev != nil)
-                                    ? scar_metal_load_library_common(dev, (const void*)&scar_metal_engine_load_zero_copy, "Gate27n", req_b2)
+                                    ? scar_metal_load_library_domain(dev, (const void*)&scar_qw4_metal_is_available, "Gate27n", "scar_qw4", req_b2)
                                     : nil;
                                 id<MTLComputePipelineState> p_rgv = (lib != nil) ? scar_metal_make_pso_common(dev, lib, "k_qw4_raw_f16_gemv", "Gate27n") : nil;
                                 id<MTLComputePipelineState> p_rgm = (lib != nil) ? scar_metal_make_pso_common(dev, lib, "k_qw4_raw_f16_gemm", "Gate27n") : nil;
@@ -7853,7 +7867,7 @@ int main(void) {
                                     id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
                                     NSArray<NSString*>* req_el = @[ @"k_qw4_elem_op" ];
                                     id<MTLLibrary> lib = (dev != nil)
-                                        ? scar_metal_load_library_common(dev, (const void*)&scar_metal_engine_load_zero_copy, "Gate27n", req_el)
+                                        ? scar_metal_load_library_domain(dev, (const void*)&scar_qw4_metal_is_available, "Gate27n", "scar_qw4", req_el)
                                         : nil;
                                     id<MTLComputePipelineState> p_el = (lib != nil) ? scar_metal_make_pso_common(dev, lib, "k_qw4_elem_op", "Gate27n") : nil;
                                     id<MTLCommandQueue> q = (dev != nil) ? [dev newCommandQueue] : nil;
@@ -8047,7 +8061,7 @@ int main(void) {
                                 id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
                                 NSArray<NSString*>* req_r = @[ @"k_qw4_scache_mh_recall", @"k_qw4_scache_mh_biorth_update" ];
                                 id<MTLLibrary> lib = (dev != nil)
-                                    ? scar_metal_load_library_common(dev, (const void*)&scar_metal_engine_load_zero_copy, "Gate27o", req_r)
+                                    ? scar_metal_load_library_domain(dev, (const void*)&scar_qw4_metal_is_available, "Gate27o", "scar_qw4", req_r)
                                     : nil;
                                 id<MTLComputePipelineState> p_rc = (lib != nil)
                                     ? scar_metal_make_pso_common(dev, lib, "k_qw4_scache_mh_recall", "Gate27o")
@@ -9259,8 +9273,7 @@ int main(void) {
                                 [req_x addObject:@"k_qw4_block_gemm_i4_sgm"];
                                 [req_x addObject:@"k_qw4_raw_f16_gemm_sgm"];
                             }
-                            id<MTLLibrary> lib_x = (dev_x != nil) ? scar_metal_load_library_common(
-                                dev_x, (const void*)&scar_metal_engine_load_zero_copy, "Gate27x", req_x) : nil;
+                            id<MTLLibrary> lib_x = (dev_x != nil) ? scar_metal_load_library_domain(dev_x, (const void*)&scar_qw4_metal_is_available, "Gate27x", "scar_qw4", req_x) : nil;
                             id<MTLComputePipelineState> p_pt  = (lib_x != nil) ? scar_metal_make_pso_common(dev_x, lib_x, "k_qw4_gemv_prep_tiles", "Gate27x") : nil;
                             id<MTLComputePipelineState> p_ps  = (lib_x != nil) ? scar_metal_make_pso_common(dev_x, lib_x, "k_qw4_gemv_prep_scar", "Gate27x") : nil;
                             id<MTLComputePipelineState> p_bg  = (lib_x != nil) ? scar_metal_make_pso_common(dev_x, lib_x, "k_qw4_block_gemm", "Gate27x") : nil;
@@ -9894,8 +9907,7 @@ int main(void) {
                                 {
                                     id<MTLDevice> dev_y = MTLCreateSystemDefaultDevice();
                                     id<MTLCommandQueue> q_y = (dev_y != nil) ? [dev_y newCommandQueue] : nil;
-                                    id<MTLLibrary> lib_y = (dev_y != nil) ? scar_metal_load_library_common(
-                                        dev_y, (const void*)&scar_metal_engine_load_zero_copy, "Gate27y", @[@"k_qw4_moe_group_sort"]) : nil;
+                                    id<MTLLibrary> lib_y = (dev_y != nil) ? scar_metal_load_library_domain(dev_y, (const void*)&scar_qw4_metal_is_available, "Gate27y", "scar_qw4", @[@"k_qw4_moe_group_sort"]) : nil;
                                     id<MTLComputePipelineState> p_ms = (lib_y != nil) ? scar_metal_make_pso_common(dev_y, lib_y, "k_qw4_moe_group_sort", "Gate27y") : nil;
                                     if (q_y != nil && p_ms != nil) {
                                         MTLResourceOptions shr = MTLResourceStorageModeShared;
@@ -10246,8 +10258,7 @@ int main(void) {
                                     @"k_qw4_elem_op", @"k_qw4_deltanet_recur", @"k_qw4_deltanet_recur_batch",
                                     @"k_qw4_scache_score_precomp"
                                 ];
-                                id<MTLLibrary> lib_z = (dev_z != nil) ? scar_metal_load_library_common(
-                                    dev_z, (const void*)&scar_metal_engine_load_zero_copy, "Gate27z", req_z) : nil;
+                                id<MTLLibrary> lib_z = (dev_z != nil) ? scar_metal_load_library_domain(dev_z, (const void*)&scar_qw4_metal_is_available, "Gate27z", "scar_qw4", req_z) : nil;
                                 id<MTLComputePipelineState> p_el = (lib_z != nil) ? scar_metal_make_pso_common(dev_z, lib_z, "k_qw4_elem_op", "Gate27z") : nil;
                                 id<MTLComputePipelineState> p_d1 = (lib_z != nil) ? scar_metal_make_pso_common(dev_z, lib_z, "k_qw4_deltanet_recur", "Gate27z") : nil;
                                 id<MTLComputePipelineState> p_db = (lib_z != nil) ? scar_metal_make_pso_common(dev_z, lib_z, "k_qw4_deltanet_recur_batch", "Gate27z") : nil;
@@ -10544,8 +10555,7 @@ int main(void) {
                             NSArray<NSString*>* req_h = @[
                                 @"k_qw4_scache_mh_recall", @"k_qw4_scache_score_precomp", @"k_qw4_engram_fuse"
                             ];
-                            id<MTLLibrary> lib_h = (dev_h != nil) ? scar_metal_load_library_common(
-                                dev_h, (const void*)&scar_metal_engine_load_zero_copy, "Gate27aa", req_h) : nil;
+                            id<MTLLibrary> lib_h = (dev_h != nil) ? scar_metal_load_library_domain(dev_h, (const void*)&scar_qw4_metal_is_available, "Gate27aa", "scar_qw4", req_h) : nil;
                             id<MTLComputePipelineState> p_rc = (lib_h != nil) ? scar_metal_make_pso_common(dev_h, lib_h, "k_qw4_scache_mh_recall", "Gate27aa") : nil;
                             id<MTLComputePipelineState> p_sp = (lib_h != nil) ? scar_metal_make_pso_common(dev_h, lib_h, "k_qw4_scache_score_precomp", "Gate27aa") : nil;
                             id<MTLComputePipelineState> p_ef = (lib_h != nil) ? scar_metal_make_pso_common(dev_h, lib_h, "k_qw4_engram_fuse", "Gate27aa") : nil;
@@ -10909,8 +10919,7 @@ int main(void) {
                                 id<MTLDevice> dev_ab = MTLCreateSystemDefaultDevice();
                                 id<MTLCommandQueue> q_ab = (dev_ab != nil) ? [dev_ab newCommandQueue] : nil;
                                 NSArray<NSString*>* req_ab = @[@"k_qw4_scache_mh_recall_chunk", @"k_qw4_scache_mh_biorth_update"];
-                                id<MTLLibrary> lib_ab = (dev_ab != nil) ? scar_metal_load_library_common(
-                                    dev_ab, (const void*)&scar_metal_engine_load_zero_copy, "Gate27ab", req_ab) : nil;
+                                id<MTLLibrary> lib_ab = (dev_ab != nil) ? scar_metal_load_library_domain(dev_ab, (const void*)&scar_qw4_metal_is_available, "Gate27ab", "scar_qw4", req_ab) : nil;
                                 id<MTLComputePipelineState> p_rc_chk = (lib_ab != nil) ? scar_metal_make_pso_common(dev_ab, lib_ab, "k_qw4_scache_mh_recall_chunk", "Gate27ab") : nil;
                                 id<MTLComputePipelineState> p_bio_ab = (lib_ab != nil) ? scar_metal_make_pso_common(dev_ab, lib_ab, "k_qw4_scache_mh_biorth_update", "Gate27ab") : nil;
 
@@ -11217,8 +11226,7 @@ int main(void) {
                             id<MTLDevice> dev_ac = MTLCreateSystemDefaultDevice();
                             id<MTLCommandQueue> q_ac = (dev_ac != nil) ? [dev_ac newCommandQueue] : nil;
                             NSArray<NSString*>* req_ac = @[@"k_qw4_scache_score_precomp"];
-                            id<MTLLibrary> lib_ac = (dev_ac != nil) ? scar_metal_load_library_common(
-                                dev_ac, (const void*)&scar_metal_engine_load_zero_copy, "Gate27ac", req_ac) : nil;
+                            id<MTLLibrary> lib_ac = (dev_ac != nil) ? scar_metal_load_library_domain(dev_ac, (const void*)&scar_qw4_metal_is_available, "Gate27ac", "scar_qw4", req_ac) : nil;
                             id<MTLComputePipelineState> p_6p = (lib_ac != nil)
                                 ? scar_metal_make_pso_common(dev_ac, lib_ac, "k_qw4_scache_score_precomp", "Gate27ac") : nil;
 
@@ -11495,8 +11503,7 @@ int main(void) {
                             id<MTLDevice> dev_ad = MTLCreateSystemDefaultDevice();
                             id<MTLCommandQueue> q_ad = (dev_ad != nil) ? [dev_ad newCommandQueue] : nil;
                             NSArray<NSString*>* req_ad = @[@"k_qw4_elem_op", @"k_qw4_scache_score_precomp"];
-                            id<MTLLibrary> lib_ad = (dev_ad != nil) ? scar_metal_load_library_common(
-                                dev_ad, (const void*)&scar_metal_engine_load_zero_copy, "Gate27ad", req_ad) : nil;
+                            id<MTLLibrary> lib_ad = (dev_ad != nil) ? scar_metal_load_library_domain(dev_ad, (const void*)&scar_qw4_metal_is_available, "Gate27ad", "scar_qw4", req_ad) : nil;
                             id<MTLComputePipelineState> p_el_ad = (lib_ad != nil)
                                 ? scar_metal_make_pso_common(dev_ad, lib_ad, "k_qw4_elem_op", "Gate27ad") : nil;
                             id<MTLComputePipelineState> p_6p_ad = (lib_ad != nil)
@@ -11747,8 +11754,7 @@ int main(void) {
                                 id<MTLDevice> dev_ae = MTLCreateSystemDefaultDevice();
                                 id<MTLCommandQueue> q_ae = (dev_ae != nil) ? [dev_ae newCommandQueue] : nil;
                                 NSArray<NSString*>* req_ae = @[@"k_qw4_moe_group_sort"];
-                                id<MTLLibrary> lib_ae = (dev_ae != nil) ? scar_metal_load_library_common(
-                                    dev_ae, (const void*)&scar_metal_engine_load_zero_copy, "Gate27ae", req_ae) : nil;
+                                id<MTLLibrary> lib_ae = (dev_ae != nil) ? scar_metal_load_library_domain(dev_ae, (const void*)&scar_qw4_metal_is_available, "Gate27ae", "scar_qw4", req_ae) : nil;
                                 id<MTLComputePipelineState> p_ms = (lib_ae != nil)
                                     ? scar_metal_make_pso_common(dev_ae, lib_ae, "k_qw4_moe_group_sort", "Gate27ae") : nil;
                                 if (q_ae != nil && p_ms != nil) {
@@ -12159,7 +12165,7 @@ int main(void) {
                             id<MTLDevice> ag_dev = MTLCreateSystemDefaultDevice();
                             NSArray<NSString*>* req_ag = @[ @"k_qw4_tsallis15_stage3", @"k_qw4_scache_mh_biorth_update" ];
                             id<MTLLibrary> ag_lib = (ag_dev != nil)
-                                ? scar_metal_load_library_common(ag_dev, (const void*)&scar_metal_engine_load_zero_copy, "Gate27ag", req_ag)
+                                ? scar_metal_load_library_domain(ag_dev, (const void*)&scar_qw4_metal_is_available, "Gate27ag", "scar_qw4", req_ag)
                                 : nil;
                             id<MTLCommandQueue> ag_q = (ag_dev != nil) ? [ag_dev newCommandQueue] : nil;
 
@@ -12499,8 +12505,7 @@ int main(void) {
                                 [req_ah addObject:@"k_qw4_block_gemm_i4_sgm"];
                                 [req_ah addObject:@"k_qw4_raw_f16_gemm_sgm"];
                             }
-                            id<MTLLibrary> lib_ah = (dev_ah != nil) ? scar_metal_load_library_common(
-                                dev_ah, (const void*)&scar_metal_engine_load_zero_copy, "Gate27ah", req_ah) : nil;
+                            id<MTLLibrary> lib_ah = (dev_ah != nil) ? scar_metal_load_library_domain(dev_ah, (const void*)&scar_qw4_metal_is_available, "Gate27ah", "scar_qw4", req_ah) : nil;
                             id<MTLComputePipelineState> p_pt  = (lib_ah != nil) ? scar_metal_make_pso_common(dev_ah, lib_ah, "k_qw4_gemv_prep_tiles", "Gate27ah") : nil;
                             id<MTLComputePipelineState> p_bg  = (lib_ah != nil) ? scar_metal_make_pso_common(dev_ah, lib_ah, "k_qw4_block_gemm", "Gate27ah") : nil;
                             id<MTLComputePipelineState> p_rg  = (lib_ah != nil) ? scar_metal_make_pso_common(dev_ah, lib_ah, "k_qw4_raw_f16_gemm", "Gate27ah") : nil;
@@ -13191,8 +13196,7 @@ int main(void) {
                             NSMutableArray<NSString*>* req_aj = [NSMutableArray arrayWithObjects:
                                 @"k_qw4_gemv_prep_tiles", @"k_qw4_gemv_prep_scar", @"k_qw4_block_gemm", nil];
                             if (hw_sgm_aj) [req_aj addObject:@"k_qw4_block_gemm_i4_sgm"];
-                            id<MTLLibrary> lib_aj = (dev_aj != nil) ? scar_metal_load_library_common(
-                                dev_aj, (const void*)&scar_metal_engine_load_zero_copy, "Gate27aj", req_aj) : nil;
+                            id<MTLLibrary> lib_aj = (dev_aj != nil) ? scar_metal_load_library_domain(dev_aj, (const void*)&scar_qw4_metal_is_available, "Gate27aj", "scar_qw4", req_aj) : nil;
                             id<MTLComputePipelineState> p_pt_aj = (lib_aj != nil) ? scar_metal_make_pso_common(dev_aj, lib_aj, "k_qw4_gemv_prep_tiles", "Gate27aj") : nil;
                             id<MTLComputePipelineState> p_ps_aj = (lib_aj != nil) ? scar_metal_make_pso_common(dev_aj, lib_aj, "k_qw4_gemv_prep_scar", "Gate27aj") : nil;
                             id<MTLComputePipelineState> p_bg_aj = (lib_aj != nil) ? scar_metal_make_pso_common(dev_aj, lib_aj, "k_qw4_block_gemm", "Gate27aj") : nil;
@@ -14200,7 +14204,7 @@ int main(void) {
                                 @"k_qw4_raw_f16_gemv", @"k_qw4_raw_f16_gemm", @"k_qw4_elem_op"
                             ];
                             id<MTLLibrary> lib_al = (dev_al != nil)
-                                ? scar_metal_load_library_common(dev_al, (const void*)&scar_metal_engine_load_zero_copy, "Gate27al", req_al)
+                                ? scar_metal_load_library_domain(dev_al, (const void*)&scar_qw4_metal_is_available, "Gate27al", "scar_qw4", req_al)
                                 : nil;
                             id<MTLComputePipelineState> p_pt   = (lib_al != nil) ? scar_metal_make_pso_common(dev_al, lib_al, "k_qw4_gemv_prep_tiles",       "Gate27al") : nil;
                             id<MTLComputePipelineState> p_pt64 = (lib_al != nil) ? scar_metal_make_pso_common(dev_al, lib_al, "k_qw4_gemv_prep_tiles_blk64", "Gate27al") : nil;
@@ -14698,7 +14702,7 @@ int main(void) {
                             id<MTLDevice> an_dev = MTLCreateSystemDefaultDevice();
                             NSArray<NSString*>* req_an = @[ @"k_qw4_tsallis15_stage1", @"k_qw4_tsallis15_stage2", @"k_qw4_tsallis15_stage3", @"k_qw4_scache_mh_biorth_update" ];
                             id<MTLLibrary> an_lib = (an_dev != nil)
-                                ? scar_metal_load_library_common(an_dev, (const void*)&scar_metal_engine_load_zero_copy, "Gate27an", req_an)
+                                ? scar_metal_load_library_domain(an_dev, (const void*)&scar_qw4_metal_is_available, "Gate27an", "scar_qw4", req_an)
                                 : nil;
                             id<MTLCommandQueue> an_q = (an_dev != nil) ? [an_dev newCommandQueue] : nil;
 
@@ -15247,9 +15251,7 @@ int main(void) {
                             /* ap1: 2-matching-slot Top-1 NoPE supersede on k_qw4_scache_mh_biorth_update */
                             @autoreleasepool {
                                 id<MTLDevice> ap_dev = MTLCreateSystemDefaultDevice();
-                                id<MTLLibrary> ap_lib = (ap_dev != nil) ? scar_metal_load_library_common(
-                                    ap_dev, (const void*)&scar_metal_engine_load_zero_copy, "Gate27ap1",
-                                    @[@"k_qw4_scache_mh_biorth_update"]) : nil;
+                                id<MTLLibrary> ap_lib = (ap_dev != nil) ? scar_metal_load_library_domain(ap_dev, (const void*)&scar_qw4_metal_is_available, "Gate27ap1", "scar_qw4", @[@"k_qw4_scache_mh_biorth_update"]) : nil;
                                 id<MTLComputePipelineState> p_bu = (ap_lib != nil)
                                     ? scar_metal_make_pso_common(ap_dev, ap_lib, "k_qw4_scache_mh_biorth_update", "Gate27ap1") : nil;
                                 id<MTLCommandQueue> ap_q = (ap_dev != nil) ? [ap_dev newCommandQueue] : nil;
@@ -15501,8 +15503,7 @@ int main(void) {
                             @autoreleasepool {
                                 id<MTLDevice> aq_dev = MTLCreateSystemDefaultDevice();
                                 NSArray<NSString*>* req_aq = @[ @"k_qw4_tsallis15_stage1", @"k_qw4_tsallis15_stage2", @"k_qw4_tsallis15_stage3" ];
-                                id<MTLLibrary> aq_lib = (aq_dev != nil) ? scar_metal_load_library_common(
-                                    aq_dev, (const void*)&scar_metal_engine_load_zero_copy, "Gate27aq", req_aq) : nil;
+                                id<MTLLibrary> aq_lib = (aq_dev != nil) ? scar_metal_load_library_domain(aq_dev, (const void*)&scar_qw4_metal_is_available, "Gate27aq", "scar_qw4", req_aq) : nil;
                                 id<MTLComputePipelineState> p_s1 = (aq_lib != nil) ? scar_metal_make_pso_common(aq_dev, aq_lib, "k_qw4_tsallis15_stage1", "Gate27aq") : nil;
                                 id<MTLComputePipelineState> p_s2 = (aq_lib != nil) ? scar_metal_make_pso_common(aq_dev, aq_lib, "k_qw4_tsallis15_stage2", "Gate27aq") : nil;
                                 id<MTLComputePipelineState> p_s3 = (aq_lib != nil) ? scar_metal_make_pso_common(aq_dev, aq_lib, "k_qw4_tsallis15_stage3", "Gate27aq") : nil;
@@ -15689,8 +15690,7 @@ int main(void) {
                                     @"k_qw4_gemv_prep_tiles", @"k_qw4_block_gemv",
                                     @"k_qw4_block_gemm", @"k_qw4_embed_lookup_raw_f16"
                                 ];
-                                id<MTLLibrary> ar_lib = (ar_dev != nil) ? scar_metal_load_library_common(
-                                    ar_dev, (const void*)&scar_metal_engine_load_zero_copy, "Gate27ar", req_ar) : nil;
+                                id<MTLLibrary> ar_lib = (ar_dev != nil) ? scar_metal_load_library_domain(ar_dev, (const void*)&scar_qw4_metal_is_available, "Gate27ar", "scar_qw4", req_ar) : nil;
                                 id<MTLComputePipelineState> p_pt = (ar_lib != nil)
                                     ? scar_metal_make_pso_common(ar_dev, ar_lib, "k_qw4_gemv_prep_tiles", "Gate27ar") : nil;
                                 id<MTLComputePipelineState> p_gv = (ar_lib != nil)
@@ -15858,7 +15858,7 @@ int main(void) {
 
                         /* Gate 27as (Wave U1.4): SCAR_SCI2D_SUBFLAG_SCALE_TILE512 (0x8000u) CPU == Metal E2E parity across
                          * ALL 4 shader paths: k_qw4_embed_lookup, k_qw4_block_gemv, k_qw4_block_gemm (B=4), AND
-                         * k_qw4_block_gemm_i4_sgm (B=4, directly guarding the direct scale load in scar_infer_shaders.metal)! */
+                         * k_qw4_block_gemm_i4_sgm (B=4, directly guarding the direct scale load in scar_qw4_shaders.metal)! */
                         bool waveu1_t512_ok = false;
                         @autoreleasepool {
                             id<MTLDevice> u1_dev = MTLCreateSystemDefaultDevice();
@@ -15867,8 +15867,7 @@ int main(void) {
                             NSMutableArray<NSString*>* u1_req = [NSMutableArray arrayWithObjects:
                                 @"k_qw4_embed_lookup", @"k_qw4_gemv_prep_tiles", @"k_qw4_block_gemm", nil];
                             if (u1_sgm) [u1_req addObject:@"k_qw4_block_gemm_i4_sgm"];
-                            id<MTLLibrary> u1_lib = (u1_dev != nil) ? scar_metal_load_library_common(
-                                u1_dev, (const void*)&scar_metal_engine_load_zero_copy, "Gate27as", u1_req) : nil;
+                            id<MTLLibrary> u1_lib = (u1_dev != nil) ? scar_metal_load_library_domain(u1_dev, (const void*)&scar_qw4_metal_is_available, "Gate27as", "scar_qw4", u1_req) : nil;
                             id<MTLComputePipelineState> p_emb = (u1_lib != nil) ? scar_metal_make_pso_common(u1_dev, u1_lib, "k_qw4_embed_lookup", "Gate27as") : nil;
                             id<MTLComputePipelineState> p_pt  = (u1_lib != nil) ? scar_metal_make_pso_common(u1_dev, u1_lib, "k_qw4_gemv_prep_tiles", "Gate27as") : nil;
                             id<MTLComputePipelineState> p_bg  = (u1_lib != nil) ? scar_metal_make_pso_common(u1_dev, u1_lib, "k_qw4_block_gemm", "Gate27as") : nil;
@@ -16187,8 +16186,7 @@ int main(void) {
                             {
                                 id<MTLDevice> dev_at = MTLCreateSystemDefaultDevice();
                                 id<MTLCommandQueue> q_at = (dev_at != nil) ? [dev_at newCommandQueue] : nil;
-                                id<MTLLibrary> lib_at = (dev_at != nil) ? scar_metal_load_library_common(
-                                    dev_at, (const void*)&scar_metal_engine_load_zero_copy, "Gate27at", @[@"k_qw4_elem_op"]) : nil;
+                                id<MTLLibrary> lib_at = (dev_at != nil) ? scar_metal_load_library_domain(dev_at, (const void*)&scar_qw4_metal_is_available, "Gate27at", "scar_qw4", @[@"k_qw4_elem_op"]) : nil;
                                 id<MTLComputePipelineState> p_el = (lib_at != nil) ? scar_metal_make_pso_common(dev_at, lib_at, "k_qw4_elem_op", "Gate27at") : nil;
                                 if (q_at != nil && p_el != nil) {
                                     const uint32_t B_e = 2u, D_e = 16u;
@@ -16297,7 +16295,7 @@ int main(void) {
                                 @"k_qw4_gemv_prep_scar", @"k_qw4_block_gemv", @"k_qw4_block_gemm", nil];
                             if (u2b_sgm_hw) [u2b_req addObject:@"k_qw4_block_gemm_i4_sgm"];
                             id<MTLLibrary> u2b_lib = (u2b_dev != nil)
-                                ? scar_metal_load_library_common(u2b_dev, (const void*)&scar_metal_is_available, "Gate27au", u2b_req) : nil;
+                                ? scar_metal_load_library_domain(u2b_dev, (const void*)&scar_qw4_metal_is_available, "Gate27au", "scar_qw4", u2b_req) : nil;
                             id<MTLComputePipelineState> p_emb = (u2b_lib != nil) ? scar_metal_make_pso_common(u2b_dev, u2b_lib, "k_qw4_embed_lookup", "Gate27au") : nil;
                             id<MTLComputePipelineState> p_pt  = (u2b_lib != nil) ? scar_metal_make_pso_common(u2b_dev, u2b_lib, "k_qw4_gemv_prep_tiles", "Gate27au") : nil;
                             id<MTLComputePipelineState> p_pb64 = (u2b_lib != nil) ? scar_metal_make_pso_common(u2b_dev, u2b_lib, "k_qw4_gemv_prep_tiles_blk64", "Gate27au") : nil;

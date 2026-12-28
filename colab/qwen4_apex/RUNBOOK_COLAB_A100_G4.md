@@ -7,7 +7,7 @@
 > **Suporte Automático a Hardware (`--mode auto --expert-batch 0`):**
 > - **Colab A100 80 GB High-RAM (`80 GiB VRAM / 167 GiB RAM / 236 GiB disco`) ou G4 Blackwell (`96 GiB VRAM / 176 GiB RAM`):** ativa `--mode full` (`262.144` tokens, `seq_len=2048`, divisão 80/20 **100% disjunta** treino/val por domínio e por documento-semente!) + `expert_batch=64` + **kernel Triton FWHT-8 `E8H` fundido em registradores (`30×` mais rápido na A100, `-20 min`!)** -> ambos os modelos juntos em **`~16–29 min` totais!**
 > - **Colab A100 40 GB High-RAM (`40 GiB VRAM / 83.5 GiB RAM`):** ativa `--mode streaming` (`65.536` tokens, `seq_len=1024`) + `expert_batch=32` com `lm_head` LDLQ adiado pós-camada-39.
-> - **100% Selado em Lei 1 + CRC32 por `libscar_codec.so`** (estritamente fora de `native/`) e pareamento direto com seus `qwen4_35b_int4.eng.scar` (`3.58 GiB`) e `qwen4_35b.bpe.scar` já baixados no Mac!
+> - **100% Selado em Lei 1 + CRC32 por `libscar_qw4.so` (`libscar_core` + `libscar_codec` + `libscar_qw4`)** (estritamente fora de `native/`) e pareamento direto com seus `qwen4_35b_int4.eng.scar` (`3.58 GiB`) e `qwen4_35b.bpe.scar` já baixados no Mac!
 
 ---
 
@@ -43,7 +43,7 @@ if free_gib < 38.0:
 
 ---
 
-## Célula 2 — Clonar/Atualizar `mixture-of-scars`, Compilar `libscar_codec.so` (`CC=gcc`) e Rodar `--self-test` (`~20 s`, Bash)
+## Célula 2 — Clonar/Atualizar `mixture-of-scars`, Compilar `libscar_{core,codec,qw4}.so` (`CC=gcc`) e Rodar `--self-test` (`~15 s`, Bash)
 
 ```bash
 %%bash
@@ -55,7 +55,7 @@ else
   git -C mixture-of-scars pull --ff-only origin main
 fi
 
-make -C /content/mixture-of-scars/native CC=gcc build/libscar_codec.so
+make -C /content/mixture-of-scars/native CC=gcc -j4 build/libscar_qw4.so
 
 # Verificação obrigatória: paridade Triton FWHT-8 E8H + tf32x3 <-> C11 (< 5e-5), LDLQ Schur (< 2e-4),
 # Cauchy-Schwarz CS(0.5,0.5)/(0.75,0.25), Spectral OAS, CD-1 monotônico, Schur-Hadamard SPD Cholesky 1e20,

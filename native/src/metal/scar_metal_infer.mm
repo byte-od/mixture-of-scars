@@ -4,8 +4,8 @@
  * Phase 1 Sovereign Apple Silicon Metal Crystal-Only Inference Runtime:
  *   - True Zero-Copy Unified Memory via page-aligned mmap + MTLBuffer newBufferWithBytesNoCopy:
  *     for both .sfield.scar v9 (1.000 bpw Gosset E8 + 2-bit Ternary Scars) and .uscar v2
- *   - Single-Source-of-Truth Shader Loader: precompiled AOT scar.metallib + disk JIT of
- *     scar_infer_shaders.metal with MTLCompileOptions.fastMathEnabled = NO (zero duplicated strings)
+ *   - Single-Source-of-Truth Shader Loader: precompiled AOT scar_titan.metallib + disk JIT of
+ *     scar_titan_shaders.metal with MTLMathModeSafe (zero duplicated strings)
  *   - Physical F2 CSR Compaction (T -> T_pulsos) + Hardware GPU Indirect Dispatch (Gate G0 / S1 / S2)
  *   - Strictly O(1) SCache Bus (delta_bytes == 0 across all T -> inf) + Hard 1.5 GiB Memory Gate
  *   - Unrestricted-Rank Symplectic Cayley-Woodbury (2x2 Schur Complement + Strang) + 2-bit MoS
@@ -94,15 +94,20 @@ static id<MTLLibrary> load_scar_metal_library(id<MTLDevice> device) {
         @"k_e8_fwht64_gemm_prestage",
         @"k_e8_fwht64_ternary_gemm_pre"
     ];
-    return scar_metal_load_library_common(
+    return scar_metal_load_library_domain(
         device,
         (const void*)&load_scar_metal_library,
         "ScarMetalEngine",
+        "scar_titan",
         req_fns
     );
 }
 
 } /* anonymous namespace */
+
+extern "C" int scar_titan_metal_is_available(void) {
+    return scar_metal_probe_device_available();
+}
 
 /* ============================================================================
  * 2. ScarMetalEngine Definition & Pipeline State Table

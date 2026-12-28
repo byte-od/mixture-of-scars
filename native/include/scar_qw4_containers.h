@@ -20,6 +20,8 @@
 
 #include "scar_api.h"
 #include "scar_containers.h"
+#include "scar_qw4_gpu_abi.inc"
+#include "scar_qw4_math.inc"
 
 #ifdef __cplusplus
 extern "C" {

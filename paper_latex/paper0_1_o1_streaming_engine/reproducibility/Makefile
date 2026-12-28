@@ -17,12 +17,14 @@ ifeq ($(UNAME_S),Darwin)
 else
 	SHARED_EXT := so
 endif
-LIBSCAR := $(NATIVE_BUILD)/libscar_codec.$(SHARED_EXT)
+LIBSCAR_CORE  := $(NATIVE_BUILD)/libscar_core.$(SHARED_EXT)
+LIBSCAR_CODEC := $(NATIVE_BUILD)/libscar_codec.$(SHARED_EXT)
+LIBSCAR_TITAN := $(NATIVE_BUILD)/libscar_titan.$(SHARED_EXT)
 RPATH_FLAG := -Wl,-rpath,$(NATIVE_BUILD)
 
 CC ?= cc
 CFLAGS := -std=c11 -O3 -ffp-contract=off -Wall -Wextra -Werror -I$(NATIVE_INC)
-LDFLAGS := $(RPATH_FLAG) -L$(NATIVE_BUILD) -lscar_codec -lm
+LDFLAGS := $(RPATH_FLAG) -L$(NATIVE_BUILD) -lscar_titan -lscar_codec -lscar_core -lm
 
 UV ?= uv
 
@@ -33,11 +35,18 @@ all: reproduce
 data:
 	python3 download_streaming_datasets.py
 
-$(LIBSCAR):
+# Linearly serialized sub-make targets (safe under make -jN on a fresh clone)
+$(LIBSCAR_CORE):
+	$(MAKE) -C $(REPO_ROOT)/native CC=$(CC) build/libscar_core.$(SHARED_EXT)
+
+$(LIBSCAR_CODEC): $(LIBSCAR_CORE)
 	$(MAKE) -C $(REPO_ROOT)/native CC=$(CC) build/libscar_codec.$(SHARED_EXT)
 
+$(LIBSCAR_TITAN): $(LIBSCAR_CODEC)
+	$(MAKE) -C $(REPO_ROOT)/native CC=$(CC) build/libscar_titan.$(SHARED_EXT)
+
 # libscar_codec already exports scar_physics_io & scar_deflate_sha256; do not duplicate-compile PHYSICS_SRCS.
-bench_paper01_native: bench_paper01_native.c $(LIBSCAR)
+bench_paper01_native: bench_paper01_native.c $(LIBSCAR_CORE) $(LIBSCAR_CODEC) $(LIBSCAR_TITAN)
 	$(CC) $(CFLAGS) bench_paper01_native.c $(LDFLAGS) -o $@
 
 native: bench_paper01_native

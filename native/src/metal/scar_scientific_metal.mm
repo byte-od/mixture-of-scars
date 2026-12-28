@@ -2,8 +2,8 @@
  * native/src/metal/scar_scientific_metal.mm
  *
  * Apple Metal Zero-Copy Scientific ScarCodec Accelerator (MIG-02 / MIG-06 / CHG-05):
- *   - Single-Source-of-Truth AOT/JIT loader probing scar.metallib first, then
- *     scar_infer_shaders.metal with inlined scar_math_2e_core.inc under MTLMathModeSafe
+ *   - Single-Source-of-Truth AOT/JIT loader probing scar_codec.metallib first, then
+ *     scar_codec_shaders.metal with inlined scar_metal_common.metal.inc under MTLMathModeSafe
  *     (ZERO duplicated MSL source strings!)
  *   - Thread-safe dispatch_once context initialization with strict nil checks
  *   - True Zero-Copy binding via newBufferWithBytesNoCopy: ONLY when page-aligned
@@ -72,10 +72,11 @@ static id<MTLLibrary> scar_metal_load_shared_library(id<MTLDevice> device) {
     for (size_t i = 0u; i < kSciMetalKernelCount; ++i) {
         [req addObject:[NSString stringWithUTF8String:kSciMetalKernelNames[i]]];
     }
-    return scar_metal_load_library_common(
+    return scar_metal_load_library_domain(
         device,
         (const void*)&scar_metal_load_shared_library,
         "ScarSciMetal",
+        "scar_codec",
         req
     );
 }
@@ -580,12 +581,7 @@ extern "C" int scar_metal_oblique_proj_apply_zerocopy(
 }
 
 extern "C" int scar_metal_is_available(void) {
-    @autoreleasepool {
-        id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
-        if (dev == nil) return 0;
-        id<MTLCommandQueue> q = [dev newCommandQueue];
-        return (q != nil) ? 1 : 0;
-    }
+    return scar_metal_probe_device_available();
 }
 
 /* Single-source Metal encoder helper: appends SCARNDv1 (2D decode -> 3D synth -> spikes3d) in 1 cmd buffer */

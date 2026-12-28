@@ -60,7 +60,7 @@
 | `SCAR_GPU_1D_BLOCK_256` | `native/include/scar_math_2e_core.inc` | All | Tamanho de bloco/threadgroup 1D canônico `256u` nos kernels científicos e de inferência Metal e CUDA |
 | `SCAR_METAL_GEMM_O_TILE_ROWS` | `native/include/scar_math_2e_core.inc` | All | Contrato único de `256u` linhas/tile (`s_yacc[256]`) no despacho 2D de `k_e8_fwht64_ternary_gemm` e `k_e8_fwht64_ternary_gemm_pre` |
 | `SCAR_METAL_GEMM_MAX_O_TILES` | `native/include/scar_math_2e_core.inc` | All | Limite máximo portátil `65535u` de tiles de saída `o_tiles` em despacho 2D Metal |
-| `SCAR_METAL_MAX_MODEL_DIM` | `native/include/scar_math_2e_core.inc` | All | Teto unificado `2048u` das dimensões de modelo (`d_form`, `d_world`, `d_bus`, `d_key`) em `scar_infer_shaders.metal`, `scar_metal_infer.mm` e no avaliador canônico `scar_engine_cpu.c` |
+| `SCAR_METAL_MAX_MODEL_DIM` | `native/include/scar_math_2e_core.inc` | All | Teto unificado `2048u` das dimensões de modelo (`d_form`, `d_world`, `d_bus`, `d_key`) em `scar_titan_shaders.metal`, `scar_metal_infer.mm` e no avaliador canônico `scar_engine_cpu.c` |
 | `SCAR_GEMM_PRE_FLAG_ROW_ZERO` | `native/include/scar_math_2e_core.inc` | All | Flag `0x0001u` de linha nula/inativa em `ScarGpuGemmPreMeta` |
 | `SCAR_GEMM_PRE_FLAG_NEED_2E` | `native/include/scar_math_2e_core.inc` | All | Flag `0x0002u` de escala `2^E` FTZ-imune ativa em `ScarGpuGemmPreMeta` |
 | `scar_core_nd_tiles_128x8_u64` | `native/include/scar_math_2e_core.inc` | All | Cálculo de grade `(ceil(M/128), ceil(T/8))` 64-bit overflow-safe |
@@ -117,29 +117,29 @@
 | `scar_splitmix64` | `native/include/scar_math_2e.h` | C/C++/CUDA | Hash determinístico 64-bit (Zero-Gaussiana) |
 | `scar_rademacher_sign` | `native/include/scar_math_2e.h` | C/C++/CUDA | Sinal determinístico Rademacher `±1.0f` via `splitmix64` |
 | `scar_noble8_kronecker_dither` | `native/include/scar_math_2e.h` | C/C++/CUDA | Dither irracional QMC `Noble-8` determinístico |
-| `msl_two_sum` | `native/src/metal/scar_infer_shaders.metal` | MSL | Soma compensada Knuth `float2` |
-| `msl_two_prod` | `native/src/metal/scar_infer_shaders.metal` | MSL | Produto exato FMA `float2` |
-| `msl_dd_add` | `native/src/metal/scar_infer_shaders.metal` | MSL | Adição *double-float* 48-bit |
-| `MslDdExp` | `native/src/metal/scar_infer_shaders.metal` | MSL | Tipo *double-float* normalizado + expoente 32-bit `(v.x+v.y)*2^e` FTZ/overflow-imune |
-| `msl_dd_exp_norm` | `native/src/metal/scar_infer_shaders.metal` | MSL | Normalizador `MslDdExp` `\|v.x\| in [0.5, 1.0)` (`3×` em MSL) |
-| `msl_dd_exp_mul_f32` | `native/src/metal/scar_infer_shaders.metal` | MSL | Produto exato FTZ/overflow-imune `float * float -> MslDdExp` |
-| `msl_dd_exp_mul_dd` | `native/src/metal/scar_infer_shaders.metal` | MSL | Produto exato `MslDdExp * float -> MslDdExp` |
-| `msl_dd_exp_add` | `native/src/metal/scar_infer_shaders.metal` | MSL | Soma 48-bit normalizada `MslDdExp + MslDdExp` |
-| `msl_dd_exp_to_f32_bits` | `native/src/metal/scar_infer_shaders.metal` | MSL | Conversor final FTZ-imune `MslDdExp -> uint` FP32 bits |
-| `msl_tg_reduce_sum_dd_exp` | `native/src/metal/scar_infer_shaders.metal` | MSL | Redução cooperativa SIMD `MslDdExp` (`96 B` SRAM, `2` barreiras; `2×` em MSL: `oblique_proj` + `nd_gram`) |
-| `SCAR_MSL_ND_FLAG_HUGE` | `native/src/metal/scar_infer_shaders.metal` | MSL | Bit `1u` de magnitude `> 2^+16` no rastreamento de faixa dinâmica 3D Tucker MSL |
-| `SCAR_MSL_ND_FLAG_TINY` | `native/src/metal/scar_infer_shaders.metal` | MSL | Bit `2u` de magnitude `0 < \|v\| < 2^-40` no rastreamento de faixa dinâmica 3D Tucker MSL |
-| `msl_nd_range_flags_f32` | `native/src/metal/scar_infer_shaders.metal` | MSL | Classificador único de bits `{HUGE, TINY}` (`2^+16` / `2^-40`) para prova algébrica 0-FTZ em `nd_synth_3d` & `nd_project_3d` |
-| `msl_nd_needs_dd_exp_fallback` | `native/src/metal/scar_infer_shaders.metal` | MSL | Predicado único de fallback `MslDdExp` (`HUGE || (TINY && \|res\| < 2^-40)`) em `nd_synth_3d` & `nd_project_3d` |
-| `msl_szr6_store_scalar` | `native/src/metal/scar_infer_shaders.metal` | MSL | Gravador escalar unificado por largura `{1,2,4,8}` + `scar_core_maybe_bswap*` em `SZR6 v2` unpack & patch MSL |
-| `msl_add_scaled_2e_f32` | `native/src/metal/scar_infer_shaders.metal` | MSL | Adição escalada `2^E` FTZ-imune em MSL |
-| `msl_pow2_scales_from_amax_bits_2e` | `native/src/metal/scar_infer_shaders.metal` | MSL | Extração de escalas `2^E` por bit-max `uint` 100% FTZ-imune até `2^-149` |
-| `msl_ldexp_2e_ftz_safe` | `native/src/metal/scar_infer_shaders.metal` | MSL | Escalonamento puro `val * 2^shift_e` bit-exato IEEE-754 RNE até `2^-149` |
-| `msl_scale_2e_ftz_safe` | `native/src/metal/scar_infer_shaders.metal` | MSL | Escalonamento `2^E` rápido em faixa normal + bit-exato FTZ-imune em `\|shift_e\| > 118` ou entrada/saída subnormal |
-| `msl_round_u64_norm_to_f32` | `native/src/metal/scar_infer_shaders.metal` | MSL | Arredondador único IEEE-754 RNE `uint64` normalizado (`bit 63 == 1`) + expoente `E` -> `float32` |
-| `msl_unscale_bilateral_prod_2e_f32` | `native/src/metal/scar_infer_shaders.metal` | MSL | Unscale bilateral 0-ULP FP64-equivalente `((double)v*bscale*rmq)*cmq*2^(re+ce)` em `uint64` puro |
-| `msl_f16_to_f32` | `native/src/metal/scar_infer_shaders.metal` | MSL | Decodificador IEEE-754 binary16 -> binary32 em MSL |
-| `msl_popcnt_lookup` | `native/src/metal/scar_infer_shaders.metal` | MSL | Consulta O(1) de máscara POPCNT 64-bit delegando a `scar_core_popcnt_dir_slot_u64` |
+| `msl_two_sum` | `native/src/metal/scar_metal_common.metal.inc` | MSL | Soma compensada Knuth `float2` |
+| `msl_two_prod` | `native/src/metal/scar_metal_common.metal.inc` | MSL | Produto exato FMA `float2` |
+| `msl_dd_add` | `native/src/metal/scar_metal_common.metal.inc` | MSL | Adição *double-float* 48-bit |
+| `MslDdExp` | `native/src/metal/scar_codec_shaders.metal` | MSL | Tipo *double-float* normalizado + expoente 32-bit `(v.x+v.y)*2^e` FTZ/overflow-imune |
+| `msl_dd_exp_norm` | `native/src/metal/scar_codec_shaders.metal` | MSL | Normalizador `MslDdExp` `\|v.x\| in [0.5, 1.0)` (`3×` em MSL) |
+| `msl_dd_exp_mul_f32` | `native/src/metal/scar_codec_shaders.metal` | MSL | Produto exato FTZ/overflow-imune `float * float -> MslDdExp` |
+| `msl_dd_exp_mul_dd` | `native/src/metal/scar_codec_shaders.metal` | MSL | Produto exato `MslDdExp * float -> MslDdExp` |
+| `msl_dd_exp_add` | `native/src/metal/scar_codec_shaders.metal` | MSL | Soma 48-bit normalizada `MslDdExp + MslDdExp` |
+| `msl_dd_exp_to_f32_bits` | `native/src/metal/scar_codec_shaders.metal` | MSL | Conversor final FTZ-imune `MslDdExp -> uint` FP32 bits |
+| `msl_tg_reduce_sum_dd_exp` | `native/src/metal/scar_codec_shaders.metal` | MSL | Redução cooperativa SIMD `MslDdExp` (`96 B` SRAM, `2` barreiras; `2×` em MSL: `oblique_proj` + `nd_gram`) |
+| `SCAR_MSL_ND_FLAG_HUGE` | `native/src/metal/scar_codec_shaders.metal` | MSL | Bit `1u` de magnitude `> 2^+16` no rastreamento de faixa dinâmica 3D Tucker MSL |
+| `SCAR_MSL_ND_FLAG_TINY` | `native/src/metal/scar_codec_shaders.metal` | MSL | Bit `2u` de magnitude `0 < \|v\| < 2^-40` no rastreamento de faixa dinâmica 3D Tucker MSL |
+| `msl_nd_range_flags_f32` | `native/src/metal/scar_codec_shaders.metal` | MSL | Classificador único de bits `{HUGE, TINY}` (`2^+16` / `2^-40`) para prova algébrica 0-FTZ em `nd_synth_3d` & `nd_project_3d` |
+| `msl_nd_needs_dd_exp_fallback` | `native/src/metal/scar_codec_shaders.metal` | MSL | Predicado único de fallback `MslDdExp` (`HUGE || (TINY && \|res\| < 2^-40)`) em `nd_synth_3d` & `nd_project_3d` |
+| `msl_szr6_store_scalar` | `native/src/metal/scar_codec_shaders.metal` | MSL | Gravador escalar unificado por largura `{1,2,4,8}` + `scar_core_maybe_bswap*` em `SZR6 v2` unpack & patch MSL |
+| `msl_add_scaled_2e_f32` | `native/src/metal/scar_metal_common.metal.inc` | MSL | Adição escalada `2^E` FTZ-imune em MSL |
+| `msl_pow2_scales_from_amax_bits_2e` | `native/src/metal/scar_metal_common.metal.inc` | MSL | Extração de escalas `2^E` por bit-max `uint` 100% FTZ-imune até `2^-149` |
+| `msl_ldexp_2e_ftz_safe` | `native/src/metal/scar_metal_common.metal.inc` | MSL | Escalonamento puro `val * 2^shift_e` bit-exato IEEE-754 RNE até `2^-149` |
+| `msl_scale_2e_ftz_safe` | `native/src/metal/scar_metal_common.metal.inc` | MSL | Escalonamento `2^E` rápido em faixa normal + bit-exato FTZ-imune em `\|shift_e\| > 118` ou entrada/saída subnormal |
+| `msl_round_u64_norm_to_f32` | `native/src/metal/scar_metal_common.metal.inc` | MSL | Arredondador único IEEE-754 RNE `uint64` normalizado (`bit 63 == 1`) + expoente `E` -> `float32` |
+| `msl_unscale_bilateral_prod_2e_f32` | `native/src/metal/scar_codec_shaders.metal` | MSL | Unscale bilateral 0-ULP FP64-equivalente `((double)v*bscale*rmq)*cmq*2^(re+ce)` em `uint64` puro |
+| `msl_f16_to_f32` | `native/src/metal/scar_metal_common.metal.inc` | MSL | Decodificador IEEE-754 binary16 -> binary32 em MSL |
+| `msl_popcnt_lookup` | `native/src/metal/scar_codec_shaders.metal` | MSL | Consulta O(1) de máscara POPCNT 64-bit delegando a `scar_core_popcnt_dir_slot_u64` |
 | `scar_core_clz32` | `native/include/scar_math_2e_core.inc` | All | Contagem pura inteira de zeros à esquerda UB-free (imunidade DAZ em subnormais FP32 `2^E`) |
 | `SCAR_FLT_MAX_F32` | `native/include/scar_math_2e_core.inc` | All | Limite finito FP32 `3.402823466e+38f` unificado |
 | `SCAR_PI_F64` | `native/include/scar_math_2e.h` | C/C++/CUDA | Constante $\pi$ em FP64 (`3.14159265358979323846`, compartilhada por C99/Physics/Tests) |
@@ -160,34 +160,34 @@
 | `scar_core_c1_softpos_f32` | `native/include/scar_math_2e_core.inc` | All | Ativação positiva suave $2^E$ `max(x,0)+2*atanh(u/(2+u))` FTZ-imune e sem cancelamento/overflow (zero `libm`) |
 | `scar_core_c1_decay_f32` | `native/include/scar_math_2e_core.inc` | All | Decaimento $2^E$ em `[0, 1]` via `scar_core_c1_exp_rate_f32(-r)` (zero `libm`, DeltaNet/SCache C99 + Metal MSL Marco 3) |
 | `scar_core_c1_exp_rate_f32` | `native/include/scar_math_2e_core.inc` | All | Taxa positiva `2^E` + polinômio grau-6 em `[-87, 88]` estritamente normal FTZ-imune (zero `libm`) |
-| `scar_core_qw4_scache_alpha_f32` | `native/include/scar_math_2e_core.inc` | All | Decaimento multi-escala $C^1$ por sub-bloco `b/h_kv_sub` do `SCache MH` |
+| `scar_core_qw4_scache_alpha_f32` | `native/include/scar_qw4_math.inc` | All | Decaimento multi-escala $C^1$ por sub-bloco `b/h_kv_sub` do `SCache MH` |
 | `scar_core_qw4_sat_inv_rms_2e_f32` | `native/include/scar_math_2e_core.inc` | All | Inverso da norma esférica $2^E$ com saturação zero-preserving (`sigma_0=1e-3`, FTZ/overflow-imune) |
-| `scar_core_qw4_clamp_sal_decay_f32` | `native/include/scar_math_2e_core.inc` | All | Clamp canônico `[0.9f, 0.99999f]` de `sal_decay` Qw4 |
-| `SCAR_QW4_EMPTY_EXP_SENTINEL` | `native/include/scar_math_2e_core.inc` | All | Sentinela `-1000000` de expoente vazio em Block-GEMV/GEMM `2^E` |
-| `SCAR_QW4_EMPTY_EXP_FLOOR` | `native/include/scar_math_2e_core.inc` | All | Piso `-999999` separando expoentes reais de sentinela vazio |
-| `SCAR_QW4_RAW_ACT_NONE` | `native/include/scar_math_2e_core.inc` | All | Modo `0u` sem ativação em GEMV/GEMM FP16 bruto |
-| `SCAR_QW4_RAW_ACT_C1_LOGISTIC` | `native/include/scar_math_2e_core.inc` | All | Modo `1u` ativação logística $C^1$ em GEMV/GEMM FP16 bruto |
-| `SCAR_QW4_RAW_ACT_C1_X_LOGISTIC` | `native/include/scar_math_2e_core.inc` | All | Modo `2u` ativação $x \cdot \sigma_{C^1}(x)$ em GEMV/GEMM FP16 bruto |
-| `SCAR_QW4_RAW_ACT_TWO_C1_LOGISTIC` | `native/include/scar_math_2e_core.inc` | All | Modo `3u` ativação $2 \cdot \sigma_{C^1}(x)$ em GEMV/GEMM FP16 bruto |
-| `SCAR_QW4_RAW_ACT_HC4_CONTRACT` | `native/include/scar_math_2e_core.inc` | All | Modo `4u` de fusão `B=1` `hc_up + HC_CONTRACT` em `k_qw4_raw_f16_gemv` (`0` escrita/leitura `d_work_c`, `0.0-ULP`) |
+| `scar_core_qw4_clamp_sal_decay_f32` | `native/include/scar_qw4_math.inc` | All | Clamp canônico `[0.9f, 0.99999f]` de `sal_decay` Qw4 |
+| `SCAR_QW4_EMPTY_EXP_SENTINEL` | `native/include/scar_qw4_math.inc` | All | Sentinela `-1000000` de expoente vazio em Block-GEMV/GEMM `2^E` |
+| `SCAR_QW4_EMPTY_EXP_FLOOR` | `native/include/scar_qw4_math.inc` | All | Piso `-999999` separando expoentes reais de sentinela vazio |
+| `SCAR_QW4_RAW_ACT_NONE` | `native/include/scar_qw4_math.inc` | All | Modo `0u` sem ativação em GEMV/GEMM FP16 bruto |
+| `SCAR_QW4_RAW_ACT_C1_LOGISTIC` | `native/include/scar_qw4_math.inc` | All | Modo `1u` ativação logística $C^1$ em GEMV/GEMM FP16 bruto |
+| `SCAR_QW4_RAW_ACT_C1_X_LOGISTIC` | `native/include/scar_qw4_math.inc` | All | Modo `2u` ativação $x \cdot \sigma_{C^1}(x)$ em GEMV/GEMM FP16 bruto |
+| `SCAR_QW4_RAW_ACT_TWO_C1_LOGISTIC` | `native/include/scar_qw4_math.inc` | All | Modo `3u` ativação $2 \cdot \sigma_{C^1}(x)$ em GEMV/GEMM FP16 bruto |
+| `SCAR_QW4_RAW_ACT_HC4_CONTRACT` | `native/include/scar_qw4_math.inc` | All | Modo `4u` de fusão `B=1` `hc_up + HC_CONTRACT` em `k_qw4_raw_f16_gemv` (`0` escrita/leitura `d_work_c`, `0.0-ULP`) |
 | `scar_core_qw4_f32_is_fast_normal` | `native/include/scar_math_2e_core.inc` | All | Predicado escalar normal-range `\|x\| \in \{0\} \cup [2^{-40}, 2^{40}]` rejeitando `NaN`/`Inf`/subnormais |
-| `scar_core_qw4_hc4_contract_2e_f32` | `native/include/scar_math_2e_core.inc` | All | Contração 4-streams Hyper-Connection `0.0-ULP` (fast-path associativo par-a-par + fallback `2^E` Sterbenz–Dekker FTZ-imune) |
+| `scar_core_qw4_hc4_contract_2e_f32` | `native/include/scar_qw4_math.inc` | All | Contração 4-streams Hyper-Connection `0.0-ULP` (fast-path associativo par-a-par + fallback `2^E` Sterbenz–Dekker FTZ-imune) |
 | `scar_core_f32_bits_is_pos_finite` | `native/include/scar_math_2e_core.inc` | All | Predicado IEEE-754 de float positivo finito (`>0 && finite`) |
 | `scar_core_f32_bits_is_nonzero_finite` | `native/include/scar_math_2e_core.inc` | All | Predicado IEEE-754 de float não-nulo finito (`!=0 && finite`) |
 | `scar_core_qw4_fwht_inv_sqrt_f32` | `native/include/scar_math_2e_core.inc` | All | Fator exato $1/\sqrt{N}$ para FWHT-64/512/1024 |
-| `scar_core_qw4_apply_raw_act_f32` | `native/include/scar_math_2e_core.inc` | All | Aplicador único de ativação `SCAR_QW4_RAW_ACT_*` |
-| `scar_core_qw4_deltanet_gates_f32` | `native/include/scar_math_2e_core.inc` | All | Portas `DeltaNet` `alpha`/`beta` $C^1$ zero-`exp` |
-| `SCAR_QW4_RING_FP16_EXP_MIN` | `native/include/scar_math_2e_core.inc` | All | Piso `-161` de expoente `2^E` de `Ring K/V FP16` cobrindo subnormais `2^-149` |
-| `SCAR_QW4_RING_FP16_EXP_MAX` | `native/include/scar_math_2e_core.inc` | All | Teto `115` de expoente `2^E` de `Ring K/V FP16` cobrindo `±FLT_MAX` |
-| `SCAR_QW4_RING_FP16_CEIL_ABS_U16` | `native/include/scar_math_2e_core.inc` | All | Teto `0x6FFFu` (`8188`) em `e_store==115` prevenindo carry RNE para `+Inf` em `±FLT_MAX` |
+| `scar_core_qw4_apply_raw_act_f32` | `native/include/scar_qw4_math.inc` | All | Aplicador único de ativação `SCAR_QW4_RAW_ACT_*` |
+| `scar_core_qw4_deltanet_gates_f32` | `native/include/scar_qw4_math.inc` | All | Portas `DeltaNet` `alpha`/`beta` $C^1$ zero-`exp` |
+| `SCAR_QW4_RING_FP16_EXP_MIN` | `native/include/scar_qw4_math.inc` | All | Piso `-161` de expoente `2^E` de `Ring K/V FP16` cobrindo subnormais `2^-149` |
+| `SCAR_QW4_RING_FP16_EXP_MAX` | `native/include/scar_qw4_math.inc` | All | Teto `115` de expoente `2^E` de `Ring K/V FP16` cobrindo `±FLT_MAX` |
+| `SCAR_QW4_RING_FP16_CEIL_ABS_U16` | `native/include/scar_qw4_math.inc` | All | Teto `0x6FFFu` (`8188`) em `e_store==115` prevenindo carry RNE para `+Inf` em `±FLT_MAX` |
 | `scar_core_qw4_ldexp_bits_f32` | `native/include/scar_math_2e_core.inc` | All | Escalonador puro-inteiro IEEE-754 `x * 2^e` com 0 multiplicações FP e imunidade DAZ/FTZ |
-| `scar_core_qw4_ring_fp16_max_abs_u16` | `native/include/scar_math_2e_core.inc` | All | Teto exato `|h|` dependente de `e_store` (`0x6FFF` em `115`, `0x7000` em `<115`) |
-| `scar_core_qw4_ring_fp16_exp_from_amax_u32` | `native/include/scar_math_2e_core.inc` | All | Extrator puro-bits de `e_store` por `(slot, hkv)` imune a DAZ/FTZ |
-| `scar_core_qw4_ring_fp16_encode_elem_u16` | `native/include/scar_math_2e_core.inc` | All | Codificador `2^E` FP16 de elemento de `Ring K/V` |
-| `scar_core_qw4_ring_fp16_decode_elem_f32` | `native/include/scar_math_2e_core.inc` | All | Decodificador `2^E` FP16 -> FP32 puro-inteiro |
-| `scar_core_qw4_ring_fp16_pack_exp_u32` | `native/include/scar_math_2e_core.inc` | All | Empacotador `(k_exp, v_exp)` 2×int16 -> `uint32_t` |
-| `scar_core_qw4_ring_fp16_unpack_k_exp` | `native/include/scar_math_2e_core.inc` | All | Extrator portátil com extensão de sinal de `k_exp` |
-| `scar_core_qw4_ring_fp16_unpack_v_exp` | `native/include/scar_math_2e_core.inc` | All | Extrator portátil com extensão de sinal de `v_exp` |
+| `scar_core_qw4_ring_fp16_max_abs_u16` | `native/include/scar_qw4_math.inc` | All | Teto exato `|h|` dependente de `e_store` (`0x6FFF` em `115`, `0x7000` em `<115`) |
+| `scar_core_qw4_ring_fp16_exp_from_amax_u32` | `native/include/scar_qw4_math.inc` | All | Extrator puro-bits de `e_store` por `(slot, hkv)` imune a DAZ/FTZ |
+| `scar_core_qw4_ring_fp16_encode_elem_u16` | `native/include/scar_qw4_math.inc` | All | Codificador `2^E` FP16 de elemento de `Ring K/V` |
+| `scar_core_qw4_ring_fp16_decode_elem_f32` | `native/include/scar_qw4_math.inc` | All | Decodificador `2^E` FP16 -> FP32 puro-inteiro |
+| `scar_core_qw4_ring_fp16_pack_exp_u32` | `native/include/scar_qw4_math.inc` | All | Empacotador `(k_exp, v_exp)` 2×int16 -> `uint32_t` |
+| `scar_core_qw4_ring_fp16_unpack_k_exp` | `native/include/scar_qw4_math.inc` | All | Extrator portátil com extensão de sinal de `k_exp` |
+| `scar_core_qw4_ring_fp16_unpack_v_exp` | `native/include/scar_qw4_math.inc` | All | Extrator portátil com extensão de sinal de `v_exp` |
 | `scar_core_frexp_ieee_bits` | `native/include/scar_math_2e_core.inc` | All | `frexp` puro-inteiro sNaN-safe e imune a AGX FTZ via `scar_core_clz32` |
 | `scar_core_sat_add_i32` | `native/include/scar_math_2e_core.inc` | All | Soma saturante `int32` UB-free em `[INT32_MIN, INT32_MAX]` para expoentes `2^E` |
 | `scar_core_add_scaled_2e_f32` | `native/include/scar_math_2e_core.inc` | All | Adição normalizada em quadro de expoente `2^E` (`diff > 27`, sem overflow `int32` e sem `ldexpf`) |
@@ -212,22 +212,22 @@
 | `SCAR_GPU_1D_BLOCK_256_SHIFT` | `native/include/scar_math_2e_core.inc` | `8u`, `1×` interno em `scar_core_ceil_div_256_u64` |
 | `SCAR_GEMM_2E_DEADBAND_LO_BITS` | `native/include/scar_math_2e_core.inc` | `0x3F000000u` = `0.5f`, limite inferior da banda morta `2^E` em `msl_e8_gemm_row_2e_prep` |
 | `SCAR_GEMM_2E_DEADBAND_HI_BITS` | `native/include/scar_math_2e_core.inc` | `0x3F800000u` = `1.0f`, limite superior da banda morta `2^E` em `msl_e8_gemm_row_2e_prep` |
-| `SCAR_MSL_FTZ_SAFE_EXP_MAX` | `native/src/metal/scar_infer_shaders.metal` | `118`, `2×` interno em `msl_scale_2e_ftz_safe`; promover no 2º uso direto |
-| `SCAR_MSL_ND_HUGE_MAG_BITS` | `native/src/metal/scar_infer_shaders.metal` | `0x47800000u` = `2^+16`, `1×` interno em `msl_nd_range_flags_f32` |
-| `SCAR_MSL_ND_TINY_MAG_BITS` | `native/src/metal/scar_infer_shaders.metal` | `0x2B800000u` = `2^-40`, `1×` interno em `msl_nd_range_flags_f32` |
-| `SCAR_MSL_ND_FALLBACK_MAG_BITS` | `native/src/metal/scar_infer_shaders.metal` | `0x2B800000u` = `2^-40`, `1×` interno em `msl_nd_needs_dd_exp_fallback` |
-| `msl_dd_lt` | `native/src/metal/scar_infer_shaders.metal` | `1×` em `msl_sci2d_quantize_blocks_impl` |
-| `msl_dd_fma_f32` | `native/src/metal/scar_infer_shaders.metal` | `1×` em `msl_oblique_pass2_elem_fast` |
-| `msl_dd_exp_from_f32` | `native/src/metal/scar_infer_shaders.metal` | `1×` em `msl_oblique_pass2_elem_dd_exp` |
-| `msl_median_pair_f32_bits` | `native/src/metal/scar_infer_shaders.metal` | Média FTZ-imune `MslDdExp` de par mediano par em `scar_metal_sci2d_enc_classify_infill_amax_kernel`, `1×` local |
+| `SCAR_MSL_FTZ_SAFE_EXP_MAX` | `native/src/metal/scar_metal_common.metal.inc` | `118`, `2×` interno em `msl_scale_2e_ftz_safe`; promover no 2º uso direto |
+| `SCAR_MSL_ND_HUGE_MAG_BITS` | `native/src/metal/scar_codec_shaders.metal` | `0x47800000u` = `2^+16`, `1×` interno em `msl_nd_range_flags_f32` |
+| `SCAR_MSL_ND_TINY_MAG_BITS` | `native/src/metal/scar_codec_shaders.metal` | `0x2B800000u` = `2^-40`, `1×` interno em `msl_nd_range_flags_f32` |
+| `SCAR_MSL_ND_FALLBACK_MAG_BITS` | `native/src/metal/scar_codec_shaders.metal` | `0x2B800000u` = `2^-40`, `1×` interno em `msl_nd_needs_dd_exp_fallback` |
+| `msl_dd_lt` | `native/src/metal/scar_codec_shaders.metal` | `1×` em `msl_sci2d_quantize_blocks_impl` |
+| `msl_dd_fma_f32` | `native/src/metal/scar_codec_shaders.metal` | `1×` em `msl_oblique_pass2_elem_fast` |
+| `msl_dd_exp_from_f32` | `native/src/metal/scar_codec_shaders.metal` | `1×` em `msl_oblique_pass2_elem_dd_exp` |
+| `msl_median_pair_f32_bits` | `native/src/metal/scar_codec_shaders.metal` | Média FTZ-imune `MslDdExp` de par mediano par em `scar_metal_sci2d_enc_classify_infill_amax_kernel`, `1×` local |
 | `SCAR_QW4_SAT_RADIUS_F32` | `native/include/scar_math_2e_core.inc` | `1.0e-3f`, `2×` interno em `scar_core_qw4_sat_inv_rms_2e_f32` |
 | `scar_cap_inv_norm_f64` | `native/include/scar_math_2e.h` | Núcleo aberto (`<=1` uso externo pós-separação Titan B2B) |
 | `scar_dev_isfinite_f64` | `native/src/cuda/scar_cuda_common.cuh` | Núcleo aberto (`<=1` uso externo pós-separação Titan B2B) |
 | `SCAR_TRICOMPASS_SINGULAR_NORM_SQ_F64` | `native/include/scar_math_2e.h` | Núcleo aberto (`<=1` uso externo pós-separação Titan B2B) |
 | `scar_dev_f64_exponent` | `native/src/cuda/scar_cuda_common.cuh` | Núcleo aberto (`<=1` uso externo pós-separação Titan B2B) |
 | `scar_dev_noble8_kronecker_dither` | `native/src/cuda/scar_cuda_common.cuh` | Núcleo aberto (`<=1` uso externo pós-separação Titan B2B) |
-| `SCAR_QW4_RING_FP16_EXP_SHIFT` | `native/include/scar_math_2e_core.inc` | Shift `13` interno a `scar_core_qw4_ring_fp16_exp_from_amax_u32` |
-| `SCAR_QW4_RING_FP16_NORM_MAX_U16` | `native/include/scar_math_2e_core.inc` | Teto normalizado `0x7000u` interno a `scar_core_qw4_ring_fp16_max_abs_u16` |
+| `SCAR_QW4_RING_FP16_EXP_SHIFT` | `native/include/scar_qw4_math.inc` | Shift `13` interno a `scar_core_qw4_ring_fp16_exp_from_amax_u32` |
+| `SCAR_QW4_RING_FP16_NORM_MAX_U16` | `native/include/scar_qw4_math.inc` | Teto normalizado `0x7000u` interno a `scar_core_qw4_ring_fp16_max_abs_u16` |
 | `SCAR_FP16_NEG_MAX_BITS` | `native/include/scar_math_2e_core.inc` | Máximo finito negativo binary16 (`0xFBFFu`, `-65504`, `1×` em `scar_core_f32_to_f16_finite_bits`) |
 | `SCAR_LOG2E_F32` | `native/include/scar_math_2e_core.inc` | Constante `log2(e)` FP32 para redução de faixa $2^E$ em `scar_core_c1_exp_rate_f32` |
 | `SCAR_EXP2_HORNER_C1_F32` | `native/include/scar_math_2e_core.inc` | Coeficiente Horner $c_1$ de $2^f$ em `scar_core_c1_exp_rate_f32` |

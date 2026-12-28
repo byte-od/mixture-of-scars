@@ -43,9 +43,9 @@ CORE_RO_SRCS := \
     src/c99/scar_codec_simd.c \
     src/c99/scar_operator_core.c \
     src/c99/scar_container.c \
+    src/c99/scar_v6_codec.c \
     src/c99/scar_zarr3_codec.c \
-    src/c99/scar_uscar_v2.c \
-    src/corpus/scar_corpus_ppmi.c
+    src/c99/scar_uscar_v2.c
 
 SCI_SRCS := \
     src/c99/scar_scientific_2d.c \
@@ -68,11 +68,12 @@ $(BUILD_SAN):
 build_prod: $(BUILD)
 	$(CC) $(CFLAGS_BASE) $(DYLIB_SCI) $(CORE_RO_SRCS) $(SCI_SRCS) -o $(BUILD)/libscar_scientific.$(SHARED_EXT) $(HOST_LIBS)
 ifeq ($(UNAME_S),Darwin)
-	@if xcrun -sdk macosx -f metal >/dev/null 2>&1; then \
-		xcrun -sdk macosx metal -fno-fast-math $(INCLUDES) -c src/metal/scar_infer_shaders.metal -o $(BUILD)/scar.air && \
-		xcrun -sdk macosx metallib $(BUILD)/scar.air -o $(BUILD)/scar.metallib; \
+	@rm -f $(BUILD)/scar.air $(BUILD)/scar.metallib
+	@if xcrun -sdk macosx metal --version >/dev/null 2>&1; then \
+		xcrun -sdk macosx metal -fno-fast-math $(INCLUDES) -Isrc/metal -c src/metal/scar_codec_shaders.metal -o $(BUILD)/scar_codec.air && \
+		xcrun -sdk macosx metallib $(BUILD)/scar_codec.air -o $(BUILD)/scar_codec.metallib; \
 	else \
-		rm -f $(BUILD)/scar.air $(BUILD)/scar.metallib; \
+		rm -f $(BUILD)/scar_codec.air $(BUILD)/scar_codec.metallib; \
 	fi
 	$(CXX) $(CXXFLAGS_BASE) -fobjc-arc $(DYLIB_METAL) src/metal/scar_scientific_metal.mm \
 	    $(BUILD)/libscar_scientific.$(SHARED_EXT) $(RPATH_FLAG) \
@@ -95,11 +96,12 @@ endif
 build_san: $(BUILD_SAN)
 	$(CC) -std=c11 $(SAN_FLAGS) $(DYLIB_SCI) $(CORE_RO_SRCS) $(SCI_SRCS) -o $(BUILD_SAN)/libscar_scientific.$(SHARED_EXT) $(HOST_LIBS)
 ifeq ($(UNAME_S),Darwin)
-	@if xcrun -sdk macosx -f metal >/dev/null 2>&1; then \
-		xcrun -sdk macosx metal -fno-fast-math $(INCLUDES) -c src/metal/scar_infer_shaders.metal -o $(BUILD_SAN)/scar.air && \
-		xcrun -sdk macosx metallib $(BUILD_SAN)/scar.air -o $(BUILD_SAN)/scar.metallib; \
+	@rm -f $(BUILD_SAN)/scar.air $(BUILD_SAN)/scar.metallib
+	@if xcrun -sdk macosx metal --version >/dev/null 2>&1; then \
+		xcrun -sdk macosx metal -fno-fast-math $(INCLUDES) -Isrc/metal -c src/metal/scar_codec_shaders.metal -o $(BUILD_SAN)/scar_codec.air && \
+		xcrun -sdk macosx metallib $(BUILD_SAN)/scar_codec.air -o $(BUILD_SAN)/scar_codec.metallib; \
 	else \
-		rm -f $(BUILD_SAN)/scar.air $(BUILD_SAN)/scar.metallib; \
+		rm -f $(BUILD_SAN)/scar_codec.air $(BUILD_SAN)/scar_codec.metallib; \
 	fi
 	$(CXX) -std=c++20 $(SAN_FLAGS) -fobjc-arc $(DYLIB_METAL) src/metal/scar_scientific_metal.mm \
 	    $(BUILD_SAN)/libscar_scientific.$(SHARED_EXT) $(RPATH_FLAG) \
@@ -133,13 +135,13 @@ gates:
 	@echo "=== [Physics Gate 3/5] Static Sovereignty Audit (Zero-Autograd / Zero-Gaussian / Zero-Legacy) ==="
 	@if grep -rnE '(\.backward\(|torch::|torch\.|autograd::|Python\.h|Py_Initialize|\bnumpy\b|curand_normal|normal_distribution|\brandn\s*\(|\berfc?[fl]?\s*\(|\bexp[fl]?\s*\(\s*-)' \
 	    include/scar_scientific_codec.h include/scar_physics_lab.h \
-	    src/c99/scar_scientific_*.c src/physics/ src/metal/scar_scientific_metal.mm src/metal/scar_infer_shaders.metal src/metal/scar_metal_loader.h \
+	    src/c99/scar_v6_codec.c src/c99/scar_scientific_*.c src/physics/ src/metal/scar_scientific_metal.mm src/metal/scar_metal_common.metal.inc src/metal/scar_codec_shaders.metal src/metal/scar_metal_loader.h \
 	    src/cuda/scar_scientific_cuda.cu tools/scar_physics_bench.c tests/test_scar_scientific_adversarial.c; then \
 	    echo "[FAIL] Forbidden token detected!" >&2; exit 1; \
 	fi
 	@if grep -rnE '(\bO_TRUNC\b|\b(fopen|freopen)\s*\([^,]+,\s*"([wa]|r[^"]*\+))' \
 	    include/scar_scientific_codec.h include/scar_physics_lab.h \
-	    src/c99/scar_scientific_*.c src/physics/ src/metal/scar_scientific_metal.mm src/metal/scar_infer_shaders.metal src/metal/scar_metal_loader.h \
+	    src/c99/scar_v6_codec.c src/c99/scar_scientific_*.c src/physics/ src/metal/scar_scientific_metal.mm src/metal/scar_metal_common.metal.inc src/metal/scar_codec_shaders.metal src/metal/scar_metal_loader.h \
 	    src/cuda/scar_scientific_cuda.cu tools/scar_physics_bench.c; then \
 	    echo "[FAIL] Non-atomic O_TRUNC or write-mode fopen()/freopen() detected!" >&2; exit 1; \
 	fi

@@ -1,8 +1,9 @@
 /*
  * native/src/metal/scar_metal_loader.h
  *
- * Single-Source AOT scar.metallib + Runtime MSL JIT Loader (MTLMathModeSafe / fastMathEnabled=NO)
- * Shared across scar_metal_infer.mm, scar_scientific_metal.mm, and scar_qw4_metal.mm (PAIR-03 / AGENTS.md §4.1).
+ * Single-Source Domain AOT (.metallib) + Runtime MSL JIT Loader (MTLMathModeSafe / fastMathEnabled=NO)
+ * Shared across scar_metal_infer.mm (scar_titan), scar_scientific_metal.mm (scar_codec),
+ * and scar_qw4_metal.mm (scar_qw4) (Phase 1 / AGENTS.md §4.1).
  */
 
 #ifndef SCAR_METAL_LOADER_H
@@ -24,6 +25,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <string>
 #include <vector>
 
 #include "scar_containers.h"
@@ -32,27 +34,228 @@
 #define SCAR_METAL_GEMM_DIRECT_N_MAX     64u
 #define SCAR_METAL_ZC_HARD_WIN_CAP_BYTES (2ULL * 1024ULL * 1024ULL * 1024ULL) /* 2 GiB per mmap MTLBuffer window */
 #define SCAR_METAL_ZC_MAX_WINDOWS        4096u
-#define SCAR_METAL_MOE_MAX_POOLS         4u
 
-static inline id<MTLLibrary> scar_metal_load_library_common(
+/* Single-source Apple Metal GPU + command-queue availability probe shared by all 3 Metal domain dylibs. */
+static inline int scar_metal_probe_device_available(void) {
+    @autoreleasepool {
+        id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
+        if (dev == nil) return 0;
+        id<MTLCommandQueue> q = [dev newCommandQueue];
+        return (q != nil) ? 1 : 0;
+    }
+}
+
+static inline bool scar_metal_inc_name_is_safe(NSString* inc_name) {
+    if (inc_name == nil || [inc_name length] <= 4u || ![inc_name hasSuffix:@".inc"]) return false;
+    const char* s = [inc_name UTF8String];
+    if (s == nullptr || s[0] == '\0' || s[0] == '.') return false;
+    const size_t n = strlen(s);
+    if (n != (size_t)[inc_name length]) return false; /* Rejects embedded NUL & non-ASCII */
+    for (size_t i = 0u; i < n; ++i) {
+        const char ch = s[i];
+        if (ch == '.' && i + 1u < n && s[i + 1u] == '.') return false;
+        const bool ok = (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') ||
+                        (ch >= '0' && ch <= '9') || ch == '_' || ch == '-' || ch == '.';
+        if (!ok) return false;
+    }
+    return true;
+}
+
+static inline bool scar_metal_lib_has_required_fns(
+    id<MTLLibrary> lib,
+    NSArray<NSString*>* required_fns
+) {
+    if (lib == nil) return false;
+    if (required_fns == nil) return true;
+    for (NSString* fn_name in required_fns) {
+        if ([lib newFunctionWithName:fn_name] == nil) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/* Fast comment-aware, once-per-TU `#include "*.inc"` expander for runtime MSL JIT.
+ * Tracks multi-line block comments, line comments, `#<ws>include`, and trailing tokens
+ * directly on UTF-8 bytes (0 per-line ObjC allocations; prevents cycles & duplicate .inc expansion). */
+static inline bool scar_metal_expand_jit_includes(
+    const char* buf,
+    size_t len,
+    NSArray<NSString*>* inc_dirs,
+    NSFileManager* fm,
+    const char* tag,
+    NSMutableSet<NSString*>* included_once,
+    std::string& out
+) {
+    if (buf == nullptr) return false;
+    bool in_block_comment = false;
+    size_t pos = 0u;
+    while (pos < len) {
+        size_t ls = pos;
+        size_t le = ls;
+        while (le < len && buf[le] != '\n') ++le;
+        const bool has_nl = (le < len && buf[le] == '\n');
+        pos = has_nl ? (le + 1u) : le;
+        size_t line_end = le;
+        if (line_end > ls && buf[line_end - 1u] == '\r') --line_end;
+
+        bool handled_inc = false;
+        if (!in_block_comment) {
+            size_t p = ls;
+            while (p < line_end && (buf[p] == ' ' || buf[p] == '\t')) ++p;
+            if (p < line_end && buf[p] == '#') {
+                ++p;
+                while (p < line_end && (buf[p] == ' ' || buf[p] == '\t')) ++p;
+                if (line_end - p >= 7u && memcmp(buf + p, "include", 7u) == 0 &&
+                    p + 7u < line_end && (buf[p + 7u] == ' ' || buf[p + 7u] == '\t' || buf[p + 7u] == '"')) {
+                    p += 7u;
+                    while (p < line_end && (buf[p] == ' ' || buf[p] == '\t')) ++p;
+                    if (p < line_end && buf[p] == '"') {
+                        size_t q = p + 1u;
+                        while (q < line_end && buf[q] != '"') ++q;
+                        const size_t name_len = (q < line_end) ? (q - (p + 1u)) : 0u;
+                        if (q < line_end && name_len >= 4u && memcmp(buf + q - 4u, ".inc", 4u) == 0) {
+                            bool trailing_opens_bc = false;
+                            for (size_t t = q + 1u; t < line_end; ) {
+                                while (t < line_end && (buf[t] == ' ' || buf[t] == '\t')) ++t;
+                                if (t >= line_end) break;
+                                if (t + 1u < line_end && buf[t] == '/' && buf[t + 1u] == '/') break;
+                                if (t + 1u < line_end && buf[t] == '/' && buf[t + 1u] == '*') {
+                                    t += 2u;
+                                    bool closed = false;
+                                    while (t + 1u < line_end) {
+                                        if (buf[t] == '*' && buf[t + 1u] == '/') { t += 2u; closed = true; break; }
+                                        ++t;
+                                    }
+                                    if (!closed) { trailing_opens_bc = true; break; }
+                                } else {
+                                    fprintf(stderr, "[%s] Unexpected trailing token on MSL JIT #include line\n", tag);
+                                    return false;
+                                }
+                            }
+                            NSString* inc_name = [[NSString alloc] initWithBytes:buf + p + 1u
+                                                                          length:name_len
+                                                                        encoding:NSUTF8StringEncoding];
+                            if (!scar_metal_inc_name_is_safe(inc_name)) {
+                                fprintf(stderr, "[%s] Rejected unsafe MSL JIT include\n", tag);
+                                return false;
+                            }
+                            if (![included_once containsObject:inc_name]) {
+                                NSString* inc_source = nil;
+                                for (NSString* dir in inc_dirs) {
+                                    NSString* ip = [dir stringByAppendingPathComponent:inc_name];
+                                    BOOL is_dir = NO;
+                                    if ([fm fileExistsAtPath:ip isDirectory:&is_dir] && !is_dir) {
+                                        inc_source = [NSString stringWithContentsOfFile:ip encoding:NSUTF8StringEncoding error:nil];
+                                        if (inc_source != nil && [inc_source length] > 0u) break;
+                                    }
+                                }
+                                if (inc_source == nil || [inc_source length] == 0u) {
+                                    fprintf(stderr, "[%s] Could not locate %s for runtime MSL JIT\n", tag, [inc_name UTF8String]);
+                                    return false;
+                                }
+                                [included_once addObject:inc_name];
+                                const char* ibuf = [inc_source UTF8String];
+                                if (ibuf == nullptr ||
+                                    !scar_metal_expand_jit_includes(ibuf, strlen(ibuf), inc_dirs, fm, tag, included_once, out)) {
+                                    return false;
+                                }
+                                if (!out.empty() && out.back() != '\n') out.push_back('\n');
+                            }
+                            if (trailing_opens_bc) {
+                                out.append("/*\n");
+                                in_block_comment = true;
+                            }
+                            handled_inc = true;
+                        }
+                    }
+                }
+            }
+        }
+        if (handled_inc) continue;
+
+        out.append(buf + ls, le - ls);
+        if (has_nl) out.push_back('\n');
+
+        bool in_str = false;
+        char qch = '\0';
+        for (size_t i = ls; i < line_end; ) {
+            if (in_block_comment) {
+                if (i + 1u < line_end && buf[i] == '*' && buf[i + 1u] == '/') {
+                    in_block_comment = false;
+                    i += 2u;
+                } else {
+                    ++i;
+                }
+            } else if (in_str) {
+                if (buf[i] == '\\' && i + 1u < line_end) {
+                    i += 2u;
+                } else {
+                    if (buf[i] == qch) in_str = false;
+                    ++i;
+                }
+            } else {
+                if (i + 1u < line_end && buf[i] == '/' && buf[i + 1u] == '/') break;
+                if (i + 1u < line_end && buf[i] == '/' && buf[i + 1u] == '*') {
+                    in_block_comment = true;
+                    i += 2u;
+                } else if (buf[i] == '"' || buf[i] == '\'') {
+                    if (buf[i] == '\'' && i > ls && i + 1u < line_end) {
+                        const char pc = buf[i - 1u];
+                        const char nc = buf[i + 1u];
+                        const bool prev_id = (pc >= '0' && pc <= '9') || (pc >= 'A' && pc <= 'Z') ||
+                                             (pc >= 'a' && pc <= 'z') || pc == '_';
+                        const bool next_hex = (nc >= '0' && nc <= '9') || (nc >= 'A' && nc <= 'F') ||
+                                              (nc >= 'a' && nc <= 'f');
+                        if (prev_id && next_hex) { ++i; continue; }
+                    }
+                    in_str = true;
+                    qch = buf[i];
+                    ++i;
+                } else {
+                    ++i;
+                }
+            }
+        }
+    }
+    return true;
+}
+
+static inline id<MTLLibrary> scar_metal_load_library_domain(
     id<MTLDevice> device,
     const void* anchor_sym,
     const char* log_tag,
+    const char* domain_stem,
     NSArray<NSString*>* required_fns
 ) {
-    if (device == nil) {
+    if (device == nil || domain_stem == nullptr || domain_stem[0] == '\0') {
         return nil;
     }
+    for (const char* p = domain_stem; *p != '\0'; ++p) {
+        const char ch = *p;
+        if (!((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') ||
+              (ch >= '0' && ch <= '9') || ch == '_' || ch == '-')) {
+            return nil;
+        }
+    }
     const char* tag = (log_tag != nullptr) ? log_tag : "ScarMetal";
+    NSString* stem_ns = [NSString stringWithUTF8String:domain_stem];
+    NSString* metallib_name = [NSString stringWithFormat:@"%@.metallib", stem_ns];
+    NSString* shader_name   = [NSString stringWithFormat:@"%@_shaders.metal", stem_ns];
+
     NSError* err = nil;
     NSFileManager* fm = [NSFileManager defaultManager];
 
     Dl_info dl_info;
     NSString* dylib_dir = nil;
     if (anchor_sym != nullptr && dladdr(anchor_sym, &dl_info) != 0 && dl_info.dli_fname != nullptr) {
-        NSString* dylib_path = [NSString stringWithUTF8String:dl_info.dli_fname];
-        dylib_dir = [dylib_path stringByDeletingLastPathComponent];
+        NSString* dylib_path = [fm stringWithFileSystemRepresentation:dl_info.dli_fname length:strlen(dl_info.dli_fname)];
+        if (dylib_path != nil && [dylib_path length] > 0u) {
+            dylib_dir = [dylib_path stringByDeletingLastPathComponent];
+        }
     }
+    NSString* file_macro_path = [fm stringWithFileSystemRepresentation:__FILE__ length:strlen(__FILE__)];
+    NSString* file_macro_dir = (file_macro_path != nil) ? [file_macro_path stringByDeletingLastPathComponent] : nil;
 
     const char* force_jit_env = getenv("SCAR_METAL_FORCE_JIT");
     const char* force_emb_env = getenv("SCAR_METAL_FORCE_EMBEDDED");
@@ -65,40 +268,41 @@ static inline id<MTLLibrary> scar_metal_load_library_common(
     if (!force_source_jit) {
         NSMutableArray<NSString*>* candidate_metallibs = [NSMutableArray array];
         const char* env_lib = getenv("SCAR_METALLIB_PATH");
+        NSString* env_lib_resolved = nil;
         if (env_lib != nullptr && env_lib[0] != '\0') {
-            [candidate_metallibs addObject:[NSString stringWithUTF8String:env_lib]];
+            NSString* el = [fm stringWithFileSystemRepresentation:env_lib length:strlen(env_lib)];
+            if (el != nil && [el length] > 0u) {
+                BOOL is_dir = NO;
+                if ([fm fileExistsAtPath:el isDirectory:&is_dir] && is_dir) {
+                    env_lib_resolved = [el stringByAppendingPathComponent:metallib_name];
+                } else {
+                    env_lib_resolved = el;
+                }
+                [candidate_metallibs addObject:env_lib_resolved];
+            }
         }
         if (dylib_dir != nil) {
-            [candidate_metallibs addObject:[dylib_dir stringByAppendingPathComponent:@"scar.metallib"]];
+            [candidate_metallibs addObject:[dylib_dir stringByAppendingPathComponent:metallib_name]];
         }
-        [candidate_metallibs addObject:@"build/scar.metallib"];
-        [candidate_metallibs addObject:@"native/build/scar.metallib"];
-        [candidate_metallibs addObject:@"scar.metallib"];
+        [candidate_metallibs addObject:[@"build" stringByAppendingPathComponent:metallib_name]];
+        [candidate_metallibs addObject:[@"native/build" stringByAppendingPathComponent:metallib_name]];
+        [candidate_metallibs addObject:metallib_name];
 
         for (NSString* p in candidate_metallibs) {
-            if ([fm fileExistsAtPath:p]) {
+            BOOL is_dir = NO;
+            if ([fm fileExistsAtPath:p isDirectory:&is_dir] && !is_dir) {
                 err = nil;
                 id<MTLLibrary> lib = [device newLibraryWithURL:[NSURL fileURLWithPath:p] error:&err];
                 if (lib != nil) {
-                    bool fns_ok = true;
-                    if (required_fns != nil) {
-                        for (NSString* fn_name in required_fns) {
-                            if ([lib newFunctionWithName:fn_name] == nil) {
-                                fns_ok = false;
-                                break;
-                            }
-                        }
-                    }
-                    if (fns_ok) {
+                    if (scar_metal_lib_has_required_fns(lib, required_fns)) {
                         if (log_load) {
                             fprintf(stderr, "[%s] Loaded AOT metallib: %s\n", tag, [p UTF8String]);
                         }
                         return lib;
                     }
-                } else if (env_lib != nullptr && env_lib[0] != '\0' &&
-                           [p isEqualToString:[NSString stringWithUTF8String:env_lib]]) {
+                } else if (env_lib_resolved != nil && [p isEqualToString:env_lib_resolved]) {
                     fprintf(stderr, "[%s] Warning: failed to load SCAR_METALLIB_PATH '%s': %s\n",
-                            tag, env_lib, err ? [[err localizedDescription] UTF8String] : "unknown");
+                            tag, [env_lib_resolved UTF8String], err ? [[err localizedDescription] UTF8String] : "unknown");
                 }
             }
         }
@@ -106,87 +310,29 @@ static inline id<MTLLibrary> scar_metal_load_library_common(
 
     NSMutableArray<NSString*>* shader_paths = [NSMutableArray array];
     const char* env_src = getenv("SCAR_METAL_SHADER_PATH");
+    NSString* env_src_resolved = nil;
     if (env_src != nullptr && env_src[0] != '\0') {
-        [shader_paths addObject:[NSString stringWithUTF8String:env_src]];
+        NSString* es = [fm stringWithFileSystemRepresentation:env_src length:strlen(env_src)];
+        if (es != nil && [es length] > 0u) {
+            BOOL is_dir = NO;
+            if ([fm fileExistsAtPath:es isDirectory:&is_dir] && is_dir) {
+                env_src_resolved = [es stringByAppendingPathComponent:shader_name];
+            } else {
+                env_src_resolved = es;
+            }
+            [shader_paths addObject:env_src_resolved];
+        }
     }
     if (dylib_dir != nil) {
-        [shader_paths addObject:[dylib_dir stringByAppendingPathComponent:@"../src/metal/scar_infer_shaders.metal"]];
-        [shader_paths addObject:[dylib_dir stringByAppendingPathComponent:@"scar_infer_shaders.metal"]];
+        [shader_paths addObject:[dylib_dir stringByAppendingPathComponent:
+            [NSString stringWithFormat:@"../src/metal/%@", shader_name]]];
+        [shader_paths addObject:[dylib_dir stringByAppendingPathComponent:shader_name]];
     }
-    {
-        NSString* file_macro = [NSString stringWithUTF8String:__FILE__];
-        NSString* src_dir = [file_macro stringByDeletingLastPathComponent];
-        if (src_dir != nil && [src_dir length] > 0) {
-            [shader_paths addObject:[src_dir stringByAppendingPathComponent:@"scar_infer_shaders.metal"]];
-        }
+    if (file_macro_dir != nil && [file_macro_dir length] > 0u) {
+        [shader_paths addObject:[file_macro_dir stringByAppendingPathComponent:shader_name]];
     }
-    [shader_paths addObject:@"src/metal/scar_infer_shaders.metal"];
-    [shader_paths addObject:@"native/src/metal/scar_infer_shaders.metal"];
-
-    NSString* msl_source = nil;
-    NSString* loaded_shader_path = nil;
-    for (NSString* sp in shader_paths) {
-        if ([fm fileExistsAtPath:sp]) {
-            msl_source = [NSString stringWithContentsOfFile:sp encoding:NSUTF8StringEncoding error:nil];
-            if (msl_source != nil && [msl_source length] > 0) {
-                loaded_shader_path = sp;
-                break;
-            }
-        }
-    }
-    if (msl_source == nil || [msl_source length] == 0) {
-        fprintf(stderr, "[%s] Could not locate scar.metallib or scar_infer_shaders.metal\n", tag);
-        return nil;
-    }
-
-    /* Resolve #include "*.inc" in-memory for runtime MSL JIT (newLibraryWithSource) */
-    NSArray<NSString*>* inc_files = @[ @"scar_gpu_abi_structs.inc", @"scar_math_2e_core.inc" ];
-    for (NSString* inc_name in inc_files) {
-        NSString* directive = [NSString stringWithFormat:@"#include \"%@\"", inc_name];
-        NSRange inc_range = [msl_source rangeOfString:directive];
-        if (inc_range.location == NSNotFound) continue;
-
-        NSMutableArray<NSString*>* inc_paths = [NSMutableArray array];
-        if (loaded_shader_path != nil) {
-            NSString* sh_dir = [loaded_shader_path stringByDeletingLastPathComponent];
-            if (sh_dir != nil && [sh_dir length] > 0) {
-                [inc_paths addObject:[sh_dir stringByAppendingPathComponent:
-                    [NSString stringWithFormat:@"../../include/%@", inc_name]]];
-                [inc_paths addObject:[sh_dir stringByAppendingPathComponent:inc_name]];
-            }
-        }
-        if (dylib_dir != nil) {
-            [inc_paths addObject:[dylib_dir stringByAppendingPathComponent:
-                [NSString stringWithFormat:@"../include/%@", inc_name]]];
-            [inc_paths addObject:[dylib_dir stringByAppendingPathComponent:inc_name]];
-        }
-        {
-            NSString* file_macro = [NSString stringWithUTF8String:__FILE__];
-            NSString* src_dir = [file_macro stringByDeletingLastPathComponent];
-            if (src_dir != nil && [src_dir length] > 0) {
-                [inc_paths addObject:[src_dir stringByAppendingPathComponent:
-                    [NSString stringWithFormat:@"../../include/%@", inc_name]]];
-            }
-        }
-        [inc_paths addObject:[NSString stringWithFormat:@"include/%@", inc_name]];
-        [inc_paths addObject:[NSString stringWithFormat:@"native/include/%@", inc_name]];
-
-        NSString* inc_source = nil;
-        for (NSString* ip in inc_paths) {
-            if ([fm fileExistsAtPath:ip]) {
-                inc_source = [NSString stringWithContentsOfFile:ip encoding:NSUTF8StringEncoding error:nil];
-                if (inc_source != nil && [inc_source length] > 0) {
-                    break;
-                }
-            }
-        }
-        if (inc_source == nil || [inc_source length] == 0) {
-            fprintf(stderr, "[%s] Could not locate include/%s for runtime MSL JIT\n",
-                    tag, [inc_name UTF8String]);
-            return nil;
-        }
-        msl_source = [msl_source stringByReplacingCharactersInRange:inc_range withString:inc_source];
-    }
+    [shader_paths addObject:[@"src/metal" stringByAppendingPathComponent:shader_name]];
+    [shader_paths addObject:[@"native/src/metal" stringByAppendingPathComponent:shader_name]];
 
     MTLCompileOptions* opts = [[MTLCompileOptions alloc] init];
     opts.preprocessorMacros = @{
@@ -204,16 +350,80 @@ static inline id<MTLLibrary> scar_metal_load_library_common(
 #pragma clang diagnostic pop
     }
 
-    err = nil;
-    id<MTLLibrary> jit_lib = [device newLibraryWithSource:msl_source options:opts error:&err];
-    if (jit_lib == nil) {
-        fprintf(stderr, "[%s] MSL compilation failed: %s\n",
-                tag, err ? [[err localizedDescription] UTF8String] : "unknown error");
-    } else if (log_load) {
-        fprintf(stderr, "[%s] Loaded runtime MSL JIT (MTLMathModeSafe): %s\n",
-                tag, loaded_shader_path ? [loaded_shader_path UTF8String] : "<unknown>");
+    for (NSString* sp in shader_paths) {
+        BOOL is_dir = NO;
+        if (!([fm fileExistsAtPath:sp isDirectory:&is_dir] && !is_dir)) continue;
+        NSString* raw_msl = [NSString stringWithContentsOfFile:sp encoding:NSUTF8StringEncoding error:nil];
+        if (raw_msl == nil || [raw_msl length] == 0u) continue;
+        const char* raw_utf8 = [raw_msl UTF8String];
+        if (raw_utf8 == nullptr) continue;
+
+        /* Pre-build deduplicated include search directories once per shader candidate. */
+        NSString* sh_dir = [sp stringByDeletingLastPathComponent];
+        NSMutableArray<NSString*>* inc_dirs = [NSMutableArray array];
+        NSMutableSet<NSString*>* seen_dirs = [NSMutableSet set];
+        void (^add_inc_dir)(NSString*) = ^(NSString* d) {
+            if (d == nil || [d length] == 0u) return;
+            NSString* norm = [d stringByStandardizingPath];
+            if (![seen_dirs containsObject:norm]) {
+                [seen_dirs addObject:norm];
+                [inc_dirs addObject:norm];
+            }
+        };
+        if (sh_dir != nil && [sh_dir length] > 0u) {
+            add_inc_dir(sh_dir);
+            add_inc_dir([sh_dir stringByAppendingPathComponent:@"../../include"]);
+        }
+        if (dylib_dir != nil && [dylib_dir length] > 0u) {
+            add_inc_dir([dylib_dir stringByAppendingPathComponent:@"../src/metal"]);
+            add_inc_dir([dylib_dir stringByAppendingPathComponent:@"../include"]);
+            add_inc_dir([dylib_dir stringByAppendingPathComponent:@"../include/scar"]);
+            add_inc_dir(dylib_dir);
+        }
+        if (file_macro_dir != nil && [file_macro_dir length] > 0u) {
+            add_inc_dir(file_macro_dir);
+            add_inc_dir([file_macro_dir stringByAppendingPathComponent:@"../../include"]);
+        }
+        add_inc_dir(@"src/metal");
+        add_inc_dir(@"native/src/metal");
+        add_inc_dir(@"include");
+        add_inc_dir(@"native/include");
+
+        std::string expanded_utf8;
+        expanded_utf8.reserve(strlen(raw_utf8) + 65536u);
+        NSMutableSet<NSString*>* included_once = [NSMutableSet set];
+        if (!scar_metal_expand_jit_includes(raw_utf8, strlen(raw_utf8), inc_dirs, fm, tag, included_once, expanded_utf8)) {
+            return nil;
+        }
+        NSString* expanded_msl = [[NSString alloc] initWithBytes:expanded_utf8.data()
+                                                          length:expanded_utf8.size()
+                                                        encoding:NSUTF8StringEncoding];
+        if (expanded_msl == nil) return nil;
+
+        err = nil;
+        id<MTLLibrary> jit_lib = [device newLibraryWithSource:expanded_msl options:opts error:&err];
+        if (jit_lib == nil) {
+            fprintf(stderr, "[%s] MSL compilation failed (%s): %s\n",
+                    tag, [sp UTF8String], err ? [[err localizedDescription] UTF8String] : "unknown error");
+            return nil;
+        }
+        if (scar_metal_lib_has_required_fns(jit_lib, required_fns)) {
+            if (log_load) {
+                fprintf(stderr, "[%s] Loaded runtime MSL JIT (MTLMathModeSafe): %s\n",
+                        tag, [sp UTF8String]);
+            }
+            return jit_lib;
+        }
+        /* If SCAR_METAL_SHADER_PATH pointed to another domain's shader, fall through cleanly to this domain's shader. */
+        if (env_src_resolved == nil || ![sp isEqualToString:env_src_resolved]) {
+            fprintf(stderr, "[%s] Runtime MSL JIT '%s' missing required functions\n", tag, [sp UTF8String]);
+            return nil;
+        }
     }
-    return jit_lib;
+
+    fprintf(stderr, "[%s] Could not locate %s or %s\n",
+            tag, [metallib_name UTF8String], [shader_name UTF8String]);
+    return nil;
 }
 
 /* Single-source Metal compute pipeline state builder shared across scar_metal_infer.mm, scar_scientific_metal.mm & scar_qw4_metal.mm. */

@@ -24,7 +24,7 @@ if [[ "${#HDR_FILES[@]}" -lt 9 ]]; then
   echo "[FAIL] Gate 1 expected >= 9 headers in native/include/*.h (found ${#HDR_FILES[@]})!" >&2
   exit 1
 fi
-for h in "${HDR_FILES[@]}" tests/scar_test_common.h tests/scar_qw4_test_fixture.h tools/scar_qw4_tool_common.h; do
+for h in "${HDR_FILES[@]}" include/scar_qw4_math.inc include/scar_qw4_gpu_abi.inc tests/scar_test_common.h tests/scar_qw4_test_fixture.h tools/scar_qw4_tool_common.h; do
   clang -std=c11 -x c-header -Iinclude -Wall -Wextra -Wconversion -Wshadow -Werror -fsyntax-only "$h"
   clang++ -std=c++20 -x c++-header -Iinclude -Wall -Wextra -Wconversion -Wshadow -Werror -fsyntax-only "$h"
 done
@@ -1257,8 +1257,10 @@ while IFS='|' read -r tag shard_name col1 rest; do
     continue
   fi
   if [[ "${rel}" != *.h && "${rel}" != *.hpp && "${rel}" != *.inc && "${rel}" != *.cuh &&
-        "${rel}" != "native/src/metal/scar_infer_shaders.metal" ]]; then
-    echo "[FAIL] DRY catalog anti-bloat violation in ${shard_name}: non-shared file '${rel}' ('${sym}') must not be cataloged (shared headers .h/.hpp/.inc/.cuh & scar_infer_shaders.metal helpers only)!" >&2
+        "${rel}" != "native/src/metal/scar_codec_shaders.metal" &&
+        "${rel}" != "native/src/metal/scar_titan_shaders.metal" &&
+        "${rel}" != "native/src/metal/scar_qw4_shaders.metal" ]]; then
+    echo "[FAIL] DRY catalog anti-bloat violation in ${shard_name}: non-shared file '${rel}' ('${sym}') must not be cataloged (shared headers .h/.hpp/.inc/.cuh & scar_*_shaders.metal helpers only)!" >&2
     DRY_MISSING=$((DRY_MISSING + 1))
     continue
   fi
@@ -1682,73 +1684,8 @@ if [[ "${MODE}" == "--full" ]]; then
   trap 'cleanup_san; exit 130' INT
   trap 'cleanup_san; exit 143' TERM
   rm -rf build_san
-  mkdir -p build_san
-  SAN_FLAGS=(-O1 -g -fPIC -fno-omit-frame-pointer -fsanitize=address,undefined,alignment -fno-sanitize-recover=all -ffp-contract=off -Wall -Wextra -Wno-unused-parameter -Werror -Iinclude)
-
-  if [[ "$(uname -s)" == "Darwin" ]]; then
-    SAN_SHARED_EXT="dylib"
-    SAN_CODEC_LINK=(-dynamiclib -Wl,-install_name,@rpath/libscar_codec.dylib)
-    SAN_RPATH=(-Wl,-rpath,@loader_path)
-    SAN_HOST_LIBS=(-lm)
-  else
-    SAN_SHARED_EXT="so"
-    SAN_CODEC_LINK=(-shared -Wl,-soname,libscar_codec.so)
-    SAN_RPATH=(-Wl,-rpath,'$ORIGIN')
-    SAN_HOST_LIBS=(-lm -lpthread)
-  fi
-
-  clang -std=c11 "${SAN_FLAGS[@]}" "${SAN_CODEC_LINK[@]}" \
-    src/c99/scar_codec_simd.c src/c99/scar_operator_core.c src/c99/scar_container.c src/c99/scar_zarr3_codec.c \
-    src/c99/scar_uscar_v2.c src/c99/scar_engine_cpu.c src/c99/scar_lean_cpu.c \
-    src/c99/scar_scientific_2d.c src/c99/scar_scientific_nd_zarr.c src/c99/scar_scientific_scache_proj.c \
-    src/c99/scar_qw4_containers.c src/c99/scar_qw4_engine_cpu.c src/c99/scar_qw4_agent.c src/c99/scar_safetensors.c \
-    src/physics/scar_deflate_sha256.c src/physics/scar_physics_io.c src/physics/scar_physics_dsp_synth.c \
-    src/corpus/scar_corpus_ppmi.c -o "build_san/libscar_codec.${SAN_SHARED_EXT}" "${SAN_HOST_LIBS[@]}"
-
-  if [[ "$(uname -s)" == "Darwin" ]] && xcrun -sdk macosx metal --version >/dev/null 2>&1; then
-    xcrun -sdk macosx metal -fno-fast-math -Iinclude -c src/metal/scar_infer_shaders.metal -o build_san/scar.air
-    xcrun -sdk macosx metallib build_san/scar.air -o build_san/scar.metallib
-  fi
-
-  if [[ "$(uname -s)" == "Darwin" ]]; then
-    clang++ -std=c++20 "${SAN_FLAGS[@]}" -fobjc-arc -dynamiclib -Wl,-install_name,@rpath/libscar_metal_infer.dylib \
-      src/metal/scar_metal_infer.mm src/metal/scar_scientific_metal.mm src/metal/scar_qw4_metal.mm build_san/libscar_codec.dylib -Wl,-rpath,@loader_path \
-      -framework Metal -framework Foundation -o build_san/libscar_metal_infer.dylib
-    clang -std=c11 "${SAN_FLAGS[@]}" -DSCAR_HAS_METAL=1 src/cli/scar_lean_main.c \
-      build_san/libscar_metal_infer.dylib build_san/libscar_codec.dylib -Wl,-rpath,@loader_path \
-      -framework Metal -framework Foundation -o build_san/scar_lean_metal -lm
-    clang++ -std=c++20 "${SAN_FLAGS[@]}" -fobjc-arc tests/test_metal_phase1.mm \
-      build_san/libscar_metal_infer.dylib build_san/libscar_codec.dylib -Wl,-rpath,@loader_path \
-      -framework Metal -framework Foundation -o build_san/test_metal_phase1
-    clang -std=c11 "${SAN_FLAGS[@]}" -DSCAR_HAS_METAL=1 tests/test_scar_scientific_adversarial.c \
-      build_san/libscar_metal_infer.dylib build_san/libscar_codec.dylib -Wl,-rpath,@loader_path \
-      -framework Metal -framework Foundation -o build_san/test_scar_scientific_adversarial -lm
-    clang -std=c11 "${SAN_FLAGS[@]}" -DSCAR_HAS_METAL=1 tools/scar_physics_bench.c \
-      build_san/libscar_metal_infer.dylib build_san/libscar_codec.dylib -Wl,-rpath,@loader_path \
-      -framework Metal -framework Foundation -o build_san/scar-physics-bench -lm
-    clang -std=c11 "${SAN_FLAGS[@]}" -DSCAR_HAS_METAL=1 tools/scar_qw4_infer.c \
-      build_san/libscar_metal_infer.dylib build_san/libscar_codec.dylib -Wl,-rpath,@loader_path \
-      -framework Metal -framework Foundation -o build_san/scar-qw4-infer -lm
-    clang -std=c11 "${SAN_FLAGS[@]}" -DSCAR_HAS_METAL=1 tools/scar_qw4_serve.c \
-      build_san/libscar_metal_infer.dylib build_san/libscar_codec.dylib -Wl,-rpath,@loader_path \
-      -framework Metal -framework Foundation -o build_san/scar-qw4-serve -lm
-  else
-    clang -std=c11 "${SAN_FLAGS[@]}" tests/test_scar_scientific_adversarial.c \
-      "build_san/libscar_codec.${SAN_SHARED_EXT}" "${SAN_RPATH[@]}" -o build_san/test_scar_scientific_adversarial "${SAN_HOST_LIBS[@]}"
-    clang -std=c11 "${SAN_FLAGS[@]}" tools/scar_physics_bench.c \
-      "build_san/libscar_codec.${SAN_SHARED_EXT}" "${SAN_RPATH[@]}" -o build_san/scar-physics-bench "${SAN_HOST_LIBS[@]}"
-    clang -std=c11 "${SAN_FLAGS[@]}" tools/scar_qw4_infer.c \
-      "build_san/libscar_codec.${SAN_SHARED_EXT}" "${SAN_RPATH[@]}" -o build_san/scar-qw4-infer "${SAN_HOST_LIBS[@]}"
-    clang -std=c11 "${SAN_FLAGS[@]}" tools/scar_qw4_serve.c \
-      "build_san/libscar_codec.${SAN_SHARED_EXT}" "${SAN_RPATH[@]}" -o build_san/scar-qw4-serve "${SAN_HOST_LIBS[@]}"
-  fi
-
-  clang -std=c11 "${SAN_FLAGS[@]}" src/cli/scar_cli.c "build_san/libscar_codec.${SAN_SHARED_EXT}" "${SAN_RPATH[@]}" -o build_san/scar-cli "${SAN_HOST_LIBS[@]}"
-  clang -std=c11 "${SAN_FLAGS[@]}" src/cli/scar_lean_main.c "build_san/libscar_codec.${SAN_SHARED_EXT}" "${SAN_RPATH[@]}" -o build_san/scar_lean_cpu "${SAN_HOST_LIBS[@]}"
-  clang -std=c11 "${SAN_FLAGS[@]}" tools/scar_expand_isometric.c "build_san/libscar_codec.${SAN_SHARED_EXT}" "${SAN_RPATH[@]}" -o build_san/scar_expand_isometric "${SAN_HOST_LIBS[@]}"
-  clang -std=c11 "${SAN_FLAGS[@]}" tools/scar_qw4_convert.c "build_san/libscar_codec.${SAN_SHARED_EXT}" "${SAN_RPATH[@]}" -o build_san/scar-qw4-convert "${SAN_HOST_LIBS[@]}"
-  clang -std=c11 "${SAN_FLAGS[@]}" tests/test_c99_phase0.c "build_san/libscar_codec.${SAN_SHARED_EXT}" "${SAN_RPATH[@]}" -o build_san/test_c99_phase0 "${SAN_HOST_LIBS[@]}"
-  clang -std=c11 "${SAN_FLAGS[@]}" tests/test_scar_lean_native.c "build_san/libscar_codec.${SAN_SHARED_EXT}" "${SAN_RPATH[@]}" -o build_san/test_scar_lean_native "${SAN_HOST_LIBS[@]}"
+  NCPU="$(sysctl -n hw.ncpu 2>/dev/null || nproc 2>/dev/null || echo 4)"
+  make -j"${NCPU}" BUILD=build_san SANITIZE=1 all check_dag
 
   # Force sanitizer crashes to abort / exit 134 (>= 126) so negative CLI tests never swallow ASan/UBSan exitcode=1 on Linux.
   (
@@ -1789,8 +1726,9 @@ if [[ "${MODE}" == "--full" ]]; then
   rm -rf build_san
 fi
 
-echo "=== [Gate 5/5] Production -O3 Build & Execution (${MODE}) ==="
-make clean all test_c99
+echo "=== [Gate 5/5] Production -O3 Build, Acyclic DAG & Execution (${MODE}) ==="
+NCPU="$(sysctl -n hw.ncpu 2>/dev/null || nproc 2>/dev/null || echo 4)"
+make clean && make -j"${NCPU}" all && make check_dag && make test_c99
 if [[ "$(uname -s)" == "Darwin" ]]; then
   run_gpu_cmd ./build/test_metal_phase1
 fi

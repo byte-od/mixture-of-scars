@@ -9,6 +9,7 @@
  */
 
 #include "scar_qw4_containers.h"
+#include "scar_qw4_internal.h"
 #include "scar_codec_internal.h"
 #include <errno.h>
 #include <stdlib.h>

@@ -26,7 +26,7 @@ extern "C" {
  * SCAR_QW4_MAX_RING_LEN (2048u), SCAR_QW4_MIN_BIORTH_SLOTS (4u), SCAR_QW4_MAX_BIORTH_SLOTS (256u),
  * SCAR_QW4_MAX_BIORTH_TOTAL_SLOTS (8192u), SCAR_QW4_MAX_BIORTH_BUCKETS (128u),
  * SCAR_QW4_MAX_SINK_LEN (8u), SCAR_QW4_MAX_RING_BANKS (8u), SCAR_QW4_MAX_JOINT_SLOTS (10248u)
- * are defined in scar_math_2e_core.inc (shared across C11 / C++20 / CUDA / Metal MSL). */
+ * are defined in scar_qw4_math.inc (shared across C11 / C++20 / CUDA / Metal MSL). */
 
 /* Wave U2A.1: Metal MoE S3-FIFO LRU budget policy in ScarQw4EngineConfig.moe_lru_budget_mb
  * (0 = AUTO [zero-init safe], -1 = force Full-ZC, 1..SCAR_QW4_MOE_LRU_MAX_BUDGET_MB = explicit MiB budget). */

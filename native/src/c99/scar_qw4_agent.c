@@ -14,6 +14,7 @@
 #endif
 
 #include "scar_qw4_agent.h"
+#include "scar_qw4_internal.h"
 #include "scar_codec_internal.h"
 
 #include <ctype.h>
