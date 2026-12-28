@@ -1,6 +1,6 @@
 # Catálogo DRY — PoC Qwen4 (Paper 2b) — `scar_qw4_metal_priv.h` & `scar_qw4_test_fixture.h`
 
-> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `POC5`** · **`58` Estado 1 + `10` Estado 2 = `68` símbolos (`0` Estado 3)**
+> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `POC5`** · **`65` Estado 1 + `10` Estado 2 = `75` símbolos (`0` Estado 3)**
 
 ### Estado 1 — Canônico Compartilhado (`>= 2` usos ativos)
 
@@ -18,6 +18,13 @@
 | `qw4_validate_and_build_routed_slot` | `native/src/ai/poc/metal/scar_qw4_metal_priv.h` | ObjC++ | Wrapper Metal sobre `scar_qw4_validate_and_build_routed_slot` (Full-ZC + `lru_v1.mm`) |
 | `qw4_can_use_i4_sgm_moe_batch` | `native/src/ai/poc/metal/scar_qw4_metal_priv.h` | ObjC++ | Predicado de elegibilidade `simdgroup_matrix` para lotes MoE agrupados (Full-ZC + `lru_v1.mm`) |
 | `qw4_layer_apply_routed_caps` | `native/src/ai/poc/metal/scar_qw4_metal_priv.h` | ObjC++ | Aplicação de `Qw4RoutedSlotCaps` em `Qw4MtlLayer` (Full-ZC + `lru_v1.mm`) |
+| `qw4_layer_read_routed_caps` | `native/src/ai/poc/metal/scar_qw4_metal_priv.h` | ObjC++ | Leitor único de `Qw4RoutedSlotCaps` a partir de `Qw4MtlLayer` (Full-ZC + `lru_v1.mm`) |
+| `SCAR_QW4_FAST_GEMV_I4` | `native/src/ai/poc/metal/scar_qw4_metal_priv.h` | ObjC++ | Bitmask `0x01u` de especialização zero-SRAM `B=1` `INT4_BLK64` puro (`r==0 && sp==0`) |
+| `SCAR_QW4_FAST_GEMV_E8H` | `native/src/ai/poc/metal/scar_qw4_metal_priv.h` | ObjC++ | Bitmask `0x02u` de especialização zero-SRAM `B=1` `E8H_12B`/`E8H_14B_PURE` |
+| `SCAR_QW4_FAST_GEMV_JRACE4` | `native/src/ai/poc/metal/scar_qw4_metal_priv.h` | ObjC++ | Bitmask `0x04u` de especialização zero-SRAM `B=1` `JOINT_RACE4_E8` |
+| `SCAR_QW4_FAST_GEMV_I4_SCAR` | `native/src/ai/poc/metal/scar_qw4_metal_priv.h` | ObjC++ | Bitmask `0x08u` de especialização zero-SRAM `B=1` `INT4_BLK64 + INT4_SCAR/COL_SPIKE` |
+| `SCAR_QW4_FAST_GEMV_FALLBACK` | `native/src/ai/poc/metal/scar_qw4_metal_priv.h` | ObjC++ | Bitmask `0x80u` de fallback universal `k_qw4_block_gemv` (`FP32` scales, `2-bit` scar ou codecs legados) |
+| `qw4_gp_fast_gemv_mask` | `native/src/ai/poc/metal/scar_qw4_metal_priv.h` | ObjC++ | Classificador único de bitmask zero-SRAM `B=1` por `ScarGpuBlockGemvParams` (standalone + MoE caps) |
 | `qw4_cap_moe_win_for_x_col` | `native/src/ai/poc/metal/scar_qw4_metal_priv.h` | ObjC++ | Limite de janela MoE sob reutilização de `d_x_col` em modelos com cicatriz/spike (Full-ZC + `lru_v1.mm`) |
 | `qw4_next_moe_indirect_win` | `native/src/ai/poc/metal/scar_qw4_metal_priv.h` | ObjC++ | Alinhamento de janelas MoE indiretas evitando caudas sub-SGM (Full-ZC + `lru_v1.mm`) |
 | `qw4_encode_rms_2e` | `native/src/ai/poc/metal/scar_qw4_metal_priv.h` | ObjC++ | Codificador cross-TU `SCAR_MTL_INTERNAL` de norma RMS `2^E` (`scar_qw4_metal.mm` -> `lru_v1.mm`) |

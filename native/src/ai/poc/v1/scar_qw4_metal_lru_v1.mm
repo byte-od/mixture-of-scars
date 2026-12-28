@@ -677,21 +677,14 @@ static int qw4_moe_lru_load_expert_set(
     uint32_t num_uniq,
     bool advance_pin_epoch,
     uint32_t stage_idx,
-    uint32_t* out_max_tiles_gu,
-    uint32_t* out_max_tiles_dn,
-    uint32_t* out_max_scar_gu,
-    uint32_t* out_max_scar_dn,
-    bool* out_all_blk64_gu,
-    bool* out_all_blk64_dn,
-    bool* out_all_i4_sgm = nullptr
+    Qw4RoutedSlotCaps* out_caps
 ) {
-    if (out_max_tiles_gu != nullptr) *out_max_tiles_gu = 1u;
-    if (out_max_tiles_dn != nullptr) *out_max_tiles_dn = 1u;
-    if (out_max_scar_gu  != nullptr) *out_max_scar_gu  = 0u;
-    if (out_max_scar_dn  != nullptr) *out_max_scar_dn  = 0u;
-    if (out_all_blk64_gu != nullptr) *out_all_blk64_gu = false;
-    if (out_all_blk64_dn != nullptr) *out_all_blk64_dn = false;
-    if (out_all_i4_sgm   != nullptr) *out_all_i4_sgm   = false;
+    if (out_caps != nullptr) {
+        *out_caps = Qw4RoutedSlotCaps{};
+        out_caps->all_blk64_gu = false;
+        out_caps->all_blk64_dn = false;
+        out_caps->all_i4_sgm   = false;
+    }
 
     if (eng == nullptr || !eng->moe_lru_enabled || stage_idx >= 2u || eng->lru->d_moe_active_slots[stage_idx] == nil ||
         uniq_eids == nullptr || num_uniq == 0u || num_uniq > eng->lru->moe_lru_max_wave) {
@@ -889,15 +882,7 @@ static int qw4_moe_lru_load_expert_set(
                 meta.gu_slot   = jb.gu_slot;
                 meta.dn_slot   = jb.dn_slot;
                 meta.validated = true;
-                Qw4RoutedSlotCaps lcaps;
-                lcaps.max_tiles_gu    = ly.moe_max_tiles_gu;
-                lcaps.max_tiles_dn    = ly.moe_max_tiles_dn;
-                lcaps.max_scar_gu     = ly.moe_max_scar_gu;
-                lcaps.max_scar_dn     = ly.moe_max_scar_dn;
-                lcaps.all_blk64_gu    = ly.moe_all_blk64_gu;
-                lcaps.all_blk64_dn    = ly.moe_all_blk64_dn;
-                lcaps.all_i4_sgm      = ly.moe_all_i4_sgm;
-                lcaps.any_needs_x_col = ly.moe_any_needs_x_col;
+                Qw4RoutedSlotCaps lcaps = qw4_layer_read_routed_caps(ly);
                 qw4_merge_routed_slot_caps(meta.gu_slot.gemv, 0u, eng->prep_tg_64, eng->prep_tg_256, &lcaps);
                 qw4_merge_routed_slot_caps(meta.dn_slot.gemv, 1u, eng->prep_tg_64, eng->prep_tg_256, &lcaps);
                 qw4_layer_apply_routed_caps(ly, lcaps);
@@ -957,13 +942,7 @@ static int qw4_moe_lru_load_expert_set(
         qw4_merge_routed_slot_caps(meta.gu_slot.gemv, 0u, eng->prep_tg_64, eng->prep_tg_256, &wcaps);
         qw4_merge_routed_slot_caps(meta.dn_slot.gemv, 1u, eng->prep_tg_64, eng->prep_tg_256, &wcaps);
     }
-    if (out_max_tiles_gu != nullptr) *out_max_tiles_gu = wcaps.max_tiles_gu;
-    if (out_max_tiles_dn != nullptr) *out_max_tiles_dn = wcaps.max_tiles_dn;
-    if (out_max_scar_gu  != nullptr) *out_max_scar_gu  = wcaps.max_scar_gu;
-    if (out_max_scar_dn  != nullptr) *out_max_scar_dn  = wcaps.max_scar_dn;
-    if (out_all_blk64_gu != nullptr) *out_all_blk64_gu = wcaps.all_blk64_gu;
-    if (out_all_blk64_dn != nullptr) *out_all_blk64_dn = wcaps.all_blk64_dn;
-    if (out_all_i4_sgm   != nullptr) *out_all_i4_sgm   = wcaps.all_i4_sgm;
+    if (out_caps != nullptr) *out_caps = wcaps;
     return 0;
 }
 
@@ -1522,14 +1501,11 @@ static int qw4_metal_encode_layer_moe_lru_batch(
             const uint32_t free_slots_m1 = eng->lru->moe_lru.pool_slots - h_cnt;
             const uint32_t m1_cnt = std::min(plan.num_uniq - h_cnt, std::min(wave_cap, free_slots_m1));
 
-            uint32_t h_t_gu = 1u, h_t_dn = 1u, h_s_gu = 0u, h_s_dn = 0u;
-            bool h_b64_gu = false, h_b64_dn = false, h_i4_sgm = false;
-            if (qw4_moe_lru_load_expert_set(
-                    eng, l, ly, plan.uniq_eids, h_cnt, true, 0u,
-                    &h_t_gu, &h_t_dn, &h_s_gu, &h_s_dn, &h_b64_gu, &h_b64_dn, &h_i4_sgm) != 0) {
+            Qw4RoutedSlotCaps hcaps;
+            if (qw4_moe_lru_load_expert_set(eng, l, ly, plan.uniq_eids, h_cnt, true, 0u, &hcaps) != 0) {
                 return -1;
             }
-            const bool h_use_sgm = qw4_can_use_i4_sgm_moe_batch(eng, B_m, ly.moe_all_i4_sgm && h_i4_sgm);
+            const bool h_use_sgm = qw4_can_use_i4_sgm_moe_batch(eng, B_m, ly.moe_all_i4_sgm && hcaps.all_i4_sgm);
             uint32_t h_assign = 0u, h_chunks = 0u;
             if (qw4_populate_moe_wave_staging(
                     eng, plan, 0u, h_cnt, 0u, &h_assign, &h_chunks,
@@ -1541,7 +1517,8 @@ static int qw4_metal_encode_layer_moe_lru_batch(
             if (hcb == nil || hit_enc == nil) return -1;
             qw4_encode_moe_grouped_gemm(
                 eng, hit_enc, pb0, 0u, pb1, pb2, pb3, eng->lru->d_moe_active_slots[0],
-                D, ly.moe_inter, h_t_gu, h_t_dn, h_s_gu, h_s_dn, h_b64_gu, h_b64_dn,
+                D, ly.moe_inter, hcaps.max_tiles_gu, hcaps.max_tiles_dn, hcaps.max_scar_gu, hcaps.max_scar_dn,
+                hcaps.all_blk64_gu, hcaps.all_blk64_dn,
                 h_use_sgm, false, 0u, h_assign, h_chunks, norm_in, norm_in_off);
             [hit_enc endEncoding];
             hit_enc = nil;
@@ -1549,14 +1526,11 @@ static int qw4_metal_encode_layer_moe_lru_batch(
             [hcb commit];
             cbs.hit_cmd = hcb;
 
-            uint32_t m1_t_gu = 1u, m1_t_dn = 1u, m1_s_gu = 0u, m1_s_dn = 0u;
-            bool m1_b64_gu = false, m1_b64_dn = false, m1_i4_sgm = false;
-            if (qw4_moe_lru_load_expert_set(
-                    eng, l, ly, plan.uniq_eids + h_cnt, m1_cnt, false, 1u,
-                    &m1_t_gu, &m1_t_dn, &m1_s_gu, &m1_s_dn, &m1_b64_gu, &m1_b64_dn, &m1_i4_sgm) != 0) {
+            Qw4RoutedSlotCaps m1caps;
+            if (qw4_moe_lru_load_expert_set(eng, l, ly, plan.uniq_eids + h_cnt, m1_cnt, false, 1u, &m1caps) != 0) {
                 return -1;
             }
-            const bool m1_use_sgm = qw4_can_use_i4_sgm_moe_batch(eng, B_m, ly.moe_all_i4_sgm && m1_i4_sgm);
+            const bool m1_use_sgm = qw4_can_use_i4_sgm_moe_batch(eng, B_m, ly.moe_all_i4_sgm && m1caps.all_i4_sgm);
             uint32_t m1_assign = 0u, m1_chunks = 0u;
             if (qw4_populate_moe_wave_staging(
                     eng, plan, h_cnt, m1_cnt, 1u, &m1_assign, &m1_chunks,
@@ -1568,7 +1542,8 @@ static int qw4_metal_encode_layer_moe_lru_batch(
             if (cbs.cmd == nil || cbs.enc == nil) return -1;
             qw4_encode_moe_grouped_gemm(
                 eng, cbs.enc, pb0, 0u, pb1, pb2, pb3, eng->lru->d_moe_active_slots[1],
-                D, ly.moe_inter, m1_t_gu, m1_t_dn, m1_s_gu, m1_s_dn, m1_b64_gu, m1_b64_dn,
+                D, ly.moe_inter, m1caps.max_tiles_gu, m1caps.max_tiles_dn, m1caps.max_scar_gu, m1caps.max_scar_dn,
+                m1caps.all_blk64_gu, m1caps.all_blk64_dn,
                 m1_use_sgm, false, 1u, m1_assign, m1_chunks, norm_in, norm_in_off);
 
             u_pos = h_cnt + m1_cnt;
@@ -1587,14 +1562,11 @@ static int qw4_metal_encode_layer_moe_lru_batch(
             const uint32_t w_cnt = std::min(wave_cap, plan.num_uniq - u_pos);
             const bool is_last_wave = (u_pos + w_cnt >= plan.num_uniq);
 
-            uint32_t eff_t_gu = 1u, eff_t_dn = 1u, eff_s_gu = 0u, eff_s_dn = 0u;
-            bool eff_b64_gu = false, eff_b64_dn = false, eff_i4_sgm = false;
-            if (qw4_moe_lru_load_expert_set(
-                    eng, l, ly, plan.uniq_eids + u_pos, w_cnt, true, 0u,
-                    &eff_t_gu, &eff_t_dn, &eff_s_gu, &eff_s_dn, &eff_b64_gu, &eff_b64_dn, &eff_i4_sgm) != 0) {
+            Qw4RoutedSlotCaps wcaps;
+            if (qw4_moe_lru_load_expert_set(eng, l, ly, plan.uniq_eids + u_pos, w_cnt, true, 0u, &wcaps) != 0) {
                 return -1;
             }
-            const bool w_use_sgm = qw4_can_use_i4_sgm_moe_batch(eng, B_m, ly.moe_all_i4_sgm && eff_i4_sgm);
+            const bool w_use_sgm = qw4_can_use_i4_sgm_moe_batch(eng, B_m, ly.moe_all_i4_sgm && wcaps.all_i4_sgm);
             uint32_t w_assign = 0u, w_chunks = 0u;
             if (qw4_populate_moe_wave_staging(
                     eng, plan, u_pos, w_cnt, 0u, &w_assign, &w_chunks,
@@ -1608,7 +1580,8 @@ static int qw4_metal_encode_layer_moe_lru_batch(
 
             qw4_encode_moe_grouped_gemm(
                 eng, cbs.enc, pb0, 0u, pb1, pb2, pb3, eng->lru->d_moe_active_slots[0],
-                D, ly.moe_inter, eff_t_gu, eff_t_dn, eff_s_gu, eff_s_dn, eff_b64_gu, eff_b64_dn,
+                D, ly.moe_inter, wcaps.max_tiles_gu, wcaps.max_tiles_dn, wcaps.max_scar_gu, wcaps.max_scar_dn,
+                wcaps.all_blk64_gu, wcaps.all_blk64_dn,
                 w_use_sgm, false, 0u, w_assign, w_chunks, norm_in, norm_in_off);
 
             if (!is_last_wave) {
@@ -2038,11 +2011,8 @@ SCAR_MTL_INTERNAL int qw4_metal_lru_decode_layer(
         *out_use_decode_perm = true;
 
         const uint32_t m_cnt = k_eff - h_cnt;
-        uint32_t h_t_gu = 1u, h_t_dn = 1u, h_s_gu = 0u, h_s_dn = 0u;
-        bool h_b64_gu = false, h_b64_dn = false;
-        if (qw4_moe_lru_load_expert_set(
-                eng, l, ly, act_eids, h_cnt, true, 0u,
-                &h_t_gu, &h_t_dn, &h_s_gu, &h_s_dn, &h_b64_gu, &h_b64_dn) != 0) {
+        Qw4RoutedSlotCaps hcaps;
+        if (qw4_moe_lru_load_expert_set(eng, l, ly, act_eids, h_cnt, true, 0u, &hcaps) != 0) {
             return -1;
         }
         id<MTLCommandBuffer> hcb = [eng->queue commandBuffer];
@@ -2051,19 +2021,15 @@ SCAR_MTL_INTERNAL int qw4_metal_lru_decode_layer(
         qw4_encode_moe_decode_wave(
             eng, hit_enc, pb0, 0u, pb1, pb2, pb3,
             eng->lru->d_moe_active_slots[0], eng->lru->d_iota_k,
-            D, ly.moe_inter, h_cnt, h_t_gu, h_t_dn, h_s_gu, h_s_dn, h_b64_gu, h_b64_dn,
-            norm_in, 0u);
+            D, ly.moe_inter, h_cnt, hcaps, norm_in, 0u);
         [hit_enc endEncoding];
         hit_enc = nil;
         *io_committed_any_cb = true;
         [hcb commit];
         hit_cmd = hcb;
 
-        uint32_t m_t_gu = 1u, m_t_dn = 1u, m_s_gu = 0u, m_s_dn = 0u;
-        bool m_b64_gu = false, m_b64_dn = false;
-        if (qw4_moe_lru_load_expert_set(
-                eng, l, ly, act_eids + h_cnt, m_cnt, false, 1u,
-                &m_t_gu, &m_t_dn, &m_s_gu, &m_s_dn, &m_b64_gu, &m_b64_dn) != 0) {
+        Qw4RoutedSlotCaps mcaps;
+        if (qw4_moe_lru_load_expert_set(eng, l, ly, act_eids + h_cnt, m_cnt, false, 1u, &mcaps) != 0) {
             return -1;
         }
         cmd = [eng->queue commandBuffer];
@@ -2073,16 +2039,11 @@ SCAR_MTL_INTERNAL int qw4_metal_lru_decode_layer(
         qw4_encode_moe_decode_wave(
             eng, enc, pb0, 0u, pb1, pb2, pb3,
             eng->lru->d_moe_active_slots[1], eng->lru->d_iota_k,
-            D, ly.moe_inter, m_cnt, m_t_gu, m_t_dn, m_s_gu, m_s_dn, m_b64_gu, m_b64_dn,
-            norm_in, miss_exp_off);
+            D, ly.moe_inter, m_cnt, mcaps, norm_in, miss_exp_off);
     } else {
-        uint32_t eff_tiles_gu = 1u, eff_tiles_dn = 1u, eff_scar_gu = 0u, eff_scar_dn = 0u;
-        bool eff_blk64_gu = false, eff_blk64_dn = false;
+        Qw4RoutedSlotCaps wcaps;
         if (k_eff > 0u) {
-            if (qw4_moe_lru_load_expert_set(
-                    eng, l, ly, act_eids, k_eff, true, 0u,
-                    &eff_tiles_gu, &eff_tiles_dn, &eff_scar_gu, &eff_scar_dn,
-                    &eff_blk64_gu, &eff_blk64_dn) != 0) {
+            if (qw4_moe_lru_load_expert_set(eng, l, ly, act_eids, k_eff, true, 0u, &wcaps) != 0) {
                 return -1;
             }
         }
@@ -2093,10 +2054,7 @@ SCAR_MTL_INTERNAL int qw4_metal_lru_decode_layer(
             qw4_encode_moe_decode_wave(
                 eng, enc, pb0, 0u, pb1, pb2, pb3,
                 eng->lru->d_moe_active_slots[0], eng->lru->d_iota_k,
-                D, ly.moe_inter, k_eff,
-                eff_tiles_gu, eff_tiles_dn, eff_scar_gu, eff_scar_dn,
-                eff_blk64_gu, eff_blk64_dn,
-                norm_in, 0u);
+                D, ly.moe_inter, k_eff, wcaps, norm_in, 0u);
         }
     }
     return 0;

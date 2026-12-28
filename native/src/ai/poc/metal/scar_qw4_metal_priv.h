@@ -139,6 +139,8 @@ struct SCAR_MTL_INTERNAL Qw4MtlLayer {
     bool          moe_all_blk64_dn    = true;
     bool          moe_all_i4_sgm      = true;
     bool          moe_any_needs_x_col = false;
+    uint8_t       moe_fast_mask_gu    = 0u;
+    uint8_t       moe_fast_mask_dn    = 0u;
 
     /* PLE / Engram (Layer 1) */
     Qw4MtlMatSlot ple_key_proj, ple_value_proj;
@@ -230,6 +232,10 @@ struct SCAR_MTL_INTERNAL ScarQw4MetalEngine {
     id<MTLComputePipelineState> pso_prep_tiles_blk64     = nil;
     id<MTLComputePipelineState> pso_prep_scar            = nil;
     id<MTLComputePipelineState> pso_block_gemv           = nil;
+    id<MTLComputePipelineState> pso_block_gemv_i4        = nil;
+    id<MTLComputePipelineState> pso_block_gemv_i4_scar   = nil;
+    id<MTLComputePipelineState> pso_block_gemv_e8h       = nil;
+    id<MTLComputePipelineState> pso_block_gemv_jrace4    = nil;
     id<MTLComputePipelineState> pso_block_gemm           = nil;
     id<MTLComputePipelineState> pso_block_gemm_i4_sgm    = nil;
     id<MTLComputePipelineState> pso_raw_f16_gemv         = nil;
@@ -287,8 +293,9 @@ struct SCAR_MTL_INTERNAL ScarQw4MetalEngine {
     id<MTLBuffer>         d_e8_lut    = nil;
     id<MTLBuffer>         d_d4_lut    = nil;
     id<MTLBuffer>         d_e8h10_lut = nil;
-    id<MTLBuffer>         d_signs64   = nil;
-    id<MTLBuffer>         d_dummy     = nil;
+    id<MTLBuffer>         d_signs64         = nil;
+    id<MTLBuffer>         d_dummy           = nil;
+    id<MTLBuffer>         d_gemv_repair_ind = nil; /* 16 B indirect args for zero-TG Law-7 exact 2^E repair */
 
     /* Global model tensors */
     Qw4MtlMatSlot         embed_tokens;
@@ -472,6 +479,33 @@ static inline bool qw4_gp_can_use_i4_sgm(const ScarGpuBlockGemvParams& gp) {
            (gp.blocks_per_row >= SCAR_QW4_SGM_BLOCK_MIN_BPR);
 }
 
+/* Zero-SRAM B=1 Block-GEMV specialization bitmask (shared by standalone qw4_encode_block_gemv & MoE caps). */
+#define SCAR_QW4_FAST_GEMV_I4       ((uint8_t)0x01u)
+#define SCAR_QW4_FAST_GEMV_E8H      ((uint8_t)0x02u)
+#define SCAR_QW4_FAST_GEMV_JRACE4   ((uint8_t)0x04u)
+#define SCAR_QW4_FAST_GEMV_I4_SCAR  ((uint8_t)0x08u)
+#define SCAR_QW4_FAST_GEMV_FALLBACK ((uint8_t)0x80u)
+
+static inline uint8_t qw4_gp_fast_gemv_mask(const ScarGpuBlockGemvParams& gp) {
+    if ((gp.subflags2d & SCAR_SCI2D_SUBFLAG_FP16_SCALES) == 0u) return SCAR_QW4_FAST_GEMV_FALLBACK;
+    if (gp.codec_mode == SCAR_SCI2D_CODEC_INT4_BLK64) {
+        if (gp.scar_rank == 0u && gp.num_col_spikes == 0u) return SCAR_QW4_FAST_GEMV_I4;
+        if (gp.scar_rank == 0u || (gp.subflags2d & SCAR_SCI2D_SUBFLAG_INT4_SCAR) != 0u) {
+            return SCAR_QW4_FAST_GEMV_I4_SCAR;
+        }
+        return SCAR_QW4_FAST_GEMV_FALLBACK;
+    }
+    if (gp.scar_rank == 0u && gp.num_col_spikes == 0u) {
+        if (gp.codec_mode == SCAR_SCI2D_CODEC_E8H_12B || gp.codec_mode == SCAR_SCI2D_CODEC_E8H_14B_PURE) {
+            return SCAR_QW4_FAST_GEMV_E8H;
+        }
+        if (gp.codec_mode == SCAR_SCI2D_CODEC_JOINT_RACE4_E8) {
+            return SCAR_QW4_FAST_GEMV_JRACE4;
+        }
+    }
+    return SCAR_QW4_FAST_GEMV_FALLBACK;
+}
+
 struct SCAR_MTL_INTERNAL Qw4RoutedSlotCaps {
     uint32_t max_tiles_gu    = 1u;
     uint32_t max_tiles_dn    = 1u;
@@ -481,6 +515,8 @@ struct SCAR_MTL_INTERNAL Qw4RoutedSlotCaps {
     bool     all_blk64_dn    = true;
     bool     all_i4_sgm      = true;
     bool     any_needs_x_col = false;
+    uint8_t  fast_mask_gu    = 0u;
+    uint8_t  fast_mask_dn    = 0u;
 };
 
 static inline void qw4_merge_routed_slot_caps(
@@ -492,16 +528,19 @@ static inline void qw4_merge_routed_slot_caps(
 ) {
     const uint32_t nt = qw4_gemv_num_tiles(gp);
     const bool b64 = qw4_gp_can_use_prep_blk64(gp);
+    const uint8_t fm = qw4_gp_fast_gemv_mask(gp);
     if (!qw4_gp_can_use_i4_sgm(gp)) io->all_i4_sgm = false;
     if (qw4_gp_needs_x_col(gp, prep_tg_64, prep_tg_256)) io->any_needs_x_col = true;
     if (proj_kind == 0u) {
         if (nt > io->max_tiles_gu) io->max_tiles_gu = nt;
         if (gp.scar_rank > io->max_scar_gu) io->max_scar_gu = gp.scar_rank;
         if (!b64) io->all_blk64_gu = false;
+        io->fast_mask_gu = (uint8_t)(io->fast_mask_gu | fm);
     } else {
         if (nt > io->max_tiles_dn) io->max_tiles_dn = nt;
         if (gp.scar_rank > io->max_scar_dn) io->max_scar_dn = gp.scar_rank;
         if (!b64) io->all_blk64_dn = false;
+        io->fast_mask_dn = (uint8_t)(io->fast_mask_dn | fm);
     }
 }
 
@@ -514,6 +553,23 @@ static inline void qw4_layer_apply_routed_caps(Qw4MtlLayer& ly, const Qw4RoutedS
     ly.moe_all_blk64_dn    = c.all_blk64_dn;
     ly.moe_all_i4_sgm      = c.all_i4_sgm;
     ly.moe_any_needs_x_col = c.any_needs_x_col;
+    ly.moe_fast_mask_gu    = c.fast_mask_gu;
+    ly.moe_fast_mask_dn    = c.fast_mask_dn;
+}
+
+static inline Qw4RoutedSlotCaps qw4_layer_read_routed_caps(const Qw4MtlLayer& ly) {
+    Qw4RoutedSlotCaps c;
+    c.max_tiles_gu    = ly.moe_max_tiles_gu;
+    c.max_tiles_dn    = ly.moe_max_tiles_dn;
+    c.max_scar_gu     = ly.moe_max_scar_gu;
+    c.max_scar_dn     = ly.moe_max_scar_dn;
+    c.all_blk64_gu    = ly.moe_all_blk64_gu;
+    c.all_blk64_dn    = ly.moe_all_blk64_dn;
+    c.all_i4_sgm      = ly.moe_all_i4_sgm;
+    c.any_needs_x_col = ly.moe_any_needs_x_col;
+    c.fast_mask_gu    = ly.moe_fast_mask_gu;
+    c.fast_mask_dn    = ly.moe_fast_mask_dn;
+    return c;
 }
 
 static inline bool qw4_can_use_i4_sgm_batch(
@@ -696,12 +752,7 @@ SCAR_MTL_INTERNAL void qw4_encode_moe_decode_wave(
     uint32_t d_model,
     uint32_t moe_inter,
     uint32_t n_slots,
-    uint32_t max_tiles_gu,
-    uint32_t max_tiles_dn,
-    uint32_t max_scar_gu,
-    uint32_t max_scar_dn,
-    bool use_blk64_gu,
-    bool use_blk64_dn,
+    const Qw4RoutedSlotCaps& caps,
     id<MTLBuffer> norm_in,
     NSUInteger exp_out_off
 );
