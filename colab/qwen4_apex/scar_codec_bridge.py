@@ -48,11 +48,11 @@ SCAR_E8H10_MAX_ORBIT               = 1019
 SCAR_E8H10_LUT_LEN                 = 1024
 SCAR_E8H10_GOLDEN_CRC32            = 0x9EE80AEF
 
-# Keep TWISTED_E8_CODEC_MODES scoped to {3,4,5} until Wave U2C updates twisted_e8_gpu.py!
 TWISTED_E8_CODEC_MODES = frozenset({
     SCAR_SCI2D_CODEC_TWISTED_DUAL_E8,
     SCAR_SCI2D_CODEC_RACE4_TWISTED_E8,
     SCAR_SCI2D_CODEC_TWISTED_TRIPLE_E8,
+    SCAR_SCI2D_CODEC_JOINT_RACE4_E8,
 })
 
 E8H_CODEC_MODES = frozenset({
@@ -63,6 +63,35 @@ E8H_CODEC_MODES = frozenset({
 E8H10_CODEC_MODES = frozenset({
     SCAR_SCI2D_CODEC_E8H_14B_PURE,
 })
+
+# All GPU-decodable lattice codecs (Modes 3..9, including legacy Mode 8 decode for Stage-2A)
+GPU_LATTICE_CODEC_MODES = TWISTED_E8_CODEC_MODES | E8H_CODEC_MODES | E8H10_CODEC_MODES
+
+# Stage-1 GPU LDLQ-quantizable lattice codecs (Mode 8 pruned from Stage-1; Mode 9 strictly dominates under FWHT-512)
+STAGE1_GPU_LATTICE_CODEC_MODES = frozenset({
+    SCAR_SCI2D_CODEC_TWISTED_DUAL_E8,
+    SCAR_SCI2D_CODEC_RACE4_TWISTED_E8,
+    SCAR_SCI2D_CODEC_TWISTED_TRIPLE_E8,
+    SCAR_SCI2D_CODEC_JOINT_RACE4_E8,
+    SCAR_SCI2D_CODEC_E8H_12B,
+    SCAR_SCI2D_CODEC_E8H_14B_PURE,
+})
+
+# Exact canonical E8H / E8H10 shell boundary indices (1:1 mirror of scar_core_e8h_shell_edge_u32 in scar_math_2e_core.inc)
+# Shell s in 0..7 has norm^2 = 2*(s+1) in 0.5-scaled coords and orbit indices [edges[s], min(edges[s+1], max_oi)).
+SCAR_E8H_SHELL_EDGES = (1, 2, 10, 38, 102, 228, 452, 796, 1020)
+
+# Exact 0.0-ULP algebraic bijection: loading coordinates in `inv_perm = (7, 4, 5, 2, 6, 1, 0, 3)` order
+# makes unnormalized FWHT-8(x[inv_perm] * o[inv_perm])[h] == sum_k rm13_half[h, k] * x[k] * o[k] for h=0..7!
+SCAR_E8H_FWHT8_INV_PERM = (7, 4, 5, 2, 6, 1, 0, 3)
+
+# Real-weight W3-5 empirically calibrated 3-tier convex RWF linear MSE distortion D(m):
+#   7 -> 9 = +8.68 dB/bpw | 9 -> 6 = +6.84 dB/bpw (strictly diminishing dD/dB; Mode 5 pruned at 4.41 dB/bpw!).
+SCAR_RWF_DIST_MAP_W35 = {
+    SCAR_SCI2D_CODEC_E8H_12B:        0.00871,
+    SCAR_SCI2D_CODEC_E8H_14B_PURE:   0.00528,
+    SCAR_SCI2D_CODEC_JOINT_RACE4_E8: 0.00240,
+}
 
 ROT_SEL_CODEC_MODES = frozenset({
     SCAR_SCI2D_CODEC_RACE4_TWISTED_E8,
@@ -78,11 +107,12 @@ SCAR_SCI2D_SUBFLAG_INT4_SCAR       = 0x1000
 SCAR_SCI2D_SUBFLAG_FWHT_WIDE       = 0x2000
 SCAR_SCI2D_SUBFLAG_SCALE_TILE512   = 0x8000
 
-TWISTED_E8_ALLOWED_SUBFLAGS = (
+GPU_LATTICE_ALLOWED_SUBFLAGS = (
     SCAR_SCI2D_SUBFLAG_BILATERAL_DEQ
     | SCAR_SCI2D_SUBFLAG_BIORTH_DUAL
     | SCAR_SCI2D_SUBFLAG_FP16_SCALES
     | SCAR_SCI2D_SUBFLAG_FWHT_WIDE
+    | SCAR_SCI2D_SUBFLAG_SCALE_TILE512
 )
 
 SCAR_SCI2D_HDR_BYTES               = 128
@@ -96,7 +126,6 @@ SCAR_FP16_ABS_MASK                 = 0x7FFF
 SCAR_FP16_POS_MAX_BITS             = 0x7BFF
 SCAR_FP16_NEG_MAX_BITS             = 0xFBFF
 SCAR_SCI2D_IMP_MIN_POS_F32         = 1.0e-12
-SCAR_QW4_SAT_RADIUS_F32            = 1.0e-3
 SCAR_FLT_MAX_F32                   = 3.402823466e38
 SCAR_LOG2E_F32                     = 1.4426950408889634
 SCAR_EXP2_HORNER_C1_F32            = 0.69314718
@@ -107,6 +136,9 @@ SCAR_EXP2_HORNER_C5_F32            = 0.00133336
 SCAR_EXP2_HORNER_C6_F32            = 0.00017071
 SCAR_APEX_COL_IMP_ALPHA_F32        = 0.5   # LDLQ-paired Ruiz exponent (softer than RTN C11 default 0.75)
 SCAR_QW4_MAX_PLE_SHARDS            = 4096
+SCAR_QW4_MAX_EXPERTS               = 4096  # Mirror of scar_qw4_containers.h SCAR_QW4_MAX_EXPERTS
+SCAR_MOE_MAX_TOPK                  = 8     # Mirror of scar_math_2e_core.inc SCAR_MOE_MAX_TOPK
+SCAR_MOE_MAX_SLAB_ENTRIES          = 16384 # Mirror of scar_qw4_containers.c scar_qw4_validate_moe_slab
 
 SCAR_TWISTED_E8_RHO1_F32           = 0.5625   # Exact dyadic 9/16
 SCAR_TWISTED_E8_RHO2_F32           = 0.3125   # Exact dyadic 5/16
@@ -178,14 +210,71 @@ SCAR_QW4_SUB_PLE_MULTIPLIERS       = 56
 SCAR_QW4_SUB_PLE_HEAD_OFFSETS      = 57
 SCAR_QW4_SUB_PLE_HEAD_VOCABS       = 58
 
-APEX_RAW_FP16_PROMOTED_SUBS = frozenset({
+# Strictly the 6 Hyper-Connection projections eligible for HC-INT4 (1:1 mirror of scar_qw4_sub_is_hc_mat).
+# NEVER includes HC_{ATTN,MLP}_INJECT (which all 3 native engines require as RAW_FP16)!
+HC_ROOT_PROTECTED_RAW_SUBS = frozenset({
+    SCAR_QW4_SUB_FINAL_HC_DOWN,
+    SCAR_QW4_SUB_FINAL_HC_UP,
+})
+
+HC_L0_PROTECTED_RAW_SUBS = frozenset({
+    SCAR_QW4_SUB_HC_ATTN_UP,
+    SCAR_QW4_SUB_HC_MLP_UP,
+})
+
+HC_UP_SC2D_SUBS = frozenset({
+    SCAR_QW4_SUB_FINAL_HC_UP,
+    SCAR_QW4_SUB_HC_ATTN_UP,
+    SCAR_QW4_SUB_HC_MLP_UP,
+})
+
+HC_DOWN_SC2D_SUBS = frozenset({
+    SCAR_QW4_SUB_FINAL_HC_DOWN,
+    SCAR_QW4_SUB_HC_ATTN_DOWN,
+    SCAR_QW4_SUB_HC_MLP_DOWN,
+})
+
+HC_SC2D_SUBS = HC_DOWN_SC2D_SUBS | HC_UP_SC2D_SUBS
+
+APEX_ALWAYS_RAW_FP16_SUBS = frozenset({
     SCAR_QW4_SUB_EMBED_TOKENS,
-    SCAR_QW4_SUB_LM_HEAD,
     SCAR_QW4_SUB_DN_IN_A,
     SCAR_QW4_SUB_DN_IN_B,
     SCAR_QW4_SUB_QSA_K_PROJ,
     SCAR_QW4_SUB_QSA_V_PROJ,
 })
+
+
+def should_promote_raw_f16(
+    sub_id: int,
+    lm_head_int4: bool = False,
+    hc_int4: bool = False,
+    layer_idx: int = SCAR_QW4_ROOT_LAYER,
+) -> bool:
+    """
+    Single-source RAW_FP16 promotion policy mirroring scar_qw4_convert.c:qw4_should_promote_raw_f16
+    plus W2-A HC-INT4 shielding (§32.8):
+      - Always keeps EMBED_TOKENS (preserves Mac Metal `embed_host_pread` 0 B wired RAM!),
+        DN_IN_{A,B}, and QSA_{K,V}_PROJ as RAW_FP16.
+      - Promotes LM_HEAD to RAW_FP16 iff `not lm_head_int4`.
+      - Under `hc_int4=True`: keeps Root `FINAL_HC_{DOWN,UP}` and Layer-0 `HC_{ATTN,MLP}_UP`
+        shielded in RAW_FP16 (16 MiB total!) while quantizing `L0..39 HC_*_DOWN` (`hc_down`)
+        and `L1..39 HC_*_UP` (`hc_up`, coupled-2 INT4_SCAR r=8 + sp=8).
+    """
+    if sub_id in APEX_ALWAYS_RAW_FP16_SUBS:
+        return True
+    if sub_id == SCAR_QW4_SUB_LM_HEAD:
+        return not bool(lm_head_int4)
+    if sub_id in HC_SC2D_SUBS:
+        if not bool(hc_int4):
+            return True
+        if layer_idx == SCAR_QW4_ROOT_LAYER and sub_id in HC_ROOT_PROTECTED_RAW_SUBS:
+            return True
+        if layer_idx == 0 and sub_id in HC_L0_PROTECTED_RAW_SUBS:
+            return True
+        return False
+    return False
+
 
 APEX_DENSE_SC2D_SUBS = frozenset({
     SCAR_QW4_SUB_DN_IN_QKV,
@@ -197,17 +286,24 @@ APEX_DENSE_SC2D_SUBS = frozenset({
     SCAR_QW4_SUB_PLE_VALUE_PROJ,
 })
 
-# Keep CODEC_NAME_TO_MODE scoped to modes implemented by twisted_e8_gpu.py until Wave U2C adds modes {6,7,8}!
+# Complete canonical C11 ABI codec name table (includes Mode 8 for Stage-2A legacy decode)
 CODEC_NAME_TO_MODE = {
-    "int4":      SCAR_SCI2D_CODEC_INT4_BLK64,
-    "dual-e8":   SCAR_SCI2D_CODEC_TWISTED_DUAL_E8,
-    "race4-e8":  SCAR_SCI2D_CODEC_RACE4_TWISTED_E8,
-    "triple-e8": SCAR_SCI2D_CODEC_TWISTED_TRIPLE_E8,
+    "int4":           SCAR_SCI2D_CODEC_INT4_BLK64,
+    "dual-e8":        SCAR_SCI2D_CODEC_TWISTED_DUAL_E8,
+    "race4-e8":       SCAR_SCI2D_CODEC_RACE4_TWISTED_E8,
+    "triple-e8":      SCAR_SCI2D_CODEC_TWISTED_TRIPLE_E8,
+    "joint-race4-e8": SCAR_SCI2D_CODEC_JOINT_RACE4_E8,
+    "e8h-12b":        SCAR_SCI2D_CODEC_E8H_12B,
+    "holo4-e8h":      SCAR_SCI2D_CODEC_HOLO4_E8H_14B,
+    "e8h-14b-pure":   SCAR_SCI2D_CODEC_E8H_14B_PURE,
 }
-APEX_EXPERT_CODEC_NAMES = frozenset(CODEC_NAME_TO_MODE.keys())
+
+# Stage-1 quantizable single-codec expert targets (excludes Mode 8 so `--codecs holo4-e8h` fails fast at CLI!)
+APEX_EXPERT_CODEC_NAMES = frozenset(
+    {"int4"} | {name for name, m in CODEC_NAME_TO_MODE.items() if m in STAGE1_GPU_LATTICE_CODEC_MODES}
+)
 
 DISTILL_ANCHORS_FILE = "layer_anchors_fp16.pt"
-DISTILL_TOP128_FILE  = "teacher_tsallis15_top128.pt"
 
 # Uniform3+SignMask exact IEEE-754 Givens constants (1:1 mirror of scar_math_2e_core.inc)
 TWISTED_E8_STAGE_PARAMS = (
@@ -232,6 +328,93 @@ TWISTED_E8_STAGE_PARAMS = (
 )
 
 BytesLike = Union[bytes, bytearray, memoryview]
+
+
+def validate_moe_slab_structure(
+    slab_buf: BytesLike,
+    l_idx: int,
+    num_experts: int,
+) -> Tuple["ScarMoeSlabHeaderV1", List["ScarMoeExpertEntry"], Dict[Tuple[int, int], BytesLike]]:
+    """
+    Single-source structural Law-1 validator for `LayerMoESlab` (1:1 parity with C11 `scar_qw4_validate_moe_slab`;
+    shared by `validate_moe_slab_inner_blobs` and Stage-2A active `_process_moe_slab_stage2a`):
+      - Enforces `1 <= num_experts <= SCAR_QW4_MAX_EXPERTS (4096)`, `64 <= blen <= 0x7FFFFFFF`,
+        `magic == b"MOESLAB1"`, `ent_off == 64`, `has_shared in {0, 1}`,
+        `1 <= top_k <= min(SCAR_MOE_MAX_TOPK (8), num_experts)`, `reserved[0..7] == 0`, `slab_bytes == blen`,
+        exact entry count `<= 16384`, valid `(expert_id, proj_kind)` domain/bijection, 64B-aligned non-overlapping
+        entry spans (`>= SCAR_SCI2D_HDR_BYTES`), and unique keys.
+    """
+    hdr_sz = ctypes.sizeof(ScarMoeSlabHeaderV1)
+    ent_sz = ctypes.sizeof(ScarMoeExpertEntry)
+    blen = _buf_nbytes(slab_buf)
+    if not (1 <= num_experts <= SCAR_QW4_MAX_EXPERTS):
+        raise ValueError(f"Layer {l_idx}: LayerMoESlab num_experts={num_experts} out of [1, {SCAR_QW4_MAX_EXPERTS}]")
+    if blen is None or blen < hdr_sz or blen > 0x7FFFFFFF:
+        raise ValueError(f"Layer {l_idx}: LayerMoESlab invalid byte_len ({blen}B)")
+    sh = ScarMoeSlabHeaderV1.from_buffer_copy(slab_buf[:hdr_sz])
+    if sh.magic != b"MOESLAB1":
+        raise ValueError(f"Layer {l_idx}: LayerMoESlab bad magic {sh.magic!r}")
+    if (
+        int(sh.num_experts) != num_experts
+        or int(sh.has_shared) not in (0, 1)
+        or int(sh.slab_bytes) != blen
+        or not (1 <= int(sh.top_k) <= min(SCAR_MOE_MAX_TOPK, num_experts))
+        or any(int(r) != 0 for r in sh.reserved)
+    ):
+        raise ValueError(
+            f"Layer {l_idx}: LayerMoESlab header mismatch "
+            f"(E={sh.num_experts}/{num_experts}, has_shared={sh.has_shared}, top_k={sh.top_k}, bytes={sh.slab_bytes}/{blen})"
+        )
+    ent_off = int(sh.entries_offset)
+    n_ent = int(sh.num_entries)
+    exp_ent = 2 * num_experts + (3 if int(sh.has_shared) == 1 else 0)
+    if ent_off != hdr_sz or n_ent != exp_ent or n_ent > SCAR_MOE_MAX_SLAB_ENTRIES or ent_off + n_ent * ent_sz > blen:
+        raise ValueError(
+            f"Layer {l_idx}: LayerMoESlab entry table invalid "
+            f"(ent_off={ent_off}/{hdr_sz}, n_ent={n_ent}/{exp_ent}, blen={blen})"
+        )
+    data_start = ent_off + n_ent * ent_sz
+    entries_meta: List[ScarMoeExpertEntry] = []
+    blob_map: Dict[Tuple[int, int], BytesLike] = {}
+    spans: List[Tuple[int, int]] = []
+    for i in range(n_ent):
+        em = ScarMoeExpertEntry.from_buffer_copy(slab_buf[ent_off + i * ent_sz:ent_off + (i + 1) * ent_sz])
+        eid = int(em.expert_id)
+        pk = int(em.proj_kind)
+        if pk < 0 or pk > SCAR_MOE_PROJ_SHARED_DOWN:
+            raise ValueError(f"Layer {l_idx}: LayerMoESlab entry {i} invalid proj_kind={pk}")
+        if pk <= SCAR_MOE_PROJ_DOWN:
+            if not (0 <= eid < num_experts):
+                raise ValueError(f"Layer {l_idx}: LayerMoESlab entry {i} routed expert_id={eid} out of [0, {num_experts})")
+        else:
+            if int(sh.has_shared) != 1 or eid != num_experts:
+                raise ValueError(
+                    f"Layer {l_idx}: LayerMoESlab entry {i} shared proj_kind={pk} invalid (eid={eid}, has_shared={sh.has_shared})"
+                )
+        rel_off = int(em.rel_offset)
+        ent_len = int(em.byte_len)
+        if (
+            rel_off < data_start
+            or (rel_off & 63) != 0
+            or ent_len < SCAR_SCI2D_HDR_BYTES
+            or rel_off + ent_len > blen
+        ):
+            raise ValueError(
+                f"Layer {l_idx}: LayerMoESlab entry {i} invalid/unaligned span [{rel_off}..{rel_off + ent_len}) ({blen}B)"
+            )
+        key = (eid, pk)
+        if key in blob_map:
+            raise ValueError(f"Layer {l_idx}: LayerMoESlab duplicate entry key={key}")
+        entries_meta.append(em)
+        blob_map[key] = slab_buf[rel_off:rel_off + ent_len]
+        spans.append((rel_off, rel_off + ent_len))
+    spans.sort()
+    for si in range(1, len(spans)):
+        if spans[si - 1][1] > spans[si][0]:
+            raise ValueError(
+                f"Layer {l_idx}: LayerMoESlab overlapping spans {spans[si - 1]} vs {spans[si]} — fail-closed!"
+            )
+    return sh, entries_meta, blob_map
 
 
 def validate_moe_slab_hdr_shapes(
@@ -356,6 +539,67 @@ def scar_sci2d_has_aux_u16(codec_mode: int, subflags2d: int) -> bool:
     return codec_mode in ROT_SEL_CODEC_MODES
 
 
+def scar_sci2d_build_subflags(
+    cols: int,
+    codec_mode: int,
+    use_tile512: bool = False,
+    use_fwht_wide: bool = True,
+) -> int:
+    """
+    Single-source SC2DSCAR v2 subflag builder shared by bridge, GPU core, Stage-1, and Stage-2A:
+      - Always sets `BILATERAL_DEQ | FP16_SCALES`.
+      - Sets `FWHT_WIDE` iff `use_fwht_wide` and `scar_sci2d_fwht_wide_width(cols) > 0`.
+      - Sets `SCALE_TILE512` iff `use_tile512`, `codec_mode != INT4_BLK64`, and `cols >= 512 and cols % 512 == 0`.
+    """
+    sf = SCAR_SCI2D_SUBFLAG_BILATERAL_DEQ | SCAR_SCI2D_SUBFLAG_FP16_SCALES
+    if use_fwht_wide and scar_sci2d_fwht_wide_width(cols) > 0:
+        sf |= SCAR_SCI2D_SUBFLAG_FWHT_WIDE
+    if use_tile512 and codec_mode != SCAR_SCI2D_CODEC_INT4_BLK64 and cols >= 512 and (cols & 511) == 0:
+        sf |= SCAR_SCI2D_SUBFLAG_SCALE_TILE512
+    return sf
+
+
+def scar_sci2d_scale_count(rows: int, cols: int, subflags2d: int) -> int:
+    """
+    Single-source exact block-scale element count mirroring C11 `SCAR_SCI2D_SUBFLAG_SCALE_TILE512`:
+      - Enforces exact per-row geometry `cols >= 512 and (cols & 511) == 0` and `FP16_SCALES` under `SCALE_TILE512`
+        (scales NEVER span across rows; calling with `rows=1` returns exact per-row `scale_cols`).
+    """
+    if rows <= 0 or cols <= 0:
+        raise ValueError(f"scar_sci2d_scale_count invalid shape ({rows}x{cols})")
+    bpr = (cols + 63) // 64
+    if (subflags2d & SCAR_SCI2D_SUBFLAG_SCALE_TILE512) != 0:
+        if (cols < 512) or ((cols & 511) != 0) or ((subflags2d & SCAR_SCI2D_SUBFLAG_FP16_SCALES) == 0):
+            raise ValueError(
+                f"SCALE_TILE512 requires cols>=512, cols%512==0 and FP16_SCALES (got rows={rows}, cols={cols}, sf=0x{subflags2d:x})"
+            )
+        return rows * (bpr // 8)
+    return rows * bpr
+
+
+def scar_sci2d_precomputed_byte_len(rows: int, cols: int, codec_mode: int, subflags2d: int) -> int:
+    """
+    Single-source exact byte length of a precomputed `SC2DSCAR v2` blob (r=0, sp=0, bilateral deq),
+    mirroring `scar_sci2d_pack_precomputed_to_buf` (`scar_scientific_2d.c:1998-2040`) byte-for-byte.
+    Shared by `compute_slot_rwf_plan` and `estimate_targets_disk_gib`.
+    """
+    if rows <= 0 or cols <= 0:
+        raise ValueError(f"scar_sci2d_precomputed_byte_len invalid shape ({rows}x{cols})")
+    bpr = (cols + 63) // 64
+    nb = rows * bpr
+    c_stride = scar_sci2d_code_stride(codec_mode)
+    has_aux = scar_sci2d_has_aux_u16(codec_mode, subflags2d)
+    n_scales = scar_sci2d_scale_count(rows, cols, subflags2d)
+    sc_elem = 2 if (subflags2d & SCAR_SCI2D_SUBFLAG_FP16_SCALES) else 4
+    off = SCAR_SCI2D_HDR_BYTES
+    off += align64((rows + cols) * 4)
+    raw_codes = nb * c_stride
+    codes_sec = (align64(raw_codes) + nb * 2) if has_aux else raw_codes
+    off += align64(codes_sec)
+    off += align64(n_scales * sc_elem)
+    return off
+
+
 def scar_e8h_hamming84_mask(h4: int) -> int:
     return (
         (0x1E if (h4 & 1) else 0)
@@ -363,6 +607,30 @@ def scar_e8h_hamming84_mask(h4: int) -> int:
         ^ (0x4B if (h4 & 4) else 0)
         ^ (0x87 if (h4 & 8) else 0)
     )
+
+
+def scar_e8h_decode_orbit_pack(pk: int, is_10b: bool = False) -> Tuple[float, ...]:
+    """
+    Single-source Construction-A E8H / E8H10 orbit pack decoder (1:1 mirror of
+    `scar_core_e8h_decode_octad_f32` / `scar_core_e8h10_decode_pack_octad_f32`):
+      - `pk == 0xFFFF` is ALWAYS exact 0x00 vacuum `(0.0,)*8`.
+      - 2-bit digit mapping: `(1, -3, 5, -7)` for E8H10 (`is_10b=True`) vs `(1, -3, 5, 0)` for E8H (`is_10b=False`),
+        multiplied by exact `0.5`!
+    """
+    pk_u16 = int(pk) & 0xFFFF
+    if pk_u16 == 0xFFFF:
+        return (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+    d2s = (1.0, -3.0, 5.0, -7.0) if is_10b else (1.0, -3.0, 5.0, 0.0)
+    return tuple(0.5 * d2s[(pk_u16 >> (k * 2)) & 3] for k in range(8))
+
+
+def scar_e8h_rm13_signs() -> Tuple[Tuple[float, ...], ...]:
+    """Single-source 16x8 RM(1,3) Hamming(8,4) sign rows (+1.0 / -1.0) derived from `scar_e8h_hamming84_mask`."""
+    rows: List[Tuple[float, ...]] = []
+    for h4 in range(16):
+        hm = scar_e8h_hamming84_mask(h4)
+        rows.append(tuple(-1.0 if ((hm >> k) & 1) else 1.0 for k in range(8)))
+    return tuple(rows)
 
 
 def scar_sci2d_fwht_wide_width(cols: int) -> int:
@@ -745,8 +1013,8 @@ _ROOT_TENSOR_MAP: Dict[str, Tuple[str, int]] = {
     "norm.weight": ("RAW_F32", SCAR_QW4_SUB_FINAL_NORM),
     "lm_head.weight": ("SC2D", SCAR_QW4_SUB_LM_HEAD),
     "hyper_connection_mixer.hc_norm.weight": ("RAW_F32", SCAR_QW4_SUB_FINAL_HC_NORM),
-    "hyper_connection_mixer.input_mix_weight_down.weight": ("RAW_F16", SCAR_QW4_SUB_FINAL_HC_DOWN),
-    "hyper_connection_mixer.input_mix_weight_up.weight": ("RAW_F16", SCAR_QW4_SUB_FINAL_HC_UP),
+    "hyper_connection_mixer.input_mix_weight_down.weight": ("SC2D", SCAR_QW4_SUB_FINAL_HC_DOWN),
+    "hyper_connection_mixer.input_mix_weight_up.weight": ("SC2D", SCAR_QW4_SUB_FINAL_HC_UP),
 }
 
 _LAYER_TENSOR_MAP: Dict[str, Tuple[str, int]] = {
@@ -755,24 +1023,24 @@ _LAYER_TENSOR_MAP: Dict[str, Tuple[str, int]] = {
     "hc_attn.norm.weight": ("RAW_F32", SCAR_QW4_SUB_HC_ATTN_NORM),
     "attn_hc.norm.weight": ("RAW_F32", SCAR_QW4_SUB_HC_ATTN_NORM),
     "attn_hyper_connection.hc_norm.weight": ("RAW_F32", SCAR_QW4_SUB_HC_ATTN_NORM),
-    "hc_attn.down.weight": ("RAW_F16", SCAR_QW4_SUB_HC_ATTN_DOWN),
-    "attn_hc.down.weight": ("RAW_F16", SCAR_QW4_SUB_HC_ATTN_DOWN),
-    "attn_hyper_connection.input_mix_weight_down.weight": ("RAW_F16", SCAR_QW4_SUB_HC_ATTN_DOWN),
-    "hc_attn.up.weight": ("RAW_F16", SCAR_QW4_SUB_HC_ATTN_UP),
-    "attn_hc.up.weight": ("RAW_F16", SCAR_QW4_SUB_HC_ATTN_UP),
-    "attn_hyper_connection.input_mix_weight_up.weight": ("RAW_F16", SCAR_QW4_SUB_HC_ATTN_UP),
+    "hc_attn.down.weight": ("SC2D", SCAR_QW4_SUB_HC_ATTN_DOWN),
+    "attn_hc.down.weight": ("SC2D", SCAR_QW4_SUB_HC_ATTN_DOWN),
+    "attn_hyper_connection.input_mix_weight_down.weight": ("SC2D", SCAR_QW4_SUB_HC_ATTN_DOWN),
+    "hc_attn.up.weight": ("SC2D", SCAR_QW4_SUB_HC_ATTN_UP),
+    "attn_hc.up.weight": ("SC2D", SCAR_QW4_SUB_HC_ATTN_UP),
+    "attn_hyper_connection.input_mix_weight_up.weight": ("SC2D", SCAR_QW4_SUB_HC_ATTN_UP),
     "hc_attn.inject.weight": ("RAW_F16", SCAR_QW4_SUB_HC_ATTN_INJECT),
     "attn_hc.inject.weight": ("RAW_F16", SCAR_QW4_SUB_HC_ATTN_INJECT),
     "attn_hyper_connection.block_inject_weight.weight": ("RAW_F16", SCAR_QW4_SUB_HC_ATTN_INJECT),
     "hc_mlp.norm.weight": ("RAW_F32", SCAR_QW4_SUB_HC_MLP_NORM),
     "mlp_hc.norm.weight": ("RAW_F32", SCAR_QW4_SUB_HC_MLP_NORM),
     "mlp_hyper_connection.hc_norm.weight": ("RAW_F32", SCAR_QW4_SUB_HC_MLP_NORM),
-    "hc_mlp.down.weight": ("RAW_F16", SCAR_QW4_SUB_HC_MLP_DOWN),
-    "mlp_hc.down.weight": ("RAW_F16", SCAR_QW4_SUB_HC_MLP_DOWN),
-    "mlp_hyper_connection.input_mix_weight_down.weight": ("RAW_F16", SCAR_QW4_SUB_HC_MLP_DOWN),
-    "hc_mlp.up.weight": ("RAW_F16", SCAR_QW4_SUB_HC_MLP_UP),
-    "mlp_hc.up.weight": ("RAW_F16", SCAR_QW4_SUB_HC_MLP_UP),
-    "mlp_hyper_connection.input_mix_weight_up.weight": ("RAW_F16", SCAR_QW4_SUB_HC_MLP_UP),
+    "hc_mlp.down.weight": ("SC2D", SCAR_QW4_SUB_HC_MLP_DOWN),
+    "mlp_hc.down.weight": ("SC2D", SCAR_QW4_SUB_HC_MLP_DOWN),
+    "mlp_hyper_connection.input_mix_weight_down.weight": ("SC2D", SCAR_QW4_SUB_HC_MLP_DOWN),
+    "hc_mlp.up.weight": ("SC2D", SCAR_QW4_SUB_HC_MLP_UP),
+    "mlp_hc.up.weight": ("SC2D", SCAR_QW4_SUB_HC_MLP_UP),
+    "mlp_hyper_connection.input_mix_weight_up.weight": ("SC2D", SCAR_QW4_SUB_HC_MLP_UP),
     "hc_mlp.inject.weight": ("RAW_F16", SCAR_QW4_SUB_HC_MLP_INJECT),
     "mlp_hc.inject.weight": ("RAW_F16", SCAR_QW4_SUB_HC_MLP_INJECT),
     "mlp_hyper_connection.block_inject_weight.weight": ("RAW_F16", SCAR_QW4_SUB_HC_MLP_INJECT),
@@ -1244,16 +1512,12 @@ class ScarCodecLib:
         nb = rows * bpr
         c_stride = scar_sci2d_code_stride(codec_mode)
         sc_elem = 2 if (subflags2d & SCAR_SCI2D_SUBFLAG_FP16_SCALES) else 4
-        has_tile512 = (subflags2d & SCAR_SCI2D_SUBFLAG_SCALE_TILE512) != 0
         if codec_mode in E8H10_CODEC_MODES:
             if ((subflags2d & SCAR_SCI2D_SUBFLAG_FWHT_WIDE) == 0) or scar_sci2d_fwht_wide_width(cols) == 0:
                 raise ValueError(
                     f"pack_precomputed_sc2d E8H_14B_PURE requires FWHT_WIDE and cols%512==0 (got cols={cols}, subflags=0x{subflags2d:x})"
                 )
-        if has_tile512:
-            if (cols < 512) or ((cols & 511) != 0) or ((subflags2d & SCAR_SCI2D_SUBFLAG_FP16_SCALES) == 0):
-                raise ValueError(f"pack_precomputed_sc2d SCALE_TILE512 requires cols>=512, cols%512==0 and FP16_SCALES (got cols={cols})")
-        n_scales = (nb // 8) if has_tile512 else nb
+        n_scales = scar_sci2d_scale_count(rows, cols, subflags2d)
         checks = [
             ("row_m_f16", row_m_f16, rows * 2),
             ("row_exp2", row_exp2, rows * 2),
@@ -1392,6 +1656,50 @@ class ScarCodecLib:
             del dst[written:]
         return dst
 
+    def encode_qw4_role_sc2d(
+        self,
+        mat_f32: Any,
+        rows: int,
+        cols: int,
+        role: str,
+        col_importance_opt: Any = None,
+        col_imp_alpha: float = SCAR_APEX_COL_IMP_ALPHA_F32,
+        shared_scar_r8: bool = False,
+    ) -> bytearray:
+        """
+        Single-source role-based C11 SC2D encoder mirroring `scar_qw4_convert.c:qw4_make_sc2d_cfg_ex` 1:1.
+        Supported roles: `"dense"`, `"hc_up"`, `"hc_down"`, `"shared_expert"`, `"lm_head"`, `"expert_int4"`.
+          - `"dense"`, `"hc_up"` (L1..39 cols=256 without FWHT_WIDE, §32.8 W2-A), and `"shared_expert"`
+            when `shared_scar_r8=True` (§32.8 item 6) use `coupled-2 INT4_SCAR r=8 + sp=8` (guarded on
+            `rows >= 64 and cols >= 64` for `r=8`, `cols >= 64 and rows >= 32` for `sp=8`).
+        """
+        if role in ("dense", "hc_up") or (role == "shared_expert" and shared_scar_r8):
+            rank = 8 if (rows >= 64 and cols >= 64) else 0
+            n_sp = 8 if (cols >= 64 and rows >= 32) else 0
+        elif role == "shared_expert":
+            rank = 0
+            n_sp = 4 if (cols >= 64 and rows >= 32) else 0
+        elif role == "hc_down":
+            rank = 0
+            n_sp = 8 if (cols >= 64 and rows >= 32) else 0
+        elif role in ("lm_head", "expert_int4"):
+            rank = 0
+            n_sp = 0
+        else:
+            raise ValueError(f"Unknown Qw4 SC2D role={role!r} (expected dense/hc_up/hc_down/shared_expert/lm_head/expert_int4)")
+        return self.encode_extended_sc2d(
+            mat_f32, rows, cols,
+            codec_mode=SCAR_SCI2D_CODEC_INT4_BLK64,
+            use_fp16_scales=1,
+            use_fwht_wide=1,  # automatically cleared by encode_extended_sc2d when cols < 512 (e.g. hc_up cols=256)
+            scar_rank=rank,
+            use_int4_scar=1 if rank > 0 else 0,
+            num_col_spikes=n_sp,
+            col_importance_opt=col_importance_opt,
+            col_imp_alpha=col_imp_alpha,
+            coupled_scar_passes=2 if rank > 0 else 1,
+        )
+
     def decode_sc2d(self, blob: BytesLike) -> Tuple[array.array, int, int]:
         """Law-1 pre-allocation size query via scar_sci2d_decode_from_buf(..., None, 0) before allocating."""
         blen = _buf_nbytes(blob)
@@ -1487,34 +1795,7 @@ class ScarCodecLib:
         Validates header bounds, entry spans, duplicate keys, every routed/shared inner `SC2DSCAR v2` CRC32 & Law-1,
         mandatory `0..E-1` routed pairs, uniform `moe_inter`, and shared triple shapes.
         """
-        hdr_sz = ctypes.sizeof(ScarMoeSlabHeaderV1)
-        ent_sz = ctypes.sizeof(ScarMoeExpertEntry)
-        blen = _buf_nbytes(slab_buf)
-        if blen is None or blen < hdr_sz:
-            raise ValueError(f"Layer {l_idx}: LayerMoESlab truncated ({blen}B < {hdr_sz}B)")
-        sh = ScarMoeSlabHeaderV1.from_buffer_copy(slab_buf[:hdr_sz])
-        if sh.magic != b"MOESLAB1":
-            raise ValueError(f"Layer {l_idx}: LayerMoESlab bad magic {sh.magic!r}")
-        if int(sh.num_experts) != num_experts or int(sh.has_shared) not in (0, 1) or int(sh.slab_bytes) != blen:
-            raise ValueError(
-                f"Layer {l_idx}: LayerMoESlab header mismatch "
-                f"(E={sh.num_experts}/{num_experts}, has_shared={sh.has_shared}, bytes={sh.slab_bytes}/{blen})"
-            )
-        ent_off = int(sh.entries_offset)
-        n_ent = int(sh.num_entries)
-        if ent_off < hdr_sz or ent_off + n_ent * ent_sz > blen:
-            raise ValueError(f"Layer {l_idx}: LayerMoESlab entry table out of bounds")
-        blob_map: Dict[Tuple[int, int], BytesLike] = {}
-        for i in range(n_ent):
-            em = ScarMoeExpertEntry.from_buffer_copy(slab_buf[ent_off + i * ent_sz:ent_off + (i + 1) * ent_sz])
-            rel_off = int(em.rel_offset)
-            ent_len = int(em.byte_len)
-            if rel_off < ent_off + n_ent * ent_sz or ent_len <= 0 or rel_off + ent_len > blen:
-                raise ValueError(f"Layer {l_idx}: LayerMoESlab entry {i} span [{rel_off}..{rel_off + ent_len}) out of bounds ({blen}B)")
-            key = (int(em.expert_id), int(em.proj_kind))
-            if key in blob_map:
-                raise ValueError(f"Layer {l_idx}: LayerMoESlab duplicate entry key={key}")
-            blob_map[key] = slab_buf[rel_off:rel_off + ent_len]
+        sh, _, blob_map = validate_moe_slab_structure(slab_buf, l_idx, num_experts)
 
         futs: Dict[Tuple[int, int], Any] = {}
         try:
@@ -1571,11 +1852,13 @@ class ScarCodecLib:
         code_bytes = int(h1.num_blocks) * c_stride
         has_aux = scar_sci2d_has_aux_u16(int(h1.codec_mode), subflags)
         shells_off = int(h1.codes_offset) + align64(code_bytes) if has_aux else 0
+        sc_cnt = scar_sci2d_scale_count(int(h2.rows), int(h2.cols), subflags)
         return {
             "rows": int(h2.rows),
             "cols": int(h2.cols),
             "bpr": bpr,
             "num_blocks": int(h1.num_blocks),
+            "scales_count": sc_cnt,
             "codec_mode": int(h1.codec_mode),
             "subflags2d": subflags,
             "scar_rank": int(h2.scar_rank),
@@ -2062,7 +2345,16 @@ def run_bridge_self_test(lib_path: Optional[str] = None) -> None:
     # 1a2. Verify Construction-A E8H_12B (7) and HOLO4_E8H_14B (8) via C11 canonical orbit export
     e8h_orbs = codec.extract_canonical_e8h_orbits_u16()
     assert len(e8h_orbs) == 256 and e8h_orbs[0] == 0xFFFF and e8h_orbs[1] == 0x0000
-    d2s = (1, -3, 5, 0)
+    rm13 = scar_e8h_rm13_signs()
+    assert len(rm13) == 16 and all(len(r) == 8 for r in rm13)
+    # Self-verify SCAR_E8H_SHELL_EDGES against decoded E8H_12B (6 shells, clamped to 256) orbit norms!
+    for sh in range(6):
+        lo_oi = SCAR_E8H_SHELL_EDGES[sh]
+        hi_oi = min(SCAR_E8H_SHELL_EDGES[sh + 1], 256)
+        exp_n2 = 2.0 * float(sh + 1)
+        for oi in range(lo_oi, hi_oi):
+            v8 = scar_e8h_decode_orbit_pack(e8h_orbs[oi], is_10b=False)
+            assert abs(sum(x * x for x in v8) - exp_n2) < 1e-6, f"E8H shell {sh} oi={oi} norm^2 mismatch"
     for mode in sorted(E8H_CODEC_MODES):
         is_holo4 = mode in ROT_SEL_CODEC_MODES
         codes = bytearray(rows * bpr * 12)
@@ -2084,13 +2376,9 @@ def run_bridge_self_test(lib_path: Optional[str] = None) -> None:
                     rot16 |= (rm << (2 * g))
                 w8 = [0.0] * 8
                 if oi != 0:
-                    pk = e8h_orbs[oi]
-                    hm = scar_e8h_hamming84_mask(h4)
-                    for k in range(8):
-                        sv = d2s[(pk >> (k * 2)) & 3]
-                        if (hm >> k) & 1:
-                            sv = -sv
-                        w8[k] = 0.5 * float(sv)
+                    base8 = scar_e8h_decode_orbit_pack(e8h_orbs[oi], is_10b=False)
+                    sg = rm13[h4]
+                    w8 = [base8[k] * sg[k] for k in range(8)]
                     if rm > 0:
                         w8 = _py_apply_twisted_q(rm - 1, w8)
                 for k in range(8):
@@ -2113,12 +2401,19 @@ def run_bridge_self_test(lib_path: Optional[str] = None) -> None:
         max_diff = max(abs(dec[i] - expected[i]) for i in range(rows * cols))
         assert max_diff < 2e-6, f"E8H mode={mode} decode parity mismatch: max_diff={max_diff}"
 
-    # 1a3. Verify Construction-A E8H_14B_PURE (9): golden CRC32, anti-zero-skip oi in {256,512,768,1019},
+    # 1a3. Verify Construction-A E8H_14B_PURE (9): golden CRC32, exact shell edges, anti-zero-skip oi in {256,512,768,1019},
     # FWHT_WIDE & FWHT_WIDE|SCALE_TILE512 parity, plus Law-1 fail-closed rejects!
     e8h10_orbs = codec.extract_canonical_e8h10_orbits_u16()
     assert len(e8h10_orbs) == SCAR_E8H10_LUT_LEN
     assert e8h10_orbs[0] == 0xFFFF and e8h10_orbs[1] == 0x0000 and e8h10_orbs[1019] == 0xD000 and e8h10_orbs[1020] == 0xFFFF
-    d2s10 = (1, -3, 5, -7)
+    assert scar_e8h_decode_orbit_pack(0xFFFF, is_10b=True) == (0.0,) * 8
+    for sh in range(8):
+        lo_oi = SCAR_E8H_SHELL_EDGES[sh]
+        hi_oi = SCAR_E8H_SHELL_EDGES[sh + 1]
+        exp_n2 = 2.0 * float(sh + 1)
+        for oi in range(lo_oi, hi_oi):
+            v8 = scar_e8h_decode_orbit_pack(e8h10_orbs[oi], is_10b=True)
+            assert abs(sum(x * x for x in v8) - exp_n2) < 1e-6, f"E8H10 shell {sh} oi={oi} norm^2 mismatch"
     p9_rows, p9_cols = 2, 512
     p9_bpr = p9_cols // 64
     p9_codes = bytearray(p9_rows * p9_bpr * 12)
@@ -2143,13 +2438,10 @@ def run_bridge_self_test(lib_path: Optional[str] = None) -> None:
                     p9_codes[b_idx * 12 + 8 + (g >> 1)] |= ((h4 & 0xF) << 4)
                 hi16 |= ((oi >> 8) & 3) << (2 * g)
                 if oi != 0:
-                    pk = e8h10_orbs[oi]
-                    hm = scar_e8h_hamming84_mask(h4)
+                    base8 = scar_e8h_decode_orbit_pack(e8h10_orbs[oi], is_10b=True)
+                    sg = rm13[h4]
                     for k in range(8):
-                        sv = d2s10[(pk >> (k * 2)) & 3]
-                        if (hm >> k) & 1:
-                            sv = -sv
-                        row_lat[blk * 64 + g * 8 + k] = 0.5 * float(sv)
+                        row_lat[blk * 64 + g * 8 + k] = base8[k] * sg[k]
             p9_hi16[b_idx] = hi16
         fw_row = codec.fwht_wide_inplace(row_lat, 512)
         for c in range(p9_cols):
@@ -2168,7 +2460,9 @@ def run_bridge_self_test(lib_path: Optional[str] = None) -> None:
             e8_shells_u16=p9_hi16,
         )
         hdr9 = codec.parse_sc2d_header(memoryview(blob9).toreadonly(), verify_law1=True)
+        assert len(blob9) == scar_sci2d_precomputed_byte_len(p9_rows, p9_cols, SCAR_SCI2D_CODEC_E8H_14B_PURE, sf9)
         assert hdr9["codec_mode"] == SCAR_SCI2D_CODEC_E8H_14B_PURE and hdr9["code_stride"] == 12 and hdr9["shells_offset"] > 0
+        assert hdr9["scales_count"] == (p9_rows if use_t512 else p9_rows * p9_bpr)
         dec9, dr9, dc9 = codec.decode_sc2d(memoryview(blob9).toreadonly())
         assert (dr9, dc9) == (p9_rows, p9_cols)
         exp9 = [p9_exp[i] * ((0.5 if (i // p9_cols) == 0 else 1.5) if use_t512 else 1.0) for i in range(p9_rows * p9_cols)]
@@ -2274,15 +2568,96 @@ def run_bridge_self_test(lib_path: Optional[str] = None) -> None:
         t512_bad_cols_rej = True
     assert t512_bad_cols_rej, "pack_precomputed_sc2d failed to reject SCALE_TILE512 with cols=128!"
 
+    # 1d. Verify Wave U2C-2 DRY helpers: scar_sci2d_scale_count, HC_SC2D_SUBS classifier, should_promote_raw_f16,
+    # APEX_EXPERT_CODEC_NAMES (excludes pruned holo4-e8h), and encode_qw4_role_sc2d across all 5 roles!
+    sf_t512 = SCAR_SCI2D_SUBFLAG_FP16_SCALES | SCAR_SCI2D_SUBFLAG_SCALE_TILE512
+    assert scar_sci2d_scale_count(4, 512, sf_t512) == 4
+    assert scar_sci2d_scale_count(1, 2048, sf_t512) == 4
+    assert scar_sci2d_scale_count(4, 128, SCAR_SCI2D_SUBFLAG_FP16_SCALES) == 8
+    # Row-geometry fail-closed: rows=8, cols=64 has nb=8 (divisible by 8!) but MUST reject SCALE_TILE512!
+    sc_bad_rej = False
+    try:
+        scar_sci2d_scale_count(8, 64, sf_t512)
+    except ValueError:
+        sc_bad_rej = True
+    assert sc_bad_rej, "scar_sci2d_scale_count failed to reject rows=8, cols=64 under SCALE_TILE512!"
+    assert "holo4-e8h" in CODEC_NAME_TO_MODE and "holo4-e8h" not in APEX_EXPERT_CODEC_NAMES
+    assert SCAR_SCI2D_CODEC_JOINT_RACE4_E8 in TWISTED_E8_CODEC_MODES and SCAR_SCI2D_CODEC_JOINT_RACE4_E8 in GPU_LATTICE_CODEC_MODES
+    assert classify_qwen4_tensor("model.hyper_connection_mixer.input_mix_weight_down.weight", 40) == ("SC2D", SCAR_QW4_ROOT_LAYER, SCAR_QW4_SUB_FINAL_HC_DOWN, 0)
+    assert classify_qwen4_tensor("model.layers.0.attn_hyper_connection.input_mix_weight_up.weight", 40) == ("SC2D", 0, SCAR_QW4_SUB_HC_ATTN_UP, 0)
+    assert classify_qwen4_tensor("model.layers.0.attn_hyper_connection.block_inject_weight.weight", 40) == ("RAW_F16", 0, SCAR_QW4_SUB_HC_ATTN_INJECT, 0)
+    assert classify_qwen4_tensor("model.layers.0.mlp_hyper_connection.block_inject_weight.weight", 40) == ("RAW_F16", 0, SCAR_QW4_SUB_HC_MLP_INJECT, 0)
+    assert should_promote_raw_f16(SCAR_QW4_SUB_EMBED_TOKENS, lm_head_int4=True, hc_int4=True) is True
+    assert should_promote_raw_f16(SCAR_QW4_SUB_LM_HEAD, lm_head_int4=False, hc_int4=True) is True
+    assert should_promote_raw_f16(SCAR_QW4_SUB_LM_HEAD, lm_head_int4=True, hc_int4=False) is False
+    assert should_promote_raw_f16(SCAR_QW4_SUB_HC_ATTN_DOWN, lm_head_int4=False, hc_int4=False, layer_idx=0) is True
+    assert should_promote_raw_f16(SCAR_QW4_SUB_HC_ATTN_DOWN, lm_head_int4=False, hc_int4=True, layer_idx=0) is False
+    # W2-A HC-INT4 shielding: Root FINAL_HC_{DOWN,UP} + L0 HC_{ATTN,MLP}_UP stay RAW_FP16; L1+ HC_*_UP go SC2D!
+    assert should_promote_raw_f16(SCAR_QW4_SUB_FINAL_HC_DOWN, lm_head_int4=True, hc_int4=True, layer_idx=SCAR_QW4_ROOT_LAYER) is True
+    assert should_promote_raw_f16(SCAR_QW4_SUB_FINAL_HC_UP, lm_head_int4=True, hc_int4=True, layer_idx=SCAR_QW4_ROOT_LAYER) is True
+    assert should_promote_raw_f16(SCAR_QW4_SUB_HC_ATTN_UP, lm_head_int4=True, hc_int4=True, layer_idx=0) is True
+    assert should_promote_raw_f16(SCAR_QW4_SUB_HC_MLP_UP, lm_head_int4=True, hc_int4=True, layer_idx=0) is True
+    assert should_promote_raw_f16(SCAR_QW4_SUB_HC_ATTN_UP, lm_head_int4=True, hc_int4=True, layer_idx=1) is False
+    assert should_promote_raw_f16(SCAR_QW4_SUB_HC_MLP_UP, lm_head_int4=True, hc_int4=True, layer_idx=1) is False
+    # Verify encode_qw4_role_sc2d (hc_up cols=256 -> coupled-2 INT4_SCAR r=8 sp=8, FWHT_WIDE=0; hc_down cols=512 -> FWHT_WIDE=1 r=0 sp=8!)
+    hc_up_blob = codec.encode_qw4_role_sc2d(
+        array.array("f", [math.sin(0.11 * i) for i in range(64 * 256)]), 64, 256, "hc_up"
+    )
+    hc_up_hdr = codec.parse_sc2d_header(hc_up_blob, verify_law1=True)
+    assert (hc_up_hdr["subflags2d"] & SCAR_SCI2D_SUBFLAG_FWHT_WIDE) == 0 and hc_up_hdr["num_spikes"] == 8 and hc_up_hdr["scar_rank"] == 8
+    assert (hc_up_hdr["subflags2d"] & SCAR_SCI2D_SUBFLAG_INT4_SCAR) != 0
+    hc_sm_blob = codec.encode_qw4_role_sc2d(
+        array.array("f", [math.sin(0.11 * i) for i in range(16 * 256)]), 16, 256, "hc_up"
+    )
+    hc_sm_hdr = codec.parse_sc2d_header(hc_sm_blob, verify_law1=True)
+    assert hc_sm_hdr["num_spikes"] == 0 and hc_sm_hdr["scar_rank"] == 0
+    hc_dn_blob = codec.encode_qw4_role_sc2d(
+        array.array("f", [math.sin(0.11 * i) for i in range(64 * 512)]), 64, 512, "hc_down"
+    )
+    hc_dn_hdr = codec.parse_sc2d_header(hc_dn_blob, verify_law1=True)
+    assert (hc_dn_hdr["subflags2d"] & SCAR_SCI2D_SUBFLAG_FWHT_WIDE) != 0 and hc_dn_hdr["num_spikes"] == 8 and hc_dn_hdr["scar_rank"] == 0
+    lmh_blob = codec.encode_qw4_role_sc2d(
+        array.array("f", [math.cos(0.07 * i) for i in range(64 * 512)]), 64, 512, "lm_head"
+    )
+    lmh_hdr = codec.parse_sc2d_header(lmh_blob, verify_law1=True)
+    assert (lmh_hdr["subflags2d"] & SCAR_SCI2D_SUBFLAG_FWHT_WIDE) != 0 and lmh_hdr["num_spikes"] == 0 and lmh_hdr["scar_rank"] == 0
+    assert len(lmh_blob) == scar_sci2d_precomputed_byte_len(64, 512, SCAR_SCI2D_CODEC_INT4_BLK64, lmh_hdr["subflags2d"])
+    # Verify scar_sci2d_precomputed_byte_len & scar_sci2d_build_subflags exact match across modes 3..9!
+    for cm_chk in (3, 4, 5, 6, 7, 8, 9):
+        sf_chk = scar_sci2d_build_subflags(512, cm_chk, use_tile512=True, use_fwht_wide=True)
+        c_st = scar_sci2d_code_stride(cm_chk)
+        has_ax = scar_sci2d_has_aux_u16(cm_chk, sf_chk)
+        b_chk = codec.pack_precomputed_sc2d(
+            rows=2, cols=512, codec_mode=cm_chk, subflags2d=sf_chk,
+            row_m_f16=p9_rm, row_exp2=p9_re, col_m_f16=p9_cm, col_exp2=p9_ce,
+            codes_u8=bytearray(16 * c_st), block_scales=array.array("H", [0, 0]),
+            e8_shells_u16=(array.array("H", [0] * 16) if has_ax else None),
+        )
+        assert len(b_chk) == scar_sci2d_precomputed_byte_len(2, 512, cm_chk, sf_chk), f"byte_len mismatch mode={cm_chk}"
+    # Verify exact 0.0-ULP bijection: FWHT-8(xv[inv_perm])[h] == sum_k rm13_half[h, k] * xv[k] for h=0..7!
+    rm13_h = scar_e8h_rm13_signs()[:8]
+    xv = [math.sin(0.37 * k + 0.11) for k in range(8)]
+    fw8 = [xv[k] for k in SCAR_E8H_FWHT8_INV_PERM]
+    for st in (1, 2, 4):
+        for i0 in range(0, 8, st * 2):
+            for j0 in range(i0, i0 + st):
+                a0, b0 = fw8[j0], fw8[j0 + st]
+                fw8[j0], fw8[j0 + st] = a0 + b0, a0 - b0
+    for h_i in range(8):
+        dot_ref = sum(xv[k] * rm13_h[h_i][k] for k in range(8))
+        assert abs(fw8[h_i] - dot_ref) < 1e-12, f"RM(1,3) FWHT-8 inv_perm mismatch at h={h_i}!"
+    # Verify shared_scar_r8=True (§32.8 item 6: coupled-2 INT4_SCAR r=8 + sp=8)
+    sh_r8_blob = codec.encode_qw4_role_sc2d(
+        array.array("f", [math.sin(0.13 * i) for i in range(64 * 512)]), 64, 512, "shared_expert", shared_scar_r8=True
+    )
+    sh_r8_hdr = codec.parse_sc2d_header(sh_r8_blob, verify_law1=True)
+    assert sh_r8_hdr["scar_rank"] == 8 and sh_r8_hdr["num_spikes"] == 8 and (sh_r8_hdr["subflags2d"] & SCAR_SCI2D_SUBFLAG_INT4_SCAR) != 0
+
     # 2. Verify encode_extended_sc2d + LayerMoESlab + SCARQW41 writer + NaN reject + tracked memoryview_at
     dense_r, dense_c = 64, 512
     mat = array.array("f", [math.sin(0.13 * i) * 0.25 + (3.0 if (i % 64) == 7 else 0.0) for i in range(dense_r * dense_c)])
     imp = array.array("f", [1.0 + 0.01 * (c % 16) for c in range(dense_c)])
-    dense_blob = codec.encode_extended_sc2d(
-        mat, dense_r, dense_c, codec_mode=SCAR_SCI2D_CODEC_INT4_BLK64,
-        use_fp16_scales=1, use_fwht_wide=1, scar_rank=8, use_int4_scar=1,
-        num_col_spikes=8, col_importance_opt=imp, col_imp_alpha=SCAR_APEX_COL_IMP_ALPHA_F32, coupled_scar_passes=2,
-    )
+    dense_blob = codec.encode_qw4_role_sc2d(mat, dense_r, dense_c, "dense", col_importance_opt=imp)
     _, dr, dc = codec.decode_sc2d(dense_blob)
     assert (dr, dc) == (dense_r, dense_c)
 
@@ -2455,6 +2830,64 @@ def run_bridge_self_test(lib_path: Optional[str] = None) -> None:
         td_s.tensor_id = scar_qw4_make_tensor_id(int(td_s.layer_idx), SCAR_QW4_SUB_QSA_Q_PROJ)
         del td_s, hb
         _assert_forged_rejected(b_noncanon, "slab_noncanon_subid")
+
+        # (e) Structural LayerMoESlab failures (magic, has_shared=2, reserved!=0, dup key, overlapping & unaligned spans)
+        e_off_s = int(ScarMoeSlabHeaderV1.from_buffer_copy(slab[:sh_sz]).entries_offset)
+        em0_s = ScarMoeExpertEntry.from_buffer_copy(slab[e_off_s:e_off_s + en_sz])
+        def _mut_dup(sb: bytearray) -> None:
+            em1 = ScarMoeExpertEntry.from_buffer(sb, e_off_s + en_sz)
+            em1.expert_id = em0_s.expert_id
+            em1.proj_kind = em0_s.proj_kind
+        def _mut_overlap(sb: bytearray) -> None:
+            em1 = ScarMoeExpertEntry.from_buffer(sb, e_off_s + en_sz)
+            em1.rel_offset = em0_s.rel_offset
+            em1.byte_len = em0_s.byte_len
+        def _mut_unaligned(sb: bytearray) -> None:
+            em1 = ScarMoeExpertEntry.from_buffer(sb, e_off_s + en_sz)
+            em1.rel_offset = int(em1.rel_offset) + 4
+            em1.byte_len = int(em1.byte_len) - 4
+        def _mut_reserved(sb: bytearray) -> None:
+            sh_m = ScarMoeSlabHeaderV1.from_buffer(sb, 0)
+            sh_m.reserved[0] = 1
+        def _mut_bad_pk(sb: bytearray) -> None:
+            ScarMoeExpertEntry.from_buffer(sb, e_off_s + en_sz).proj_kind = 5
+        def _mut_bad_eid(sb: bytearray) -> None:
+            ScarMoeExpertEntry.from_buffer(sb, e_off_s + en_sz).expert_id = 999
+        for s_tag, mut_s in (
+            ("bad_magic", lambda sb: setattr(ScarMoeSlabHeaderV1.from_buffer(sb, 0), "magic", b"FORGED00")),
+            ("bad_has_shared", lambda sb: setattr(ScarMoeSlabHeaderV1.from_buffer(sb, 0), "has_shared", 2)),
+            ("bad_topk_gt_max", lambda sb: setattr(ScarMoeSlabHeaderV1.from_buffer(sb, 0), "top_k", SCAR_MOE_MAX_TOPK + 1)),
+            ("bad_reserved", _mut_reserved),
+            ("bad_proj_kind", _mut_bad_pk),
+            ("bad_expert_id", _mut_bad_eid),
+            ("dup_entry", _mut_dup),
+            ("overlap_span", _mut_overlap),
+            ("unaligned_span", _mut_unaligned),
+        ):
+            bad_slab = bytearray(slab)
+            mut_s(bad_slab)
+            s_rej = False
+            try:
+                validate_moe_slab_structure(bad_slab, 0, 2)
+            except ValueError:
+                s_rej = True
+            assert s_rej, f"validate_moe_slab_structure failed to reject '{s_tag}'!"
+        # Also verify top_k=9 (> SCAR_MOE_MAX_TOPK=8) rejected even when num_experts >= 9!
+        slab9 = codec.pack_moe_slab(
+            10, 0, 2,
+            [
+                (e_i, p_k, exp_blob_gu if p_k == SCAR_MOE_PROJ_GATE_UP else exp_blob_dn)
+                for e_i in range(10) for p_k in (SCAR_MOE_PROJ_GATE_UP, SCAR_MOE_PROJ_DOWN)
+            ],
+            verify_inner=False,
+        )
+        ScarMoeSlabHeaderV1.from_buffer(slab9, 0).top_k = 9
+        t9_rej = False
+        try:
+            validate_moe_slab_structure(slab9, 0, 10)
+        except ValueError:
+            t9_rej = True
+        assert t9_rej, "validate_moe_slab_structure failed to reject top_k=9 (> SCAR_MOE_MAX_TOPK=8)!"
 
         with Qw4MmapViewCtx(codec, out_p, verify_crc=True) as mv:
             descs = mv.get_descs()

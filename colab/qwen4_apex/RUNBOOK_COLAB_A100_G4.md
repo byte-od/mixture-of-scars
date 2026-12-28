@@ -1,10 +1,13 @@
-# Runbook Colab — Reconversão Soberana `Qwen4-35B-A3B` (`Apex Backbone` + `Twisted-E8`)
+# Runbook Colab — Reconversão Soberana `Qwen4-35B-A3B` (`Compact v3` Full-ZC Mac 16 GB + `Apex` Legado)
 
+> **Alvo Principal (`--preset compact-v3` — Padrão):** gera em **1 única passagem sobre o professor BF16** os dois containers **`Full-ZC` (`100%` residentes em RAM no Mac M2 16 GB, `0` swaps, `0` misses SSD, `~22–28 tok/s`!)** com `1.245 GiB` de backbone wired (`embed_tokens` `970 MiB` em `RAW_FP16` via `embed_host_pread` = `0 B` wired; Onda 5 libera `13.74 MiB` do backbone vs Onda 4 -> `~110` slots Mode-6 extras no RWF!):
+> - **`Vitória #1` (`qwen4_35b_compact_v3_vitoria1.qw4.scar`, `8.50 GiB` wired / `9.45 GiB` disco):** `Reverse Water-Filling` convexo 3-tier por slot individual (`E8H_12B` frio `<=25%`, `E8H_14B_PURE` base + bordas `L0..3, L38..39`, `JOINT_RACE4_E8` slots quentes & `down_proj` críticos — curva real `W3-5`, `+8.68 / +6.84 dB/bpw`).
+> - **`Vitória #2B-Pure` (`qwen4_35b_compact_v3_vitoria2b_pure.qw4.scar`, `8.14 GiB` wired / `9.09 GiB` disco):** `100% E8H_14B_PURE + SCALE_TILE512` (compartilha a mesma passada Mode-9 da `Vitória #1` com **zero retrabalho GPU**!).
+>
 > **Suporte Automático a Hardware (`--mode auto --expert-batch 0`):**
-> - **Colab A100 80 GB High-RAM (`80 GiB VRAM / 167 GiB RAM / 236 GiB disco`) ou G4 Blackwell (`96 GiB VRAM / 176 GiB RAM`):** ativa automaticamente **`--mode full`** (`262.144` tokens, `seq_len=2048`) + **`expert_batch=64`** em **1 única passagem sobre as 40 camadas do professor** (device_map cirúrgico `PLE -> CPU` com remoção dos hooks `accelerate` para evitar onload de `38.15 GiB`, `model.model(...)` sem materializar `out.logits`, micro-chunks `128` para `Top-128 Tsallis-1.5`, `H_dn` GPU-residentes + double-buffer assíncrono `pinned_triu`, kernels Triton Tensor-Core `tf32x3` com formação de residual `v_C - U0[c1]` em registradores + Race-4 fundido 1-pass + `c1_swiglu_packed_2e_gpu` + Cholesky FP32-first/FP64-fallback + pipeline 3-vias CPU/GPU/disco).
-> - **Colab A100 40 GB High-RAM (`40 GiB VRAM / 83.5 GiB RAM`):** ativa automaticamente **`--mode streaming`** (`65.536` tokens, `seq_len=1024`; configurável via `--calib-tokens`) + **`expert_batch=32`** (em discos de `167 GiB`, prefira 1 codec por execução com `--codecs triple-e8 --purge-hf-cache`).
-> - **100% Selado em Lei 1 + CRC32 por `libscar_codec.so`** (`ctypes` zero-copy, `scar_mmap_open` somente leitura com refcounting seguro, validação C11 `verify_crc=1` externa e interna em todos os `SC2DSCAR v2`, estritamente fora de `native/`).
-> - **Zero Re-download de Engram/BPE:** ambos os `.qw4.scar` gerados pareiam diretamente com seus `qwen4_35b_int4.eng.scar` (`3.58 GiB`) e `qwen4_35b.bpe.scar` já baixados no Mac!
+> - **Colab A100 80 GB High-RAM (`80 GiB VRAM / 167 GiB RAM / 236 GiB disco`) ou G4 Blackwell (`96 GiB VRAM / 176 GiB RAM`):** ativa `--mode full` (`262.144` tokens, `seq_len=2048`, divisão 80/20 **100% disjunta** treino/val por domínio e por documento-semente!) + `expert_batch=64` + **kernel Triton FWHT-8 `E8H` fundido em registradores (`30×` mais rápido na A100, `-20 min`!)** -> ambos os modelos juntos em **`~16–29 min` totais!**
+> - **Colab A100 40 GB High-RAM (`40 GiB VRAM / 83.5 GiB RAM`):** ativa `--mode streaming` (`65.536` tokens, `seq_len=1024`) + `expert_batch=32` com `lm_head` LDLQ adiado pós-camada-39.
+> - **100% Selado em Lei 1 + CRC32 por `libscar_codec.so`** (estritamente fora de `native/`) e pareamento direto com seus `qwen4_35b_int4.eng.scar` (`3.58 GiB`) e `qwen4_35b.bpe.scar` já baixados no Mac!
 
 ---
 
@@ -14,22 +17,28 @@
 %%bash
 set -euo pipefail
 
-# 1. Conferir GPU, VRAM, RAM e disco (236 GiB na A100 80GB / G4)
 nvidia-smi --query-gpu=name,memory.total --format=csv
 free -h
 df -h /content
 
-# 2. Instalar xgrammar + tiktoken (obrigatórios p/ Qwen4 tokenizer) + transformers/safetensors atualizados
-#    (flash-linear-attention / causal-conv1d são intencionalmente omitidos p/ zero build NVCC: DeltaNet roda em PyTorch nativo)
 pip install -q --upgrade xgrammar tiktoken safetensors accelerate datasets
 pip install -q --upgrade git+https://github.com/huggingface/transformers.git
 ```
 
-## Célula 1B — Montar Google Drive (Python)
+## Célula 1B — Montar Google Drive & Checar Cota Livre Pré-Voo (Python)
 
 ```python
+import shutil
 from google.colab import drive
 drive.mount('/content/drive')
+
+# Pré-voo obrigatório: >= 20 GiB para 1 alvo, >= 38 GiB para vitoria1 + vitoria2b-pure + destilados + cache!
+du = shutil.disk_usage('/content/drive/MyDrive')
+free_gib = du.free / (1024 ** 3)
+print(f"[Drive] Espaço livre em MyDrive: {free_gib:.2f} GiB")
+assert free_gib >= 20.0, f"Espaço insuficiente no Google Drive ({free_gib:.2f} GiB < 20 GiB mínimo)!"
+if free_gib < 38.0:
+    print("[Drive] AVISO: < 38 GiB livres; rode apenas 1 alvo (--codecs vitoria1) ou libere espaço antes do Estágio 2A!")
 ```
 
 ---
@@ -46,11 +55,11 @@ else
   git -C mixture-of-scars pull --ff-only origin main
 fi
 
-# Compilar a biblioteca soberana C11 (libscar_codec.so) com CC=gcc (Colab Ubuntu)
 make -C /content/mixture-of-scars/native CC=gcc build/libscar_codec.so
 
-# Verificação obrigatória de paridade GPU/Triton tf32x3 <-> C11 (< 5e-5), identidade LDLQ Schur (< 2e-4),
-# extremos Ruiz 1e+-20/1e-42/skew col_imp e Law-1 CRC32 ANTES de baixar os ~106 GiB do professor!
+# Verificação obrigatória: paridade Triton FWHT-8 E8H + tf32x3 <-> C11 (< 5e-5), LDLQ Schur (< 2e-4),
+# Cauchy-Schwarz CS(0.5,0.5)/(0.75,0.25), Spectral OAS, CD-1 monotônico, Schur-Hadamard SPD Cholesky 1e20,
+# Onda 5 H-5A/B/C-Schur/D (r=0,sp=0) + ADV-1/2/3 + QO-5 + RWF 3-tier e Law-1 CRC32!
 python3 /content/mixture-of-scars/colab/qwen4_apex/scar_codec_bridge.py
 python3 /content/mixture-of-scars/colab/qwen4_apex/stage1_convert_apex.py --self-test
 python3 /content/mixture-of-scars/colab/qwen4_apex/stage2a_distill_apex.py --self-test
@@ -58,16 +67,17 @@ python3 /content/mixture-of-scars/colab/qwen4_apex/stage2a_distill_apex.py --sel
 
 ---
 
-## Célula 3 — Estágio 1 Analítico: Gerar **`Twisted Triple-E8` Apex (`15.74 GiB`)** + **`Race-4×Rot` Apex Init (`12.93 GiB`)** (Bash)
+## Célula 3 — Estágio 1 Analítico (`Compact v3` Onda 5): Gerar **`Vitória #1` (`8.50 GiB` wired)** + **`Vitória #2B-Pure` (`8.14 GiB` wired)** (Bash)
 
-> **O que roda em 1 única passagem do professor:**
-> 1. `embed_tokens` + `lm_head` em `RAW_FP16` finito exato (`0 B` wired RAM para `embed_tokens` no Mac 16 GB LRU, salvando `+581` slots S3-FIFO!).
-> 2. 40 camadas densas em `INT4_BLK64 + FWHT_WIDE + coupled-2 INT4_SCAR r=8 + col_spikes=8` ponderadas por $\sqrt{\operatorname{diag}(H)}$ (codificação C11 sobreposta em paralelo à GPU).
-> 3. 10.240 experts roteados em `r=0, sp=0` (`fast_only`): `SwiGLU D_e` `0.0-ULP` ($H_{\text{dn}}' = D_e H_{\text{dn}} D_e$) + Ruiz bilateral ponderado FP64 + Rademacher + Kronecker `FWHT_WIDE` + **Block-8 Ledoit–Wolf LDLQ com trava espectral (`--damp-frac 0.15 --max-fb-energy 0.50`, zero explosão no espaço nulo, log duplo `H-SNR / W-SNR` por camada)** sobre calibração multi-domínio (`WikiText-103 + GSM8K Math + Python Code + PT/C/Rust/JSON`).
-> 4. Coleta uniforme de **`4.096` âncoras/camada** ao longo de todos os batches (com cauda 20% 100% disjunta WikiText-103 para a validação *held-out* do Estágio 2A).
-> 5. Validação `scar_qw4_view_bind(..., verify_crc=1)` automática -> `--purge-hf-cache` libera os `~106 GiB` de cache HF **antes** do backup no Google Drive (`HF_XET_CHUNK_CACHE_SIZE_BYTES=0` evita duplicar o cache Xet durante o download!).
->
-> *Estimativa realista na A100 80 GB:* Download HF Xet `~2–4 min` + calibração 1-pass `~7–14 min` (opcionalmente passe `--calib-tokens 131072` para cortar pela metade) + quantização GPU Triton `tf32x3` (ambos os arquivos juntos) `~3–5 min`.
+> **Arsenal Matemático Validado em Pesos Reais (C11, Zero-Gaussiano, Zero-STE, Zero-Softmax, Zero-SiLU):**
+> 1. **`lm_head [248320×2048]` (`258.6 MiB`, `ADV-2` `dm["lm_head"]="cpu"` quando untied -> `+0.95 GiB` VRAM A100):** GPU `CS(0.75, 0.25)` + Pass-1 RMS-capped `INT4_BLK64` LDLQ (`damp=0.10, fb=off`, `row_chunk=16384` `ADV-3`) + Polimento Bilateral Schur–Hadamard SPD Cholesky (`+2.81 dB` ID / `+2.20 dB` OOD35 / `W-SNR=19.09 > 18.80` RTN / `p01_cos=0.99286`).
+> 2. **Backbone Blindado & Onda 5 (`H-5A / H-5B / H-5D`, `1.245 GiB` wired, `-13.74 MiB` vs Onda 4 -> `~110` slots Mode-6 extras no RWF):**
+>    - `embed_tokens` `RAW_FP16` (`0 B` wired via `embed_host_pread`); `FINAL_HC_{DOWN,UP}` + `L0 HC_{ATTN,MLP}_UP` blindados em `RAW_FP16` (`16 MiB`); `L1..39 HC_*_UP` (`cols=256`) em `coupled-2 INT4_SCAR r=8 + sp=8` com hooks `diag(H_hc)` (encodados em `dense_pool` sobrepostos à GPU);
+>    - **`H-5A` (`Dense 40L`, `112` matrizes):** `81` Hessianas completas treino-only + GPU `CS(0.75, 0.25) INT4_BLK64 LDLQ (fb<=0.50) + OAS + Schur` (`r=0, sp=0`, **`+3.61 dB` ID / `+3.28 dB` OOD35 / `+1.90 dB` W-SNR**, `-11.76 MiB` wired, `-112 prep_scar/tok`);
+>    - **`H-5B` (`HC_*_DOWN`, `80` matrizes `[256×8192]`):** GPU batched `Tile-Diag FWHT-1024 LDLQ` + `DiagLS` FP64 por coluna (`r=0, sp=0`, `0 B` RAM calib extra, **`+3.14 Hdiag / +3.12 OOD35 / +2.03 W-SNR`**, `-0.32 MiB` wired, `-80 spikes/tok`);
+>    - **`H-5D` (`shared_expert.{gate,up,down}`, `120` matrizes):** `S_sh = c1_swiglu_2e_gpu * c1_logistic_2e_gpu` 100% soberano (zero HF SiLU/sigmoid!) + `SwiGLU D_e` exato em `H_sh_dn` + GPU `CS(0.75, 0.25) INT4_BLK64 LDLQ (fb<=0.50) + Schur` (`r=0, sp=0` nas 3 projeções; `shared.down` **`+7.53 dB` ID / `+6.14 dB` OOD35 / `+3.64 dB` W-SNR**, `-1.67 MiB` wired, `-40 prep_scar/tok` em `shared.down` / `-120` no total de `shared.*`).
+> 3. **10.240 Experts Roteados (`r=0, sp=0`, 100% Zero-Softmax `Tsallis-1.5`):** `ADV-1` Firewall Frio unificado (`n_eff < 4 -> 0` + `~(n_eff >= 16) -> h_dn = s_med * I` antes de `SwiGLU D_e` & `CS-Ruiz` + `lam_eff = 1e6`) + `SwiGLU D_e` (`h_beta=-0.5`, Identidade — `P_π`/`S_σ` podados) + Equilibração Cauchy–Schwarz `CS(0.50, 0.50)` + `H_gu` destravado (`--damp-gu-frac 0.05`) sob **guarda dimensionalmente invariante `fb_mean <= 0.50` + teto por coluna escalado por `C/512`** + **Spectral OAS** + diagonal fria (`16 <= n_eff < 64`) + **Estágio 1.5A `Damped Block-8 CD-1` (`L->R`, `cd_damp=max(0.15, lam_eff)`, kernel Triton FWHT-8 `30×` em `gate_up_proj` + `down_proj`)** + **Estágio 1.5B Schur–Hadamard SPD Cholesky (`ridge=1e-2`, `damp_h=max(max(0.15, cd1_damp), lam_eff_gu)` em `gate_up_proj` e `damp_h=lam_eff_dn` em `down_proj`, guarda queda `W-SNR <= 0.15 dB`) em AMBOS `gate_up_proj` (`H-5C-Schur` `G_pol=8`, `+0.15/+0.16/+0.23 dB` em `66.7%` do modelo!) e `down_proj`** + **Deduplicação Mode-9 e fatiamento `sub_g` por codec** entre `vitoria1` e `vitoria2b-pure`!
+> 4. **Checagem Obrigatória na Camada 0 (abortar cedo se houver anomalia):** confira na linha `[Stage 1] Layer  0/39 sealed` que **`gu[lam=... fbm<=0.500 iso=0]`**, **`dn[lam=... fbm<=0.500 iso=... diag=...]`**, **`CD1=gu:>0/dn:>0`** e **`Schur=gu:>0/dn:>0`** estão ativos e sem o alerta `WARNING L00: ... H_gu experts fell back to isotropic L=I!`.
 
 ```bash
 %%bash
@@ -77,23 +87,39 @@ export HF_XET_CHUNK_CACHE_SIZE_BYTES=0
 export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
 
 python3 /content/mixture-of-scars/colab/qwen4_apex/stage1_convert_apex.py \
-  --mode auto \
-  --model-id Qwen/Qwen4-35B-A3B \
-  --codecs triple-e8,race4-e8 \
-  --out-dir /content/apex_out \
-  --cache-dir /content/stage1_distill_cache \
-  --drive-dir /content/drive/MyDrive/qwen4_apex \
-  --purge-hf-cache \
-  --expert-batch 0 \
-  --anchor-tokens-per-layer 4096 \
-  --beam-k 16
+  --preset compact-v3 \
+  --codecs vitoria1,vitoria2b-pure \
+  --rwf-target-wired-gib 8.50 \
+  --drive-dir /content/drive/MyDrive/qwen4_compact_v3 \
+  --purge-hf-cache
 
-ls -lh /content/apex_out /content/drive/MyDrive/qwen4_apex
+ls -lh /content/apex_out /content/drive/MyDrive/qwen4_compact_v3
 ```
 
-## Célula 3B — Garantir Flush Completo do Google Drive Antes de Desconectar (Python)
+---
 
-> **OBRIGATÓRIO no Colab antes de fechar/encerrar a VM:** o DriveFS faz upload assíncrono em background após o término do `cp`/`backup_files_to_drive`. Execute esta célula (ou confira no Google Drive web) para garantir que os `15.74 GiB + 12.93 GiB` foram 100% enviados!
+## Célula 4 — Estágio 2A (`~2–4 min` na GPU, Zero Professor BF16): Pass 2A (`QO-5` `w_e^2` + `TILE512` `row_scale` 22-bit) + Pass 2B (`H-5D` `shared_expert.down_proj` Thin-SVD GCV + GPU LDLQ) com Gate 4-Vias *Held-Out* Disjunto (Bash)
+
+> - Honra o limite exato `val_start_idx` 100% disjunto do Estágio 1 (`0` vazamento treino/val!).
+> - **Pass 2A (`QO-5`):** ponderação `w_e^2` normalizada a RMS unitário + guarda Kish `n_eff_2a` (`+95%` queda de MSE não visto!).
+> - **Pass 2B (`H-5D`):** absorção GCV FP64 thin-SVD re-encodada via GPU `quantize_int4_blk64_ldlq_gpu` sobre `H_sh_tr` treino-only + Kish `n_eff` para checkpoints `r=0, sp=0` (preservando fallback C11 `r=8` em checkpoints legados).
+> - Avalia **todas as 4 combinações `(Estágio-1, 2A, 2B, 2A+2B)` após re-encode/decode C11 real** nos tokens *held-out* não vistos e só aplica se o MSE cair estritamente (`< 0.9999 × base`).
+
+```bash
+%%bash
+set -euo pipefail
+for target in vitoria1 vitoria2b_pure; do
+  python3 /content/mixture-of-scars/colab/qwen4_apex/stage2a_distill_apex.py \
+    --in-qw4 "/content/apex_out/qwen4_35b_compact_v3_${target}.qw4.scar" \
+    --out-qw4 "/content/apex_out/qwen4_35b_compact_v3_${target}_distilled.qw4.scar" \
+    --cache-dir /content/stage1_distill_cache \
+    --drive-dir /content/drive/MyDrive/qwen4_compact_v3
+done
+
+ls -lh /content/apex_out /content/drive/MyDrive/qwen4_compact_v3
+```
+
+## Célula 4B — Garantir Flush Completo do Google Drive Antes de Desconectar (Python)
 
 ```python
 from google.colab import drive
@@ -103,48 +129,19 @@ print("Google Drive sincronizado e desmontado com segurança!")
 
 ---
 
-## Célula 4 — Validação Imediata no Mac M2 16 GB (Antes do Estágio 2A!)
+## Célula 5 — Certificação Full-ZC no Mac M2 16 GB (`0` Swaps, `100%` Residente em RAM!)
 
-Após baixar `qwen4_35b_apex_triple_e8.qw4.scar` (`15.74 GiB`) e/ou `qwen4_35b_apex_race4_e8_init.qw4.scar` (`12.93 GiB`) para `~/Downloads/`:
+Após baixar `qwen4_35b_compact_v3_vitoria1_distilled.qw4.scar` (`~9.45 GiB`) e/ou `qwen4_35b_compact_v3_vitoria2b_pure_distilled.qw4.scar` (`~9.09 GiB`) para `~/Downloads/`:
 
 ```zsh
-# 1. Atualizar build Metal local (já tem Apex Backbone + Twisted-E8 + embed_host_pread!)
+# 1. Atualizar build Metal local (inclui E8H_14B_PURE, SCALE_TILE512, HC-INT4 e ep.dim cache-tight!)
 make -C native metal
 
-# 2. Smoke test + verificação de wired RAM (~2.38 GiB, 0 B embed_tokens) e velocidade
+# 2. Smoke test Full-ZC (auto-selecionado sem LRU/SSD, 0 swaps, ~22-28 tok/s!)
 ./native/build/scar-qw4-infer \
-  --model ~/Downloads/qwen4_35b_apex_triple_e8.qw4.scar \
+  --model ~/Downloads/qwen4_35b_compact_v3_vitoria1_distilled.qw4.scar \
   --engram ~/Downloads/qwen4_35b_int4.eng.scar \
   --bpe ~/Downloads/qwen4_35b.bpe.scar \
   --prompt "What chemical element has atomic number 79? State its symbol and melting point." \
   --max-tokens 128 --temp 0
 ```
-
----
-
-## Célula 5 — Estágio 2A (Opcional, Pós-Validação do Estágio 1): Refinamento Contínuo Sem STE -> **`Race-4×Rot` Apex-Distilled (`12.93 GiB`)** (`~2–4 min` na GPU!, Bash)
-
-> - **Zero professor BF16 em memória (`< 6 GiB` VRAM, `< 18 GiB` RAM)** — 100% decodificação GPU + `scar_mmap_open` zero-copy com validação C11 `verify_crc=1` externa e interna!
-> - **Se a sessão Colab tiver reiniciado após o Estágio 1 — ou se você executou a Célula 3B (`flush_and_unmount`):** execute primeiro a **Célula 1B** (montar Drive); se a VM foi reiniciada, rode também a **Célula 2** (compilar `libscar_codec.so`) e copie tanto o `.qw4.scar` quanto `stage1_distill_cache` para o SSD local `/content/` (**nunca** faça `mmap` de `13 GiB` sobre o FUSE do Google Drive!) antes de rodar a Célula 5 abaixo verbatim:
->   ```bash
->   %%bash
->   set -euo pipefail
->   mkdir -p /content/apex_out
->   cp /content/drive/MyDrive/qwen4_apex/qwen4_35b_apex_race4_e8_init.qw4.scar /content/apex_out/
->   cp -r /content/drive/MyDrive/qwen4_apex/stage1_distill_cache /content/
->   ```
-> - **100% Pós-Backprop (`@torch.no_grad()`):** mantém todos os códigos `Twisted-E8` e `rot_sel_u16` **congelados**, refina conjuntamente as escalas `Block-64` FP16 (`[8×8]`) de `down_proj` sob o motor soberano exato (`c1_swiglu_packed_2e_gpu`, `SCAR_QW4_SUB_MOE_SHARED_GATE` via `c1_logistic_2e_gpu`, roteador Top-K `1/sqrt(K)` `Tsallis-1.5`) e exige **melhora estrita no MSE completo da camada em tokens *held-out* disjuntos não vistos após reempacotamento FP16** (caso contrário copia o slab do Estágio 1 verbatim zero-copy!).
-
-```bash
-%%bash
-set -euo pipefail
-python3 /content/mixture-of-scars/colab/qwen4_apex/stage2a_distill_apex.py \
-  --in-qw4 /content/apex_out/qwen4_35b_apex_race4_e8_init.qw4.scar \
-  --out-qw4 /content/apex_out/qwen4_35b_apex_race4_e8_distilled.qw4.scar \
-  --cache-dir /content/stage1_distill_cache \
-  --drive-dir /content/drive/MyDrive/qwen4_apex
-
-ls -lh /content/apex_out /content/drive/MyDrive/qwen4_apex
-```
-
-> Após concluir a Célula 5, execute novamente a **Célula 3B** (`drive.flush_and_unmount()`) antes de encerrar a sessão Colab.

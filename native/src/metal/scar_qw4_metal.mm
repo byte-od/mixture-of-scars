@@ -1232,9 +1232,10 @@ static void qw4_encode_block_gemv(
         return;
     }
     uint32_t n_tiles = qw4_gemv_num_tiles(mat.gp);
+    const uint32_t padded_cols = std::max(mat.gp.blocks_per_row << 6, 64u);
     ScarGpuQw4ElemParams ep = {};
-    ep.dim       = eng->gemv_scratch_stride;
-    ep.group_dim = eng->gemv_tile_stride;
+    ep.dim       = std::min<uint32_t>(eng->gemv_scratch_stride, padded_cols);
+    ep.group_dim = std::min<uint32_t>(eng->gemv_tile_stride, std::max(n_tiles, 1u));
     ep.mode      = 0u;
     ep.beta      = 1.0f;
 
@@ -1395,6 +1396,7 @@ static void qw4_encode_moe_slot_gemv(
     uint32_t n_slots,
     uint32_t max_tiles,
     uint32_t max_scar,
+    uint32_t in_cols,
     uint32_t out_rows,
     uint32_t x_stride,
     uint32_t y_stride,
@@ -1403,15 +1405,16 @@ static void qw4_encode_moe_slot_gemv(
     NSUInteger y_off,
     bool use_blk64
 ) {
-    if (n_slots == 0u || max_tiles == 0u || out_rows == 0u) return;
+    if (n_slots == 0u || max_tiles == 0u || in_cols == 0u || out_rows == 0u) return;
     id<MTLBuffer> b1 = (blob_buf1 != nil) ? blob_buf1 : eng->d_dummy;
     id<MTLBuffer> b2 = (blob_buf2 != nil) ? blob_buf2 : eng->d_dummy;
     id<MTLBuffer> b3 = (blob_buf3 != nil) ? blob_buf3 : eng->d_dummy;
 
     ScarGpuBlockGemvParams dummy_gp = {};
+    const uint32_t slot_padded = std::max<uint32_t>(64u, (uint32_t)SCAR_ALIGN64_U64((uint64_t)in_cols));
     ScarGpuQw4ElemParams ep = {};
-    ep.dim       = eng->gemv_scratch_stride;
-    ep.group_dim = eng->gemv_tile_stride;
+    ep.dim       = std::min<uint32_t>(eng->gemv_scratch_stride, slot_padded);
+    ep.group_dim = std::min<uint32_t>(eng->gemv_tile_stride, std::max(max_tiles, 1u));
     ep.mode      = mode;
     ep.aux0      = aux0;
     ep.aux1      = x_stride;
@@ -1720,7 +1723,7 @@ static void qw4_encode_moe_decode_wave(
     qw4_encode_moe_slot_gemv(eng, enc, blob_buf0, blob_off0,
                              blob_buf1, blob_buf2, blob_buf3,
                              slots_buf, ids_buf,
-                             1u, 0u, n_slots, max_tiles_gu, max_scar_gu, 2u * moe_inter,
+                             1u, 0u, n_slots, max_tiles_gu, max_scar_gu, d_model, 2u * moe_inter,
                              0u, 2u * moe_inter, norm_in, eng->d_moe_gu, 0u, use_blk64_gu);
     {
         ScarGpuQw4ElemParams ep = {};
@@ -1741,7 +1744,7 @@ static void qw4_encode_moe_decode_wave(
     qw4_encode_moe_slot_gemv(eng, enc, blob_buf0, blob_off0,
                              blob_buf1, blob_buf2, blob_buf3,
                              slots_buf, ids_buf,
-                             2u, 0u, n_slots, max_tiles_dn, max_scar_dn, d_model,
+                             2u, 0u, n_slots, max_tiles_dn, max_scar_dn, moe_inter, d_model,
                              moe_inter, d_model, eng->d_moe_act, eng->d_moe_exp_out, exp_out_off, use_blk64_dn);
 }
 

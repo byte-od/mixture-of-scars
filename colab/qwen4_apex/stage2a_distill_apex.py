@@ -3,23 +3,27 @@
 colab/qwen4_apex/stage2a_distill_apex.py
 
 Colab A100 (40 GB / 80 GB) & G4 (96 GB) Stage-2A Sovereign Post-Backprop Refinement
-for Twisted-E8 `.qw4.scar` containers (e.g. `qwen4_35b_apex_race4_e8_init.qw4.scar` -> `distilled`):
+for Compact v3 (`E8H_12B` / `E8H_14B_PURE` / `JOINT_RACE4` + `SCALE_TILE512`) & Apex `.qw4.scar` containers:
 
-  - GATED on Stage-1 Mac 16 GB validation!
   - ZERO HF BF16 teacher loaded (Peak VRAM < 6 GiB, Peak RAM < 18 GiB -> works on A100 40GB/80GB & G4!)
   - True read-only zero-copy `scar_mmap_open(..., verify_crc=1)` + tracked `memoryview_at` via `Qw4MmapViewCtx`
     AND full C11 Law-1 + CRC32 validation of EVERY inner `SC2DSCAR v2` expert blob & raw tensor before use!
-  - 100% @torch.no_grad(), ZERO STE, ZERO Softmax, ZERO SiLU, ZERO ad-hoc eps RMSNorm, ZERO code flipping:
-      * All discrete Twisted-E8 codes (`c1, c2[, c3]`) and `rot_sel_u16` stay 100% FROZEN!
-      * Descriptor-order-independent router handling: pre-refines eligible `moe_gate` tensors BEFORE
-        iterating descriptors so `LayerMoESlab` ALWAYS sees the exact final router!
-      * Decodes ALL routed experts into `y_cur_old` (Twisted-E8 fast path on GPU with strict Law-1
-        subflag & `cols % 64 == 0` checks; safe C11 fallback for all other blobs) and refines ALL clean
-        Twisted-E8 `down_proj` `[8x8]` Block-64 FP16 scales jointly across the `FWHT_WIDE` tile!
-      * Evaluates `y_e_new` strictly on the 20% unseen validation split `tok_pos >= n_tr` (-80% dead FLOPs!)
-        and enforces a TRUE full-layer held-out MLP output MSE monotonicity gate AFTER FP16 rounding:
-        `||y_teach_val - y_layer_new_val||^2 < ||y_teach_val - y_layer_old_val||^2`; otherwise cancels pending
-        pack jobs and copies the exact Stage-1 `LayerMoESlab` verbatim zero-copy!
+  - 100% @torch.no_grad(), ZERO STE, ZERO Softmax, ZERO SiLU, ZERO code flipping:
+      * All discrete lattice codes & aux metadata (`c1/c2/c3`, `oi`, `h4`, `rot_sel`) stay 100% FROZEN!
+      * Honors exact disjoint `val_start_idx[l]` from Stage-1 calibration (zero train/val leakage!).
+      * Pass 2A (Routed `down_proj`, strongly overdetermined, Wave-5 `QO-5`):
+          - Exact `w_e^2`-weighted objective with unit-RMS normalization & Kish `n_eff_2a` cold guard (`+95%` unseen MSE drop).
+          - Under `SCALE_TILE512` (`cols == 512`, `n_eff_2a >= 16`): 1-DOF/row exact ridge factored into Law-1-safe
+            `(row_m_f16, row_exp2, tile_scale_f16)` (`~22` bits precision, clamp `[0.70, 1.40]`).
+          - Under Block-64 (`n_eff_2a >= scale_solver_min_tokens`): closed-form joint `[bpr x bpr]` FP16 scale solve.
+      * Pass 2B (`shared_expert.down_proj`, ~3,276 train anchors = 6.4x overdetermined, Wave-5 `H-5D`):
+          - FP64 thin-SVD + zero-cancellation GCV ridge absorption of layer routed-expert residuals into
+            `shared_expert.down_proj` (with `0.15` Frobenius trust-region cap), auto-detecting Stage-1
+            `(scar_rank, int4_scar, num_spikes, fwht_wide)`: re-encodes `r=0, sp=0` Wave-5 checkpoints via
+            GPU `quantize_int4_blk64_ldlq_gpu` on train-only `H_sh_tr` + Kish `n_eff_oas` (preserving C11
+            `encode_extended_sc2d` for legacy `r=8` checkpoints) and evaluating the REAL C11-decoded blob!
+      * 4-Way Unseen Validation Gate across `(Stage-1 verbatim, 2A-only, 2B-only, 2A+2B)` on `tok >= val_start`:
+        commits strictly the lowest post-quantization MSE `< 0.9999 * mse_base`, or copies verbatim zero-copy!
   - 100% Law-1 + CRC32 re-sealed and verified via `libscar_codec.so`!
 
 Strictly isolated outside `native/`.
@@ -39,26 +43,25 @@ import torch
 
 from scar_codec_bridge import (
     DISTILL_ANCHORS_FILE,
-    DISTILL_TOP128_FILE,
+    GPU_LATTICE_ALLOWED_SUBFLAGS,
+    GPU_LATTICE_CODEC_MODES,
+    SCAR_APEX_COL_IMP_ALPHA_F32,
     SCAR_MOE_PROJ_DOWN,
     SCAR_MOE_PROJ_GATE_UP,
     SCAR_MOE_PROJ_SHARED_DOWN,
     SCAR_MOE_PROJ_SHARED_GATE,
     SCAR_MOE_PROJ_SHARED_UP,
-    SCAR_QW4_ROOT_LAYER,
-    SCAR_QW4_SUB_FINAL_NORM,
-    SCAR_QW4_SUB_LM_HEAD,
     SCAR_QW4_SUB_MOE_GATE,
     SCAR_QW4_SUB_MOE_SHARED_GATE,
     SCAR_QW4_SUB_MOE_SLAB,
     SCAR_QW4_TKIND_LAYER_MOE_SLAB,
     SCAR_QW4_TKIND_RAW_FP16,
-    SCAR_QW4_TKIND_RAW_FP32,
+    SCAR_SCI2D_CODEC_INT4_BLK64,
     SCAR_SCI2D_SUBFLAG_BILATERAL_DEQ,
     SCAR_SCI2D_SUBFLAG_FP16_SCALES,
     SCAR_SCI2D_SUBFLAG_FWHT_WIDE,
-    TWISTED_E8_ALLOWED_SUBFLAGS,
-    TWISTED_E8_CODEC_MODES,
+    SCAR_SCI2D_SUBFLAG_INT4_SCAR,
+    SCAR_SCI2D_SUBFLAG_SCALE_TILE512,
     BytesLike,
     Qw4MmapViewCtx,
     Qw4StreamWriterCtx,
@@ -70,26 +73,24 @@ from scar_codec_bridge import (
     purge_hf_hub_cache,
     scar_sci2d_fwht_wide_width,
     validate_moe_slab_hdr_shapes,
+    validate_moe_slab_structure,
     verify_drive_mount,
 )
 from twisted_e8_gpu import (
     _sanitize_f32_c11,
-    align_moe_gate_topk_tsallis15_gpu,
+    build_lattice_gpu_ctx,
     build_sc2d_rademacher_signs_gpu,
-    build_twisted_q_matrices,
     c1_logistic_2e_gpu,
     c1_swiglu_2e_gpu,
     c1_swiglu_packed_2e_gpu,
-    decode_twisted_e8_unscaled_q_gpu,
-    f32_to_f16_finite_bytes,
-    load_e8_lut_gpu,
+    decode_lattice_unscaled_q_gpu,
     moe_route_topk_tsallis15_gpu,
-    precompute_twisted_dictionaries,
-    reconstruct_twisted_e8_weight_gpu,
-    sat_rms_unit_2e_gpu,
+    quantize_int4_blk64_ldlq_gpu,
+    reconstruct_lattice_weight_gpu,
+    scale_solver_min_tokens,
     solve_frozen_codes_joint_scales_gpu,
-    tsallis15_active_support_gpu,
-    tsallis15_entmax_gpu,
+    solve_frozen_codes_tile512_row_scales_gpu,
+    TILE512_ROW_SCALE_MIN_TOKENS,
     verify_gpu_math_against_c11,
 )
 
@@ -97,6 +98,7 @@ _SLAB_HDR_BYTES = ctypes.sizeof(ScarMoeSlabHeaderV1)
 _SLAB_ENT_BYTES = ctypes.sizeof(ScarMoeExpertEntry)
 
 
+@torch.no_grad()
 def _from_ro_buffer(buf: Any, dtype: torch.dtype) -> torch.Tensor:
     """Zero-copy read-only buffer view into PyTorch (callers never mutate in-place)."""
     with warnings.catch_warnings():
@@ -105,26 +107,28 @@ def _from_ro_buffer(buf: Any, dtype: torch.dtype) -> torch.Tensor:
 
 
 @torch.no_grad()
-def _unpack_sc2d_twisted_fields(
+def _unpack_sc2d_lattice_fields(
     hdr: Dict[str, Any],
     blob_mv: BytesLike,
     device: torch.device,
 ) -> Optional[Dict[str, Any]]:
     """
-    Zero-copy slice unpack of a C11 Law-1-validated Twisted-E8 SC2DSCAR v2 blob from a `memoryview`!
-      - Checks hypothetical Gate-G0 negative FP16 scale sentinels ON CPU BEFORE uploading (saves 20,480 GPU syncs!).
-      - Uploads the contiguous payload span `[deq_offset : span_end]` in 1 SINGLE H2D copy (7x fewer H2D transfers!).
-      - Computes `row_scale`/`col_scale` in FP64 -> finite-clamped FP32 (immune to C11 `exp2 in [128, 130]` overflow!).
-      - Clones tiny `scales_i16` so caller can drop GPU `codes_u8`/`rot_i16` and free the 500 KiB raw buffer!
+    Zero-copy slice unpack of a C11 Law-1-validated GPU-lattice SC2DSCAR v2 blob (Modes 3..9, Block-64 & SCALE_TILE512!):
+      - Uses exact `hdr["scales_count"]` (NEVER `nb * 2`, fixing 8x OOB on `SCALE_TILE512`!).
+      - Checks Gate-G0 negative FP16 scale sentinels ON CPU BEFORE uploading (0 GPU syncs!).
+      - Uploads `[deq_offset : span_end]` in 1 SINGLE H2D copy and retains `row_m_i16`/`row_e_i16` when `is_tile512`.
     Returns `None` if a Gate-G0 sentinel is present (caller falls back to C11 `codec.decode_sc2d`).
     """
-    R, C, bpr = hdr["rows"], hdr["cols"], hdr["bpr"]
-    nb = hdr["num_blocks"]
-    cs = hdr["code_stride"]
-    deq = hdr["deq_offset"]
+    R, C, bpr = int(hdr["rows"]), int(hdr["cols"]), int(hdr["bpr"])
+    nb = int(hdr["num_blocks"])
+    sc_cnt = int(hdr["scales_count"])
+    n_sc_row = sc_cnt // R
+    is_tile512 = (int(hdr["subflags2d"]) & SCAR_SCI2D_SUBFLAG_SCALE_TILE512) != 0
+    cs = int(hdr["code_stride"])
+    deq = int(hdr["deq_offset"])
 
-    sc_off = hdr["scales_offset"]
-    scales_mv = blob_mv[sc_off:sc_off + nb * 2]
+    sc_off = int(hdr["scales_offset"])
+    scales_mv = blob_mv[sc_off:sc_off + sc_cnt * 2]
     scales_cpu = _from_ro_buffer(scales_mv, dtype=torch.int16)
     if bool((scales_cpu < 0).any().item()):
         return None
@@ -133,21 +137,21 @@ def _unpack_sc2d_twisted_fields(
     row_e_mv = blob_mv[deq + R * 2:deq + R * 4]
     col_m_mv = blob_mv[deq + R * 4:deq + R * 4 + C * 2]
     col_e_mv = blob_mv[deq + R * 4 + C * 2:deq + R * 4 + C * 4]
-    c_off = hdr["codes_offset"]
+    c_off = int(hdr["codes_offset"])
     codes_mv = blob_mv[c_off:c_off + nb * cs]
-    sh_off = hdr["shells_offset"]
+    sh_off = int(hdr["shells_offset"])
     rot_mv = blob_mv[sh_off:sh_off + nb * 2] if sh_off > 0 else None
 
     span_end = max(
         deq + (R + C) * 4,
         c_off + nb * cs,
         (sh_off + nb * 2) if sh_off > 0 else 0,
-        sc_off + nb * 2,
+        sc_off + sc_cnt * 2,
     )
     if c_off >= deq and sc_off >= deq and (sh_off == 0 or sh_off >= deq):
         raw_gpu = _from_ro_buffer(blob_mv[deq:span_end], dtype=torch.uint8).to(device)
-        row_m_i16 = raw_gpu[0:R * 2].view(torch.int16)
-        row_e_i16 = raw_gpu[R * 2:R * 4].view(torch.int16)
+        row_m_i16 = raw_gpu[0:R * 2].view(torch.int16).clone()
+        row_e_i16 = raw_gpu[R * 2:R * 4].view(torch.int16).clone()
         col_m_i16 = raw_gpu[R * 4:R * 4 + C * 2].view(torch.int16)
         col_e_i16 = raw_gpu[R * 4 + C * 2:R * 4 + C * 4].view(torch.int16)
         codes_u8 = raw_gpu[c_off - deq:c_off - deq + nb * cs].reshape(R, bpr, cs)
@@ -155,7 +159,7 @@ def _unpack_sc2d_twisted_fields(
             raw_gpu[sh_off - deq:sh_off - deq + nb * 2].view(torch.int16).reshape(R, bpr)
             if sh_off > 0 else None
         )
-        scales_i16 = raw_gpu[sc_off - deq:sc_off - deq + nb * 2].view(torch.int16).reshape(R, bpr).clone()
+        scales_i16 = raw_gpu[sc_off - deq:sc_off - deq + sc_cnt * 2].view(torch.int16).reshape(R, n_sc_row).clone()
     else:
         row_m_i16 = _from_ro_buffer(row_m_mv, dtype=torch.int16).to(device)
         row_e_i16 = _from_ro_buffer(row_e_mv, dtype=torch.int16).to(device)
@@ -163,7 +167,7 @@ def _unpack_sc2d_twisted_fields(
         col_e_i16 = _from_ro_buffer(col_e_mv, dtype=torch.int16).to(device)
         codes_u8 = _from_ro_buffer(codes_mv, dtype=torch.uint8).reshape(R, bpr, cs).to(device)
         rot_i16 = _from_ro_buffer(rot_mv, dtype=torch.int16).reshape(R, bpr).to(device) if rot_mv is not None else None
-        scales_i16 = scales_cpu.reshape(R, bpr).to(device)
+        scales_i16 = scales_cpu.reshape(R, n_sc_row).to(device)
 
     row_scale = _sanitize_f32_c11(
         torch.ldexp(row_m_i16.view(torch.float16).to(torch.float64), row_e_i16.to(torch.int64))
@@ -174,8 +178,11 @@ def _unpack_sc2d_twisted_fields(
 
     return {
         "hdr": hdr,
+        "is_tile512": is_tile512,
         "row_m_mv": row_m_mv, "row_e_mv": row_e_mv, "col_m_mv": col_m_mv, "col_e_mv": col_e_mv,
         "codes_mv": codes_mv, "rot_mv": rot_mv,
+        "row_m_i16": row_m_i16 if is_tile512 else None,
+        "row_e_i16": row_e_i16 if is_tile512 else None,
         "row_scale": row_scale, "col_scale": col_scale,
         "codes_u8": codes_u8, "rot_i16": rot_i16, "scales_i16": scales_i16,
     }
@@ -186,200 +193,172 @@ def _decode_expert_matrix_gpu(
     codec: ScarCodecLib,
     blob_mv: BytesLike,
     hdr: Dict[str, Any],
-    e8_lut: torch.Tensor,
-    U2_raw: torch.Tensor,
-    U3_raw: torch.Tensor,
+    ctx: Dict[str, Any],
     device: torch.device,
 ) -> Tuple[torch.Tensor, Optional[Dict[str, Any]], Optional[torch.Tensor], Optional[torch.Tensor], int]:
     """
-    Decode ANY Law-1-validated expert SC2DSCAR v2 blob onto GPU:
-      - Fast GPU path strictly gated on: Twisted-E8 mode, `scar_rank == 0`, `num_spikes == 0`,
+    Decode ANY Law-1-validated expert SC2DSCAR v2 blob onto GPU (Modes 3..9 + Block-64 & SCALE_TILE512!):
+      - Fast GPU path strictly gated on: GPU lattice mode (3..9), `scar_rank == 0`, `num_spikes == 0`,
         `(cols % 64) == 0`, `BILATERAL_DEQ | FP16_SCALES` present, NO unsupported subflags,
-        valid `FWHT_WIDE` width (if set), and non-G0 (`>= 0`) scales (checked on CPU — 0 GPU syncs!).
+        valid `FWHT_WIDE` width (if set), and non-G0 (`>= 0`) scales.
       - Safe C11 `codec.decode_sc2d` fallback for everything else so baseline `y_cur_old` NEVER drops experts!
     """
-    sf = hdr["subflags2d"]
+    sf = int(hdr["subflags2d"])
     use_fw = (sf & SCAR_SCI2D_SUBFLAG_FWHT_WIDE) != 0
-    fw = scar_sci2d_fwht_wide_width(hdr["cols"]) if use_fw else 64
-    is_clean_twisted = (
-        hdr["codec_mode"] in TWISTED_E8_CODEC_MODES
-        and hdr["scar_rank"] == 0
-        and hdr["num_spikes"] == 0
-        and hdr["cols"] > 0
-        and (hdr["cols"] % 64) == 0
+    fw = scar_sci2d_fwht_wide_width(int(hdr["cols"])) if use_fw else 64
+    is_clean_lat = (
+        int(hdr["codec_mode"]) in GPU_LATTICE_CODEC_MODES
+        and int(hdr["scar_rank"]) == 0
+        and int(hdr["num_spikes"]) == 0
+        and int(hdr["cols"]) > 0
+        and (int(hdr["cols"]) % 64) == 0
         and fw > 0
         and (sf & SCAR_SCI2D_SUBFLAG_BILATERAL_DEQ) != 0
         and (sf & SCAR_SCI2D_SUBFLAG_FP16_SCALES) != 0
-        and (sf & ~TWISTED_E8_ALLOWED_SUBFLAGS) == 0
+        and (sf & ~GPU_LATTICE_ALLOWED_SUBFLAGS) == 0
     )
-    if not is_clean_twisted:
+    if not is_clean_lat:
         arr, r, c = codec.decode_sc2d(blob_mv)
         return torch.frombuffer(arr, dtype=torch.float32).to(device).reshape(r, c), None, None, None, 64
 
-    f = _unpack_sc2d_twisted_fields(hdr, blob_mv, device)
+    f = _unpack_sc2d_lattice_fields(hdr, blob_mv, device)
     if f is None:
         arr, r, c = codec.decode_sc2d(blob_mv)
         return torch.frombuffer(arr, dtype=torch.float32).to(device).reshape(r, c), None, None, None, 64
 
-    rad = build_sc2d_rademacher_signs_gpu(hdr["cols"], fw, use_fw, device)
-    Q_lat = decode_twisted_e8_unscaled_q_gpu(f["codes_u8"], f["rot_i16"], hdr["codec_mode"], e8_lut, U2_raw, U3_raw)
-    W_mat = reconstruct_twisted_e8_weight_gpu(Q_lat, f["scales_i16"], f["row_scale"], f["col_scale"], rad, fw)
-    # Release GPU codes/rot immediately so exp_cache never retains ~500 KiB raw_gpu buffers across 256 experts!
+    rad = build_sc2d_rademacher_signs_gpu(int(hdr["cols"]), fw, use_fw, device)
+    Q_lat = decode_lattice_unscaled_q_gpu(f["codes_u8"], f["rot_i16"], int(hdr["codec_mode"]), ctx)
+    W_mat = reconstruct_lattice_weight_gpu(
+        Q_lat, f["scales_i16"], f["row_scale"], f["col_scale"], rad, fw, is_tile512=f["is_tile512"]
+    )
     f.pop("codes_u8", None)
     f.pop("rot_i16", None)
     return W_mat, f, Q_lat, rad, fw
 
 
 @torch.no_grad()
-def _refine_final_norm_tsallis15(
-    w_norm_init: torch.Tensor,
-    w_lm_head_f16: torch.Tensor,
-    h_pre_norm: torch.Tensor,
-    top128_ids: torch.Tensor,
-    top128_probs: torch.Tensor,
-    ridge: float = 1.0e-2,
-    steps: int = 25,
-) -> Tuple[torch.Tensor, float, float]:
+def _solve_shared_down_gcv_absorption(
+    S_tr: torch.Tensor,          # [n_tr, sh_inter] FP32 (shared SwiGLU * shared_gate_sig)
+    Y_res_tr: torch.Tensor,      # [n_tr, D] FP32 residual (y_teach - y_cur) on train split
+    W_sd0: torch.Tensor,         # [D, sh_inter] FP32 current Stage-1 shared_expert.down_proj
+    max_rel_frob: float = 0.15,  # Strict Frobenius trust-region ceiling ||Delta_W||_F <= 0.15 * ||W_sd0||_F
+    svd_cache: Optional[Tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = None,
+) -> Optional[torch.Tensor]:
     """
-    Sovereign @torch.no_grad() Tsallis-1.5 Fenchel-Young refinement of `SCAR_QW4_SUB_FINAL_NORM`:
-      - Exact sovereign `2^E` saturated unit-RMS (`sat_rms_unit_2e_gpu`, ZERO ad-hoc eps!)
-      - Exact Qwen4 zero-centered `(1.0 + w_cur)` scaling (`add_one_w = 1`)
-      - Non-truncating escalated `tsallis15_active_support_gpu` + OOM-proof gradient projection:
-        sparse gather when `K <= 512` (<= 512 MiB), dense scatter GEMM when `K > 512` (<= 121 MiB for ANY K <= V!).
-      - Bounds-checks `top128_ids in [0, V)` up front and sanitizes `z_c` immediately after FP16 matmul!
+    Stage-2A Pass 2B: Strongly Overdetermined FP64 Thin-SVD + Zero-Cancellation GCV Ridge Absorption
+    of routed-expert quantization residuals into `shared_expert.down_proj` (`~3,276` train tokens = 6.4x overdetermined!):
+      - Exact zero-cancellation perpendicular energy: `R_perp_sq = max(0, ||Y_res||_F^2 - ||U^T Y_res||_F^2)`.
+      - Scans 13 log-spaced GCV ridges `lam in [1e-4, 1e+2] * mean(sig^2)` to choose optimal shrinkage automatically.
+      - Caps `||Delta_W||_F <= max_rel_frob * ||W_sd0||_F` to protect OOD generalization!
+    Returns candidate `W_sd_new [D, sh_inter]` FP32, or `None` if underdetermined / degenerate.
     """
-    dev = w_lm_head_f16.device
-    V, D_lm = int(w_lm_head_f16.shape[0]), int(w_lm_head_f16.shape[1])
-    N = int(h_pre_norm.shape[0])
-    if N < 32:
-        return w_norm_init.clone(), 0.0, 0.0
-    if (
-        h_pre_norm.ndim != 2
-        or int(h_pre_norm.shape[1]) != D_lm
-        or int(w_norm_init.numel()) != D_lm
-        or top128_ids.ndim != 2
-        or int(top128_ids.shape[0]) != N
-        or top128_probs.shape != top128_ids.shape
-    ):
-        raise ValueError(
-            f"_refine_final_norm_tsallis15 shape mismatch: w={tuple(w_norm_init.shape)}, "
-            f"lm={tuple(w_lm_head_f16.shape)}, h={tuple(h_pre_norm.shape)}, "
-            f"ids={tuple(top128_ids.shape)}, probs={tuple(top128_probs.shape)}"
-        )
+    n_tr, sh_inter = int(S_tr.shape[0]), int(S_tr.shape[1])
+    if n_tr < max(sh_inter + 64, 128):
+        return None
+    Y64 = _sanitize_f32_c11(Y_res_tr).to(torch.float64)
+    W0_64 = _sanitize_f32_c11(W_sd0).to(torch.float64)
 
-    ids_all = top128_ids.long()
-    if ids_all.numel() == 0 or int(ids_all.min().item()) < 0 or int(ids_all.max().item()) >= V:
-        raise ValueError(f"top128_ids out of range [0, {V}) in distill cache!")
+    if svd_cache is not None:
+        U, sig, Vh = svd_cache
+    else:
+        S64 = _sanitize_f32_c11(S_tr).to(torch.float64)
+        U, sig, Vh = torch.linalg.svd(S64, full_matrices=False)
+    sig2 = sig * sig
+    s2_mean = float(sig2.mean().item())
+    if not math.isfinite(s2_mean) or s2_mean <= 1.0e-24:
+        return None
 
-    h_unit = sat_rms_unit_2e_gpu(h_pre_norm.to(device=dev, dtype=torch.float32))
-    n_val = max(16, N // 5)
-    n_tr = N - n_val
-    hu_tr, hu_va = h_unit[:n_tr], h_unit[n_tr:]
-    ids_tr, ids_va = ids_all[:n_tr].to(dev), ids_all[n_tr:].to(dev)
+    UtY = U.T @ Y64  # [sh_inter, D]
+    y_norm2 = float((Y64 * Y64).sum().item())
+    uty_row_n2 = (UtY * UtY).sum(dim=-1)  # [sh_inter]
+    r_perp_sq = max(0.0, y_norm2 - float(uty_row_n2.sum().item()))
 
-    pr_clean = torch.nan_to_num(top128_probs.to(device=dev, dtype=torch.float64), nan=0.0, posinf=0.0, neginf=0.0).clamp_min(0.0)
-    pr_sum = pr_clean.sum(dim=-1, keepdim=True)
-    pr_valid = (pr_sum.squeeze(-1) > 1.0e-12)
-    pr_all64 = torch.where(pr_valid.unsqueeze(-1), pr_clean / pr_sum.clamp_min(1.0e-12), 0.0)
-    pr_tr, pr_va = pr_all64[:n_tr], pr_all64[n_tr:]
-    ok_tr, ok_va = pr_valid[:n_tr], pr_valid[n_tr:]
-    if int(ok_tr.sum().item()) < 16 or int(ok_va.sum().item()) < 8:
-        return w_norm_init.clone(), 0.0, 0.0
-
-    def eval_lfy_and_grad(
-        w_cur: torch.Tensor, hu: torch.Tensor, tids: torch.Tensor, pt64_all: torch.Tensor, ok_mask: torch.Tensor, need_grad: bool
-    ) -> Tuple[float, Optional[torch.Tensor]]:
-        hu_v = hu[ok_mask]
-        tids_v = tids[ok_mask]
-        pt64_v = pt64_all[ok_mask]
-        M = int(hu_v.shape[0])
-        if M == 0:
-            return 0.0, (torch.zeros_like(w_cur) if need_grad else None)
-        total_loss = torch.zeros((), dtype=torch.float64, device=dev)
-        grad_w = torch.zeros_like(w_cur) if need_grad else None
-        chunk = 128
-        macro_m = 512
-        v_tile = 32768
-        scale_w = (1.0 + w_cur).unsqueeze(0)
-        x_all = _sanitize_f32_c11(hu_v * scale_w)
-        # Macro-batched vocab-outer tiled FP32 GEMM: bounds `z_mac` <= 485 MiB for ANY M & casts w_lm_head_f16 ~4x fewer times!
-        for m0 in range(0, M, macro_m):
-            m1 = min(M, m0 + macro_m)
-            m_len = m1 - m0
-            x_mac = x_all[m0:m1]
-            z_mac = torch.empty((m_len, V), dtype=torch.float32, device=dev)
-            for v0 in range(0, V, v_tile):
-                v1 = min(V, v0 + v_tile)
-                w_t32 = w_lm_head_f16[v0:v1].to(torch.float32)
-                z_mac[:, v0:v1] = torch.matmul(x_mac, w_t32.T)
-                del w_t32
-            z_mac = _sanitize_f32_c11(z_mac)
-            for c0 in range(0, m_len, chunk):
-                c1 = min(m_len, c0 + chunk)
-                s0, s1 = m0 + c0, m0 + c1
-                c_len = c1 - c0
-                z_c = z_mac[c0:c1]
-                p_k, idx_k, _, z_max64 = tsallis15_active_support_gpu(z_c, dim=-1, min_k=512)
-                zk64 = torch.gather(z_c, dim=-1, index=idx_k).to(torch.float64) - z_max64
-                zt64 = torch.gather(z_c, dim=-1, index=tids_v[s0:s1]).to(torch.float64) - z_max64
-                pk64 = p_k.to(torch.float64)
-                pt64 = pt64_v[s0:s1]
-                l_lin = (pk64 * zk64).sum(dim=-1) - (pt64 * zt64).sum(dim=-1)
-                l_ent = (4.0 / 3.0) * (pt64.pow(1.5).sum(dim=-1) - pk64.clamp_min(0.0).pow(1.5).sum(dim=-1))
-                total_loss.add_((l_lin + l_ent).clamp_min(0.0).sum())
-                if need_grad and grad_w is not None:
-                    if int(idx_k.shape[-1]) <= 512:
-                        dx_pos = torch.einsum("ck,ckd->cd", p_k, w_lm_head_f16[idx_k].to(torch.float32))
-                    else:
-                        # OOM-proof & subnormal-proof FP32 vocab-tiled GEMM (<= 256 MiB for ANY K <= V!)
-                        p_dense = torch.zeros((c_len, V), dtype=torch.float32, device=dev)
-                        p_dense.scatter_(1, idx_k, p_k)
-                        dx_pos = torch.zeros((c_len, D_lm), dtype=torch.float32, device=dev)
-                        for v0 in range(0, V, v_tile):
-                            v1 = min(V, v0 + v_tile)
-                            dx_pos.addmm_(p_dense[:, v0:v1], w_lm_head_f16[v0:v1].to(torch.float32))
-                        del p_dense
-                    dx_neg = torch.einsum("ck,ckd->cd", pt64.to(torch.float32), w_lm_head_f16[tids_v[s0:s1]].to(torch.float32))
-                    grad_w.add_(((dx_pos - dx_neg) * hu_v[s0:s1]).sum(dim=0))
-            del z_mac
-        del x_all
-        if need_grad and grad_w is not None:
-            grad_w.div_(float(M))
-        return float(total_loss.item()) / float(M), grad_w
-
-    w0 = _sanitize_f32_c11(w_norm_init.to(device=dev, dtype=torch.float32)).clone()
-    val0, _ = eval_lfy_and_grad(w0, hu_va, ids_va, pr_va, ok_va, need_grad=False)
-    w = w0.clone()
-    best_w = w0.clone()
-    best_val = val0
-    lr = 0.05
-
-    for _ in range(steps):
-        _, gw = eval_lfy_and_grad(w, hu_tr, ids_tr, pr_tr, ok_tr, need_grad=True)
-        assert gw is not None
-        gw = gw + ridge * (w - w0)
-        gn = float(gw.norm().item())
-        if not math.isfinite(gn) or gn < 1.0e-9:
-            break
-        w_try = w - (lr / max(1.0, gn)) * gw
-        if not bool(torch.isfinite(w_try).all().item()):
-            lr *= 0.5
-            if lr < 1.0e-4:
-                break
+    best_gcv = float("inf")
+    best_lam = s2_mean
+    for exp10 in (-4.0, -3.5, -3.0, -2.5, -2.0, -1.5, -1.0, -0.5, 0.0, 0.5, 1.0, 1.5, 2.0):
+        lam = s2_mean * (10.0 ** exp10)
+        denom = sig2 + lam
+        shrink = sig2 / denom
+        tr_i_h = float(n_tr) - float(shrink.sum().item())
+        if tr_i_h <= 1.0:
             continue
-        v_try, _ = eval_lfy_and_grad(w_try, hu_va, ids_va, pr_va, ok_va, need_grad=False)
-        if math.isfinite(v_try) and v_try < best_val:
-            best_val = v_try
-            best_w = w_try.clone()
-            w = w_try
-        else:
-            lr *= 0.5
-            if lr < 1.0e-4:
-                break
+        one_m = lam / denom  # cancellation-free exact 1 - sig^2 / (sig^2 + lam)
+        rss = r_perp_sq + float((one_m * one_m * uty_row_n2).sum().item())
+        gcv = rss / (tr_i_h * tr_i_h)
+        if math.isfinite(gcv) and gcv < best_gcv:
+            best_gcv = gcv
+            best_lam = lam
 
-    if math.isfinite(best_val) and best_val < val0 - 1.0e-6:
-        return _sanitize_f32_c11(best_w).cpu(), val0, best_val
-    return w0.cpu(), val0, val0
+    if not math.isfinite(best_gcv):
+        return None
+    coeff = sig / (sig2 + best_lam)  # [sh_inter]
+    delta_w64 = (UtY.T * coeff.unsqueeze(0)) @ Vh  # [D, sh_inter]
+    if not bool(torch.isfinite(delta_w64).all().item()):
+        return None
+
+    w0_n = float(torch.linalg.vector_norm(W0_64).item())
+    dw_n = float(torch.linalg.vector_norm(delta_w64).item())
+    if dw_n <= 1.0e-12 or w0_n <= 1.0e-12:
+        return None
+    max_dw = float(max_rel_frob) * w0_n
+    if dw_n > max_dw:
+        delta_w64.mul_(max_dw / dw_n)
+
+    return _sanitize_f32_c11((W0_64 + delta_w64).to(torch.float32))
+
+
+@torch.no_grad()
+def _reencode_shared_down_matching_stage1(
+    codec: ScarCodecLib,
+    W_sd_cand: torch.Tensor,
+    hdr_sd: Dict[str, Any],
+    imp_col: Optional[torch.Tensor],
+    H_phys_opt: Optional[torch.Tensor] = None,
+    n_eff_oas: Optional[float] = None,
+) -> Tuple[bytearray, torch.Tensor]:
+    """
+    Re-encode candidate `shared_expert.down_proj` matching Stage-1's exact `(codec, fp16_scales, scar_rank,
+    int4_scar, spikes, fwht_wide)` & return the REAL C11-decoded weight:
+      - Wave-5 `H-5D` (`rank == 0, n_sp == 0`): re-encodes via single-source GPU `quantize_int4_blk64_ldlq_gpu`
+        (`CS(0.75, 0.25)`, `max_fb_energy=0.50`, OAS + Schur with exact Kish `n_eff_oas`), preserving the full
+        `+7.53 dB` Stage-1 gain while unlocking Pass 2B GCV absorption!
+      - Legacy checkpoints (`rank > 0` or `n_sp > 0`): preserves C11 `encode_extended_sc2d` verbatim.
+    """
+    r_sd, c_sd = int(W_sd_cand.shape[0]), int(W_sd_cand.shape[1])
+    cm_sd = int(hdr_sd["codec_mode"])
+    if cm_sd != SCAR_SCI2D_CODEC_INT4_BLK64:
+        raise ValueError(f"Pass 2B expects INT4_BLK64 shared_expert.down_proj, got codec_mode={cm_sd}")
+    sf = int(hdr_sd["subflags2d"])
+    rank = int(hdr_sd["scar_rank"])
+    use_fp16_sc = 1 if (sf & SCAR_SCI2D_SUBFLAG_FP16_SCALES) != 0 else 0
+    use_i4_scar = 1 if (sf & SCAR_SCI2D_SUBFLAG_INT4_SCAR) != 0 else 0
+    use_fw = 1 if (sf & SCAR_SCI2D_SUBFLAG_FWHT_WIDE) != 0 else 0
+    use_bi = 1 if (sf & SCAR_SCI2D_SUBFLAG_BILATERAL_DEQ) != 0 else 0
+    n_sp = int(hdr_sd["num_spikes"])
+    if (
+        rank == 0 and n_sp == 0 and use_fp16_sc == 1 and use_bi == 1
+        and (c_sd % 64) == 0 and H_phys_opt is not None
+        and bool((torch.isfinite(H_phys_opt).all() & (torch.diagonal(H_phys_opt).to(torch.float64).mean() > 1.0e-30)).item())
+    ):
+        blob, _ = quantize_int4_blk64_ldlq_gpu(
+            W_sd_cand, H_phys_opt, codec, W_sd_cand.device,
+            damp_frac=0.10, max_fb_energy=0.50, use_fwht_wide=bool(use_fw),
+            polish_col_scales=True, ruiz_gamma=0.75, col_imp_alpha=0.25, n_eff_oas=n_eff_oas,
+        )
+    else:
+        w_cpu = W_sd_cand.detach().cpu().to(torch.float32).contiguous()
+        imp_cpu = imp_col.detach().cpu().to(torch.float32).contiguous() if imp_col is not None else None
+        blob = codec.encode_extended_sc2d(
+            w_cpu, r_sd, c_sd, cm_sd,
+            use_fp16_scales=use_fp16_sc, use_e8_multishell=0, use_fwht_wide=use_fw,
+            scar_rank=rank, use_int4_scar=use_i4_scar, num_col_spikes=n_sp,
+            col_importance_opt=imp_cpu,
+            col_imp_alpha=SCAR_APEX_COL_IMP_ALPHA_F32 if imp_cpu is not None else 0.0,
+            coupled_scar_passes=2 if rank > 0 else 1,
+        )
+    arr_dec, dr, dc = codec.decode_sc2d(blob)
+    W_dec = torch.frombuffer(arr_dec, dtype=torch.float32).to(W_sd_cand.device).reshape(dr, dc)
+    return blob, W_dec
 
 
 @torch.no_grad()
@@ -398,23 +377,28 @@ def _process_moe_slab_stage2a(
     K: int,
     x_anc: torch.Tensor,
     y_anc: torch.Tensor,
+    val_start_opt: Optional[int],
     gate_td: Any,
     shared_gate_td: Optional[Any],
-    refined_gate_gpu: Optional[torch.Tensor],
-    e8_lut: torch.Tensor,
-    U2_raw: torch.Tensor,
-    U3_raw: torch.Tensor,
+    ctx: Dict[str, Any],
     ridge_scales: float,
+    enable_shared_absorb: bool,
     device: torch.device,
-) -> Tuple[int, int, int]:
+) -> Tuple[int, int, int, int]:
     """
     Isolated-scope per-layer `LayerMoESlab` Stage-2A refinement:
-      - Validates EVERY inner `SC2DSCAR v2` blob (all E experts + shared) in parallel on `pack_pool` + checks shapes!
-      - Uses composite 3-bucket `argsort(stable=True)` -> ZERO boolean-mask `nonzero` syncs!
-      - Defers scale D2H & `pack_precomputed_sc2d` until AFTER the held-out layer gate passes (1 batched D2H,
-        0 wasted CPU packing on rejected layers!), drains `pending_writes` to bound peak RAM <= 1 slab, then
-        enqueues Layer `l`'s slab write onto FIFO `write_pool(1)` for true 100% overlap with Layer `l+1`!
-    Returns `(did_refine_layer, refined_experts_count, twisted_experts_seen)`.
+      - Validates slab header/bounds/duplicate entries via single-source `validate_moe_slab_structure` AND every
+        inner `SC2DSCAR v2` blob (all E experts + shared) in parallel on `pack_pool` + checks shapes!
+      - Honors exact disjoint `val_start_opt` from Stage-1 calibration (zero train/val leakage!).
+      - Pass 2A (Wave-5 `QO-5`): `w_e^2`-weighted refinement of clean GPU-lattice `down_proj` with Kish `n_eff_2a`
+        guard (1-DOF row-scale rescue on `SCALE_TILE512` `cols==512, n_eff_2a>=16`; joint `[bpr x bpr]` solve on
+        Block-64 `n_eff_2a>=scale_solver_min_tokens`).
+      - Pass 2B (Wave-5 `H-5D`): FP64 thin-SVD GCV residual absorption into `shared_expert.down_proj`, re-encoded via
+        GPU `quantize_int4_blk64_ldlq_gpu` on train-only `H_sh_tr` (`r=0, sp=0`) or C11 fallback (`r>0`), evaluated
+        AFTER real C11 decode!
+      - 4-Way Unseen Validation Gate across `(base, 2A-only, 2B-only, 2A+2B)`: commits strictly the lowest held-out
+        MLP MSE `< 0.9999 * mse_base`, or copies Stage-1 slab verbatim zero-copy!
+    Returns `(did_refine_layer, refined_experts_count, shared_absorbed_flag, lattice_experts_seen)`.
     """
     off = int(td.byte_offset)
     blen = int(td.byte_len)
@@ -431,62 +415,59 @@ def _process_moe_slab_stage2a(
     b_dn: Optional[BytesLike] = None
     f_dn: Optional[Dict[str, Any]] = None
     f_dn_e: Optional[Dict[str, Any]] = None
-    twisted_seen = 0
+    lat_seen = 0
     try:
-        sh = ScarMoeSlabHeaderV1.from_buffer_copy(slab_mv[:_SLAB_HDR_BYTES])
-        n_ent = int(sh.num_entries)
-        ent_off = int(sh.entries_offset)
-        entries_meta = [
-            ScarMoeExpertEntry.from_buffer_copy(
-                slab_mv[ent_off + i * _SLAB_ENT_BYTES:ent_off + (i + 1) * _SLAB_ENT_BYTES]
-            )
-            for i in range(n_ent)
-        ]
-        blob_map = {
-            (int(em.expert_id), int(em.proj_kind)): slab_mv[int(em.rel_offset):int(em.rel_offset) + int(em.byte_len)]
-            for em in entries_meta
-        }
+        sh, entries_meta, blob_map = validate_moe_slab_structure(slab_mv, l_idx, E)
 
         xf = _sanitize_f32_c11(x_anc.to(device=device, dtype=torch.float32))
         yf = _sanitize_f32_c11(y_anc.to(device=device, dtype=torch.float32))
         N_anc = int(xf.shape[0])
-        n_val = max(32, N_anc // 5)
-        n_tr = N_anc - n_val
-
-        if refined_gate_gpu is not None:
-            wg = refined_gate_gpu
+        if val_start_opt is not None and 32 <= int(val_start_opt) <= N_anc - 16:
+            n_tr = int(val_start_opt)
         else:
-            if int(gate_td.kind) != SCAR_QW4_TKIND_RAW_FP16 or int(gate_td.rows) != E or int(gate_td.cols) != D:
-                raise ValueError(f"Layer {l_idx}: unexpected moe_gate shape/kind ({gate_td.rows}x{gate_td.cols}, kind={gate_td.kind})")
-            g_mv = mv.memoryview_at(int(gate_td.byte_offset), int(gate_td.byte_len))
-            try:
-                codec.validate_raw_tensor_bytes(g_mv, E, D, SCAR_QW4_TKIND_RAW_FP16)
-                wg = _from_ro_buffer(g_mv, dtype=torch.float16).reshape(E, D).to(device=device, dtype=torch.float32)
-            finally:
-                g_mv.release()
+            n_tr = N_anc - max(32, N_anc // 5)
+            print(
+                f"  [Stage 2A] WARNING L{l_idx:02d}: val_start_idx={val_start_opt} missing/out-of-range for N={N_anc}; "
+                f"falling back to internal 80/20 split (n_tr={n_tr}) — verify Stage-1 calibration split!"
+            )
+
+        if int(gate_td.kind) != SCAR_QW4_TKIND_RAW_FP16 or int(gate_td.rows) != E or int(gate_td.cols) != D:
+            raise ValueError(f"Layer {l_idx}: unexpected moe_gate shape/kind ({gate_td.rows}x{gate_td.cols}, kind={gate_td.kind})")
+        g_mv = mv.memoryview_at(int(gate_td.byte_offset), int(gate_td.byte_len))
+        try:
+            codec.validate_raw_tensor_bytes(g_mv, E, D, SCAR_QW4_TKIND_RAW_FP16)
+            wg = _from_ro_buffer(g_mv, dtype=torch.float16).reshape(E, D).to(device=device, dtype=torch.float32)
+        finally:
+            g_mv.release()
 
         topk_w, topk_i = moe_route_topk_tsallis15_gpu(xf @ wg.T, K)
         sum_w2_tok = (topk_w * topk_w).sum(dim=-1).clamp_min(1.0e-6)
 
-        # Parallel C11 Law-1 + CRC32 pre-validation of EVERY SC2DSCAR v2 blob in the slab (including 0-token experts!)
+        # Parallel C11 Law-1 + CRC32 pre-validation of EVERY SC2DSCAR v2 blob in the slab!
         hdr_futs = {key: pack_pool.submit(codec.parse_sc2d_header, b_mv, True) for key, b_mv in blob_map.items()}
         hdr_map: Dict[Tuple[int, int], Dict[str, Any]] = {key: fut.result() for key, fut in hdr_futs.items()}
         hdr_futs.clear()
         validate_moe_slab_hdr_shapes(hdr_map, l_idx, D, E, has_shared_opt=int(sh.has_shared))
 
         y_base = torch.zeros_like(yf)
-        if (
+        S_sh_all: Optional[torch.Tensor] = None
+        Wd_s0: Optional[torch.Tensor] = None
+        sh_imp_col: Optional[torch.Tensor] = None
+        sh_g2_tr: float = float(n_tr)
+        sh_neff_tr: float = float(n_tr)
+        has_shared_trip = (
             (E, SCAR_MOE_PROJ_SHARED_GATE) in blob_map
             and (E, SCAR_MOE_PROJ_SHARED_UP) in blob_map
             and (E, SCAR_MOE_PROJ_SHARED_DOWN) in blob_map
-        ):
+        )
+        if has_shared_trip:
             wg_s, r_s, c_s = codec.decode_sc2d(blob_map[(E, SCAR_MOE_PROJ_SHARED_GATE)])
             wu_s, _, _ = codec.decode_sc2d(blob_map[(E, SCAR_MOE_PROJ_SHARED_UP)])
             wd_s, _, _ = codec.decode_sc2d(blob_map[(E, SCAR_MOE_PROJ_SHARED_DOWN)])
             Wg_s = torch.frombuffer(wg_s, dtype=torch.float32).to(device).reshape(r_s, c_s)
             Wu_s = torch.frombuffer(wu_s, dtype=torch.float32).to(device).reshape(r_s, c_s)
-            Wd_s = torch.frombuffer(wd_s, dtype=torch.float32).to(device).reshape(D, r_s)
-            y_sh = c1_swiglu_2e_gpu(xf @ Wg_s.T, xf @ Wu_s.T) @ Wd_s.T
+            Wd_s0 = torch.frombuffer(wd_s, dtype=torch.float32).to(device).reshape(D, r_s)
+            sw_sh = c1_swiglu_2e_gpu(xf @ Wg_s.T, xf @ Wu_s.T)
             if shared_gate_td is not None:
                 if int(shared_gate_td.kind) != SCAR_QW4_TKIND_RAW_FP16 or int(shared_gate_td.rows) * int(shared_gate_td.cols) != D:
                     raise ValueError(f"Layer {l_idx}: unexpected shared_expert_gate shape/kind")
@@ -496,8 +477,20 @@ def _process_moe_slab_stage2a(
                     w_sg = _from_ro_buffer(sg_mv, dtype=torch.float16).reshape(1, D).to(device=device, dtype=torch.float32)
                 finally:
                     sg_mv.release()
-                y_sh = y_sh * c1_logistic_2e_gpu(xf @ w_sg.T)
-            y_base = y_base + y_sh
+                g_sh_all = c1_logistic_2e_gpu(xf @ w_sg.T)
+                S_sh_all = sw_sh * g_sh_all
+                g2_t = (g_sh_all[:n_tr] * g_sh_all[:n_tr]).to(torch.float64)
+                sh_g2_tr, sh_g4_tr = torch.stack((g2_t.sum(), (g2_t * g2_t).sum())).cpu().tolist()
+                sh_neff_tr = (
+                    (sh_g2_tr * sh_g2_tr) / sh_g4_tr
+                    if (math.isfinite(sh_g2_tr) and math.isfinite(sh_g4_tr) and sh_g2_tr > 0.0 and sh_g4_tr > 1.0e-30)
+                    else 0.0
+                )
+            else:
+                S_sh_all = sw_sh
+                sh_g2_tr = float(n_tr)
+                sh_neff_tr = float(n_tr)
+            y_base = y_base + (S_sh_all @ Wd_s0.T)
 
         # Deterministic composite 3-bucket sort (`0=train-valid, 1=train-zero-w, 2=val`) -> ZERO boolean-mask syncs!
         flat_e = topk_i.reshape(-1)
@@ -510,7 +503,7 @@ def _process_moe_slab_stage2a(
         sorted_w = flat_w[order]
         bcounts_cpu = torch.bincount(bkey, minlength=E * 3).reshape(E, 3).cpu().tolist()
 
-        # Pass 1: Decode ALL active routed experts into y_cur_old (headers already Law-1 + CRC32 verified!)
+        # Pass 1: Decode ALL active routed experts into y_cur_old
         y_cur_old = y_base.clone()
         cursor = 0
         for e_id, (n0, n1, n2) in enumerate(bcounts_cpu):
@@ -528,8 +521,8 @@ def _process_moe_slab_stage2a(
             h_gu = hdr_map[(e_id, SCAR_MOE_PROJ_GATE_UP)]
             h_dn = hdr_map[(e_id, SCAR_MOE_PROJ_DOWN)]
 
-            W_gu, _, _, _, _ = _decode_expert_matrix_gpu(codec, b_gu, h_gu, e8_lut, U2_raw, U3_raw, device)
-            W_dn, f_dn, Q_lat, rad_dn, fw_dn = _decode_expert_matrix_gpu(codec, b_dn, h_dn, e8_lut, U2_raw, U3_raw, device)
+            W_gu, _, _, _, _ = _decode_expert_matrix_gpu(codec, b_gu, h_gu, ctx, device)
+            W_dn, f_dn, Q_lat, rad_dn, fw_dn = _decode_expert_matrix_gpu(codec, b_dn, h_dn, ctx, device)
             gu_out = xf[tok_pos] @ W_gu.T
             sw = c1_swiglu_packed_2e_gpu(gu_out)
             y_e_old = sw @ W_dn.T
@@ -537,16 +530,25 @@ def _process_moe_slab_stage2a(
             del W_gu, W_dn, gu_out
 
             if f_dn is not None and Q_lat is not None and rad_dn is not None:
-                twisted_seen += 1
-                if n0 >= 24:
+                lat_seen += 1
+                is_t512 = bool(f_dn["is_tile512"])
+                c_dn = int(h_dn["cols"])
+                if is_t512 and c_dn == 512:
+                    min_n0 = TILE512_ROW_SCALE_MIN_TOKENS
+                elif is_t512:
+                    min_n0 = scale_solver_min_tokens(int(h_dn["bpr"]) // 8, True)
+                else:
+                    min_n0 = scale_solver_min_tokens(int(h_dn["bpr"]), False)
+                if n0 >= min_n0:
                     exp_cache[e_id] = (tok_pos, w_e_tok, sw, y_e_old, f_dn, Q_lat, rad_dn, fw_dn, n0, n0 + n1, n2)
             b_gu = b_dn = f_dn = None
 
-        # Pass 2: Refine [8x8] joint down_proj scales & defer scale D2H + packing until AFTER layer gate passes!
-        yf_val = yf[n_tr:]
-        y_cur_val_new = y_cur_old[n_tr:].clone()
-        layer_mse_old = float(((yf_val - y_cur_val_new) ** 2).mean().item())
-        accepted_gpu: List[Tuple[int, torch.Tensor, Dict[str, Any]]] = []
+        # Pass 2A: Routed `down_proj` frozen-code refinement (TILE512 1-DOF row-scale OR multi-tile/Block-64 joint solve)
+        yf_tr, yf_val = yf[:n_tr], yf[n_tr:]
+        y_tr_2a = y_cur_old[:n_tr].clone()
+        y_val_2a = y_cur_old[n_tr:].clone()
+        mse_base = float(((yf_val - y_cur_old[n_tr:]) ** 2).mean().item())
+        accepted_gpu: List[Tuple[int, bool, torch.Tensor, Optional[torch.Tensor], Optional[torch.Tensor], Dict[str, Any]]] = []
 
         for e_id, (tok_pos, w_e_tok, sw, y_e_old, f_dn_e, Q_lat, rad_dn, fw_dn, n0, val_off, n2) in exp_cache.items():
             tp_tr = tok_pos[:n0]
@@ -557,72 +559,173 @@ def _process_moe_slab_stage2a(
             proj_coeff = (we_tr / sum_w2_tok[tp_tr]).clamp_max(2.0).unsqueeze(-1)
             y_e_tgt = ye_tr + 0.5 * proj_coeff * (yf[tp_tr] - y_cur_old[tp_tr])
 
-            sc_new_i16, mse0, mse1 = solve_frozen_codes_joint_scales_gpu(
-                Q_lat, f_dn_e["scales_i16"], f_dn_e["row_scale"], f_dn_e["col_scale"],
-                rad_dn, fw_dn, sw_tr, y_e_tgt, ridge=ridge_scales,
-            )
-            if mse1 < mse0 * 0.999:
-                if n2 > 0:
-                    W_dn_new = reconstruct_twisted_e8_weight_gpu(
-                        Q_lat, sc_new_i16, f_dn_e["row_scale"], f_dn_e["col_scale"], rad_dn, fw_dn
-                    )
-                    y_e_val_new = sw[val_off:] @ W_dn_new.T
-                    y_cur_val_new.index_add_(
-                        0, tok_pos[val_off:] - n_tr,
-                        (y_e_val_new - y_e_old[val_off:]) * w_e_tok[val_off:].unsqueeze(-1),
-                    )
-                    del W_dn_new, y_e_val_new
-                accepted_gpu.append((e_id, sc_new_i16.reshape(-1), f_dn_e))
+            # Wave-5 QO-5: Exact w_e^2-weighted Pass 2A (+95% unseen MSE drop!) with unit-RMS normalization & Kish n_eff_2a guard!
+            we_clean = torch.nan_to_num(we_tr, nan=0.0, posinf=0.0, neginf=0.0).clamp_min(0.0)
+            w2_tr = (we_clean * we_clean).to(torch.float64)
+            w2_s, w4_s = torch.stack((w2_tr.sum(), (w2_tr * w2_tr).sum())).cpu().tolist()
+            n_eff_2a = (w2_s * w2_s) / w4_s if (math.isfinite(w2_s) and math.isfinite(w4_s) and w4_s > 1.0e-30) else 0.0
+            is_t512 = bool(f_dn_e["is_tile512"])
+            is_t512_512 = is_t512 and (int(f_dn_e["hdr"]["cols"]) == 512)
+            if is_t512_512:
+                if n_eff_2a < 16.0:
+                    continue
+            else:
+                n_sc_e = (int(f_dn_e["hdr"]["bpr"]) // 8) if is_t512 else int(f_dn_e["hdr"]["bpr"])
+                if n_eff_2a < float(scale_solver_min_tokens(n_sc_e, is_t512)):
+                    continue
+            w_norm = we_clean * torch.rsqrt((we_clean * we_clean).mean().clamp_min(1.0e-12))
+            sw_tr_w = sw_tr * w_norm.unsqueeze(-1)
+            y_e_tgt_w = y_e_tgt * w_norm.unsqueeze(-1)
 
-        layer_mse_new = float(((yf_val - y_cur_val_new) ** 2).mean().item())
-        # Drain prior layer's slab + current layer's non-MoE writes before packing new_slab (bounds RAM <= 1 slab & propagates errors!)
+            if is_t512_512:
+                assert f_dn_e["row_m_i16"] is not None and f_dn_e["row_e_i16"] is not None
+                rm_new, re_new, sc_new_i16, mse0, mse1 = solve_frozen_codes_tile512_row_scales_gpu(
+                    Q_lat, f_dn_e["row_m_i16"], f_dn_e["row_e_i16"], f_dn_e["scales_i16"],
+                    f_dn_e["col_scale"], rad_dn, fw_dn, sw_tr_w, y_e_tgt_w, ridge=ridge_scales,
+                )
+                if mse1 < mse0 * 0.999:
+                    rs_new = _sanitize_f32_c11(torch.ldexp(rm_new.view(torch.float16).to(torch.float64), re_new.to(torch.int64)))
+                    W_dn_new = reconstruct_lattice_weight_gpu(
+                        Q_lat, sc_new_i16, rs_new, f_dn_e["col_scale"], rad_dn, fw_dn, is_tile512=True
+                    )
+                    y_e_tr_new = sw_tr @ W_dn_new.T
+                    y_tr_2a.index_add_(0, tp_tr, (y_e_tr_new - ye_tr) * we_tr.unsqueeze(-1))
+                    if n2 > 0:
+                        y_e_val_new = sw[val_off:] @ W_dn_new.T
+                        y_val_2a.index_add_(
+                            0, tok_pos[val_off:] - n_tr,
+                            (y_e_val_new - y_e_old[val_off:]) * w_e_tok[val_off:].unsqueeze(-1),
+                        )
+                        del y_e_val_new
+                    del W_dn_new, y_e_tr_new, rs_new
+                    accepted_gpu.append((e_id, True, sc_new_i16.reshape(-1), rm_new, re_new, f_dn_e))
+            else:
+                sc_new_i16, mse0, mse1 = solve_frozen_codes_joint_scales_gpu(
+                    Q_lat, f_dn_e["scales_i16"], f_dn_e["row_scale"], f_dn_e["col_scale"],
+                    rad_dn, fw_dn, sw_tr_w, y_e_tgt_w, ridge=ridge_scales, is_tile512=is_t512,
+                )
+                if mse1 < mse0 * 0.999:
+                    W_dn_new = reconstruct_lattice_weight_gpu(
+                        Q_lat, sc_new_i16, f_dn_e["row_scale"], f_dn_e["col_scale"], rad_dn, fw_dn, is_tile512=is_t512
+                    )
+                    y_e_tr_new = sw_tr @ W_dn_new.T
+                    y_tr_2a.index_add_(0, tp_tr, (y_e_tr_new - ye_tr) * we_tr.unsqueeze(-1))
+                    if n2 > 0:
+                        y_e_val_new = sw[val_off:] @ W_dn_new.T
+                        y_val_2a.index_add_(
+                            0, tok_pos[val_off:] - n_tr,
+                            (y_e_val_new - y_e_old[val_off:]) * w_e_tok[val_off:].unsqueeze(-1),
+                        )
+                        del y_e_val_new
+                    del W_dn_new, y_e_tr_new
+                    accepted_gpu.append((e_id, False, sc_new_i16.reshape(-1), None, None, f_dn_e))
+
+        mse_2a = float(((yf_val - y_val_2a) ** 2).mean().item()) if accepted_gpu else mse_base
+
+        # Pass 2B: Strongly overdetermined FP64 Thin-SVD GCV residual absorption into `shared_expert.down_proj`
+        # Computes FP64 thin SVD ONCE per layer and evaluates REAL C11 re-encode across BOTH 2B-only and 2A+2B!
+        mse_2b_only = float("inf")
+        blob_sd_2b_only: Optional[bytearray] = None
+        mse_2a2b = float("inf")
+        blob_sd_2a2b: Optional[bytearray] = None
+        if enable_shared_absorb and has_shared_trip and S_sh_all is not None and Wd_s0 is not None:
+            hdr_sd = hdr_map[(E, SCAR_MOE_PROJ_SHARED_DOWN)]
+            S_tr = S_sh_all[:n_tr]
+            S_val = S_sh_all[n_tr:]
+            sh_inter = int(S_tr.shape[1])
+            if int(S_tr.shape[0]) >= max(sh_inter + 64, 128) and int(hdr_sd["codec_mode"]) == SCAR_SCI2D_CODEC_INT4_BLK64:
+                svd_cache_2b = torch.linalg.svd(_sanitize_f32_c11(S_tr).to(torch.float64), full_matrices=False)
+                # Exact symmetric PSD train-only `H_sh_tr = (S_tr^T S_tr) / sum(g_sh^2)` in FP64 from cached SVD!
+                _, sig_2b, Vh_2b = svd_cache_2b
+                H_sh_tr = ((Vh_2b.T * ((sig_2b * sig_2b) / max(1.0e-12, sh_g2_tr))) @ Vh_2b).to(torch.float32)
+                if int(hdr_sd["scar_rank"]) > 0 or int(hdr_sd["num_spikes"]) > 0:
+                    sh_imp_col = torch.sqrt((S_tr * S_tr).mean(dim=0).clamp_min(1.0e-24))
+                y_sh_val0 = S_val @ Wd_s0.T
+
+                # Candidate (i): 2B-only (absorbs Stage-1 residual directly!)
+                W_cand_b = _solve_shared_down_gcv_absorption(S_tr, yf_tr - y_cur_old[:n_tr], Wd_s0, svd_cache=svd_cache_2b)
+                if W_cand_b is not None:
+                    blob_sd_2b_only, W_dec_b = _reencode_shared_down_matching_stage1(
+                        codec, W_cand_b, hdr_sd, sh_imp_col, H_phys_opt=H_sh_tr, n_eff_oas=sh_neff_tr,
+                    )
+                    y_val_2b = y_cur_old[n_tr:] + (S_val @ W_dec_b.T - y_sh_val0)
+                    mse_2b_only = float(((yf_val - y_val_2b) ** 2).mean().item())
+                    del W_cand_b, W_dec_b, y_val_2b
+
+                # Candidate (ii): 2A+2B (absorbs post-2A residual when Pass 2A produced updates!)
+                if accepted_gpu:
+                    W_cand_ab = _solve_shared_down_gcv_absorption(S_tr, yf_tr - y_tr_2a, Wd_s0, svd_cache=svd_cache_2b)
+                    if W_cand_ab is not None:
+                        blob_sd_2a2b, W_dec_ab = _reencode_shared_down_matching_stage1(
+                            codec, W_cand_ab, hdr_sd, sh_imp_col, H_phys_opt=H_sh_tr, n_eff_oas=sh_neff_tr,
+                        )
+                        y_val_ab = y_val_2a + (S_val @ W_dec_ab.T - y_sh_val0)
+                        mse_2a2b = float(((yf_val - y_val_ab) ** 2).mean().item())
+                        del W_cand_ab, W_dec_ab, y_val_ab
+                del svd_cache_2b, H_sh_tr
+
+        # Strict 4-Way Unseen Validation Gate: pick global minimum < 0.9999 * mse_base!
+        outcomes = [
+            (mse_base, "base"),
+            (mse_2a if (accepted_gpu and math.isfinite(mse_2a)) else float("inf"), "2A"),
+            (mse_2b_only if (blob_sd_2b_only is not None and math.isfinite(mse_2b_only)) else float("inf"), "2B"),
+            (mse_2a2b if (accepted_gpu and blob_sd_2a2b is not None and math.isfinite(mse_2a2b)) else float("inf"), "2A+2B"),
+        ]
+        best_mse, winner = min(outcomes, key=lambda x: x[0])
+        if winner != "base" and not (math.isfinite(best_mse) and best_mse < mse_base * 0.9999):
+            winner = "base"
+            best_mse = mse_base
+
         for wf in pending_writes:
             wf.result()
         pending_writes.clear()
 
-        if accepted_gpu and math.isfinite(layer_mse_new) and layer_mse_new < layer_mse_old * 0.9999:
-            n_ref = len(accepted_gpu)
-            # 1 batched D2H transfer for ALL accepted experts (zero wasted packing on rejected layers!)
-            all_same = all(sc.shape == accepted_gpu[0][1].shape for _, sc, _ in accepted_gpu)
-            if all_same and n_ref > 1:
-                sc_cpu_all = torch.stack([sc for _, sc, _ in accepted_gpu], dim=0).cpu()
-                sc_cpu_list = [sc_cpu_all[i] for i in range(n_ref)]
-            else:
-                sc_cpu_list = [sc.cpu() for _, sc, _ in accepted_gpu]
-            for (e_id, _, f_acc), sc_cpu in zip(accepted_gpu, sc_cpu_list):
-                hdr_dn = f_acc["hdr"]
-                cand_futs[e_id] = pack_pool.submit(
-                    codec.pack_precomputed_sc2d,
-                    hdr_dn["rows"], hdr_dn["cols"],
-                    hdr_dn["codec_mode"], hdr_dn["subflags2d"],
-                    f_acc["row_m_mv"], f_acc["row_e_mv"],
-                    f_acc["col_m_mv"], f_acc["col_e_mv"],
-                    f_acc["codes_mv"], sc_cpu, f_acc["rot_mv"],
-                )
-            for e_id, fut in cand_futs.items():
-                blob_map[(e_id, SCAR_MOE_PROJ_DOWN)] = fut.result()
+        if winner != "base":
+            use_2a = winner in ("2A", "2A+2B")
+            use_2b = winner in ("2B", "2A+2B")
+            n_ref = len(accepted_gpu) if use_2a else 0
+            if use_2a and accepted_gpu:
+                for e_id, upd_row_sc, sc_gpu, rm_gpu, re_gpu, f_acc in accepted_gpu:
+                    hdr_dn = f_acc["hdr"]
+                    sc_cpu = sc_gpu.cpu()
+                    rm_arg = rm_gpu.cpu() if (upd_row_sc and rm_gpu is not None) else f_acc["row_m_mv"]
+                    re_arg = re_gpu.cpu() if (upd_row_sc and re_gpu is not None) else f_acc["row_e_mv"]
+                    cand_futs[e_id] = pack_pool.submit(
+                        codec.pack_precomputed_sc2d,
+                        int(hdr_dn["rows"]), int(hdr_dn["cols"]),
+                        int(hdr_dn["codec_mode"]), int(hdr_dn["subflags2d"]),
+                        rm_arg, re_arg,
+                        f_acc["col_m_mv"], f_acc["col_e_mv"],
+                        f_acc["codes_mv"], sc_cpu, f_acc["rot_mv"],
+                    )
+                for e_id, fut in cand_futs.items():
+                    blob_map[(e_id, SCAR_MOE_PROJ_DOWN)] = fut.result()
+            if use_2b:
+                chosen_sd = blob_sd_2a2b if (winner == "2A+2B") else blob_sd_2b_only
+                assert chosen_sd is not None
+                blob_map[(E, SCAR_MOE_PROJ_SHARED_DOWN)] = chosen_sd
+
             repacked = [(int(em.expert_id), int(em.proj_kind), blob_map[(int(em.expert_id), int(em.proj_kind))]) for em in entries_meta]
-            # Inner blobs already validated in parallel on pack_pool + C11-self-validated on newly packed down_proj!
             new_slab = codec.pack_moe_slab(E, int(sh.has_shared), K, repacked, d_model=D, verify_inner=False)
             print(
-                f"  [Stage 2A] Layer {l_idx:2d}/{L - 1} ACCEPTED {n_ref}/{len(exp_cache)} eligible experts "
-                f"in {time.perf_counter() - tl:.1f}s | held-out MLP MSE: {layer_mse_old:.5e} -> {layer_mse_new:.5e}"
+                f"  [Stage 2A] Layer {l_idx:2d}/{L - 1} ACCEPTED [{winner}] (exp={n_ref}/{len(exp_cache)}, sh={int(use_2b)}) "
+                f"in {time.perf_counter() - tl:.1f}s | unseen MLP MSE: {mse_base:.5e} -> {best_mse:.5e}"
             )
             pending_writes.append(write_pool.submit(
                 writer.append, l_idx, sub_id, kind, int(td.rows), int(td.cols), new_slab, int(td.aux0),
                 verify_inner=False,
             ))
-            return 1, n_ref, twisted_seen
+            return 1, n_ref, int(use_2b), lat_seen
 
         print(
             f"  [Stage 2A] Layer {l_idx:2d}/{L - 1} KEPT Stage-1 verbatim "
-            f"({time.perf_counter() - tl:.1f}s | held-out MLP MSE: {layer_mse_old:.5e} vs {layer_mse_new:.5e})"
+            f"({time.perf_counter() - tl:.1f}s | unseen MLP MSE: {mse_base:.5e} vs 2A={mse_2a:.5e} 2B={mse_2b_only:.5e})"
         )
         pending_writes.append(write_pool.submit(
             writer.append, l_idx, sub_id, kind, int(td.rows), int(td.cols),
             mv.ptr_at(off, blen), int(td.aux0), blen, verify_inner=False,
         ))
-        return 0, 0, twisted_seen
+        return 0, 0, 0, lat_seen
     finally:
         for fut in hdr_futs.values():
             if not fut.cancel():
@@ -651,31 +754,23 @@ def run_stage2a_distill(
     out_qw4: str,
     cache_dir: str,
     ridge_scales: float = 1.0e-2,
-    ridge_router: float = 1.0e-2,
-    refine_routers: bool = False,
-    refine_final_norm: bool = False,
+    enable_shared_absorb: bool = True,
     device: Optional[torch.device] = None,
 ) -> str:
     """
-    Stage-2A Continuous-Parameter Refinement on frozen Twisted-E8 codes (zero STE, zero HF teacher!).
-    Enforces:
+    Stage-2A Continuous-Parameter Refinement on frozen lattice codes (Modes 3..9, Block-64 & SCALE_TILE512!):
       - Upfront anchors-vs-header schema validation + input CRC32 + per-blob C11 Law-1 + raw validation.
-      - Descriptor-order-independent `moe_gate` pre-pass.
-      - Validation-only (`tok_pos >= n_tr`) `y_e_new` evaluation (-80% dead FLOPs!) + TRUE full-layer
-        held-out MLP MSE monotonicity gate + cancel on reject!
+      - Honors exact disjoint `val_start_idx` from Stage-1 calibration.
+      - Pass 2A (routed `down_proj` scales) + Pass 2B (`shared_expert.down_proj` FP64 thin-SVD GCV absorption)
+        with strict 4-way post-C11 unseen validation monotonicity gate!
     """
     if device is None:
         device = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
     t0 = time.perf_counter()
 
     anchors_path = os.path.join(cache_dir, DISTILL_ANCHORS_FILE)
-    distill_path = os.path.join(cache_dir, DISTILL_TOP128_FILE)
     anchors = torch.load(anchors_path, map_location="cpu", weights_only=True)
-    distill = torch.load(distill_path, map_location="cpu", weights_only=True) if os.path.isfile(distill_path) else None
-
-    e8_lut = load_e8_lut_gpu(codec, device)
-    Q_mats = build_twisted_q_matrices(device)
-    U2_raw, U3_raw = precompute_twisted_dictionaries(e8_lut, Q_mats)
+    ctx = build_lattice_gpu_ctx(codec, device)
     pack_workers = max(2, min(6, os.cpu_count() or 4))
 
     with Qw4MmapViewCtx(codec, in_qw4, verify_crc=True) as mv:
@@ -687,77 +782,27 @@ def run_stage2a_distill(
         K = int(hdr.moe_top_k)
         descs = mv.get_descs()
 
-        # Fail-closed schema verification of anchors cache against SCARQW41 header!
         for k_name, expected in (("num_layers", L), ("d_model", D), ("num_experts", E), ("moe_top_k", K)):
             got_v = int(anchors.get(k_name, -1))
             if got_v != expected:
                 raise ValueError(f"Distill anchors metadata mismatch on '{k_name}': cache={got_v} vs qw4={expected}")
         if len(anchors.get("x_mlp", ())) != L or len(anchors.get("y_mlp", ())) != L:
             raise ValueError(f"Distill anchors x_mlp/y_mlp list length must equal num_layers={L}!")
-        print(f"[Stage 2A] Verified CRC32 & opened {in_qw4} ({mv.byte_len / (1024 ** 3):.2f} GiB) | L={L} D={D} V={V} E={E} K={K}")
+        val_starts = anchors.get("val_start_idx", None)
+        print(
+            f"[Stage 2A] Verified CRC32 & opened {in_qw4} ({mv.byte_len / (1024 ** 3):.2f} GiB) | "
+            f"L={L} D={D} V={V} E={E} K={K} | shared_absorb={enable_shared_absorb}"
+        )
 
-        lm_head_td = next((d for d in descs if int(d.layer_idx) == SCAR_QW4_ROOT_LAYER and int(d.sub_id) == SCAR_QW4_SUB_LM_HEAD), None)
-        has_final_norm = any(int(d.layer_idx) == SCAR_QW4_ROOT_LAYER and int(d.sub_id) == SCAR_QW4_SUB_FINAL_NORM for d in descs)
-        if refine_final_norm and not has_final_norm:
-            print("[Stage 2A] NOTE: --refine-final-norm requested, but model has no SCAR_QW4_SUB_FINAL_NORM (uses hyper_connection_mixer); skipping.")
-        elif refine_final_norm and distill is None:
-            print(f"[Stage 2A] WARNING: --refine-final-norm requested, but '{distill_path}' is missing; skipping.")
         moe_gate_by_layer = {int(d.layer_idx): d for d in descs if int(d.sub_id) == SCAR_QW4_SUB_MOE_GATE}
         shared_gate_by_layer = {int(d.layer_idx): d for d in descs if int(d.sub_id) == SCAR_QW4_SUB_MOE_SHARED_GATE}
-
-        # Pre-pass: Descriptor-order-independent `moe_gate` refinement with read-before-use C11 raw validation!
-        refined_gates_gpu: Dict[int, torch.Tensor] = {}
-        refined_gates_bytes: Dict[int, bytes] = {}
-        refined_routers_total = 0
-        if refine_routers:
-            has_tg = anchors.get("has_teacher_gate", [False] * L)
-            for l_idx, gtd in sorted(moe_gate_by_layer.items()):
-                if (
-                    l_idx >= L
-                    or l_idx >= len(has_tg)
-                    or not has_tg[l_idx]
-                    or int(gtd.kind) != SCAR_QW4_TKIND_RAW_FP16
-                    or int(gtd.rows) != E
-                    or int(gtd.cols) != D
-                ):
-                    continue
-                x_anc = anchors["x_mlp"][l_idx]
-                tids_anc = anchors["topk_ids"][l_idx]
-                tw_anc = anchors["topk_w"][l_idx]
-                if x_anc.numel() == 0 or tids_anc.numel() == 0:
-                    continue
-                if (
-                    x_anc.ndim != 2 or int(x_anc.shape[1]) != D
-                    or tids_anc.ndim != 2 or int(tids_anc.shape[0]) != int(x_anc.shape[0]) or int(tids_anc.shape[1]) != K
-                    or tw_anc.shape != tids_anc.shape
-                ):
-                    raise ValueError(f"Layer {l_idx}: malformed anchor shapes for router refinement")
-                if int(tids_anc.min().item()) < 0 or int(tids_anc.max().item()) >= E:
-                    raise ValueError(f"Layer {l_idx}: topk_ids out of range [0, {E}) in anchor cache")
-                g_mv = mv.memoryview_at(int(gtd.byte_offset), int(gtd.byte_len))
-                try:
-                    codec.validate_raw_tensor_bytes(g_mv, int(gtd.rows), int(gtd.cols), SCAR_QW4_TKIND_RAW_FP16)
-                    w_g0 = _from_ro_buffer(g_mv, dtype=torch.float16).reshape(int(gtd.rows), int(gtd.cols)).to(device=device, dtype=torch.float32)
-                finally:
-                    g_mv.release()
-                w_g1, l0, l1 = align_moe_gate_topk_tsallis15_gpu(
-                    w_g0,
-                    x_anc.to(device=device, dtype=torch.float32),
-                    tids_anc.to(device=device, dtype=torch.long),
-                    tw_anc.to(device=device, dtype=torch.float32),
-                    ridge=ridge_router, steps=40,
-                )
-                if l1 < l0 - 1.0e-6:
-                    refined_routers_total += 1
-                    refined_gates_gpu[l_idx] = w_g1
-                    refined_gates_bytes[l_idx] = f32_to_f16_finite_bytes(w_g1)
 
         os.makedirs(os.path.dirname(os.path.abspath(out_qw4)), exist_ok=True)
         refined_experts_total = 0
         refined_layers_total = 0
-        twisted_experts_seen = 0
+        shared_absorbed_total = 0
+        lattice_experts_seen = 0
 
-        # LIFO-safe nesting: write_pool(1) joins BEFORE writer.__exit__ commits/aborts, which finishes BEFORE mv.__exit__!
         with ThreadPoolExecutor(max_workers=pack_workers) as pack_pool:
             with Qw4StreamWriterCtx(
                 codec, out_qw4, int(hdr.flags), D, L, V, E, K, max_descriptors=max(4096, len(descs) + 16)
@@ -772,47 +817,6 @@ def run_stage2a_distill(
                             sub_id = int(td.sub_id)
                             kind = int(td.kind)
 
-                            # 1. Optional root final_norm refinement
-                            if (
-                                refine_final_norm
-                                and l_idx == SCAR_QW4_ROOT_LAYER
-                                and sub_id == SCAR_QW4_SUB_FINAL_NORM
-                                and kind == SCAR_QW4_TKIND_RAW_FP32
-                                and distill is not None
-                                and distill.get("h_pre_norm") is not None
-                                and lm_head_td is not None
-                                and int(lm_head_td.kind) == SCAR_QW4_TKIND_RAW_FP16
-                            ):
-                                fn_mv = mv.memoryview_at(off, blen)
-                                lm_mv = mv.memoryview_at(int(lm_head_td.byte_offset), int(lm_head_td.byte_len))
-                                try:
-                                    codec.validate_raw_tensor_bytes(fn_mv, int(td.rows), int(td.cols), SCAR_QW4_TKIND_RAW_FP32)
-                                    codec.validate_raw_tensor_bytes(lm_mv, V, D, SCAR_QW4_TKIND_RAW_FP16)
-                                    w_norm0 = _from_ro_buffer(fn_mv, dtype=torch.float32).clone()
-                                    w_lm = _from_ro_buffer(lm_mv, dtype=torch.float16).reshape(V, D).to(device=device, copy=True)
-                                finally:
-                                    fn_mv.release()
-                                    lm_mv.release()
-                                w_norm_new, l0, l1 = _refine_final_norm_tsallis15(
-                                    w_norm0, w_lm, distill["h_pre_norm"], distill["top128_ids"], distill["top128_probs"]
-                                )
-                                del w_lm
-                                print(f"  [Stage 2A] final_norm Tsallis-1.5 L_FY: {l0:.5f} -> {l1:.5f}")
-                                pending_writes.append(write_pool.submit(
-                                    writer.append, l_idx, sub_id, kind, int(td.rows), int(td.cols),
-                                    w_norm_new.numpy().astype("<f4").tobytes(), int(td.aux0),
-                                ))
-                                continue
-
-                            # 2. Emit pre-refined moe_gate if improved in pre-pass
-                            if sub_id == SCAR_QW4_SUB_MOE_GATE and l_idx in refined_gates_bytes:
-                                pending_writes.append(write_pool.submit(
-                                    writer.append, l_idx, sub_id, kind, int(td.rows), int(td.cols),
-                                    refined_gates_bytes[l_idx], int(td.aux0),
-                                ))
-                                continue
-
-                            # 3. EVERY LAYER_MOE_SLAB descriptor: reject non-canonical & validate all inner SC2D blobs!
                             if kind == SCAR_QW4_TKIND_LAYER_MOE_SLAB:
                                 if sub_id != SCAR_QW4_SUB_MOE_SLAB or l_idx >= L:
                                     raise ValueError(
@@ -821,23 +825,23 @@ def run_stage2a_distill(
                                 x_anc = anchors["x_mlp"][l_idx]
                                 y_anc = anchors["y_mlp"][l_idx]
                                 gate_td = moe_gate_by_layer.get(l_idx)
+                                vs_l = int(val_starts[l_idx]) if (val_starts is not None and l_idx < len(val_starts)) else None
                                 valid_anc = (
                                     x_anc.ndim == 2 and int(x_anc.shape[1]) == D
                                     and y_anc.shape == x_anc.shape and int(x_anc.shape[0]) >= 64
                                     and gate_td is not None
                                 )
                                 if valid_anc:
-                                    dl, de, dt = _process_moe_slab_stage2a(
+                                    dl, de, ds, dt = _process_moe_slab_stage2a(
                                         codec, mv, writer, pack_pool, write_pool, pending_writes, td, l_idx, L, D, E, K,
-                                        x_anc, y_anc, gate_td, shared_gate_by_layer.get(l_idx),
-                                        refined_gates_gpu.get(l_idx), e8_lut, U2_raw, U3_raw,
-                                        ridge_scales, device,
+                                        x_anc, y_anc, vs_l, gate_td, shared_gate_by_layer.get(l_idx),
+                                        ctx, ridge_scales, enable_shared_absorb, device,
                                     )
                                     refined_layers_total += dl
                                     refined_experts_total += de
-                                    twisted_experts_seen += dt
+                                    shared_absorbed_total += ds
+                                    lattice_experts_seen += dt
                                     continue
-                                # Even anchor-skipped slabs get full parallel C11 Law-1 + CRC32 + routed/shared shape validation!
                                 skip_mv = mv.memoryview_at(off, blen)
                                 try:
                                     codec.validate_moe_slab_inner_blobs(skip_mv, l_idx, D, E, executor=pack_pool)
@@ -849,7 +853,6 @@ def run_stage2a_distill(
                                 ))
                                 continue
 
-                            # All untouched tensors copied verbatim ZERO-COPY on FIFO write_pool(1) (100% overlap!)
                             pending_writes.append(write_pool.submit(
                                 writer.append, l_idx, sub_id, kind, int(td.rows), int(td.cols),
                                 mv.ptr_at(off, blen), int(td.aux0), blen,
@@ -862,14 +865,14 @@ def run_stage2a_distill(
                             wf.cancel()
                         raise
 
-    if twisted_experts_seen == 0:
-        print("[Stage 2A] WARNING: 0 clean Twisted-E8 routed experts were found in input file (all slabs copied verbatim).")
+    if lattice_experts_seen == 0:
+        print("[Stage 2A] WARNING: 0 clean GPU-lattice routed experts were found in input file (all slabs copied verbatim).")
 
     info = codec.verify_qw4_file(out_qw4, verify_crc=True)
     print(
         f"[Stage 2A] DONE in {(time.perf_counter() - t0) / 60.0:.2f} min | "
         f"refined_layers={refined_layers_total}/{L} | refined_experts={refined_experts_total} | "
-        f"refined_routers={refined_routers_total} | "
+        f"shared_absorbed={shared_absorbed_total}/{L} | "
         f"VERIFIED CRC32 OK -> {out_qw4} ({info['total_bytes'] / (1024 ** 3):.2f} GiB)"
     )
     return out_qw4
@@ -902,16 +905,13 @@ def run_stage2a_self_test(lib_path: Optional[str] = None) -> None:
 
         reader = _SafetensorsReader(snap)
         widx = _index_safetensors_weights(reader, L, E)
-        e8_lut = load_e8_lut_gpu(codec, device)
-        Q_mats = build_twisted_q_matrices(device)
-        U2_raw, U3_raw = precompute_twisted_dictionaries(e8_lut, Q_mats)
-        out_paths, writers = _open_apex_writers(codec, s1_dir, ("race4-e8",), widx["qw4_flags"], D, L, V, E, K)
+        ctx = build_lattice_gpu_ctx(codec, device)
+        out_paths, writers = _open_apex_writers(codec, s1_dir, ("vitoria2b-pure",), widx["qw4_flags"], D, L, V, E, K)
 
-        x_a = _det_bf16_mat((256, D), 0.3).to(torch.float32)
+        # Synthetic 768 anchors (614 train / 154 val) so BOTH Pass 2A (TILE512 n0>=48) AND Pass 2B (n_tr >= 576) run!
+        x_a = _det_bf16_mat((768, D), 0.3).to(torch.float32)
         z = x_a @ tensors["model.layers.0.mlp.gate.weight"].to(torch.float32).T
         tw_a, tids_a = moe_route_topk_tsallis15_gpu(z, K)
-        tw_teach = 0.85 * tw_a + 0.15 / float(K)
-        tw_teach = tw_teach / tw_teach.sum(dim=-1, keepdim=True)
 
         y_a = torch.zeros_like(x_a)
         wg_sh = tensors["model.layers.0.mlp.shared_expert.gate_proj.weight"].to(torch.float32)
@@ -933,16 +933,20 @@ def run_stage2a_self_test(lib_path: Optional[str] = None) -> None:
         with ThreadPoolExecutor(max_workers=1) as d_pool, \
              ThreadPoolExecutor(max_workers=2) as p_pool, \
              ThreadPoolExecutor(max_workers=1) as w_pool:
-            _write_root_tensors(reader, widx, writers)
+            _write_root_tensors(
+                reader, widx, writers, codec=codec, lm_head_int4=True, hc_int4=True,
+                H_lm_gpu=torch.eye(D, dtype=torch.float32, device=device), device=device, damp_lm=0.10, max_fb_energy=0.0,
+            )
             wf = _pack_single_layer_apex(
-                0, L, D, E, K, inter, codec, reader, widx, writers, ("race4-e8",),
-                e8_lut, U2_raw, U3_raw, {}, {},
+                0, L, D, E, K, inter, codec, reader, widx, writers, ("vitoria2b-pure",), ctx,
+                {},
                 torch.eye(D, dtype=torch.float32),
                 torch.ones((E, D), dtype=torch.float32),
                 torch.eye(inter, dtype=torch.float32).unsqueeze(0).expand(E, inter, inter).clone(),
-                torch.full((E,), 128, dtype=torch.int64),
-                x_a.to(torch.float16), tids_a.to(torch.int16), tw_teach.to(torch.float16),
-                False, 2, 16, 0.01, d_pool, p_pool, w_pool, None, device,
+                torch.full((E,), 128.0, dtype=torch.float32),
+                2, 16, 0.15, 0.05, d_pool, p_pool, w_pool, None, device,
+                lm_head_int4=True, hc_int4=True, scale_tile512=True, shared_scar_r8=False, enable_cd1=True,
+                H_sh_dn_l=torch.eye(inter, dtype=torch.float32), sh_n_eff_l=256.0, gu_cnt_l=256.0,
             )
             wf.result()
         for w in writers.values():
@@ -951,13 +955,35 @@ def run_stage2a_self_test(lib_path: Optional[str] = None) -> None:
         torch.save({
             "num_layers": L, "d_model": D, "num_experts": E, "moe_top_k": K, "moe_inter": inter,
             "x_mlp": [x_a.to(torch.float16)], "y_mlp": [y_a.to(torch.float16)],
-            "topk_ids": [tids_a.to(torch.int16)], "topk_w": [tw_teach.to(torch.float16)],
-            "has_teacher_gate": [True],
+            "val_start_idx": [614],
         }, os.path.join(cache_dir, DISTILL_ANCHORS_FILE))
 
-        out_s2 = os.path.join(td, "race4_distilled.qw4.scar")
-        run_stage2a_distill(codec, out_paths["race4-e8"], out_s2, cache_dir, refine_routers=True, device=device)
+        out_s2 = os.path.join(td, "vitoria2b_distilled.qw4.scar")
+        run_stage2a_distill(codec, out_paths["vitoria2b-pure"], out_s2, cache_dir, enable_shared_absorb=True, device=device)
         assert os.path.isfile(out_s2)
+
+        # Explicitly verify BOTH Wave-5 H-5D (r=0, sp=0 GPU LDLQ) AND legacy (r=8, sp=8 C11 fallback) in Pass 2B!
+        w_sd_syn = wd_sh.to(device)
+        h_sd_syn = torch.eye(inter, dtype=torch.float32, device=device)
+        sf_base = SCAR_SCI2D_SUBFLAG_FP16_SCALES | SCAR_SCI2D_SUBFLAG_BILATERAL_DEQ | SCAR_SCI2D_SUBFLAG_FWHT_WIDE
+        b_w5, w_w5 = _reencode_shared_down_matching_stage1(
+            codec, w_sd_syn,
+            {"codec_mode": SCAR_SCI2D_CODEC_INT4_BLK64, "subflags2d": sf_base, "scar_rank": 0, "num_spikes": 0},
+            None, H_phys_opt=h_sd_syn, n_eff_oas=256.0,
+        )
+        hw5 = codec.parse_sc2d_header(b_w5)
+        assert int(hw5["scar_rank"]) == 0 and int(hw5["num_spikes"]) == 0 and bool(torch.isfinite(w_w5).all().item())
+        b_leg, w_leg = _reencode_shared_down_matching_stage1(
+            codec, w_sd_syn,
+            {
+                "codec_mode": SCAR_SCI2D_CODEC_INT4_BLK64,
+                "subflags2d": sf_base | SCAR_SCI2D_SUBFLAG_INT4_SCAR,
+                "scar_rank": 8, "num_spikes": 8,
+            },
+            torch.ones(inter, dtype=torch.float32, device=device), H_phys_opt=h_sd_syn, n_eff_oas=256.0,
+        )
+        hleg = codec.parse_sc2d_header(b_leg)
+        assert int(hleg["scar_rank"]) == 8 and int(hleg["num_spikes"]) == 8 and bool(torch.isfinite(w_leg).all().item())
 
         # Forged-outer-CRC negative tests: outer Qw4MmapViewCtx passes, while BOTH verify_qw4_file AND Stage-2A reject!
         from scar_codec_bridge import (
@@ -967,7 +993,7 @@ def run_stage2a_self_test(lib_path: Optional[str] = None) -> None:
             ScarQw4TensorDescV1,
             scar_qw4_make_tensor_id,
         )
-        with open(out_paths["race4-e8"], "rb") as f_in:
+        with open(out_paths["vitoria2b-pure"], "rb") as f_in:
             clean_s1 = f_in.read()
         desc_sz = ctypes.sizeof(ScarQw4TensorDescV1)
 
@@ -977,7 +1003,6 @@ def run_stage2a_self_test(lib_path: Optional[str] = None) -> None:
             b_out = os.path.join(td, f"tampered_out_{tag}.qw4.scar")
             with open(b_in, "wb") as bf:
                 bf.write(mut_buf)
-            # Outer SCARQW41 CRC32 MUST pass (proves forgery reached inner layer!)
             with Qw4MmapViewCtx(codec, b_in, verify_crc=True):
                 pass
             v_rej = False
@@ -1010,7 +1035,7 @@ def run_stage2a_self_test(lib_path: Optional[str] = None) -> None:
         assert tampered_d, "Expected at least one dense SCAR_QW4_TKIND_SC2D_BLOB in synthetic Stage-1 output"
         _assert_stage2a_forged_rejected(b_dense, "dense_sc2d")
 
-        # (b) Tampered inner routed expert & (c) shared expert inside LAYER_MOE_SLAB (anchor-active AND anchor-skipped!)
+        # (b) Tampered inner routed & (c) shared expert inside LAYER_MOE_SLAB (anchor-active AND anchor-skipped!)
         def _tamper_slab_entry(entry_idx: int) -> bytearray:
             buf_s = bytearray(clean_s1)
             hb_s = ScarQw4HeaderV1.from_buffer(buf_s, 0)
@@ -1042,12 +1067,11 @@ def run_stage2a_self_test(lib_path: Optional[str] = None) -> None:
         torch.save({
             "num_layers": L, "d_model": D, "num_experts": E, "moe_top_k": K, "moe_inter": inter,
             "x_mlp": [x_a[:8].to(torch.float16)], "y_mlp": [y_a[:8].to(torch.float16)],
-            "topk_ids": [tids_a[:8].to(torch.int16)], "topk_w": [tw_teach[:8].to(torch.float16)],
-            "has_teacher_gate": [True],
+            "val_start_idx": [6],
         }, os.path.join(skip_cache, DISTILL_ANCHORS_FILE))
         _assert_stage2a_forged_rejected(_tamper_slab_entry(0), "slab_routed_skipped", c_dir=skip_cache)
 
-        # (d) Non-canonical LAYER_MOE_SLAB descriptor (sub_id != SCAR_QW4_SUB_MOE_SLAB, unique tensor_id in layer 0!)
+        # (d) Non-canonical LAYER_MOE_SLAB descriptor
         b_nc = bytearray(clean_s1)
         hb_nc = ScarQw4HeaderV1.from_buffer(b_nc, 0)
         for di in range(int(hb_nc.num_descriptors)):
@@ -1061,33 +1085,103 @@ def run_stage2a_self_test(lib_path: Optional[str] = None) -> None:
         del hb_nc
         _assert_stage2a_forged_rejected(b_nc, "slab_noncanon_subid")
 
-        w_lm_t = tensors["lm_head.weight"].to(device=device, dtype=torch.float16)
-        h_t = x_a[:64].to(device=device, dtype=torch.float16)
-        z_t = torch.matmul(sat_rms_unit_2e_gpu(h_t.to(torch.float32)).to(torch.float16), w_lm_t.T).to(torch.float32)
-        p_t, _ = tsallis15_entmax_gpu(z_t, dim=-1)
-        tp, ti = torch.topk(p_t, k=min(128, V), dim=-1)
-        w_ref, l0, l1 = _refine_final_norm_tsallis15(torch.zeros(D), w_lm_t, h_t.cpu(), ti.to(torch.int32).cpu(), tp.to(torch.float16).cpu())
-        assert l1 <= l0 + 1e-6 and float(w_ref.abs().max().item()) < 0.1
+        # (e) Forged LayerMoESlab structural cases (bad magic, has_shared=2, dup entry, overlapping spans):
+        # C11 `scar_qw4_view_bind` ALREADY rejects these fail-closed (RuntimeError) before Stage-2A opens output,
+        # AND Python `validate_moe_slab_structure` rejects raw forged slabs directly with ValueError!
+        def _assert_structural_slab_forged_rejected(mut_buf: bytearray, tag: str) -> None:
+            _forge_qw4_outer_crcs(mut_buf)
+            b_in = os.path.join(td, f"tampered_{tag}.qw4.scar")
+            b_out = os.path.join(td, f"tampered_out_{tag}.qw4.scar")
+            with open(b_in, "wb") as bf:
+                bf.write(mut_buf)
+            for fn_name, fn_call in (
+                ("verify_qw4_file", lambda: codec.verify_qw4_file(b_in, verify_crc=True)),
+                ("run_stage2a_distill", lambda: run_stage2a_distill(codec, b_in, b_out, cache_dir, enable_shared_absorb=False, device=device)),
+            ):
+                rej = False
+                try:
+                    fn_call()
+                except (ValueError, RuntimeError):
+                    rej = True
+                assert rej, f"{fn_name} failed to reject forged structural slab '{tag}'!"
+            assert not os.path.exists(b_out), f"Failed Stage-2A run left partial output for '{tag}'!"
 
-    print("[stage2a_distill_apex] --self-test PASS (Law-1 Inner SC2D + Order-Independent Router + Val-Only Gate + Sparse FinalNorm OK!)")
+        raw_slab_clean: Optional[bytes] = None
+        hb_raw = ScarQw4HeaderV1.from_buffer_copy(clean_s1[:ctypes.sizeof(ScarQw4HeaderV1)])
+        for di in range(int(hb_raw.num_descriptors)):
+            td_r = ScarQw4TensorDescV1.from_buffer_copy(
+                clean_s1[int(hb_raw.desc_offset) + di * desc_sz:int(hb_raw.desc_offset) + (di + 1) * desc_sz]
+            )
+            if int(td_r.kind) == SCAR_QW4_TKIND_LAYER_MOE_SLAB:
+                raw_slab_clean = clean_s1[int(td_r.byte_offset):int(td_r.byte_offset) + int(td_r.byte_len)]
+                break
+        assert raw_slab_clean is not None
+
+        def _mut_slab_and_check(f_tag: str, mut_slab_fn: Any) -> None:
+            # Direct unit check of validate_moe_slab_structure -> ValueError
+            sb_raw = bytearray(raw_slab_clean)
+            mut_slab_fn(sb_raw)
+            py_rej = False
+            try:
+                validate_moe_slab_structure(sb_raw, 0, E)
+            except ValueError:
+                py_rej = True
+            assert py_rej, f"validate_moe_slab_structure failed to reject '{f_tag}'!"
+            # End-to-end container check -> fail-closed with zero partial output
+            b_sh = bytearray(clean_s1)
+            hb_sh = ScarQw4HeaderV1.from_buffer(b_sh, 0)
+            for di in range(int(hb_sh.num_descriptors)):
+                td_sh = ScarQw4TensorDescV1.from_buffer(b_sh, int(hb_sh.desc_offset) + di * desc_sz)
+                if int(td_sh.kind) == SCAR_QW4_TKIND_LAYER_MOE_SLAB:
+                    so = int(td_sh.byte_offset)
+                    b_sh[so:so + int(td_sh.byte_len)] = sb_raw
+                    del td_sh
+                    break
+                del td_sh
+            del hb_sh
+            _assert_structural_slab_forged_rejected(b_sh, f_tag)
+
+        def _m_dup_s2(sb: bytearray) -> None:
+            sh_d = ScarMoeSlabHeaderV1.from_buffer_copy(sb[:_SLAB_HDR_BYTES])
+            eo = int(sh_d.entries_offset)
+            em0 = ScarMoeExpertEntry.from_buffer_copy(sb[eo:eo + _SLAB_ENT_BYTES])
+            em1 = ScarMoeExpertEntry.from_buffer(sb, eo + _SLAB_ENT_BYTES)
+            em1.expert_id = em0.expert_id
+            em1.proj_kind = em0.proj_kind
+
+        def _m_overlap_s2(sb: bytearray) -> None:
+            sh_d = ScarMoeSlabHeaderV1.from_buffer_copy(sb[:_SLAB_HDR_BYTES])
+            eo = int(sh_d.entries_offset)
+            em0 = ScarMoeExpertEntry.from_buffer_copy(sb[eo:eo + _SLAB_ENT_BYTES])
+            em1 = ScarMoeExpertEntry.from_buffer(sb, eo + _SLAB_ENT_BYTES)
+            em1.rel_offset = em0.rel_offset
+            em1.byte_len = em0.byte_len
+
+        _mut_slab_and_check("slab_bad_magic", lambda sb: setattr(ScarMoeSlabHeaderV1.from_buffer(sb, 0), "magic", b"FORGED00"))
+        _mut_slab_and_check("slab_bad_has_shared", lambda sb: setattr(ScarMoeSlabHeaderV1.from_buffer(sb, 0), "has_shared", 2))
+        _mut_slab_and_check("slab_dup_entry", _m_dup_s2)
+        _mut_slab_and_check("slab_overlap_span", _m_overlap_s2)
+
+    print("[stage2a_distill_apex] --self-test PASS (Modes 3..9 + SCALE_TILE512 + Pass 2A/2B 4-Way Gate + Law-1 CRC32 OK!)")
 
 
 def main() -> None:
-    ap = argparse.ArgumentParser(description="Colab A100/G4 Stage-2A Frozen-Code Apex Continuous Refinement")
+    ap = argparse.ArgumentParser(description="Colab A100/G4 Stage-2A Frozen-Code Compact v3 / Apex Refinement")
     ap.add_argument("--self-test", action="store_true")
-    ap.add_argument("--in-qw4", default="/content/apex_out/qwen4_35b_apex_race4_e8_init.qw4.scar")
-    ap.add_argument("--out-qw4", default="/content/apex_out/qwen4_35b_apex_race4_e8_distilled.qw4.scar")
+    ap.add_argument("--in-qw4", default="/content/apex_out/qwen4_35b_compact_v3_vitoria1.qw4.scar")
+    ap.add_argument("--out-qw4", default="/content/apex_out/qwen4_35b_compact_v3_vitoria1_distilled.qw4.scar")
     ap.add_argument("--cache-dir", default="/content/stage1_distill_cache")
     ap.add_argument("--drive-dir", default="")
     ap.add_argument("--purge-hf-cache", action="store_true", help="Free ~114 GiB HF+Xet cache before writing Stage-2A output")
     ap.add_argument("--ridge-scales", type=float, default=1.0e-2)
-    ap.add_argument("--ridge-router", type=float, default=1.0e-2)
-    ap.add_argument("--refine-routers", action="store_true", help="Order-independent margin-guarded moe_gate alignment (opt-in)")
-    ap.add_argument("--refine-final-norm", action="store_true", help="Refine SCAR_QW4_SUB_FINAL_NORM if present (opt-in)")
+    ap.add_argument("--shared-absorb", action=argparse.BooleanOptionalAction, default=True,
+                    help="Pass 2B FP64 thin-SVD GCV residual absorption into shared_expert.down_proj (default: enabled)")
     ap.add_argument("--lib-path", default=None)
     args = ap.parse_args()
 
     torch.set_grad_enabled(False)
+    if torch.cuda.is_available():
+        torch.backends.cuda.matmul.allow_tf32 = True
 
     if args.self_test:
         run_stage2a_self_test(args.lib_path)
@@ -1100,8 +1194,6 @@ def main() -> None:
             print(f"[Stage 2A] WARNING: {p_lbl} '{p_val}' is on DriveFS FUSE; copy to local /content/apex_out/ for safe mmap & fast I/O!")
     if not math.isfinite(args.ridge_scales) or args.ridge_scales < 0.0:
         raise ValueError(f"--ridge-scales must be finite and >= 0, got {args.ridge_scales}")
-    if not math.isfinite(args.ridge_router) or args.ridge_router < 0.0:
-        raise ValueError(f"--ridge-router must be finite and >= 0, got {args.ridge_router}")
 
     if args.purge_hf_cache:
         purge_hf_hub_cache(tag="Stage 2A")
@@ -1111,8 +1203,8 @@ def main() -> None:
     verify_gpu_math_against_c11(codec, dev)
     out_p = run_stage2a_distill(
         codec, args.in_qw4, args.out_qw4, args.cache_dir,
-        ridge_scales=args.ridge_scales, ridge_router=args.ridge_router,
-        refine_routers=args.refine_routers, refine_final_norm=args.refine_final_norm,
+        ridge_scales=args.ridge_scales,
+        enable_shared_absorb=args.shared_absorb,
         device=dev,
     )
     if args.drive_dir:
