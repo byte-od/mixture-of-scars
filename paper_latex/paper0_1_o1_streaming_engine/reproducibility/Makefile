@@ -23,7 +23,7 @@ LIBSCAR_TITAN := $(NATIVE_BUILD)/libscar_titan.$(SHARED_EXT)
 RPATH_FLAG := -Wl,-rpath,$(NATIVE_BUILD)
 
 CC ?= cc
-CFLAGS := -std=c11 -O3 -ffp-contract=off -Wall -Wextra -Werror -I$(NATIVE_INC)
+CFLAGS := -std=c11 -O3 -ffp-contract=off -Wall -Wextra -Werror -I$(NATIVE_INC)/core -I$(NATIVE_INC)/codec
 LDFLAGS := $(RPATH_FLAG) -L$(NATIVE_BUILD) -lscar_titan -lscar_codec -lscar_core -lm
 
 UV ?= uv

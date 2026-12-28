@@ -42,7 +42,7 @@
 ## 4. Pré-Validação C99 Local (`< 2s`) Antes de Ciclo Remoto em GPU
 
 Antes de enviar qualquer ajuste matemático (`UVV`, `ATLS`, `Gosset E8`, `Cayley`, `Tsallis-1.5`) para uma bateria remota de ~20 min na GPU:
-1. Escreva um micro-harness C em `<artifactDir>/scratch/` linkado diretamente contra `native/build/libscar_codec.dylib` (`clang -O2 -Inative/include scratch/diag.c native/build/libscar_codec.dylib -Wl,-rpath,native/build -lm`).
+1. Escreva um micro-harness C em `<artifactDir>/scratch/` linkado diretamente contra `native/build/libscar_codec.dylib` e `libscar_core.dylib` (`clang -O2 -Inative/include/core -Inative/include/codec scratch/diag.c native/build/libscar_codec.dylib native/build/libscar_core.dylib -Wl,-rpath,native/build -lm`).
 2. Comprove numericamente o cosseno / MSE / invariante em `< 2s` no macOS antes de comitar.
 
 ---
@@ -92,9 +92,9 @@ Instâncias `G4` (`96 GiB Blackwell`, `~12.35 CU/hr`) e `A100`/`H100` **jamais**
 - **`Blackwell sm_120` (`RTX PRO 6000 96 GiB`, `CUDA 13.0.88`, pós-Fase 2b `9dc8068`):** certificado em **`-Xptxas -O3` nativo** (`118/118` nu, `racecheck` `0` hazards, `0` JIT warmup): `Probe B` (`d=1024, dk=64 reg64, M=12, r_b=4, r_s=16, E=64, K=2, dc=1, p1=0, 3d=0, B=8, T=1024`) executa em **`4.26 s/passo`** (`6.25 GiB VRAM`, `3.07×` sobre `-O0` e **`9.05×` mais bytes/s** que `d=1536, dk=1536 -O0`), com **`77.8%`** do tempo nos 12 ciclos (`Cycles_bwd=2.38 s`, `Cycles_fwd=1.04 s`) e **`20.9%`** no `SCache` Camada 0 (`SCache_bwd=0.56 s`, `SCache_fwd=0.23 s`).
 
 ### 6.3 Orçamento de VRAM Zero-Shadow e Invariância `SCache` $\mathcal{O}(1)$ (`delta_bytes == 0`)
-- **Densidade de estado plástico (`0` pesos sombra `[O,I]` `FP32/BF16`, `0` fita `autograd` $\mathcal{O}(L \cdot T)$, `0` fita $\mathcal{O}(M)$):** `~1.0–1.2 bpw` em `Scar Lean L8`, `~9.3–10.1 bpw` em `UVV(4,0) + V1` e `~17.8–18.5 bpw` em `UVV(8,16) + V1` ([PLANO_MIGRACAO_NATIVA_TITAN.md](../../../../docs/PLANO_MIGRACAO_NATIVA_TITAN.md)).
+- **Densidade de estado plástico (`0` pesos sombra `[O,I]` `FP32/BF16`, `0` fita `autograd` $\mathcal{O}(L \cdot T)$, `0` fita $\mathcal{O}(M)$):** `~1.0–1.2 bpw` em `Scar Lean L8`, `~9.3–10.1 bpw` em `UVV(4,0) + V1` e `~17.8–18.5 bpw` em `UVV(8,16) + V1` (`PLANO_MIGRACAO_NATIVA_TITAN.md` no overlay privado `byte-od/scar_b2b`).
 - **Medição real (`D=512, M=2, B=16, T=256`, [train_d512.log](../../../../artifacts/scar_lean_colab/train_d512.log)):** apenas **`61.21 MiB` de VRAM** ativa para modelo/estado, com **`SCache_dB = 0`** do passo `1` ao fim (validado com `delta_bytes == 0` até `T = 200.000`).
-- **Orçamento total dos presets 80GB (`Arena + SCache + Modelo + Shards`, [Scar_Lean_Train_Colab_80GB.ipynb](../../../../native/colab/Scar_Lean_Train_Colab_80GB.ipynb)):** `quick_smoke` (`D=256, B=32×2048`) **`~9.6 GiB`**, `medium_512mb` (`D=512, B=32×2048`) **`~26.5 GiB`**, `heavy_80gb` (`D=1024, E=16, K=2, B=24×2048`) **`~43.8 GiB`** (mesmo `Titan XL D=2048, M=8` ocupa só `~5.16 GiB` de estado `UVV(8,16)`).
+- **Orçamento total dos presets 80GB (`Arena + SCache + Modelo + Shards`, `Scar_Lean_Train_Colab_80GB.ipynb` no overlay privado `byte-od/scar_b2b`):** `quick_smoke` (`D=256, B=32×2048`) **`~9.6 GiB`**, `medium_512mb` (`D=512, B=32×2048`) **`~26.5 GiB`**, `heavy_80gb` (`D=1024, E=16, K=2, B=24×2048`) **`~43.8 GiB`** (mesmo `Titan XL D=2048, M=8` ocupa só `~5.16 GiB` de estado `UVV(8,16)`).
 - **Cristais cristalizados `.sfield.scar v9` (`0.0-ULP`):** **`7.60 MiB`** (`D=512, M=2`) e **`44.26 MiB`** (`Titan D=1024` auto-crescido, [scar_titan_d1024_autogrow.sfield.scar](../../../../artifacts/scar_titan_colab/scar_titan_d1024_autogrow.sfield.scar)), carregáveis via `mmap` Zero-Copy no Apple Metal em `< 50 ms`.
 
 ### 6.4 Dinâmica de Convergência Amostral (`T = 0` → Cristalização `0.0-ULP`)

@@ -18,28 +18,61 @@ fi
 
 cd "${NATIVE_DIR}"
 
-echo "=== [Gate 1/5] Headers C11 & C++20 (-Wall -Wextra -Wconversion -Wshadow -Werror) ==="
-HDR_FILES=( include/*.h(N.) )
-if [[ "${#HDR_FILES[@]}" -lt 9 ]]; then
-  echo "[FAIL] Gate 1 expected >= 9 headers in native/include/*.h (found ${#HDR_FILES[@]})!" >&2
+echo "=== [Gate 1/5] Headers C11 & C++20 Domain-Scoped DAG (-Wall -Wextra -Wconversion -Wshadow -Werror) ==="
+INC_CORE=( -Iinclude/core )
+INC_CODEC=( -Iinclude/core -Iinclude/codec )
+INC_TITAN=( -Iinclude/core -Iinclude/ai/titan )
+INC_POC=( -Iinclude/core -Iinclude/codec -Iinclude/ai/poc )
+
+SYMLINKS=( (include|src|tools|tests)(N@) (include|src|tools|tests)/**/*(ND@) )
+if [[ "${#SYMLINKS[@]}" -ne 0 ]]; then
+  echo "[FAIL] Gate 1 detected forbidden symlink(s) in native/{include,src,tools,tests}: ${SYMLINKS[*]}" >&2
   exit 1
 fi
-for h in "${HDR_FILES[@]}" include/scar_qw4_math.inc include/scar_qw4_gpu_abi.inc tests/scar_test_common.h tests/scar_qw4_test_fixture.h tools/scar_qw4_tool_common.h; do
-  clang -std=c11 -x c-header -Iinclude -Wall -Wextra -Wconversion -Wshadow -Werror -fsyntax-only "$h"
-  clang++ -std=c++20 -x c++-header -Iinclude -Wall -Wextra -Wconversion -Wshadow -Werror -fsyntax-only "$h"
-done
-if [[ "$(uname -s)" == "Darwin" ]]; then
-  clang++ -std=c++20 -x objective-c++-header -fobjc-arc -Iinclude -Isrc/metal \
-    -Wall -Wextra -Wconversion -Wshadow -Werror -ffp-contract=off -fsyntax-only src/metal/scar_metal_loader.h
-fi
-
-for req_cu in src/cuda/scar_scientific_cuda.cu src/cuda/scar_qw4_cuda.cu; do
-  if [[ ! -f "$req_cu" || -L "$req_cu" ]]; then
-    echo "[FAIL] Gate 2 missing required regular CUDA file: ${req_cu}!" >&2
+ALL_INC_FILES=( include/**/*(ND.) )
+for inc_f in "${ALL_INC_FILES[@]}"; do
+  if [[ ! "${inc_f}" =~ '^include/(core|codec|ai/titan|ai/poc)/[^./][^/]*\.(h|inc)$' ]]; then
+    echo "[FAIL] Gate 1 detected unauthorized/stray file under native/include/: ${inc_f}" >&2
+    exit 1
+  fi
+  if [[ "${inc_f}" == *.inc && "${inc_f}" != include/core/*.inc && "${inc_f}" != include/ai/poc/*.inc ]]; then
+    echo "[FAIL] Gate 1 detected .inc file outside core/ or ai/poc/: ${inc_f}" >&2
     exit 1
   fi
 done
-CU_FILES=( src/cuda/*.cu(N.) tests/*.cu(N.) )
+CORE_HDRS=( include/core/*.h(N.) )
+CODEC_HDRS=( include/codec/*.h(N.) )
+TITAN_HDRS=( include/ai/titan/*.h(N.) )
+POC_HDRS=( include/ai/poc/*.h(N.) )
+if [[ "${#CORE_HDRS[@]}" -lt 6 || "${#CODEC_HDRS[@]}" -lt 2 || "${#TITAN_HDRS[@]}" -lt 1 || "${#POC_HDRS[@]}" -lt 4 ]]; then
+  echo "[FAIL] Gate 1 header count floor failed (core=${#CORE_HDRS[@]}, codec=${#CODEC_HDRS[@]}, titan=${#TITAN_HDRS[@]}, poc=${#POC_HDRS[@]})!" >&2
+  exit 1
+fi
+check_hdrs() {
+  local -a inc_flags=()
+  while [[ "$#" -gt 0 && "$1" != "--" ]]; do inc_flags+=( "$1" ); shift; done
+  shift
+  for h in "$@"; do
+    clang -std=c11 -x c-header "${inc_flags[@]}" -Wall -Wextra -Wconversion -Wshadow -Werror -fsyntax-only "$h"
+    clang++ -std=c++20 -x c++-header "${inc_flags[@]}" -Wall -Wextra -Wconversion -Wshadow -Werror -fsyntax-only "$h"
+  done
+}
+check_hdrs "${INC_CORE[@]}" -- "${CORE_HDRS[@]}" tests/core/scar_test_common.h
+check_hdrs "${INC_CODEC[@]}" -- "${CODEC_HDRS[@]}"
+check_hdrs "${INC_TITAN[@]}" -- "${TITAN_HDRS[@]}"
+check_hdrs "${INC_POC[@]}" -- "${POC_HDRS[@]}" include/ai/poc/scar_qw4_math.inc include/ai/poc/scar_qw4_gpu_abi.inc tests/poc/scar_qw4_test_fixture.h tools/poc/scar_qw4_tool_common.h
+if [[ "$(uname -s)" == "Darwin" ]]; then
+  clang++ -std=c++20 -x objective-c++-header -fobjc-arc "${INC_CORE[@]}" -Isrc/core/metal \
+    -Wall -Wextra -Wconversion -Wshadow -Werror -ffp-contract=off -fsyntax-only src/core/metal/scar_metal_loader.h
+fi
+
+for req_cu in src/core/cuda/scar_cuda_common.cuh src/codec/cuda/scar_scientific_cuda.cu src/ai/poc/cuda/scar_qw4_cuda.cu; do
+  if [[ ! -f "$req_cu" || -L "$req_cu" || ! -s "$req_cu" ]]; then
+    echo "[FAIL] Gate 2 missing/symlinked/empty required CUDA file: ${req_cu}!" >&2
+    exit 1
+  fi
+done
+CU_FILES=( (src|tools|tests)/**/*.cu(ND.) )
 if [[ "${#CU_FILES[@]}" -lt 2 ]]; then
   echo "[FAIL] Gate 2 expected >= 2 CUDA .cu translation units (found ${#CU_FILES[@]})!" >&2
   exit 1
@@ -53,10 +86,12 @@ fi
 echo "=== [Gate 2/5] CUDA (${CUDA_ARCHS[*]}) Syntax, Type & LLVM IR Law-6 Verification (All ${#CU_FILES[@]} .cu TUs) ==="
 verify_cuda_law6_ir() {
   local cu_file="$1"
-  local gpu_arch="${2:-sm_80}"
+  local gpu_arch="$2"
+  shift 2
+  local -a cu_inc=( "$@" )
   clang++ -std=c++20 -x cuda --cuda-gpu-arch="${gpu_arch}" --cuda-device-only -O2 -S -emit-llvm \
     -nocudainc -nocudalib -D__CUDACC__ \
-    -I"${CUDA_STUB}" -Iinclude -Isrc/cuda -Wall -Wextra -Wno-unused-parameter -Wno-pass-failed -Werror \
+    -I"${CUDA_STUB}" "${cu_inc[@]}" -Wall -Wextra -Wno-unused-parameter -Wno-pass-failed -Werror \
     "$cu_file" -o - | awk -v tu="${cu_file}[${gpu_arch}]" '
     function trim(s) { gsub(/^[ \t]+|[ \t]+$/, "", s); return s }
     function strip_ir_comment(s,    n, i, in_q, ch) {
@@ -1023,20 +1058,42 @@ if command -v nvcc >/dev/null 2>&1; then
 fi
 for gpu_arch in "${CUDA_ARCHS[@]}"; do
   for cu in "${CU_FILES[@]}"; do
-    verify_cuda_law6_ir "$cu" "$gpu_arch"
+    case "$cu" in
+      src/core/*)                   cu_inc=( "${INC_CORE[@]}" -Isrc/core/cuda ) ;;
+      src/codec/*|tools/codec/*)    cu_inc=( "${INC_CODEC[@]}" -Isrc/core/cuda ) ;;
+      src/ai/titan/*|tools/titan/*) cu_inc=( "${INC_TITAN[@]}" -Isrc/core/cuda ) ;;
+      src/ai/poc/*)                 cu_inc=( "${INC_POC[@]}" -Isrc/core/cuda ) ;;
+      tools/poc/*)                  cu_inc=( "${INC_POC[@]}" -Itools/poc -Isrc/core/cuda ) ;;
+      *)                            cu_inc=( "${INC_POC[@]}" -Iinclude/ai/titan -Isrc/core/cuda ) ;;
+    esac
+    verify_cuda_law6_ir "$cu" "$gpu_arch" "${cu_inc[@]}"
     clang++ -std=c++20 -x cuda --cuda-gpu-arch="${gpu_arch}" --cuda-host-only -nocudainc -nocudalib -D__CUDACC__ \
-      -I"${CUDA_STUB}" -Iinclude -Isrc/cuda -Wall -Wextra -Wno-unused-parameter -Werror -fsyntax-only "$cu"
+      -I"${CUDA_STUB}" "${cu_inc[@]}" -Wall -Wextra -Wno-unused-parameter -Werror -fsyntax-only "$cu"
   done
-  echo "[OK] CUDA ${gpu_arch} verified (${#CU_FILES[@]}/${#CU_FILES[@]} TUs clean, 0 mixed .shared/non-.shared LLVM IR phi/select/calls)."
+  # Core CUDA header isolation guard (strictly INC_CORE) & B2B Titan CUDA header contract guard (BOTH passes)
+  for pass_flag in --cuda-device-only --cuda-host-only; do
+    printf '#include <cuda_runtime.h>\n#include "scar_cuda_common.cuh"\n' | \
+      clang++ -std=c++20 -x cuda --cuda-gpu-arch="${gpu_arch}" "${pass_flag}" -nocudainc -nocudalib -D__CUDACC__ \
+        -I"${CUDA_STUB}" "${INC_CORE[@]}" -Isrc/core/cuda -Wall -Wextra -Wno-unused-parameter -Werror -fsyntax-only -
+    printf '#include <cuda_runtime.h>\n#include "scar_model_layout.h"\nint _scar_b2b_probe(void){char b[64];return scar_cli_derive_best_sfield_path("a.sfield.scar",b,sizeof(b))+scar_cli_derive_best_uscar_path("a.uscar",b,sizeof(b))+scar_cli_should_update_best_cap(0.5f,0,1.0f)+(int)scar_cli_default_ckpt_every(100u)+(int)(scar_cli_warmup_cosine_lr_scale(1u,10u,2u,1,0.1f)>0.0f);}\n' | \
+      clang++ -std=c++20 -x cuda --cuda-gpu-arch="${gpu_arch}" "${pass_flag}" -nocudainc -nocudalib -D__CUDACC__ \
+        -I"${CUDA_STUB}" "${INC_TITAN[@]}" -Wall -Wextra -Wno-unused-parameter -Werror -fsyntax-only -
+  done
+  echo "[OK] CUDA ${gpu_arch} verified (${#CU_FILES[@]}/${#CU_FILES[@]} TUs + core/Titan CUDA headers clean, 0 mixed .shared/non-.shared LLVM IR phi/select/calls)."
 done
-clang -std=c11 -DSCAR_HAS_CUDA=1 -Iinclude -Itools -Wall -Wextra -Wconversion -Wshadow -Werror -x c-header -fsyntax-only tools/scar_qw4_tool_common.h
-clang++ -std=c++20 -DSCAR_HAS_CUDA=1 -Iinclude -Itools -Wall -Wextra -Wconversion -Wshadow -Werror -x c++-header -fsyntax-only tools/scar_qw4_tool_common.h
-for c_cuda_tu in tools/scar_qw4_infer.c tools/scar_qw4_serve.c tests/test_qw4_cuda.c; do
+clang -std=c11 -DSCAR_HAS_CUDA=1 "${INC_POC[@]}" -Itools/poc -Wall -Wextra -Wconversion -Wshadow -Werror -x c-header -fsyntax-only tools/poc/scar_qw4_tool_common.h
+clang++ -std=c++20 -DSCAR_HAS_CUDA=1 "${INC_POC[@]}" -Itools/poc -Wall -Wextra -Wconversion -Wshadow -Werror -x c++-header -fsyntax-only tools/poc/scar_qw4_tool_common.h
+for c_cuda_tu in tools/poc/scar_qw4_infer.c tools/poc/scar_qw4_serve.c tests/poc/test_qw4_cuda.c; do
   if [[ ! -f "$c_cuda_tu" || -L "$c_cuda_tu" ]]; then
     echo "[FAIL] Gate 2 missing required regular CUDA C11 TU: ${c_cuda_tu}!" >&2
     exit 1
   fi
-  clang -std=c11 -DSCAR_HAS_CUDA=1 -Iinclude -Itools -Itests \
+  case "$c_cuda_tu" in
+    tools/poc/*) c_cuda_inc=( "${INC_POC[@]}" -Itools/poc ) ;;
+    tests/poc/*) c_cuda_inc=( "${INC_POC[@]}" -Itests/core -Itests/poc ) ;;
+    *)           c_cuda_inc=( "${INC_POC[@]}" ) ;;
+  esac
+  clang -std=c11 -DSCAR_HAS_CUDA=1 "${c_cuda_inc[@]}" \
     -Wall -Wextra -Wno-unused-parameter -Werror -fsyntax-only "$c_cuda_tu"
 done
 
@@ -1053,19 +1110,19 @@ if grep -rnE '(\bO_TRUNC\b|\b(fopen|freopen)\s*\([^,]+,\s*"([wa]|r[^"]*\+))' inc
   echo "[FAIL] Non-atomic O_TRUNC or write-mode fopen()/freopen() detected in native/{include,src,tools}/ — use scar_write_buffer_atomic / scar_open_unique_tmp_fd!" >&2
   exit 1
 fi
-if [[ ! -f include/scar_math_2e_core.inc || -L include/scar_math_2e_core.inc || ! -r include/scar_math_2e_core.inc || ! -s include/scar_math_2e_core.inc ]]; then
-  echo "[FAIL] Gate 3 core-layer purity violation: missing/symlinked/unreadable/empty include/scar_math_2e_core.inc!" >&2
+if [[ ! -f include/core/scar_math_2e_core.inc || -L include/core/scar_math_2e_core.inc || ! -r include/core/scar_math_2e_core.inc || ! -s include/core/scar_math_2e_core.inc ]]; then
+  echo "[FAIL] Gate 3 core-layer purity violation: missing/symlinked/unreadable/empty include/core/scar_math_2e_core.inc!" >&2
   exit 1
 fi
 _g3_core_rc=0
-grep -inE 'qw4|qwen' include/scar_math_2e_core.inc || _g3_core_rc=$?
+grep -inE 'qw4|qwen' include/core/scar_math_2e_core.inc || _g3_core_rc=$?
 if [[ "${_g3_core_rc}" -ne 1 ]]; then
-  echo "[FAIL] Gate 3 core-layer purity violation: Qw4/Qwen identifier or grep error (rc=${_g3_core_rc}) in include/scar_math_2e_core.inc!" >&2
+  echo "[FAIL] Gate 3 core-layer purity violation: Qw4/Qwen identifier or grep error (rc=${_g3_core_rc}) in include/core/scar_math_2e_core.inc!" >&2
   exit 1
 fi
-CUDA_LAW6_FILES=( src/cuda/*.(cu|cuh)(N.) tests/*.cu(N.) )
-if [[ "${#CUDA_LAW6_FILES[@]}" -lt 2 ]]; then
-  echo "[FAIL] Law-6 check expected >= 2 CUDA source files (found ${#CUDA_LAW6_FILES[@]})!" >&2
+CUDA_LAW6_FILES=( (include|src|tools|tests)/**/*.(cu|cuh)(ND.) )
+if [[ "${#CUDA_LAW6_FILES[@]}" -lt 3 ]]; then
+  echo "[FAIL] Law-6 check expected >= 3 CUDA source files (found ${#CUDA_LAW6_FILES[@]})!" >&2
   exit 1
 fi
 if ! awk '
@@ -1169,26 +1226,26 @@ if ! awk '
 fi
 DRY_CATALOG="${SCRIPT_DIR:h}/references/dry_symbol_catalog.md"
 DRY_CATALOG_DIR="${SCRIPT_DIR:h}/references/dry_catalog"
-if [[ ! -f "${DRY_CATALOG}" || -L "${DRY_CATALOG}" ]]; then
-  echo "[FAIL] Missing or symlink DRY symbol catalog index: ${DRY_CATALOG}" >&2
+if [[ ! -f "${DRY_CATALOG}" || -L "${DRY_CATALOG}" || ! -s "${DRY_CATALOG}" || ! -r "${DRY_CATALOG}" ]]; then
+  echo "[FAIL] Missing, empty, unreadable, or symlink DRY symbol catalog index: ${DRY_CATALOG}" >&2
   exit 1
 fi
 if [[ ! -d "${DRY_CATALOG_DIR}" || -L "${DRY_CATALOG_DIR}" ]]; then
   echo "[FAIL] Missing or symlink DRY catalog shard directory: ${DRY_CATALOG_DIR}" >&2
   exit 1
 fi
+# Reject symlinks, hidden/empty/unreadable/misnamed files inside dry_catalog/ upfront (closes 0-symbol rogue shard bypass).
+for shard_any in "${DRY_CATALOG_DIR}"/*(ND); do
+  if [[ -L "${shard_any}" || ! -f "${shard_any}" || ! -s "${shard_any}" || ! -r "${shard_any}" || ! "${shard_any:t}" =~ '^(core|codec|titan|poc)_[A-Za-z0-9_]+\.md$' ]]; then
+    echo "[FAIL] Invalid, empty, unreadable, hidden, misnamed, or symlink entry in DRY catalog directory: ${shard_any}" >&2
+    exit 1
+  fi
+done
 DRY_CATALOG_SHARDS=( "${DRY_CATALOG_DIR}"/*.md(N.) )
 if [[ "${#DRY_CATALOG_SHARDS[@]}" -eq 0 ]]; then
   echo "[FAIL] No DRY catalog shards found in ${DRY_CATALOG_DIR}" >&2
   exit 1
 fi
-# Reject symlinks inside dry_catalog/ and stray symbol rows inside the master index.
-for shard_any in "${DRY_CATALOG_DIR}"/*(N); do
-  if [[ -L "${shard_any}" || "${shard_any}" != *.md || ! -f "${shard_any}" ]]; then
-    echo "[FAIL] Invalid or symlink entry in DRY catalog directory: ${shard_any}" >&2
-    exit 1
-  fi
-done
 if grep -Eq '^### Estado [123]' "${DRY_CATALOG}"; then
   echo "[FAIL] Master DRY index ${DRY_CATALOG} must not contain inline symbol tables (use dry_catalog/*.md shards)" >&2
   exit 1
@@ -1267,13 +1324,39 @@ while IFS='|' read -r tag shard_name col1 rest; do
     continue
   fi
   if [[ "${rel}" != *.h && "${rel}" != *.hpp && "${rel}" != *.inc && "${rel}" != *.cuh &&
-        "${rel}" != "native/src/metal/scar_codec_shaders.metal" &&
-        "${rel}" != "native/src/metal/scar_titan_shaders.metal" &&
-        "${rel}" != "native/src/metal/scar_qw4_shaders.metal" ]]; then
+        "${rel}" != "native/src/codec/metal/scar_codec_shaders.metal" &&
+        "${rel}" != "native/src/ai/titan/metal/scar_titan_shaders.metal" &&
+        "${rel}" != "native/src/ai/poc/metal/scar_qw4_shaders.metal" ]]; then
     echo "[FAIL] DRY catalog anti-bloat violation in ${shard_name}: non-shared file '${rel}' ('${sym}') must not be cataloged (shared headers .h/.hpp/.inc/.cuh & scar_*_shaders.metal helpers only)!" >&2
     DRY_MISSING=$((DRY_MISSING + 1))
     continue
   fi
+  # Layer-affinity enforcement: every shard prefix (core_|codec_|titan_|poc_) MUST strictly match its physical layer!
+  case "${shard_name}" in
+    core_*.md)
+      if [[ "${rel}" != native/include/core/* && "${rel}" != native/src/core/* && "${rel}" != native/tests/core/* ]]; then
+        echo "[FAIL] DRY catalog layer-affinity violation in ${shard_name}: '${rel}' ('${sym}') is not in core/!" >&2
+        DRY_MISSING=$((DRY_MISSING + 1)); continue
+      fi ;;
+    codec_*.md)
+      if [[ "${rel}" != native/include/codec/* && "${rel}" != native/src/codec/* && "${rel}" != native/tools/codec/* && "${rel}" != native/tests/codec/* ]]; then
+        echo "[FAIL] DRY catalog layer-affinity violation in ${shard_name}: '${rel}' ('${sym}') is not in codec/!" >&2
+        DRY_MISSING=$((DRY_MISSING + 1)); continue
+      fi ;;
+    titan_*.md)
+      if [[ "${rel}" != native/include/ai/titan/* && "${rel}" != native/src/ai/titan/* && "${rel}" != native/tools/titan/* && "${rel}" != native/tests/titan/* ]]; then
+        echo "[FAIL] DRY catalog layer-affinity violation in ${shard_name}: '${rel}' ('${sym}') is not in ai/titan/!" >&2
+        DRY_MISSING=$((DRY_MISSING + 1)); continue
+      fi ;;
+    poc_*.md)
+      if [[ "${rel}" != native/include/ai/poc/* && "${rel}" != native/src/ai/poc/* && "${rel}" != native/tools/poc/* && "${rel}" != native/tests/poc/* ]]; then
+        echo "[FAIL] DRY catalog layer-affinity violation in ${shard_name}: '${rel}' ('${sym}') is not in ai/poc/!" >&2
+        DRY_MISSING=$((DRY_MISSING + 1)); continue
+      fi ;;
+    *)
+      echo "[FAIL] DRY catalog shard '${shard_name}' missing mandatory layer prefix (core_|codec_|titan_|poc_)!" >&2
+      DRY_MISSING=$((DRY_MISSING + 1)); continue ;;
+  esac
   if [[ "${sym}" == k_* || "${sym}" == *_kernel ]]; then
     echo "[FAIL] DRY catalog anti-bloat violation in ${shard_name}: GPU kernel entrypoint '${sym}' ('${rel}') must not be cataloged!" >&2
     DRY_MISSING=$((DRY_MISSING + 1))
@@ -1482,7 +1565,7 @@ if [[ "${DRY_IDX_ERR}" -ne 0 ]]; then
   echo "[FAIL] DRY master index verification failed (${DRY_IDX_ERR} errors)!" >&2
   exit 1
 fi
-DRY_SRC_FILES=( (include|src|tools|tests)/**/*.(c|h|inc|cu|cuh|mm|metal|cpp|hpp)(N.) )
+DRY_SRC_FILES=( (include|src|tools|tests)/**/*.(c|h|inc|cu|cuh|mm|metal|cpp|hpp)(ND.) )
 if [[ "${#DRY_SRC_FILES[@]}" -eq 0 ]]; then
   echo "[FAIL] DRY catalog usage check found 0 native source files!" >&2
   exit 1
@@ -1559,7 +1642,7 @@ if ! LC_ALL=C awk -v n_cat="${#DRY_CATALOG_SHARDS[@]}" '
           sov_bad++
         }
         if (is_cuda_src && (t == "cudaMemcpy" || t == "cudaMemset")) {
-          printf "[FAIL] Sovereign Gate 3 Zero-Sync CUDA (%s:%d): blocking '\''%s'\'' forbidden in src/cuda/*.{cu,cuh} (use *Async)!\n", cur_fn, cur_ln, t > "/dev/stderr"
+          printf "[FAIL] Sovereign Gate 3 Zero-Sync CUDA (%s:%d): blocking '\''%s'\'' forbidden in src/**/cuda/*.{cu,cuh} (use *Async)!\n", cur_fn, cur_ln, t > "/dev/stderr"
           sov_bad++
         }
       }
@@ -1589,7 +1672,8 @@ if ! LC_ALL=C awk -v n_cat="${#DRY_CATALOG_SHARDS[@]}" '
       cur_rel = "native/" FILENAME
       allow_raw = (FILENAME ~ /\.c$/) ? 0 : 1
       is_prod = (FILENAME !~ /^tests\//) ? 1 : 0
-      is_cuda_src = (FILENAME ~ /^src\/cuda\/.*\.(cu|cuh)$/) ? 1 : 0
+      is_cuda_src = (is_prod && FILENAME ~ /\.(cu|cuh)$/) ? 1 : 0
+      if (is_cuda_src) cuda_src_seen++
     }
   }
   file_idx <= n_cat {
@@ -1643,6 +1727,10 @@ if ! LC_ALL=C awk -v n_cat="${#DRY_CATALOG_SHARDS[@]}" '
   END {
     if (length(logical) > 0) scan_clean(logical, 0)
     bad = sov_bad
+    if (cuda_src_seen < 3) {
+      printf "[FAIL] Sovereign Gate 3 Zero-Sync CUDA audit scanned only %d CUDA source files (expected >= 3)!\n", cuda_src_seen > "/dev/stderr"
+      bad++
+    }
     for (s in sym_rel) {
       if (!found_in_rel[s]) {
         printf "[FAIL] DRY catalog drift (%s Estado %d): symbol '\''%s'\'' not found in active code of '\''%s'\''!\n", sym_sh[s], sym_st[s], s, sym_rel[s] > "/dev/stderr"

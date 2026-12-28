@@ -12,7 +12,7 @@ BUILD     := build_physics
 BUILD_SAN := build_physics_san
 CUDA_STUB := ../.agents/skills/scar-native-engineering/resources/cuda_stub
 
-INCLUDES := -Iinclude
+INCLUDES := -Iinclude/core -Iinclude/codec
 CFLAGS_BASE   := -std=c11 -O3 -fPIC -ffp-contract=off -Wall -Wextra -Wno-unused-parameter -Werror $(INCLUDES)
 CXXFLAGS_BASE := -std=c++20 -O3 -fPIC -ffp-contract=off -Wall -Wextra -Wno-unused-parameter -Werror $(INCLUDES)
 SAN_FLAGS     := -O1 -g -fPIC -fno-omit-frame-pointer -fsanitize=address,undefined,alignment -fno-sanitize-recover=all -ffp-contract=off -Wall -Wextra -Wno-unused-parameter -Werror $(INCLUDES)
@@ -38,22 +38,22 @@ else
     HAS_METAL_DEF  :=
 endif
 
-# Canonical core + scientific codec & Physics Lab sources (zero sed patching, single unified dylib)
+# Canonical core + scientific codec & Physics Lab sources (zero Titan/PoC deps, single unified dylib)
 CORE_RO_SRCS := \
-    src/c99/scar_codec_simd.c \
-    src/c99/scar_operator_core.c \
-    src/c99/scar_container.c \
-    src/c99/scar_v6_codec.c \
-    src/c99/scar_zarr3_codec.c \
-    src/c99/scar_uscar_v2.c
+    src/core/cpu/scar_codec_simd.c \
+    src/core/cpu/scar_operator_core.c \
+    src/core/cpu/scar_container.c \
+    src/core/cpu/scar_uscar_v2.c
 
 SCI_SRCS := \
-    src/c99/scar_scientific_2d.c \
-    src/c99/scar_scientific_nd_zarr.c \
-    src/c99/scar_scientific_scache_proj.c \
-    src/physics/scar_deflate_sha256.c \
-    src/physics/scar_physics_io.c \
-    src/physics/scar_physics_dsp_synth.c
+    src/codec/cpu/scar_v6_codec.c \
+    src/codec/cpu/scar_zarr3_codec.c \
+    src/codec/cpu/scar_scientific_2d.c \
+    src/codec/cpu/scar_scientific_nd_zarr.c \
+    src/codec/cpu/scar_scientific_scache_proj.c \
+    src/codec/physics/scar_deflate_sha256.c \
+    src/codec/physics/scar_physics_io.c \
+    src/codec/physics/scar_physics_dsp_synth.c
 
 .PHONY: all build_prod build_san gates clean
 
@@ -70,25 +70,25 @@ build_prod: $(BUILD)
 ifeq ($(UNAME_S),Darwin)
 	@rm -f $(BUILD)/scar.air $(BUILD)/scar.metallib
 	@if xcrun -sdk macosx metal --version >/dev/null 2>&1; then \
-		xcrun -sdk macosx metal -fno-fast-math $(INCLUDES) -Isrc/metal -c src/metal/scar_codec_shaders.metal -o $(BUILD)/scar_codec.air && \
+		xcrun -sdk macosx metal -fno-fast-math -Iinclude/core -Isrc/core/metal -c src/codec/metal/scar_codec_shaders.metal -o $(BUILD)/scar_codec.air && \
 		xcrun -sdk macosx metallib $(BUILD)/scar_codec.air -o $(BUILD)/scar_codec.metallib; \
 	else \
 		rm -f $(BUILD)/scar_codec.air $(BUILD)/scar_codec.metallib; \
 	fi
-	$(CXX) $(CXXFLAGS_BASE) -fobjc-arc $(DYLIB_METAL) src/metal/scar_scientific_metal.mm \
+	$(CXX) $(CXXFLAGS_BASE) -I"$(CURDIR)/src/core/metal" -fobjc-arc $(DYLIB_METAL) src/codec/metal/scar_scientific_metal.mm \
 	    $(BUILD)/libscar_scientific.$(SHARED_EXT) $(RPATH_FLAG) \
 	    $(METAL_LIBS) -o $(BUILD)/libscar_scientific_metal.$(SHARED_EXT)
-	$(CC) $(CFLAGS_BASE) $(HAS_METAL_DEF) tests/test_scar_scientific_adversarial.c \
+	$(CC) $(CFLAGS_BASE) -Itests/core $(HAS_METAL_DEF) tests/codec/test_scar_scientific_adversarial.c \
 	    $(BUILD)/libscar_scientific_metal.$(SHARED_EXT) $(BUILD)/libscar_scientific.$(SHARED_EXT) \
 	    $(RPATH_FLAG) $(METAL_LIBS) -o $(BUILD)/test_scar_scientific_adversarial $(HOST_LIBS)
-	$(CC) $(CFLAGS_BASE) $(HAS_METAL_DEF) tools/scar_physics_bench.c \
+	$(CC) $(CFLAGS_BASE) $(HAS_METAL_DEF) tools/codec/scar_physics_bench.c \
 	    $(BUILD)/libscar_scientific_metal.$(SHARED_EXT) $(BUILD)/libscar_scientific.$(SHARED_EXT) \
 	    $(RPATH_FLAG) $(METAL_LIBS) -o $(BUILD)/scar-physics-bench $(HOST_LIBS)
 else
-	$(CC) $(CFLAGS_BASE) tests/test_scar_scientific_adversarial.c \
+	$(CC) $(CFLAGS_BASE) -Itests/core tests/codec/test_scar_scientific_adversarial.c \
 	    $(BUILD)/libscar_scientific.$(SHARED_EXT) \
 	    $(RPATH_FLAG) -o $(BUILD)/test_scar_scientific_adversarial $(HOST_LIBS)
-	$(CC) $(CFLAGS_BASE) tools/scar_physics_bench.c \
+	$(CC) $(CFLAGS_BASE) tools/codec/scar_physics_bench.c \
 	    $(BUILD)/libscar_scientific.$(SHARED_EXT) \
 	    $(RPATH_FLAG) -o $(BUILD)/scar-physics-bench $(HOST_LIBS)
 endif
@@ -98,51 +98,47 @@ build_san: $(BUILD_SAN)
 ifeq ($(UNAME_S),Darwin)
 	@rm -f $(BUILD_SAN)/scar.air $(BUILD_SAN)/scar.metallib
 	@if xcrun -sdk macosx metal --version >/dev/null 2>&1; then \
-		xcrun -sdk macosx metal -fno-fast-math $(INCLUDES) -Isrc/metal -c src/metal/scar_codec_shaders.metal -o $(BUILD_SAN)/scar_codec.air && \
+		xcrun -sdk macosx metal -fno-fast-math -Iinclude/core -Isrc/core/metal -c src/codec/metal/scar_codec_shaders.metal -o $(BUILD_SAN)/scar_codec.air && \
 		xcrun -sdk macosx metallib $(BUILD_SAN)/scar_codec.air -o $(BUILD_SAN)/scar_codec.metallib; \
 	else \
 		rm -f $(BUILD_SAN)/scar_codec.air $(BUILD_SAN)/scar_codec.metallib; \
 	fi
-	$(CXX) -std=c++20 $(SAN_FLAGS) -fobjc-arc $(DYLIB_METAL) src/metal/scar_scientific_metal.mm \
+	$(CXX) -std=c++20 $(SAN_FLAGS) -I"$(CURDIR)/src/core/metal" -fobjc-arc $(DYLIB_METAL) src/codec/metal/scar_scientific_metal.mm \
 	    $(BUILD_SAN)/libscar_scientific.$(SHARED_EXT) $(RPATH_FLAG) \
 	    $(METAL_LIBS) -o $(BUILD_SAN)/libscar_scientific_metal.$(SHARED_EXT)
-	$(CC) -std=c11 $(SAN_FLAGS) $(HAS_METAL_DEF) tests/test_scar_scientific_adversarial.c \
+	$(CC) -std=c11 $(SAN_FLAGS) -Itests/core $(HAS_METAL_DEF) tests/codec/test_scar_scientific_adversarial.c \
 	    $(BUILD_SAN)/libscar_scientific_metal.$(SHARED_EXT) $(BUILD_SAN)/libscar_scientific.$(SHARED_EXT) \
 	    $(RPATH_FLAG) $(METAL_LIBS) -o $(BUILD_SAN)/test_scar_scientific_adversarial $(HOST_LIBS)
-	$(CC) -std=c11 $(SAN_FLAGS) $(HAS_METAL_DEF) tools/scar_physics_bench.c \
+	$(CC) -std=c11 $(SAN_FLAGS) $(HAS_METAL_DEF) tools/codec/scar_physics_bench.c \
 	    $(BUILD_SAN)/libscar_scientific_metal.$(SHARED_EXT) $(BUILD_SAN)/libscar_scientific.$(SHARED_EXT) \
 	    $(RPATH_FLAG) $(METAL_LIBS) -o $(BUILD_SAN)/scar-physics-bench $(HOST_LIBS)
 else
-	$(CC) -std=c11 $(SAN_FLAGS) tests/test_scar_scientific_adversarial.c \
+	$(CC) -std=c11 $(SAN_FLAGS) -Itests/core tests/codec/test_scar_scientific_adversarial.c \
 	    $(BUILD_SAN)/libscar_scientific.$(SHARED_EXT) \
 	    $(RPATH_FLAG) -o $(BUILD_SAN)/test_scar_scientific_adversarial $(HOST_LIBS)
-	$(CC) -std=c11 $(SAN_FLAGS) tools/scar_physics_bench.c \
+	$(CC) -std=c11 $(SAN_FLAGS) tools/codec/scar_physics_bench.c \
 	    $(BUILD_SAN)/libscar_scientific.$(SHARED_EXT) \
 	    $(RPATH_FLAG) -o $(BUILD_SAN)/scar-physics-bench $(HOST_LIBS)
 endif
 
 gates:
 	@echo "=== [Physics Gate 1/5] Headers C11 & C++20 (-Wall -Wextra -Wconversion -Wshadow -Werror) ==="
-	@for h in include/scar_scientific_codec.h include/scar_physics_lab.h; do \
+	@for h in include/codec/scar_scientific_codec.h include/codec/scar_physics_lab.h; do \
 	    $(CC) -std=c11 -x c-header $(INCLUDES) -Wall -Wextra -Wconversion -Wshadow -Werror -fsyntax-only "$$h" || exit 1; \
 	    $(CXX) -std=c++20 -x c++-header $(INCLUDES) -Wall -Wextra -Wconversion -Wshadow -Werror -fsyntax-only "$$h" || exit 1; \
 	done
-	@echo "=== [Physics Gate 2/5] CUDA sm_80 Device+Host Syntax Check (src/cuda/scar_scientific_cuda.cu) ==="
+	@echo "=== [Physics Gate 2/5] CUDA sm_80 Device+Host Syntax Check (src/codec/cuda/scar_scientific_cuda.cu) ==="
 	$(CXX) -std=c++20 -x cuda --cuda-gpu-arch=sm_80 --cuda-device-only -nocudainc -nocudalib -D__CUDACC__ \
-	    -I$(CUDA_STUB) $(INCLUDES) -Isrc/cuda -Wall -Wextra -Wno-unused-parameter -Werror -fsyntax-only src/cuda/scar_scientific_cuda.cu
+	    -I$(CUDA_STUB) $(INCLUDES) -Isrc/core/cuda -Wall -Wextra -Wno-unused-parameter -Werror -fsyntax-only src/codec/cuda/scar_scientific_cuda.cu
 	$(CXX) -std=c++20 -x cuda --cuda-gpu-arch=sm_80 --cuda-host-only -nocudainc -nocudalib -D__CUDACC__ \
-	    -I$(CUDA_STUB) $(INCLUDES) -Isrc/cuda -Wall -Wextra -Wno-unused-parameter -Werror -fsyntax-only src/cuda/scar_scientific_cuda.cu
+	    -I$(CUDA_STUB) $(INCLUDES) -Isrc/core/cuda -Wall -Wextra -Wno-unused-parameter -Werror -fsyntax-only src/codec/cuda/scar_scientific_cuda.cu
 	@echo "=== [Physics Gate 3/5] Static Sovereignty Audit (Zero-Autograd / Zero-Gaussian / Zero-Legacy) ==="
 	@if grep -rnE '(\.backward\(|torch::|torch\.|autograd::|Python\.h|Py_Initialize|\bnumpy\b|curand_normal|normal_distribution|\brandn\s*\(|\berfc?[fl]?\s*\(|\bexp[fl]?\s*\(\s*-)' \
-	    include/scar_scientific_codec.h include/scar_physics_lab.h \
-	    src/c99/scar_v6_codec.c src/c99/scar_scientific_*.c src/physics/ src/metal/scar_scientific_metal.mm src/metal/scar_metal_common.metal.inc src/metal/scar_codec_shaders.metal src/metal/scar_metal_loader.h \
-	    src/cuda/scar_scientific_cuda.cu tools/scar_physics_bench.c tests/test_scar_scientific_adversarial.c; then \
+	    include/core/ include/codec/ src/core/ src/codec/ tools/codec/ tests/core/ tests/codec/; then \
 	    echo "[FAIL] Forbidden token detected!" >&2; exit 1; \
 	fi
 	@if grep -rnE '(\bO_TRUNC\b|\b(fopen|freopen)\s*\([^,]+,\s*"([wa]|r[^"]*\+))' \
-	    include/scar_scientific_codec.h include/scar_physics_lab.h \
-	    src/c99/scar_v6_codec.c src/c99/scar_scientific_*.c src/physics/ src/metal/scar_scientific_metal.mm src/metal/scar_metal_common.metal.inc src/metal/scar_codec_shaders.metal src/metal/scar_metal_loader.h \
-	    src/cuda/scar_scientific_cuda.cu tools/scar_physics_bench.c; then \
+	    include/core/ include/codec/ src/core/ src/codec/ tools/codec/; then \
 	    echo "[FAIL] Non-atomic O_TRUNC or write-mode fopen()/freopen() detected!" >&2; exit 1; \
 	fi
 	@echo "=== [Physics Gate 4/5] ASan + UBSan + Alignment + -Werror Suite ==="

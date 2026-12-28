@@ -31,7 +31,6 @@
 #include "scar_api.h"
 #include "scar_codec_internal.h"
 #include "scar_math_2e.h"
-#include "scar_model_layout.h"
 #include "scar_operator_core.h"
 #include "scar_scientific_codec.h"
 

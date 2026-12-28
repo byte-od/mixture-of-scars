@@ -3,14 +3,14 @@ REPO_ROOT := ../../..
 NATIVE_DIR := $(REPO_ROOT)/native
 NATIVE_INC := $(NATIVE_DIR)/include
 NATIVE_BUILD := $(NATIVE_DIR)/build
-NATIVE_HEADERS := $(wildcard $(NATIVE_INC)/*.h $(NATIVE_INC)/*.inc)
+NATIVE_HEADERS := $(wildcard $(NATIVE_INC)/core/*.h $(NATIVE_INC)/core/*.inc $(NATIVE_INC)/codec/*.h)
 DATA_DIR := $(REPO_ROOT)/data/public_physical_benchmarks
 OUT_DIR := out
 
 CC ?= clang
 UNAME_S := $(shell uname -s)
 CFLAGS := -std=c11 -O3 -ffp-contract=off -Wall -Wextra -Werror \
-          -I$(NATIVE_INC)
+          -I$(NATIVE_INC)/core -I$(NATIVE_INC)/codec
 
 ifeq ($(UNAME_S),Darwin)
   SHARED_EXT := dylib

@@ -17,9 +17,9 @@ if [[ -L "${INDEX_FILE}" ]]; then
   exit 1
 fi
 
-for entry in "${SHARD_DIR}"/*(N); do
-  if [[ -L "${entry}" || "${entry}" != *.md || ! -f "${entry}" ]]; then
-    echo "[FAIL] Invalid or symlink entry in ${SHARD_DIR}: ${entry}" >&2
+for entry in "${SHARD_DIR}"/*(ND); do
+  if [[ -L "${entry}" || ! -f "${entry}" || ! -s "${entry}" || ! -r "${entry}" || ! "${entry:t}" =~ '^(core|codec|titan|poc)_[A-Za-z0-9_]+\.md$' ]]; then
+    echo "[FAIL] Invalid, unreadable, empty, hidden, misnamed, or symlink entry in ${SHARD_DIR}: ${entry}" >&2
     exit 1
   fi
 done
@@ -38,23 +38,10 @@ if [[ "${#SHARDS[@]}" -eq 0 ]]; then
   exit 1
 fi
 
-# Extract existing per-shard (code, keywords) metadata from current index if present,
-# so human-curated descriptions stay intact while counts and reverse index stay 100% exact.
+# Single-pass extraction of per-shard (code, keywords) metadata, E1/E2/E3 counts, and reverse
+# file index directly from the authoritative shards in references/dry_catalog/*.md (shards = single source of truth).
 typeset -A SHARD_CODE
 typeset -A SHARD_KW
-if [[ -f "${INDEX_FILE}" ]]; then
-  while IFS='|' read -r _ c_code c_shard _ _ _ _ c_kw _; do
-    [[ -n "${c_code:-}" && -n "${c_shard:-}" ]] || continue
-    sn="${c_shard#*dry_catalog/}"
-    sn="${sn%%\`*}"
-    [[ -n "${sn}" ]] || continue
-    SHARD_CODE[$sn]="${c_code//[\` ]/}"
-    kw="${c_kw# }"
-    kw="${kw% }"
-    SHARD_KW[$sn]="${kw}"
-  done < <(awk '/^## 1\./{s=1;next} /^## /{s=0;next} s && /^\| `[A-Za-z0-9]+` \| \[`dry_catalog\//{print}' "${INDEX_FILE}")
-fi
-
 typeset -A S1_CNT
 typeset -A S2_CNT
 typeset -A S3_CNT
@@ -65,11 +52,71 @@ TOTAL_E1=0
 TOTAL_E2=0
 TOTAL_E3=0
 
-while IFS='|' read -r st sn rel; do
+RAW_ROWS="$(awk '
+  function flush_shard() {
+    if (!seen_e3) print "MISSING_E3|" sn "|MISSING|"
+    if (code !~ /^[A-Za-z0-9]+$/) print "BAD_CODE|" sn "|" code "|"
+    if (kw == "" || index(kw, "|") > 0) print "BAD_KW|" sn "|" kw "|"
+    print "META|" sn "|" code "|" kw
+  }
+  { sub(/\r$/, "") }
+  FNR == 1 {
+    if (NR > 1) flush_shard()
+    st = 0; seen_e3 = 0; code = ""; kw = ""; sn = FILENAME; sub(/^.*\//, "", sn)
+  }
+  kw == "" && /^# / {
+    kw = $0
+    sub(/^# Catálogo DRY — /, "", kw)
+    sub(/^# /, "", kw)
+    gsub(/^[ \t]+|[ \t]+$/, "", kw)
+    next
+  }
+  code == "" && /^> \[← Voltar ao Índice Principal/ {
+    if (match($0, /Categoria `[^`]+`/)) {
+      code = substr($0, RSTART + 11, RLENGTH - 12)
+    }
+    next
+  }
+  /^### Estado 1/ { st = 1; next }
+  /^### Estado 2/ { st = 2; next }
+  /^### Estado 3/ { st = 3; seen_e3 = 1; next }
+  /^## / { if (st != 3) st = 0; next }
+  (st == 1 || st == 2) && /^\| `[A-Za-z_][A-Za-z0-9_]*` \| `native\/[^`| \t]+` \|/ {
+    split($0, a, "|")
+    f = a[3]
+    gsub(/[` ]/, "", f)
+    print st "|" sn "|" f "|"
+    next
+  }
+  st == 3 {
+    line = $0
+    gsub(/^[ \t]+|[ \t]+$/, "", line)
+    if (line == "" || line == "- **0 itens.**") next
+    print "3|" sn "|DEBT|"
+  }
+  END {
+    if (NR > 0) flush_shard()
+  }
+' "${SHARDS[@]}")"
+
+while IFS='|' read -r st sn rel extra; do
   [[ -n "${st}" ]] || continue
   if [[ "${st}" == "MISSING_E3" ]]; then
     echo "[FAIL] DRY catalog shard missing required '### Estado 3' section: ${sn}" >&2
     exit 1
+  fi
+  if [[ "${st}" == "BAD_CODE" ]]; then
+    echo "[FAIL] DRY catalog shard missing or invalid Categoria code (must match ^[A-Za-z0-9]+$): ${sn} (got '${rel}')" >&2
+    exit 1
+  fi
+  if [[ "${st}" == "BAD_KW" ]]; then
+    echo "[FAIL] DRY catalog shard missing or pipe-containing '# ' title heading: ${sn}" >&2
+    exit 1
+  fi
+  if [[ "${st}" == "META" ]]; then
+    SHARD_CODE[$sn]="${rel}"
+    SHARD_KW[$sn]="${extra}"
+    continue
   fi
   if [[ "${st}" == "3" ]]; then
     TOTAL_E3=$((TOTAL_E3 + 1))
@@ -86,32 +133,7 @@ while IFS='|' read -r st sn rel; do
     S2_CNT[$sn]=$(( ${S2_CNT[$sn]:-0} + 1 ))
     F_S2["${rel}|${sn}"]=$(( ${F_S2["${rel}|${sn}"]:-0} + 1 ))
   fi
-done < <(awk '
-  FNR == 1 {
-    if (NR > 1 && !seen_e3) print "MISSING_E3|" sn "|MISSING"
-    st = 0; seen_e3 = 0; sn = FILENAME; sub(/^.*\//, "", sn)
-  }
-  /^### Estado 1/ { st = 1; next }
-  /^### Estado 2/ { st = 2; next }
-  /^### Estado 3/ { st = 3; seen_e3 = 1; next }
-  /^## / { if (st != 3) st = 0; next }
-  (st == 1 || st == 2) && /^\| `[A-Za-z_][A-Za-z0-9_]*` \| `native\/[^`| \t]+` \|/ {
-    split($0, a, "|")
-    f = a[3]
-    gsub(/[` ]/, "", f)
-    print st "|" sn "|" f
-    next
-  }
-  st == 3 {
-    line = $0
-    gsub(/^[ \t]+|[ \t]+$/, "", line)
-    if (line == "" || line == "- **0 itens.**") next
-    print "3|" sn "|DEBT"
-  }
-  END {
-    if (NR > 0 && !seen_e3) print "MISSING_E3|" sn "|MISSING"
-  }
-' "${SHARDS[@]}")
+done <<< "${RAW_ROWS}"
 
 TOTAL_ALL=$((TOTAL_E1 + TOTAL_E2))
 
@@ -144,10 +166,10 @@ TMP_IDX="${INDEX_FILE}.tmp.$$"
 > **Consulta Obrigatória no Passo 0b (\`AGENTS.md §4.1\` & \`SKILL.md §5\`):**
 > Antes de escrever, corrigir ou otimizar qualquer constante, struct ABI, validador, redução GPU, solver, primitiva matemática ou helper em \`native/\`, localize o shard correspondente nas tabelas abaixo (todos os ${#SHARDS[@]} shards têm \`< 44 KiB\` e cabem em **1 única leitura**):
 > 1. **Estado 1 — Canônico Compartilhado (\`>= 2\` usos ativos não-comentário):** reuso **obrigatório**, **zero bypass** (jamais escreva fórmula/constante/loop manual local).
-> 2. **Estado 2 — Uso Único em Header/Shader Compartilhado (\`<= 1\` consumidor ativo em \`.h\`/\`.inc\`/\`.cuh\` ou helper MSL \`msl_*\`/\`Msl*\`/\`SCAR_MSL_*\` em \`scar_{metal_common.metal.inc,{codec,titan,qw4}_shaders.metal}\`):** ao surgir o **2º consumidor**, mova para o Estado 1 na mesma entrega.
-> 3. **Estado 3 — Dívida DRY Aberta:** deve permanecer **\`0\` itens**. Validado automaticamente em [verify_native_gates.sh](../scripts/verify_native_gates.sh) (**Gate 3/5**, fail-closed). Após editar qualquer shard, execute \`zsh .agents/skills/scar-native-engineering/scripts/sync_dry_catalog_index.sh\`.
+> 2. **Estado 2 — Uso Único em Header/Shader Compartilhado (\`<= 1\` consumidor ativo em \`.h\`/\`.inc\`/\`.cuh\` ou helper MSL \`msl_*\`/\`Msl*\`/\`SCAR_MSL_*\` em \`scar_metal_common.metal.inc\` / \`scar_{codec,titan,qw4}_shaders.metal\`):** ao surgir o **2º consumidor**, mova para o Estado 1 na mesma entrega.
+> 3. **Estado 3 — Dívida DRY Aberta:** deve permanecer **\`0\` itens**. Validado automaticamente em [verify_native_gates.sh](../scripts/verify_native_gates.sh) (**Gate 3/5**, fail-closed + verificação de afinidade por camada \`core\`/\`codec\`/\`titan\`/\`poc\`). Após editar qualquer shard, execute \`zsh .agents/skills/scar-native-engineering/scripts/sync_dry_catalog_index.sh\`.
 >
-> **Escopo Estrito Anti-Inchaço (Fail-Closed no Gate 3/5):** liste **apenas** símbolos compartilháveis de headers (\`native/include/*.{h,inc}\`, \`native/src/cuda/scar_cuda_common.cuh\`, \`native/src/metal/scar_metal_loader.h\`, \`native/src/metal/scar_metal_common.metal.inc\`, \`native/tools/*.h\`, \`native/tests/*.h\`) e helpers MSL reutilizáveis em \`native/src/metal/scar_{codec,titan,qw4}_shaders.metal\`. **PROIBIDO** catalogar símbolos \`static\` privados de TUs (\`.c\`/\`.mm\`/\`.cu\`), entrypoints de kernel GPU (\`k_*\`) ou changelogs históricos de waves/gates/arquivos consumidores nas descrições.
+> **Escopo Estrito Anti-Inchaço & Afinidade por Camada (Fail-Closed no Gate 3/5):** liste **apenas** símbolos compartilháveis de headers (\`native/include/{core,codec,ai/titan,ai/poc}/*.{h,inc}\`, \`native/src/core/cuda/scar_cuda_common.cuh\`, \`native/src/core/metal/{scar_metal_loader.h,scar_metal_common.metal.inc}\`, \`native/tools/poc/*.h\`, \`native/tests/{core,poc}/*.h\`) e helpers MSL reutilizáveis em \`native/src/{codec,ai/titan,ai/poc}/metal/scar_*_shaders.metal\`, mantendo cada shard estritamente na sua camada (\`core_*.md\`, \`codec_*.md\`, \`titan_*.md\`, \`poc_*.md\`). **PROIBIDO** catalogar símbolos \`static\` privados de TUs (\`.c\`/\`.mm\`/\`.cu\`), entrypoints de kernel GPU (\`k_*\`) ou changelogs históricos nas descrições.
 >
 > **Regra Inviolável de GPU:** toda abstração compartilhada consiste exclusivamente em **constantes *compile-time* (\`#define\`/\`constexpr\`) e funções *inline*/*device* sem estado (\`SCAR_M2E_FN\`/\`SCAR_HD\`/\`SCAR_DEV\`) — ZERO variáveis globais mutáveis em VRAM**.
 

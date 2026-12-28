@@ -8,6 +8,11 @@
 > - **Colab A100 80 GB High-RAM (`80 GiB VRAM / 167 GiB RAM / 236 GiB disco`) ou G4 Blackwell (`96 GiB VRAM / 176 GiB RAM`):** ativa `--mode full` (`262.144` tokens, `seq_len=2048`, divisão 80/20 **100% disjunta** treino/val por domínio e por documento-semente!) + `expert_batch=64` + **kernel Triton FWHT-8 `E8H` fundido em registradores (`30×` mais rápido na A100, `-20 min`!)** -> ambos os modelos juntos em **`~16–29 min` totais!**
 > - **Colab A100 40 GB High-RAM (`40 GiB VRAM / 83.5 GiB RAM`):** ativa `--mode streaming` (`65.536` tokens, `seq_len=1024`) + `expert_batch=32` com `lm_head` LDLQ adiado pós-camada-39.
 > - **100% Selado em Lei 1 + CRC32 por `libscar_qw4.so` (`libscar_core` + `libscar_codec` + `libscar_qw4`)** (estritamente fora de `native/`) e pareamento direto com seus `qwen4_35b_int4.eng.scar` (`3.58 GiB`) e `qwen4_35b.bpe.scar` já baixados no Mac!
+>
+> | Preset (`stage1_convert_apex.py`) | Status | Calibração Sensível ao Observador (`Qwen/Qwen4-35B-A3B`) | Alvo no Mac 16 GB |
+> | :--- | :--- | :--- | :--- |
+> | **`--preset compact-v3`** *(padrão)* | **Ativo (v3)** | `H_gu` (`gate_up_proj`, `G_pol=8`) **e** `H_dn` (`down_proj`, Spectral OAS + diagonal frio `16<=n_eff<64`) sob `fb_mean <= 0.50` + Block-8 `CD-1` + Schur–Hadamard SPD-Cholesky + `H-5D` em `shared.{gate,up,down}` (`c1_swiglu_2e * c1_logistic_2e` + SwiGLU `D_e` em `shared.down`) + `RWF 3-tier` (`E8H_12B` / `E8H_14B_PURE` / `JOINT_RACE4_E8`) + `SCALE_TILE512` | **`8.14–8.50 GiB` wired Full-ZC** (`0` swaps) |
+> | **`--preset apex`** *(legado v2)* | **Arquivado** | `TWISTED_TRIPLE_E8` (`15.74 GiB`) / `RACE4_TWISTED_E8` (`12.93 GiB`) — mantido apenas para auditoria comparativa pré-v3 sob `--model-id Qwen/Qwen4-35B-A3B` | Parcial (LRU/streaming) |
 
 ---
 

@@ -9,7 +9,7 @@ PYTHON ?= python3
 REPO_ROOT := $(abspath ../../..)
 NATIVE_INC := $(REPO_ROOT)/native/include
 NATIVE_BUILD := $(REPO_ROOT)/native/build
-NATIVE_HEADERS := $(wildcard $(NATIVE_INC)/*.h $(NATIVE_INC)/*.inc)
+NATIVE_HEADERS := $(wildcard $(NATIVE_INC)/core/*.h $(NATIVE_INC)/core/*.inc $(NATIVE_INC)/codec/*.h)
 
 UNAME_S := $(shell uname -s)
 ifeq ($(UNAME_S),Darwin)
@@ -22,7 +22,7 @@ endif
 
 LIBSCAR_CORE := $(NATIVE_BUILD)/libscar_core.$(SHARED_EXT)
 LIBSCAR := $(NATIVE_BUILD)/libscar_codec.$(SHARED_EXT)
-CFLAGS := -std=c11 -O3 -ffp-contract=off -Wall -Wextra -Werror -I$(NATIVE_INC)
+CFLAGS := -std=c11 -O3 -ffp-contract=off -Wall -Wextra -Werror -I$(NATIVE_INC)/core -I$(NATIVE_INC)/codec
 LDFLAGS := -L$(NATIVE_BUILD) $(RPATH_FLAG) -lscar_codec -lscar_core -lm
 
 .PHONY: all reproduce native figures clean

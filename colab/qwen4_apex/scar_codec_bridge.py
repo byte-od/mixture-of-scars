@@ -1326,13 +1326,20 @@ class _ModularLibProxy:
 
 class ScarCodecLib:
     def __init__(self, lib_path: Optional[str] = None):
-        repo_root = Path(__file__).resolve().parents[2]
         ext = "dylib" if sys.platform == "darwin" else "so"
         alt_ext = "so" if ext == "dylib" else "dylib"
 
         candidate_dirs: List[Path] = []
         explicit_file: Optional[Path] = None
         if lib_path is None:
+            _self_resolved = Path(__file__).resolve()
+            _cwd_resolved = Path.cwd().resolve()
+            _search_roots = list(_self_resolved.parents) + [_cwd_resolved, *_cwd_resolved.parents]
+            _fallback_root = _self_resolved.parents[min(2, len(_self_resolved.parents) - 1)]
+            repo_root = next(
+                (p for p in _search_roots if (p / "native" / "Makefile").is_file()),
+                _fallback_root,
+            )
             candidate_dirs.append(repo_root / "native" / "build")
         else:
             p = Path(lib_path)
@@ -1363,17 +1370,21 @@ class ScarCodecLib:
                 break
 
         if p_core is not None and p_codec is not None and p_qw4 is not None:
-            # Topological load order (core -> codec -> qw4) with explicit per-owner symbol dispatch
-            self._core_lib  = ctypes.CDLL(str(p_core))
-            self._codec_lib = ctypes.CDLL(str(p_codec))
-            self._qw4_lib   = ctypes.CDLL(str(p_qw4))
-            self.lib_path   = str(p_qw4)
+            # Topological load order (core -> codec -> qw4) with absolute paths for glibc dlopen($ORIGIN)
+            ap_core  = os.path.abspath(str(p_core))
+            ap_codec = os.path.abspath(str(p_codec))
+            ap_qw4   = os.path.abspath(str(p_qw4))
+            self._core_lib  = ctypes.CDLL(ap_core)
+            self._codec_lib = ctypes.CDLL(ap_codec)
+            self._qw4_lib   = ctypes.CDLL(ap_qw4)
+            self.lib_path   = ap_qw4
             lib: Any = _ModularLibProxy(self._core_lib, self._codec_lib, self._qw4_lib)
         elif explicit_file is not None:
             # Legacy single-monolith fallback when explicitly passed an old monolithic libscar_codec
-            mono = ctypes.CDLL(str(explicit_file))
+            ap_mono = os.path.abspath(str(explicit_file))
+            mono = ctypes.CDLL(ap_mono)
             self._core_lib = self._codec_lib = self._qw4_lib = mono
-            self.lib_path = str(explicit_file)
+            self.lib_path = ap_mono
             lib = mono
         else:
             raise FileNotFoundError(

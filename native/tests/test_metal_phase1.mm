@@ -29,7 +29,7 @@
 #include "scar_qw4_test_fixture.h"
 #include "scar_qw4_agent.h"
 #include "scar_qw4_internal.h"
-#include "../src/metal/scar_metal_loader.h"
+#include "scar_metal_loader.h"
 
 static void make_unique_tmp_path(char* buf, size_t cap, const char* tag, const char* ext) {
     static uint32_t s_seq = 0u;

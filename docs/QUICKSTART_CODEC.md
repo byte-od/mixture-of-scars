@@ -154,5 +154,5 @@ cc -std=c11 -O3 example.c $(pkg-config --cflags --libs scar_codec) -Wl,-rpath,"$
   python3 paper_latex/paper1_scientific_scarcodec/reproducibility/download_archives.py
   make -C native -f Makefile.physics clean gates
   ```
-- **Constant-RAM Streaming Telemetry (`ScarPhysicalSCacheO1`, $\Delta\text{bytes} = 0$):** See [`native/include/scar_scientific_codec.h`](../native/include/scar_scientific_codec.h) and [`paper_latex/paper0_1_o1_streaming_engine/reproducibility/`](../paper_latex/paper0_1_o1_streaming_engine/reproducibility/).
+- **Constant-RAM Streaming Telemetry (`ScarPhysicalSCacheO1`, $\Delta\text{bytes} = 0$):** See [`native/include/codec/scar_scientific_codec.h`](../native/include/codec/scar_scientific_codec.h) and [`paper_latex/paper0_1_o1_streaming_engine/reproducibility/`](../paper_latex/paper0_1_o1_streaming_engine/reproducibility/).
 - **Honest Scope & Limitations:** For smooth, finite, unmasked arrays where random $O(1)$ block seek and built-in bitmask isolation are not required, entropy-coded full-chunk codecs (`SZ3`, `SPERR`) achieve higher global rate-distortion; `ScarCodec` targets workflows that need **self-contained $O(1)$ row-strip/voxel access, built-in `NaN`/coastal zero isolation in a single `mmap` file, zero external dependencies, or oblique narrowband interference suppression**.
