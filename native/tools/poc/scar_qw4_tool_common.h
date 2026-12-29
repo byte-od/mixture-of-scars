@@ -568,9 +568,9 @@ static inline int scar_qw4_tool_open_prefix_cache(
     return 0;
 }
 
-/* Wave 2G-2 DRY: Single-source post-.uscar-mutation prefix-cache purge + epoch bump shared by serve & infer.
- * Pass reset_engine_state=1 in long-lived servers (scar-qw4-serve) and 0 in single-shot CLI (scar-qw4-infer,
- * so subsequent --save-state preserves the live post-generation engine state). */
+/* Wave 2G-2/S1 DRY: Single-source post-.uscar-mutation prefix-cache purge + epoch bump shared by serve & infer.
+ * Pass reset_engine_state=1 on destructive/out-of-band cartridge edits (e.g. remember/wipe endpoints) and 0 for
+ * single-shot CLI (--save-state) or live post-turn auto-RRR drains so Regime A prefix capture preserves engine state. */
 static inline int scar_qw4_tool_sync_prefix_after_uscar(
     const ScarQw4BackendOps* ops,
     ScarQw4PrefixCache* cache_opt,
@@ -627,6 +627,7 @@ static inline int scar_qw4_tool_run_auto_rrr_drain(
         if (out_mutated_opt != NULL) *out_mutated_opt = 1;
         if (want_sync &&
             scar_qw4_tool_sync_prefix_after_uscar(ops, cache_opt, io_uscar_epoch_opt, reset_engine_state) != 0) {
+            if (!reset_engine_state && ops->reset_state != NULL) (void)ops->reset_state(ops->ctx);
             return -2;
         }
         return drc;
@@ -637,7 +638,7 @@ static inline int scar_qw4_tool_run_auto_rrr_drain(
             if (post_fp == 0ULL || post_fp != pre_fp) {
                 if (out_mutated_opt != NULL) *out_mutated_opt = 1;
                 if (want_sync) {
-                    (void)scar_qw4_tool_sync_prefix_after_uscar(ops, cache_opt, io_uscar_epoch_opt, reset_engine_state);
+                    (void)scar_qw4_tool_sync_prefix_after_uscar(ops, cache_opt, io_uscar_epoch_opt, 1);
                 }
             }
         }

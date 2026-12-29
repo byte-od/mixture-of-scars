@@ -1370,15 +1370,20 @@ static int serve_handle_chat_completions(int cfd, ServeState* st, const ServeHtt
     /* Wave 2D-1: Unconditionally wipe ephemeral ThinkRing on turn exit (0.0 ms client latency) */
     scar_qw4_live_think_router_wipe_ephemeral(&think_rt, &st->ops);
 
-    /* Wave D1 / 2M-3 DRY: Optional post-turn auto-RRR drain from anchor BiorthogonalDualWheel -> .uscar v2 */
+    /* Wave D1 / 2M-3 / S1 DRY: Optional post-turn auto-RRR drain from anchor BiorthogonalDualWheel -> .uscar v2.
+     * Wave S1 (B1): Preserve live engine state on clean drain (reset_engine_state=0) so Regime A can immediately
+     * capture the turn under the bumped uscar_epoch & new_uscar_fp (eliminating post-drain full re-prefill!);
+     * if capture fails or is skipped (e.g. Regime B after purge), reset engine state fail-closed. */
     int drain_minted = 0;
+    int drain_err    = 0;
     if (rc == 0 && st->info.has_uscar && st->auto_rrr_drain && st->ops.uscar_drain_biorth != NULL &&
         !g_serve_stop && !oom_err && !step_err) {
         uint32_t drained_n = 0u;
         uint64_t drained_h = 0ULL;
         int drc = scar_qw4_tool_run_auto_rrr_drain(
-            &st->ops, st->cache, &st->uscar_epoch, 1,
+            &st->ops, st->cache, &st->uscar_epoch, 0,
             &drained_n, &drained_h, &drain_minted);
+        if (drc < 0) drain_err = 1;
         if (drc > 0 || drc == -2) {
             st->uscar_drain_mints++;
             st->last_drain_hash = drained_h;
@@ -1389,19 +1394,23 @@ static int serve_handle_chat_completions(int cfd, ServeState* st, const ServeHtt
         }
     }
 
-    /* Wave 1A / 2D-1 / 2J-3 / 2K-1: Capture exact turn-closed post-generation snapshot
+    /* Wave 1A / 2D-1 / 2J-3 / 2K-1 / S1: Capture exact turn-closed post-generation snapshot
      * (when spec_overstepped != 0, force Regime B rollback-to-prefix + canonical prefill rather than using live state!) */
-    if (rc == 0 && !drain_minted && st->cache != NULL && !g_serve_stop && !oom_err && !step_err &&
+    int cap_rc = 0;
+    if (rc == 0 && !drain_err && st->cache != NULL && !g_serve_stop && !oom_err && !step_err &&
         !sse.io_err && !(req.stream && sse.wire_oom) && gen_tokens > 0u && turn_prefix_toks > 0u &&
         strcmp(finish_reason, "vacuum") != 0 && gen_toks != NULL) {
         const char* cap_content = req.stream ? sse.wire_content : parsed.content;
         size_t      cap_len     = req.stream ? sse.wire_len     : parsed.content_len;
-        (void)scar_qw4_cache_capture_post_turn_routed(
+        cap_rc = scar_qw4_cache_capture_post_turn_routed(
             &st->ops, st->cache, st->bpe, ptoks, route_ids, route_tags, (uint32_t)n_tok_sz, turn_prefix_toks,
             gen_toks, gen_tokens, stepped_gen,
             (int)(think_rt.live_think_touched != 0u || think_rt.think_brake_fired != 0u || spec_overstepped != 0),
             req.enable_thinking,
             cap_content, cap_len, parsed.tool_calls, parsed.num_tool_calls);
+    }
+    if (drain_minted && !drain_err && cap_rc <= 0 && st->ops.reset_state != NULL) {
+        (void)st->ops.reset_state(st->ops.ctx);
     }
 
     free(sse.wire_content);
@@ -1751,7 +1760,8 @@ static void* serve_selftest_client_thread(void* arg) {
         txt3[1024] = '\0';
         char body3[1536];
         int bl3 = snprintf(body3, sizeof(body3),
-                           "{\"messages\":[{\"role\":\"user\",\"content\":\"%s\"}],\"max_tokens\":2,\"stream\":false}",
+                           "{\"messages\":[{\"role\":\"user\",\"content\":\"%s\"}],"
+                           "\"max_tokens\":1,\"stream\":false,\"enable_thinking\":false}",
                            txt3);
         char req3[2048];
         if (bl3 <= 0 || (size_t)bl3 >= sizeof(body3)) { ca->done = 1; return NULL; }
@@ -1765,6 +1775,22 @@ static void* serve_selftest_client_thread(void* arg) {
             ca->done = 1;
             return NULL;
         }
+        /* Extract Turn 1 assistant JSON content literal (already JSON-escaped) for exact multi-turn Regime A HIT! */
+        char asst_json_lit[256] = "\"\"";
+        const char* cp = strstr(resp, "\"content\":");
+        if (cp != NULL && cp[10] == '"') {
+            const char* s = cp + 10;
+            size_t len = 1u;
+            while (s[len] != '\0' && len + 2u < sizeof(asst_json_lit)) {
+                if (s[len] == '\\' && s[len + 1u] != '\0') { len += 2u; continue; }
+                if (s[len] == '"') { len++; break; }
+                len++;
+            }
+            if (len >= 2u && s[len - 1u] == '"') {
+                memcpy(asst_json_lit, s, len);
+                asst_json_lit[len] = '\0';
+            }
+        }
         if (st_http_roundtrip(ca->port, "GET /v1/scar/uscar/stats HTTP/1.1\r\nHost: localhost\r\n\r\n", resp, sizeof(resp)) != 0 ||
             strstr(resp, "200 OK") == NULL ||
             strstr(resp, "\"uscar_drain_mints\":1") == NULL ||
@@ -1773,6 +1799,48 @@ static void* serve_selftest_client_thread(void* arg) {
             strstr(resp, "\"last_drain_obs\":0") != NULL ||
             strstr(resp, "\"delta_bytes\":0") == NULL) {
             fprintf(stderr, "scar-qw4-serve --self-test: Phase 3 auto-rrr stats failed: %s\n", resp);
+            ca->done = 1;
+            return NULL;
+        }
+        /* Wave S1 (B1): Post-drain Regime A capture MUST populate PrefixCache under bumped uscar_epoch==1! */
+        if (st_http_roundtrip(ca->port, "GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n", resp, sizeof(resp)) != 0 ||
+            strstr(resp, "200 OK") == NULL ||
+            strstr(resp, "\"uscar_epoch\":1") == NULL ||
+            strstr(resp, "\"prefix_cache_entries\":1") == NULL) {
+            fprintf(stderr, "scar-qw4-serve --self-test: Phase 3 post-drain Regime A PrefixCache capture failed (asst=%s): %s\n", asst_json_lit, resp);
+            ca->done = 1;
+            return NULL;
+        }
+        /* Turn 2 echoing Turn 1's user + assistant content MUST hit the post-drain Regime A snapshot! */
+        char body3_t2[1920];
+        int bl3_t2 = snprintf(body3_t2, sizeof(body3_t2),
+                              "{\"messages\":[{\"role\":\"user\",\"content\":\"%s\"},"
+                              "{\"role\":\"assistant\",\"content\":%s},"
+                              "{\"role\":\"user\",\"content\":\"follow-up\"}],"
+                              "\"max_tokens\":2,\"stream\":false,\"enable_thinking\":false}",
+                              txt3, asst_json_lit);
+        char req3_t2[2304];
+        if (bl3_t2 <= 0 || (size_t)bl3_t2 >= sizeof(body3_t2)) { ca->done = 1; return NULL; }
+        (void)snprintf(req3_t2, sizeof(req3_t2),
+                       "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\n"
+                       "Content-Type: application/json\r\nContent-Length: %d\r\n\r\n%s",
+                       bl3_t2, body3_t2);
+        if (st_http_roundtrip(ca->port, req3_t2, resp, sizeof(resp)) != 0 ||
+            strstr(resp, "200 OK") == NULL ||
+            strstr(resp, "\"cached_prefix_tokens\":0") != NULL ||
+            strstr(resp, "\"delta_bytes\":0") == NULL) {
+            fprintf(stderr, "scar-qw4-serve --self-test: Phase 3 Turn 2 post-drain PrefixCache HIT failed: %s\n", resp);
+            ca->done = 1;
+            return NULL;
+        }
+        if (st_http_roundtrip(ca->port, "GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n", resp, sizeof(resp)) != 0 ||
+            strstr(resp, "\"prefix_cache_hits\":1") == NULL) {
+            fprintf(stderr, "scar-qw4-serve --self-test: Phase 3 expected prefix_cache_hits==1: %s\n", resp);
+            ca->done = 1;
+            return NULL;
+        }
+        if (st_http_roundtrip(ca->port, "GET /v1/scar/uscar/stats HTTP/1.1\r\nHost: localhost\r\n\r\n", resp, sizeof(resp)) != 0 ||
+            strstr(resp, "200 OK") == NULL) {
             ca->done = 1;
             return NULL;
         }
@@ -2250,6 +2318,74 @@ static int serve_selftest_run_phase(int lfd, uint16_t port, ServeState* st, int 
     return carg.passed;
 }
 
+/* Wave S1 (B1) fail-closed mock unit test for scar_qw4_tool_run_auto_rrr_drain:
+ * verifies happy path (reset_engine_state=0 -> no reset), sync failure (-2 -> fail-closed reset),
+ * partial mutation (-1 with changed fp -> fail-closed reset), and clean failure (-1 unchanged fp -> no reset). */
+typedef struct {
+    int      drain_rc;
+    uint64_t fp_before;
+    uint64_t fp_after;
+    uint64_t geom_val;
+    int      drained_called;
+    int      reset_calls;
+} ServeMockDrainCtx;
+
+static uint64_t serve_mock_geom_hash(const void* ctx) {
+    return ((const ServeMockDrainCtx*)ctx)->geom_val;
+}
+static uint64_t serve_mock_uscar_fp(const void* ctx) {
+    const ServeMockDrainCtx* m = (const ServeMockDrainCtx*)ctx;
+    return m->drained_called ? m->fp_after : m->fp_before;
+}
+static int serve_mock_reset_state(void* ctx) {
+    ((ServeMockDrainCtx*)ctx)->reset_calls++;
+    return 0;
+}
+static int serve_mock_drain_biorth(void* ctx, uint32_t min_batch, uint32_t* out_obs, uint64_t* out_hash) {
+    (void)min_batch;
+    ServeMockDrainCtx* m = (ServeMockDrainCtx*)ctx;
+    m->drained_called = 1;
+    if (out_obs)  *out_obs  = (m->drain_rc > 0) ? 16u : 0u;
+    if (out_hash) *out_hash = (m->drain_rc > 0) ? SCAR_QW4_RRR_DRAIN_HASH_BASE : 0ULL;
+    return m->drain_rc;
+}
+
+static int serve_selftest_auto_rrr_fail_closed(void) {
+    ScarQw4PrefixCache* pc = scar_qw4_prefix_cache_create(2u, 1024u * 1024u);
+    if (pc == NULL) return 0;
+    const struct {
+        int      drain_rc;
+        uint64_t fp_after;
+        int      exp_rc;
+        uint32_t exp_obs;
+        int      exp_mut;
+        uint64_t exp_ep;
+        int      exp_resets;
+    } cases[4] = {
+        {  1, 0x22ULL,  1, 16u, 1, 1ULL, 0 }, /* 1. Happy path (reset=0): mints, syncs, bumps epoch, 0 reset_state */
+        {  1, 0ULL,    -2, 16u, 1, 1ULL, 1 }, /* 2. Sync failure (-2): fail-closed reset_state despite reset=0 */
+        { -1, 0x33ULL, -1,  0u, 1, 1ULL, 1 }, /* 3. Partial mutation (-1 + changed fp): fail-closed reset_state */
+        { -1, 0x11ULL, -1,  0u, 0, 0ULL, 0 }  /* 4. Clean failure (-1 + unchanged fp): mutated==0, 0 reset_state */
+    };
+    int ok = 1;
+    for (size_t i = 0u; i < 4u; ++i) {
+        ServeMockDrainCtx ctx = { cases[i].drain_rc, 0x11ULL, cases[i].fp_after, 0xAAULL, 0, 0 };
+        ScarQw4BackendOps ops;
+        memset(&ops, 0, sizeof(ops));
+        ops.ctx = &ctx; ops.state_geom_hash = serve_mock_geom_hash;
+        ops.uscar_fingerprint = serve_mock_uscar_fp; ops.reset_state = serve_mock_reset_state;
+        ops.uscar_drain_biorth = serve_mock_drain_biorth;
+        uint64_t ep = 0ULL, dh = 0ULL; uint32_t obs = 0u; int mut = 0;
+        int rc = scar_qw4_tool_run_auto_rrr_drain(&ops, pc, &ep, 0, &obs, &dh, &mut);
+        if (rc != cases[i].exp_rc || obs != cases[i].exp_obs || mut != cases[i].exp_mut ||
+            ep != cases[i].exp_ep || ctx.reset_calls != cases[i].exp_resets) {
+            ok = 0;
+        }
+    }
+    scar_qw4_prefix_cache_destroy(pc);
+    return ok;
+}
+
 static int serve_selftest_run_profile_pair(
     int lfd,
     uint16_t port,
@@ -2426,7 +2562,7 @@ static int serve_run_self_test(void) {
     /* Phase 2: verifies warm disk_cache_hits==1 post-restart + CSRF/405/400 + live GDPR wipe + cache clear */
     if (!serve_selftest_run_phase(lfd, port, &st, 2)) goto cleanup;
 
-    /* Phase 3 (Step 2C): Isolated --auto-rrr post-turn Biorth -> .uscar v2 drain + stats + GDPR 0x00 wipe */
+    /* Phase 3 (Step 2C / Wave S1 B1): --auto-rrr post-turn Biorth -> .uscar v2 drain + Regime A PrefixCache HIT + GDPR wipe */
     {
         ScarQw4ToolOpts opts3;
         scar_qw4_tool_opts_init(&opts3);
@@ -2440,12 +2576,15 @@ static int serve_run_self_test(void) {
         opts3.cfg.surp_thresh  = 0.0f;
         if (scar_qw4_tool_open_engine("scar-qw4-serve:", &opts3, &te3) != 0) goto cleanup;
 
+        ScarQw4PrefixCache* cache3 = scar_qw4_prefix_cache_create(4u, 64ULL * 1024ULL * 1024ULL);
+        if (cache3 == NULL) goto cleanup;
+
         ServeState st3;
         memset(&st3, 0, sizeof(st3));
         st3.ops                = te3.ops;
         (void)st3.ops.get_info(st3.ops.ctx, &st3.info);
         st3.bpe                = st3.ops.get_bpe(st3.ops.ctx);
-        st3.cache              = NULL;
+        st3.cache              = cache3;
         st3.model_name         = "qwen4-selftest";
         st3.default_max_tokens = 16u;
         st3.max_body_bytes     = 65536u;
@@ -2455,7 +2594,15 @@ static int serve_run_self_test(void) {
         st3.init_state_bytes   = st3.ops.state_bytes(st3.ops.ctx);
         st3.auto_rrr_drain     = 1;
 
-        if (!serve_selftest_run_phase(lfd, port, &st3, 3)) goto cleanup;
+        int p3_ok = serve_selftest_run_phase(lfd, port, &st3, 3);
+        scar_qw4_prefix_cache_destroy(cache3);
+        if (!p3_ok) goto cleanup;
+    }
+
+    /* Phase 3b (Wave S1 B1): Direct mock unit checks for scar_qw4_tool_run_auto_rrr_drain fail-closed paths */
+    if (!serve_selftest_auto_rrr_fail_closed()) {
+        fprintf(stderr, "scar-qw4-serve --self-test: auto-rrr fail-closed mock checks failed\n");
+        goto cleanup;
     }
 
     /* Phase 4 & 5 (Wave 2D-1): --ring-profile agent (K=3 [Ctx, Tool, Think]) + SCARQW4P v2 warm restart */

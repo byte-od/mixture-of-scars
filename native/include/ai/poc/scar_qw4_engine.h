@@ -742,7 +742,7 @@ static inline uint32_t scar_qw4_qsa_head_dim(uint32_t o_in, uint32_t q_norm_dim,
 }
 
 /* Single-source fail-closed validator for QSA -> Sovereign Native GQA SCache MH O(1) geometry.
- * Enforces exact head_dim / GQA divisibility, 1 <= head_dim <= 1024, sub_d <= 64 dividing head_dim,
+ * Enforces exact head_dim / GQA divisibility, 1 <= head_dim <= 1024, sub_d <= 256 dividing head_dim,
  * q_out == o_in || q_out == 2*o_in, and o_in >= d_model (multiple of d_model) for .uscar v2 projection. */
 static inline int scar_qw4_validate_qsa_gqa_geom(
     uint32_t d_model,
@@ -785,7 +785,7 @@ static inline int scar_qw4_validate_qsa_gqa_geom(
     uint32_t n_kv = k_out / hd;
     if (n_kv == 0u || n_q < n_kv || (n_q % n_kv) != 0u) return -1;
     uint32_t sub_d = 1u;
-    uint32_t scap = (hd < 64u) ? hd : 64u;
+    uint32_t scap = (hd < SCAR_QW4_WFAST_MAX_SUB_D) ? hd : SCAR_QW4_WFAST_MAX_SUB_D;
     for (uint32_t s = scap; s >= 1u; --s) {
         if ((hd % s) == 0u) { sub_d = s; break; }
     }

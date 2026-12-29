@@ -369,6 +369,7 @@ struct SCAR_MTL_INTERNAL ScarQw4MetalEngine {
     id<MTLBuffer>         d_sc_intra_q15  = nil;
     id<MTLBuffer>         d_sc_pre_scores = nil;
     id<MTLBuffer>         d_sc_dirty_log  = nil;
+    id<MTLBuffer>         d_uscar_q       = nil;
     id<MTLBuffer>         d_uscar_tmp     = nil;
     id<MTLBuffer>         d_uscar_hits    = nil;
     id<MTLBuffer>         d_engram_cat    = nil;

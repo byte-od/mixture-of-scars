@@ -377,6 +377,7 @@ static void test_gate_c2_to_c7_e2e(void) {
             C_CHECK(scar_qw4_cuda_step_token(gpu, tok, lg, &mg) == 0, "C2: CUDA full step");
             C_CHECK(max_abs_diff_f32(lc, lg, 128u) < 2.0e-3f, "C2: full bundle logit parity < 2e-3");
             C_CHECK(mg.delta_bytes == 0, "C3: O(1) delta_bytes == 0");
+            C_CHECK(mg.uscar_hits == mc.uscar_hits, "C6: CPU == CUDA per-row .uscar hit count parity");
             if (mg.uscar_hits > 0u) uscar_hits_seen++;
         }
         C_CHECK(uscar_hits_seen > 0u, "C6: CUDA .uscar v2 query produced live hits");

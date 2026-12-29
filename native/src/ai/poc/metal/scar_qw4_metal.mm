@@ -3086,9 +3086,10 @@ int scar_qw4_metal_open(
         }
         const uint32_t sc_kb   = (cfg.biorth_buckets > 0u) ? cfg.biorth_buckets : 1u;
         const uint32_t sc_bsub = (cfg.biorth_slots > 0u) ? (cfg.biorth_slots / sc_kb) : 0u;
-        size_t sc_work_bytes = 0u, sc_iq15_bytes = 0u;
+        size_t sc_work_bytes = 0u, sc_iq15_bytes = 0u, uscar_buf_bytes = 0u;
         if (scar_qw4_calc_work_sc_bytes(D, max_sc_kv_out, max_sc_n_kv, sc_kb, sc_bsub, 1, 1, &sc_work_bytes) != 0 ||
-            scar_checked_mul3_sz((size_t)std::max(max_sc_n_kv, 1u), (size_t)SCAR_QW4_SC_PRE_BLK, sizeof(uint32_t), &sc_iq15_bytes) != 0) {
+            scar_checked_mul3_sz((size_t)std::max(max_sc_n_kv, 1u), (size_t)SCAR_QW4_SC_PRE_BLK, sizeof(uint32_t), &sc_iq15_bytes) != 0 ||
+            scar_qw4_calc_uscar_scratch_bytes(D, max_sc_n_q, eng->has_uscar ? 1 : 0, &uscar_buf_bytes) != 0) {
             goto fail;
         }
 
@@ -3105,7 +3106,8 @@ int scar_qw4_metal_open(
         if (eng->d_sc_intra_q15 != nil) {
             memset([eng->d_sc_intra_q15 contents], 0, [eng->d_sc_intra_q15 length]);
         }
-        eng->d_uscar_tmp       = alloc_scratch(sz_d);
+        eng->d_uscar_q         = alloc_scratch(uscar_buf_bytes);
+        eng->d_uscar_tmp       = alloc_scratch(uscar_buf_bytes);
         eng->d_uscar_hits      = alloc_scratch(SCAR_QW4_HIT_BUF_WORDS * sizeof(uint32_t));
         eng->d_logits          = alloc_scratch((size_t)h->vocab_size * sizeof(float));
         eng->d_logits_work     = alloc_scratch((size_t)h->vocab_size * sizeof(float));
@@ -3157,7 +3159,7 @@ int scar_qw4_metal_open(
 
         if (!eng->d_x_in || !eng->d_h_tmp ||
             !eng->d_work_a || !eng->d_work_b || !eng->d_work_c || !eng->d_work_d || !eng->d_work_e || !eng->d_work_sc || !eng->d_sc_intra_q15 ||
-            !eng->d_uscar_tmp || !eng->d_uscar_hits ||
+            !eng->d_uscar_q || !eng->d_uscar_tmp || !eng->d_uscar_hits ||
             !eng->d_logits || !eng->d_logits_work || !eng->d_probs_work || !eng->d_sample_meta ||
             !eng->d_samp_tg_fin || !eng->d_samp_tg_zmax || !eng->d_samp_tg_top8 || !eng->d_samp_tg_t8cnt ||
             !eng->d_samp_cand_cnt || !eng->d_samp_cand_idx || !eng->d_samp_cand_val) {
@@ -3469,7 +3471,7 @@ void scar_qw4_metal_close(ScarQw4MetalEngine* eng) {
         eng->d_work_a = nil; eng->d_work_b = nil; eng->d_work_c = nil;
         eng->d_work_d = nil; eng->d_work_e = nil; eng->d_work_sc = nil; eng->d_sc_intra_q15 = nil;
         eng->d_sc_pre_scores = nil; eng->d_sc_dirty_log = nil;
-        eng->d_uscar_tmp = nil; eng->d_uscar_hits = nil; eng->d_engram_cat = nil;
+        eng->d_uscar_q = nil; eng->d_uscar_tmp = nil; eng->d_uscar_hits = nil; eng->d_engram_cat = nil;
         eng->d_cal_gu_me = nil; eng->d_cal_exp_me = nil;
         eng->d_moe_scores = nil; eng->d_moe_topk_ids = nil; eng->d_moe_topk_w = nil; eng->d_moe_sh_gate = nil;
         eng->d_moe_gu = nil; eng->d_moe_act = nil; eng->d_moe_exp_out = nil; eng->d_moe_sh_out = nil;
@@ -4064,9 +4066,11 @@ static void qw4_metal_post_load_state_cleanup(ScarQw4MetalEngine* eng) {
                     ? (static_cast<const uint32_t*>([ly.sc_biorth_knorm contents]) +
                        scar_core_qw4_biorth_bkvexp_off(ly.qsa_n_kv, eng->cfg.biorth_slots))
                     : nullptr;
+                const uint32_t rot_dim = scar_core_so2_eff_dim(eng->cfg.so2_phase_dim, ly.qsa_hd);
+                const uint32_t gram_c0 = scar_core_qw4_biorth_route_c_start(ly.qsa_hd, rot_dim);
                 (void)scar_qw4_biorth_rebuild_ginv_all_host(
                     [ly.sc_biorth_k contents], is_bfp16, bke_opt,
-                    ly.qsa_n_kv, eng->cfg.biorth_slots, kb, ly.qsa_hd,
+                    ly.qsa_n_kv, eng->cfg.biorth_slots, kb, ly.qsa_hd, gram_c0,
                     nullptr, static_cast<uint32_t*>([ly.sc_meta_buf contents]),
                     static_cast<float*>([ly.sc_biorth_ginv contents]),
                     static_cast<float*>([ly.sc_biorth_u_loo contents]),
@@ -4244,7 +4248,6 @@ static void qw4_encode_scache_mh_step(
     NSUInteger q_off,
     NSUInteger kv_off,
     NSUInteger o_off,
-    NSUInteger uscar_out_off,
     uint32_t uscar_count_hits,
     NSUInteger uscar_hit_off,
     bool q_norm_hoisted = false,
@@ -4305,11 +4308,12 @@ static void qw4_encode_scache_mh_step(
     [enc setBuffer:sink_v_buf offset:0 atIndex:13];
     [enc setBuffer:dirty_buf offset:0 atIndex:14];
     [enc setBuffer:eng->d_sc_intra_q15 offset:0 atIndex:15];
+    [enc setBuffer:(eng->has_uscar ? eng->d_uscar_q : eng->d_dummy) offset:0 atIndex:16];
     [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1)
         threadsPerThreadgroup:MTLSizeMake(scar_metal_clamped_tg_256(eng->pso_scache_update), 1, 1)];
     qw4_enc_barrier(enc);
 
-    /* Wave B3/2D-0/2D-2/2H-1: Multi-TG parallel slim Per-KV-Head BiorthogonalDualWheel Woodbury update (14 buffers, 7.25 KiB SRAM) */
+    /* Wave B3/2D-0/2D-2/2H-1/S1: Multi-TG parallel slim Per-KV-Head BiorthogonalDualWheel Woodbury update (14 buffers, 7.32 KiB <= 8 KiB SRAM) */
     if (scar_qw4_should_dispatch_biorth(eng->cfg.ring_banks, nb, wb, eng->cfg.ring_len, eng->cfg.sink_len, eng->cfg.biorth_slots, step_idx)) {
         NSUInteger raw_tg = scar_metal_clamped_tg_256(eng->pso_scache_biorth);
         NSUInteger bio_tg = (raw_tg >= 32u) ? (raw_tg & ~(NSUInteger)31u) : raw_tg;
@@ -4369,37 +4373,28 @@ static void qw4_encode_scache_mh_step(
     [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)std::max(ly.qsa_n_q, 1u), 1, 1)
         threadsPerThreadgroup:MTLSizeMake(rec_tg, 1, 1)];
 
-    /* .uscar v2 query only reads d_work_sc (written by 6a before barrier) -> overlaps cleanly with 6c recall! */
+    /* .uscar v2 query only reads d_uscar_q / d_work_sc (written by 6a before barrier) -> overlaps cleanly with 6c recall! */
     if (want_uscar_q) {
-        ScarGpuUscarQueryParams up = {};
-        up.n_rows               = 1u;
-        up.d_world              = eng->uscar_hdr.d_world;
-        up.d_bus                = eng->uscar_hdr.d_bus;
-        up.uscar_num_buckets    = eng->uscar_hdr.num_buckets;
-        up.uscar_max_leaf_cap   = eng->uscar_hdr.max_leaf_cap;
-        up.uscar_num_cartridges = eng->uscar_hdr.num_cartridges;
-        up.uscar_top_m          = (eng->uscar_hdr.top_m_buckets > 0u) ? eng->uscar_hdr.top_m_buckets : 1u;
-        up.count_hits           = uscar_count_hits;
+        const bool use_per_kv = (scar_core_qw4_uscar_per_kv_enabled(ly.qsa_n_kv, ly.qsa_hd, eng->info.d_model) != 0);
+        const uint32_t q_rows = scar_core_qw4_uscar_query_rows(ly.qsa_n_q, ly.qsa_n_kv, ly.qsa_hd, eng->info.d_model);
+        ScarGpuUscarQueryParams up;
+        scar_qw4_init_uscar_query_params(&eng->uscar_hdr, q_rows, uscar_count_hits, &up);
         [enc setComputePipelineState:eng->pso_uscar_query];
         [enc setBytes:&up length:sizeof(up) atIndex:0];
-        [enc setBuffer:eng->d_work_sc offset:0 atIndex:1];
+        [enc setBuffer:(use_per_kv ? eng->d_uscar_q : eng->d_work_sc) offset:0 atIndex:1];
         [enc setBuffer:eng->d_e8_lut offset:0 atIndex:2];
         [enc setBuffer:eng->uscar_buf offset:0 atIndex:3];
-        [enc setBuffer:eng->d_uscar_tmp offset:uscar_out_off atIndex:4];
+        [enc setBuffer:eng->d_uscar_tmp offset:0 atIndex:4];
         [enc setBuffer:eng->d_uscar_hits offset:uscar_hit_off atIndex:5];
-        [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1)
+        [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)q_rows, 1, 1)
             threadsPerThreadgroup:MTLSizeMake(scar_metal_clamped_tg_256(eng->pso_uscar_query), 1, 1)];
     }
 
     if (want_capture) {
         if ((eng->cap_step_counter % eng->cap_stride_tokens) == 0u && eng->cap_cur_obs < eng->cap_max_obs) {
             qw4_enc_barrier(enc);
-            ScarGpuQw4ElemParams cep = {};
-            cep.dim       = eng->info.d_model;
-            cep.group_dim = ly.qsa_o_in;
-            cep.mode      = SCAR_QW4_ELEM_MODE_USCAR_CAP_OBS;
-            cep.aux0      = scar_core_qw4_uscar_q_fold(ly.qsa_o_in, eng->info.d_model);
-            cep.aux1      = eng->cap_cur_obs;
+            ScarGpuQw4ElemParams cep;
+            scar_qw4_init_uscar_cap_obs_params(eng->info.d_model, ly.qsa_o_in, ly.qsa_n_kv, ly.qsa_hd, eng->cap_cur_obs, &cep);
             NSUInteger c_tg = scar_metal_clamped_tg_256(eng->pso_elem_op);
             [enc setComputePipelineState:eng->pso_elem_op];
             [enc setBytes:&cep length:sizeof(cep) atIndex:0];
@@ -4809,6 +4804,7 @@ static void qw4_encode_scache_chunk_commit(
     [enc setBuffer:sink_v_buf offset:0 atIndex:13];
     [enc setBuffer:eng->d_dummy offset:0 atIndex:14];
     [enc setBuffer:eng->d_sc_intra_q15 offset:0 atIndex:15];
+    [enc setBuffer:eng->d_dummy offset:0 atIndex:16];
     [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1)
         threadsPerThreadgroup:MTLSizeMake(scar_metal_clamped_tg_256(eng->pso_scache_update), 1, 1)];
 
@@ -5079,22 +5075,20 @@ int scar_qw4_metal_step_token_ex(
                     const bool mute_uscar = ((step_flags & SCAR_QW4_STEP_MUTE_USCAR) != 0u);
                     const bool is_anc     = (l == eng->uscar_anchor_layer);
                     qw4_encode_scache_mh_step(eng, enc, ly, eng->step_idx, step_flags, is_anc, mute_uscar,
-                                              0u, 0u, 0u, 0u, 1u, 0u, false, false, 0u, true);
+                                              0u, 0u, 0u, 1u, 0u, false, false, 0u, true);
                     qw4_enc_barrier(enc);
 
-                    /* SCache finish: y_sc[o_in] + optional 0.5*uscar_tmp[idx % D] + optional C^1 Q-gate -> d_work_d[o_in] */
+                    /* SCache finish: y_sc[o_in] + optional 0.5*uscar_tmp (per-KV + V_rem or legacy) + optional C^1 Q-gate -> d_work_d[o_in] */
                     {
-                        ScarGpuQw4ElemParams ep = {};
-                        ep.dim       = ly.qsa_o_in;
-                        ep.group_dim = D;
-                        ep.mode      = SCAR_QW4_ELEM_MODE_SCACHE_FINISH;
-                        ep.aux0      = (is_anc && qw4_metal_has_active_uscar(eng, mute_uscar)) ? 1u : 0u;
-                        ep.aux1      = ly.qsa_has_gate;
+                        const bool use_u = (is_anc && qw4_metal_has_active_uscar(eng, mute_uscar));
+                        ScarGpuQw4ElemParams ep;
+                        scar_qw4_init_scache_finish_params(
+                            ly.qsa_o_in, D, ly.qsa_n_q, ly.qsa_n_kv, ly.qsa_hd, ly.qsa_has_gate, use_u ? 1 : 0, &ep);
                         NSUInteger e_tg = scar_metal_clamped_tg_256(eng->pso_elem_op);
                         [enc setComputePipelineState:eng->pso_elem_op];
                         [enc setBytes:&ep length:sizeof(ep) atIndex:0];
                         [enc setBuffer:eng->d_work_e offset:0 atIndex:1];     /* y_sc[o_in] */
-                        [enc setBuffer:eng->d_uscar_tmp offset:0 atIndex:2];  /* uscar_tmp[D] */
+                        [enc setBuffer:eng->d_uscar_tmp offset:0 atIndex:2];  /* uscar_tmp[q_rows*D] */
                         [enc setBuffer:eng->d_work_a offset:0 atIndex:3];     /* q_raw[2*o_in] */
                         [enc setBuffer:eng->d_work_d offset:0 atIndex:4];     /* y_o_in[o_in] */
                         [enc setBuffer:eng->d_dummy offset:0 atIndex:5];
@@ -5416,6 +5410,9 @@ extern "C++" SCAR_MTL_INTERNAL void qw4_metal_encode_layer_attn_batch(
 
             const bool can_chunk_cfg = (eng->pso_scache_recall_chunk != nil) && !want_cap && !want_uscar_query;
             const uint32_t eff_pre_blk = scar_core_qw4_sc_eff_pre_blk(b_cap_eff, can_chunk_cfg ? 1 : 0);
+            ScarGpuQw4ElemParams ep_sc_fin;
+            scar_qw4_init_scache_finish_params(
+                ly.qsa_o_in, D, ly.qsa_n_q, ly.qsa_n_kv, ly.qsa_hd, ly.qsa_has_gate, want_uscar_query ? 1 : 0, &ep_sc_fin);
 
             for (uint32_t b0 = 0u; b0 < B_m; b0 += eff_pre_blk) {
                 const uint32_t t_cnt = std::min(eff_pre_blk, B_m - b0);
@@ -5489,25 +5486,32 @@ extern "C++" SCAR_MTL_INTERNAL void qw4_metal_encode_layer_attn_batch(
                     const NSUInteger q_off  = (NSUInteger)((size_t)b * (size_t)q_stride * sizeof(float));
                     const NSUInteger kv_off = (NSUInteger)((size_t)b * (size_t)ly.qsa_kv_out * sizeof(float));
                     const NSUInteger o_off  = (NSUInteger)((size_t)b * (size_t)ly.qsa_o_in * sizeof(float));
-                    const NSUInteger u_off  = (NSUInteger)((size_t)b * (size_t)D * sizeof(float));
                     qw4_encode_scache_mh_step(eng, enc, ly, micro_base_step + (uint64_t)b,
                                               step_flags, is_anc, mute_uscar,
-                                              q_off, kv_off, o_off, u_off,
+                                              q_off, kv_off, o_off,
                                               1u, (is_last_global_micro && b + 1u == B_m) ? 0u : (NSUInteger)(SCAR_QW4_HIT_BUF_STRIDE * sizeof(uint32_t)),
                                               true, use_pre, sb);
+                    if (want_uscar_query) {
+                        /* Wave S1 (R2-C3): Per-token in-place SCACHE_FINISH for ALL aux0 modes on single-token d_uscar_tmp! */
+                        NSUInteger e_tg = scar_metal_clamped_tg_256(eng->pso_elem_op);
+                        [enc setComputePipelineState:eng->pso_elem_op];
+                        [enc setBytes:&ep_sc_fin length:sizeof(ep_sc_fin) atIndex:0];
+                        [enc setBuffer:eng->d_work_e offset:o_off atIndex:1];
+                        [enc setBuffer:eng->d_uscar_tmp offset:0 atIndex:2];
+                        [enc setBuffer:eng->d_work_a offset:q_off atIndex:3];
+                        [enc setBuffer:eng->d_work_e offset:o_off atIndex:4];
+                        [enc setBuffer:eng->d_dummy offset:0 atIndex:5];
+                        [enc setBuffer:eng->d_dummy offset:0 atIndex:6];
+                        [enc dispatchThreadgroups:MTLSizeMake(((NSUInteger)ly.qsa_o_in + e_tg - 1u) / e_tg, 1, 1)
+                            threadsPerThreadgroup:MTLSizeMake(e_tg, 1, 1)];
+                    }
                 }
             }
 
-            {
-                ScarGpuQw4ElemParams ep = {};
-                ep.dim       = ly.qsa_o_in;
-                ep.group_dim = D;
-                ep.mode      = SCAR_QW4_ELEM_MODE_SCACHE_FINISH;
-                ep.aux0      = want_uscar_query ? 1u : 0u;
-                ep.aux1      = ly.qsa_has_gate;
+            if (!want_uscar_query) {
                 NSUInteger e_tg = scar_metal_clamped_tg_256(eng->pso_elem_op);
                 [enc setComputePipelineState:eng->pso_elem_op];
-                [enc setBytes:&ep length:sizeof(ep) atIndex:0];
+                [enc setBytes:&ep_sc_fin length:sizeof(ep_sc_fin) atIndex:0];
                 [enc setBuffer:eng->d_work_e offset:0 atIndex:1];
                 [enc setBuffer:eng->d_uscar_tmp offset:0 atIndex:2];
                 [enc setBuffer:eng->d_work_a offset:0 atIndex:3];
@@ -5516,8 +5520,10 @@ extern "C++" SCAR_MTL_INTERNAL void qw4_metal_encode_layer_attn_batch(
                 [enc setBuffer:eng->d_dummy offset:0 atIndex:6];
                 [enc dispatchThreadgroups:MTLSizeMake(((NSUInteger)ly.qsa_o_in + e_tg - 1u) / e_tg, B_m, 1)
                     threadsPerThreadgroup:MTLSizeMake(e_tg, 1, 1)];
+                qw4_encode_block_gemm(eng, enc, ly.qsa_o, eng->d_work_d, 0u, eng->d_sub_out, 0u, B_m, D);
+            } else {
+                qw4_encode_block_gemm(eng, enc, ly.qsa_o, eng->d_work_e, 0u, eng->d_sub_out, 0u, B_m, D);
             }
-            qw4_encode_block_gemm(eng, enc, ly.qsa_o, eng->d_work_d, 0u, eng->d_sub_out, 0u, B_m, D);
         }
 
         /* Residual add into d_batch_h_state[m_tok_off .. m_tok_off + B_m - 1] */

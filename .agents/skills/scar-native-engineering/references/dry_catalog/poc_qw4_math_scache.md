@@ -1,12 +1,14 @@
 # Catálogo DRY — PoC Qwen4 (Paper 2b) — `scar_qw4_math.inc` (`SCache MH`, `ScarRingBank`, `Biorth`, Exp 5 & 2^E Math)
 
-> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `POC1`** · **`202` Estado 1 + `19` Estado 2 = `221` símbolos (`0` Estado 3)**
+> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `POC1`** · **`216` Estado 1 + `19` Estado 2 = `235` símbolos (`0` Estado 3)**
 
 ### Estado 1 — Canônico Compartilhado (`>= 2` usos ativos)
 
 | Símbolo Canônico | Fonte Única | Alvos | Contrato / Papel |
 | :--- | :--- | :--- | :--- |
-| `scar_core_qw4_scache_alpha_f32` | `native/include/ai/poc/scar_qw4_math.inc` | All | Decaimento multi-escala $C^1$ por sub-bloco `b/h_kv_sub` do `SCache MH` |
+| `SCAR_QW4_WFAST_MAX_SUB_D` | `native/include/ai/poc/scar_qw4_math.inc` | All | Teto canônico `256u` da sub-dimensão isotrópica `W_fast` (`256x256` full-head na PoC Qwen4) |
+| `scar_core_qw4_wfast_alpha_uniform_f32` | `native/include/ai/poc/scar_qw4_math.inc` | All | Decaimento uniforme isotrópico $2^E$ ($\tau = 8192 = 2^{13}$) de `W_fast` (zero rotação intra-cabeça) |
+| `scar_core_qw4_wfast_surp_2e_f32` | `native/include/ai/poc/scar_qw4_math.inc` | All | Surpresa Pitagórica Law-7 $2^E$ invariante a escala $\text{clamp}_1(\sqrt{\|e\|^2/(\|v\|^2+\|p\|^2)})$ (`AGX-FTZ` imune) |
 | `scar_core_qw4_clamp_sal_decay_f32` | `native/include/ai/poc/scar_qw4_math.inc` | All | Clamp canônico `[0.9f, 0.99999f]` de `sal_decay` Qw4 |
 | `SCAR_QW4_EMPTY_EXP_SENTINEL` | `native/include/ai/poc/scar_qw4_math.inc` | All | Sentinela `-1000000` de expoente vazio em Block-GEMV/GEMM `2^E` |
 | `SCAR_QW4_EMPTY_EXP_FLOOR` | `native/include/ai/poc/scar_qw4_math.inc` | All | Piso `-999999` separando expoentes reais de sentinela vazio |
@@ -60,9 +62,9 @@
 | `SCAR_QW4_BIORTH_BUCKET_MASK_WORDS` | `native/include/ai/poc/scar_qw4_math.inc` | All | Contagem exata `(SCAR_QW4_MAX_BIORTH_BUCKET_SLOTS + 31) >> 5` de palavras 32-bit do bitmask de balde Biorth |
 | `scar_core_qw4_biorth_nope_enabled` | `native/include/ai/poc/scar_qw4_math.inc` | All | Predicado canônico de ativação NoPE `hd > rot_dim && hd - rot_dim >= 32` sem underflow |
 | `SCAR_QW4_BIORTH_MUT_NOPE_MIN_N2_F32` | `native/include/ai/poc/scar_qw4_math.inc` | All | Piso `0.05f` de energia NoPE `||k_nope||_2^2` prevenindo falsos positivos `0/0` |
-| `SCAR_QW4_BIORTH_MUT_VCOS_MAX_F32` | `native/include/ai/poc/scar_qw4_math.inc` | All | Teto `0.80f` de cosseno de valor para confirmar mutação factual real antes de atenuar slot antigo |
-| `scar_core_qw4_biorth_nope_cos_hit` | `native/include/ai/poc/scar_qw4_math.inc` | All | Predicado de colisão NoPE (`cos_nope >= 0.975`, imune a AGX-FTZ e `FLT_MAX`, `0/0 -> 0`) |
-| `scar_core_qw4_biorth_supersede_sal_f32` | `native/include/ai/poc/scar_qw4_math.inc` | All | Atenuação exata $2^{-1}$ (`0.50x`) de saliência de slot Biorth substituído temporalmente |
+| `SCAR_QW4_BIORTH_MUT_VCOS_MAX_F32` | `native/include/ai/poc/scar_qw4_math.inc` | All | Teto `0.80f` de cosseno de valor para confirmar mutação factual real antes de substituir in-place o slot antigo |
+| `SCAR_QW4_BIORTH_MUT_NOPE_COS_F32` | `native/include/ai/poc/scar_qw4_math.inc` | All | Limiar cosseno NoPE `0.975f` de superseding factual in-place no `BiorthogonalDualWheel` (`C99/Metal/CUDA`) |
+| `scar_core_qw4_biorth_supersede_eligible_ex_f32` | `native/include/ai/poc/scar_qw4_math.inc` | All | Predicado único latency-invariant de supersede in-place por idade relativa + guarda de frase (`<=12` -> exato `1.0x`, `>12` -> `age*0.75x`, `2^E` sem clamp) |
 | `SCAR_QW4_WFAST_LR_F32` | `native/include/ai/poc/scar_qw4_math.inc` | All | Taxa fixa `0.25f` de atualização `W_fast` em `SCache MH` |
 | `scar_core_qw4_biorth_ridge_f32` | `native/include/ai/poc/scar_qw4_math.inc` | All | Ridge adaptativo de Gram Cholesky (`5e-3f` quando `bcnt > hd`, else `1e-3f`) |
 | `SCAR_QW4_BIORTH_WOODBURY_REFRESH_PERIOD` | `native/include/ai/poc/scar_qw4_math.inc` | All | Período `64u` de refresh Cholesky anti-drift de `G_inv` |
@@ -74,7 +76,6 @@
 | `scar_core_qw4_biorth_route_bucket_ex_f32` | `native/include/ai/poc/scar_qw4_math.inc` | All | Roteador único `H_8` completo 7-caracteres sobre `[c_start..hd-1]` invariante a tempo próprio `SO(2)` |
 | `scar_core_qw4_auto_biorth_buckets` | `native/include/ai/poc/scar_qw4_math.inc` | All | Derivador determinístico de `biorth_buckets` potência de 2 (`>= 64` slots/balde preferencial) quando `--biorth-slots > 64` (`128->2, 256->4, 4096->64, 8192->128`) |
 | `scar_core_qw4_repulsion_pen_f32` | `native/include/ai/poc/scar_qw4_math.inc` | All | Penalidade de repulsão pré-temperatura não-empilhada (`max(al_pen, r_pen)` 1× por token, 0 empilhamento 3×, C99/Metal/CUDA — Exp 5) |
-| `scar_core_qw4_biorth_supersede_eligible_f32` | `native/include/ai/poc/scar_qw4_math.inc` | All | Predicado único de elegibilidade NoPE supersede (`evict_step > slot_birth && cand_sal >= slot_sal`) protegendo agulhas de alta saliência contra erosão por filler |
 | `scar_core_qw4_map_biorth_slot_pref` | `native/include/ai/poc/scar_qw4_math.inc` | All | Busca binária $\mathcal{O}(\log_2 k_b)$ compartilhada sobre prefix-sum `bpref[kb+1]` para mapeamento linear -> `(bk, m_loc)` |
 | `SCAR_QW4_SC_CTRL_BIORTH_FP16` | `native/include/ai/poc/scar_qw4_math.inc` | All | Bit `0x08u` de `bank_ctrl_flags` habilitando `BIORTH_FP16` |
 | `SCAR_QW4_SC_CTRL_CHUNK_BIT` | `native/include/ai/poc/scar_qw4_math.inc` | All | Bit `0x01000000u` (bit 24) de `bank_ctrl_flags` habilitando `SCache` chunked paralelo `T_chunk <= 64` |
@@ -99,7 +100,7 @@
 | `SCAR_QW4_USCAR_RIDGE_LAMBDA_F32` | `native/include/ai/poc/scar_qw4_math.inc` | All | Regularização ridge padrão (`0.05f`) de cartuchos Online RRR |
 | `SCAR_QW4_USCAR_MAX_OBS` | `native/include/ai/poc/scar_qw4_math.inc` | All | Teto `64u` de observações Online RRR garantindo caminho Dual Thin-QR `< 3 ms` |
 | `SCAR_QW4_USCAR_DEFAULT_RANK` | `native/include/ai/poc/scar_qw4_math.inc` | All | Posto padrão `8u` de cartuchos `.uscar v2` |
-| `SCAR_QW4_SC_USCAR_BIT_QUERY` | `native/include/ai/poc/scar_qw4_math.inc` | All | Bit `1u` de `ScarGpuQw4ScacheParams.has_uscar` habilitando cálculo `qu_D` |
+| `SCAR_QW4_SC_USCAR_BIT_QUERY` | `native/include/ai/poc/scar_qw4_math.inc` | All | Bit `1u` de `ScarGpuQw4ScacheParams.has_uscar` habilitando cálculo `qu_D` e linhas ortogonais per-KV/`V_rem` em `d_uscar_q` |
 | `SCAR_QW4_SC_USCAR_BIT_DRAIN` | `native/include/ai/poc/scar_qw4_math.inc` | All | Bit `2u` de `ScarGpuQw4ScacheParams.has_uscar` habilitando gravação Zero-Sync de evicções Biorth |
 | `SCAR_QW4_RRR_DRAIN_RING_CAP` | `native/include/ai/poc/scar_qw4_math.inc` | All | Capacidade saturante por cabeça KV (`256u`) do anel de drain `Biorth -> .uscar v2` |
 | `SCAR_QW4_RRR_DRAIN_MIN_BATCH` | `native/include/ai/poc/scar_qw4_math.inc` | All | Lote mínimo padrão (`8u`) para disparo de drain Online RRR |
@@ -194,7 +195,21 @@
 | `SCAR_QW4_HIT_BUF_STRIDE` | `native/include/ai/poc/scar_qw4_math.inc` | All | Stride `4u` words (`16B`) entre passo final e acumulador prefill em `d_uscar_hits` |
 | `SCAR_QW4_HIT_BUF_USCAR_OFF` | `native/include/ai/poc/scar_qw4_math.inc` | All | Offset `0u` de hits `.uscar v2` em `d_uscar_hits` |
 | `scar_core_qw4_uscar_q_fold` | `native/include/ai/poc/scar_qw4_math.inc` | All | Fator floor `>= 1u` de dobra GQA `o_in / d_model` sem OOB `o_in < d_model` para consulta/captura `.uscar v2` |
+| `scar_core_qw4_uscar_per_kv_enabled` | `native/include/ai/poc/scar_qw4_math.inc` | All | Predicado único de subespaços ortogonais por cabeça KV (`n_kv == 1 && hd <= D`, ou `n_kv * hd + 32 <= D`) para `.uscar v2` |
+| `scar_core_qw4_uscar_rem_dim` | `native/include/ai/poc/scar_qw4_math.inc` | All | Largura `d_model - n_kv * hd` (`>= 32u`, senão `0u`) do subespaço ortogonal `V_rem` de `remember_tokens` |
+| `scar_core_qw4_uscar_query_rows` | `native/include/ai/poc/scar_qw4_math.inc` | All | Contagem canônica de linhas de consulta `.uscar v2` (`n_q + (rem_dim > 0)`, ou `1u` legado) |
+| `SCAR_QW4_SCACHE_FINISH_USCAR_NONE` | `native/include/ai/poc/scar_qw4_math.inc` | All | Modo `0u` de `ep.aux0` em `SCACHE_FINISH` (sem injeção `.uscar v2`) |
+| `SCAR_QW4_SCACHE_FINISH_USCAR_LEGACY` | `native/include/ai/poc/scar_qw4_math.inc` | All | Modo `1u` de `ep.aux0` em `SCACHE_FINISH` (injeção legada single-token `b == 0` via `buf_b[idx % D]`) |
+| `SCAR_QW4_SCACHE_FINISH_USCAR_PER_KV` | `native/include/ai/poc/scar_qw4_math.inc` | All | Modo `2u` de `ep.aux0` em `SCACHE_FINISH` (injeção ortogonal `Slice(hkv)`) |
+| `SCAR_QW4_SCACHE_FINISH_USCAR_PER_KV_REM` | `native/include/ai/poc/scar_qw4_math.inc` | All | Modo `3u` de `ep.aux0` em `SCACHE_FINISH` (injeção `Slice(hkv)` + `V_rem` linha `n_q`) |
+| `scar_core_qw4_uscar_finish_aux0` | `native/include/ai/poc/scar_qw4_math.inc` | All | Resolvedor único de `SCAR_QW4_SCACHE_FINISH_USCAR_*` a partir de `(want_uscar, n_kv, hd, d_model)` |
+| `scar_core_qw4_uscar_pack_geom_u32` | `native/include/ai/poc/scar_qw4_math.inc` | All | Empacotador `20+12` bits `(hi, hd)` para `SCACHE_FINISH` e `USCAR_CAP_OBS` (zero overflow `gqa_rep == 65536`) |
+| `scar_core_qw4_uscar_unpack_hi_u32` | `native/include/ai/poc/scar_qw4_math.inc` | All | Extrator 20-bit superior (`gqa_rep`/`n_kv`) de `scar_core_qw4_uscar_pack_geom_u32` |
+| `scar_core_qw4_uscar_unpack_hd_u32` | `native/include/ai/poc/scar_qw4_math.inc` | All | Extrator 12-bit inferior (`hd <= 4095`) de `scar_core_qw4_uscar_pack_geom_u32` |
 | `scar_core_qw4_fold_mean_2e_f32` | `native/include/ai/poc/scar_qw4_math.inc` | All | Média dobrada `2^E` FTZ-imune em `q_fold` tiles de passo `D` para consulta/captura `.uscar v2` |
+| `scar_core_qw4_fold_mean_rem_2e_f32` | `native/include/ai/poc/scar_qw4_math.inc` | All | Média dobrada $2^E$ com contagem exata por coordenada em `V_rem` quando `o_in % rem_dim != 0` (`4096 % 1536`) |
+| `scar_core_qw4_uscar_fold_coord_2e_f32` | `native/include/ai/poc/scar_qw4_math.inc` | All | Dobra única por coordenada `.uscar v2` cobrindo os 3 regimes (`!per_kv`, `V_rem`, `MQA`) com guarda de limites (C99, Metal, CUDA) |
+| `scar_core_qw4_uscar_finish_inj_f32` | `native/include/ai/poc/scar_qw4_math.inc` | All | Extrator único de injeção `.uscar v2` em `SCACHE_FINISH` (`LEGACY`/`PER_KV`/`PER_KV_REM`, fail-closed) compartilhado por C99, Metal e CUDA |
 | `SCAR_QW4_DEFAULT_CLI_MULTI_BANK_RING_LEN` | `native/include/ai/poc/scar_qw4_math.inc` | All | Comprimento aditivo CLI `1280u` para perfis multi-banco (`think`/`agent`/`agent-pro`) preservando `512u` no modo `single` |
 | `SCAR_QW4_SPEC_MAX_4G_HOPS` | `native/include/ai/poc/scar_qw4_math.inc` | All | Limite `4u` de saltos na cadeia reversa `prev4[32768]` de colisões 4-grama em `ScarQw4TokenDrafter` |
 | `SCAR_QW4_SPEC_LOW_M8_THRESH_F32` | `native/include/ai/poc/scar_qw4_math.inc` | All | Limiar calibrado `1.50f` na escala bruta de `cap_margin_m8` para estrangulamento especulativo `<= 4` |
@@ -206,7 +221,6 @@
 | `scar_core_qw4_ring_future_within_u32` | `native/include/ai/poc/scar_qw4_math.inc` | All | Predicado unsigned sem overflow `1 <= b_cand - b_evict <= max_diff` para vizinhos futuros do anel |
 | `scar_core_qw4_ring_nb_max_q15_u32` | `native/include/ai/poc/scar_qw4_math.inc` | All | Varredor único de vizinhos do anel em Q15 (`+1..+8` FIFO; `+-1..+-8` filtrado por birth futuro `1..12`; `C99 == Metal == CUDA`) |
 | `scar_core_qw4_bank_should_elastic_evict` | `native/include/ai/poc/scar_qw4_math.inc` | All | Predicado único de despejo elástico por banco (`Bank 0` após `sink_cnt >= sink_len`; `EPHEMERAL` `b > 0` imediato) |
-| `scar_core_qw4_biorth_nope_cos_score_f32` | `native/include/ai/poc/scar_qw4_math.inc` | All | Cosseno NoPE exato sem overflow até `FLT_MAX` em `{0} U [0.975, 1.0]` para seleção Top-1 de supersede (`C99 == Metal == CUDA`) |
 | `SCAR_QW4_REACTIVE_MAX_PEN_F32` | `native/include/ai/poc/scar_qw4_math.inc` | `C11/C++20/CUDA/MSL` | Teto `8.0f` de penalidade reativa de repetição |
 
 ### Estado 2 — Uso Único em Header/Shader Compartilhado (`<= 1` consumidor ativo)
@@ -221,8 +235,8 @@
 | `scar_core_qw4_bank_ctrl_has_q_gate` | `native/include/ai/poc/scar_qw4_math.inc` | Extrator `has_q_gate` de `bank_ctrl_flags`, `1×` em `k_qw4_scache_mh_recall_chunk` |
 | `SCAR_QW4_BIORTH_AGE_SPAN_F32` | `native/include/ai/poc/scar_qw4_math.inc` | `1.0f - SCAR_QW4_BIORTH_AGE_FLOOR_F32 = 0.15f`, `1×` em `scar_core_qw4_biorth_age_factor_f32` |
 | `SCAR_QW4_BIORTH_MUT_MIN_NOPE_DIM` | `native/include/ai/poc/scar_qw4_math.inc` | `32u`, `1×` em `scar_core_qw4_biorth_nope_enabled` |
-| `SCAR_QW4_BIORTH_MUT_NOPE_COS_F32` | `native/include/ai/poc/scar_qw4_math.inc` | `0.975f`, `1×` em `scar_core_qw4_biorth_nope_cos_hit` |
-| `SCAR_QW4_BIORTH_MUT_ATTEN_F32` | `native/include/ai/poc/scar_qw4_math.inc` | `0.50f` (`2^-1`), `1×` em `scar_core_qw4_biorth_supersede_sal_f32` |
+| `SCAR_QW4_WFAST_UNIFORM_TAU_F32` | `native/include/ai/poc/scar_qw4_math.inc` | `8192.0f` ($2^{13}$), `1×` em `scar_core_qw4_wfast_alpha_uniform_f32` |
+| `SCAR_QW4_BIORTH_MUT_SAL_MARGIN_F32` | `native/include/ai/poc/scar_qw4_math.inc` | `0.75f` de margem de supersede pós-frase (`>12` tokens), `1×` em `scar_core_qw4_biorth_supersede_eligible_ex_f32` |
 | `SCAR_QW4_RRR_DRAIN_REC_META_FLOATS` | `native/include/ai/poc/scar_qw4_math.inc` | `2u`, `1×` em `scar_core_qw4_rrr_drain_rec_floats` |
 | `SCAR_QW4_USCAR_CAP_ROW_PAD_FLOATS` | `native/include/ai/poc/scar_qw4_math.inc` | `4u`, `1×` em `scar_core_qw4_uscar_cap_row_floats` |
 | `SCAR_QW4_USCAR_DRAIN_GAIN_F32` | `native/include/ai/poc/scar_qw4_math.inc` | `0.20f`, `1×` em `scar_qw4_drain_biorth_ring_to_uscar` |

@@ -27,6 +27,27 @@ SCAR_HD float scar_qw4_biorth_fallback_g2_f64(double g_val) {
     return scar_core_biorth_fallback_g2_f32((float)g_val);
 }
 
+/* Wave S1 (B4b + R2) DRY: Single-pass hardware-FP64 Pythagorean W_fast surprise in [0, 1] (C99 CPU == CUDA;
+ * every finite FP32 squared norm sits strictly inside normal FP64 [2^-298, 2^+256], zero 2-pass amax/ldexp needed). */
+SCAR_HD float scar_qw4_wfast_surp_f64(double err2, double vn2, double pn2) {
+    if (!scar_isfinite_f64(err2) || !scar_isfinite_f64(vn2) || !scar_isfinite_f64(pn2)) return 0.0f;
+    if (!(err2 > 0.0) || vn2 < 0.0 || pn2 < 0.0) return 0.0f;
+    if (vn2 == 0.0 && pn2 == 0.0) return 1.0f;
+    double den = vn2 + pn2;
+    double q = 0.0;
+    if (!scar_isfinite_f64(den)) {
+        double hd = 0.5 * vn2 + 0.5 * pn2;
+        double he = 0.5 * err2;
+        if (he >= hd) return 1.0f;
+        q = he / hd;
+    } else {
+        if (err2 >= den) return 1.0f;
+        q = err2 / den;
+    }
+    double s = sqrt(q);
+    return (scar_isfinite_f64(s) && s > 0.0) ? scar_core_clamp_unit_f32((float)s) : 0.0f;
+}
+
 /* ============================================================================
  * Bounded RFC-8259 JSON Micro-Lexer (External Ingestion & Wire Boundaries)
  * Implemented in scar_safetensors.c (libscar_qw4); strictly isolated from
@@ -1126,6 +1147,91 @@ static inline int scar_qw4_calc_work_sc_bytes(
     return 0;
 }
 
+/* Wave S1 (B1) DRY: Overflow-safe (32/64-bit) .uscar v2 scratch buffer sizing shared by C99, Metal & CUDA.
+ * When has_uscar != 0, reserves (max_sc_n_q + 1u) * d_model floats for BOTH query and output buffers (136 KiB each on Qwen4);
+ * when has_uscar == 0, returns sizeof(float) dummy footprint (0 extra RAM/VRAM without --uscar). */
+static inline int scar_qw4_calc_uscar_scratch_bytes(
+    uint32_t d_model,
+    uint32_t max_sc_n_q,
+    int has_uscar,
+    size_t* out_bytes
+) {
+    if (out_bytes == NULL || d_model == 0u) return -1;
+    if (has_uscar == 0) {
+        *out_bytes = sizeof(float);
+        return 0;
+    }
+    size_t rows = 2u;
+    if (max_sc_n_q > 0u && scar_checked_add_sz((size_t)max_sc_n_q, 1u, &rows) != 0) return -1;
+    size_t bytes = 0u;
+    if (scar_checked_mul3_sz(rows, (size_t)d_model, sizeof(float), &bytes) != 0) return -1;
+    *out_bytes = bytes;
+    return 0;
+}
+
+/* Wave S1 (B1) DRY: Single-source ScarGpuQw4ElemParams builder for SCAR_QW4_ELEM_MODE_SCACHE_FINISH (Metal, CUDA & tests). */
+static inline void scar_qw4_init_scache_finish_params(
+    uint32_t o_in,
+    uint32_t d_model,
+    uint32_t n_q,
+    uint32_t n_kv,
+    uint32_t hd,
+    uint32_t has_q_gate,
+    int want_uscar_query,
+    ScarGpuQw4ElemParams* out_ep
+) {
+    if (out_ep == NULL) return;
+    memset(out_ep, 0, sizeof(*out_ep));
+    const uint32_t aux0 = scar_core_qw4_uscar_finish_aux0(want_uscar_query, n_kv, hd, d_model);
+    const uint32_t gqa_rep = (n_kv > 0u && n_q >= n_kv) ? (n_q / n_kv) : 1u;
+    out_ep->dim        = o_in;
+    out_ep->num_groups = (aux0 >= (uint32_t)SCAR_QW4_SCACHE_FINISH_USCAR_PER_KV)
+        ? scar_core_qw4_uscar_pack_geom_u32(gqa_rep, hd) : 0u;
+    out_ep->group_dim  = d_model;
+    out_ep->mode       = SCAR_QW4_ELEM_MODE_SCACHE_FINISH;
+    out_ep->aux0       = aux0;
+    out_ep->aux1       = has_q_gate;
+}
+
+/* Wave S1 (R3) DRY: Single-source ScarGpuQw4ElemParams builder for SCAR_QW4_ELEM_MODE_USCAR_CAP_OBS (Metal, CUDA & tests). */
+static inline void scar_qw4_init_uscar_cap_obs_params(
+    uint32_t d_model,
+    uint32_t o_in,
+    uint32_t n_kv,
+    uint32_t hd,
+    uint32_t obs_idx,
+    ScarGpuQw4ElemParams* out_ep
+) {
+    if (out_ep == NULL) return;
+    memset(out_ep, 0, sizeof(*out_ep));
+    out_ep->dim        = d_model;
+    out_ep->num_groups = scar_core_qw4_uscar_pack_geom_u32(n_kv, hd);
+    out_ep->group_dim  = o_in;
+    out_ep->mode       = SCAR_QW4_ELEM_MODE_USCAR_CAP_OBS;
+    out_ep->aux0       = scar_core_qw4_uscar_q_fold(o_in, d_model);
+    out_ep->aux1       = obs_idx;
+}
+
+/* Wave S1 (R4) DRY: Single-source ScarGpuUscarQueryParams builder shared by PoC Metal, CUDA & tests. */
+static inline void scar_qw4_init_uscar_query_params(
+    const UScarHeaderV2* hdr,
+    uint32_t n_rows,
+    uint32_t count_hits,
+    ScarGpuUscarQueryParams* out_up
+) {
+    if (out_up == NULL) return;
+    memset(out_up, 0, sizeof(*out_up));
+    if (hdr == NULL) return;
+    out_up->n_rows               = n_rows;
+    out_up->d_world              = hdr->d_world;
+    out_up->d_bus                = hdr->d_bus;
+    out_up->uscar_num_buckets    = hdr->num_buckets;
+    out_up->uscar_max_leaf_cap   = hdr->max_leaf_cap;
+    out_up->uscar_num_cartridges = hdr->num_cartridges;
+    out_up->uscar_top_m          = (hdr->top_m_buckets > 0u) ? hdr->top_m_buckets : 1u;
+    out_up->count_hits           = count_hits;
+}
+
 /* Wave 2E-2 DRY: Single-source ScarQw4StepMetrics population from GPU telemetry buffers (shared by Apple Metal & NVIDIA CUDA). */
 static inline void scar_qw4_populate_gpu_step_metrics(
     int skip_readout,
@@ -1238,6 +1344,7 @@ int scar_qw4_biorth_recompute_ginv_head_f64(
     uint32_t m_cnt,
     uint32_t b_sub,
     uint32_t hd,
+    uint32_t gram_c0,
     double* gram,
     double* rhs,
     double* sol,
@@ -1245,7 +1352,7 @@ int scar_qw4_biorth_recompute_ginv_head_f64(
     float* u_loo_h
 );
 
-/* Wave 2H-1/2H-2 DRY: Single-source host FP64 Cholesky rebuild of persistent Biorth G^{-1} and u_loo across all (hkv, bk)
+/* Wave 2H-1/2H-2/S1 DRY: Single-source host FP64 Cholesky rebuild of persistent Biorth G^{-1} and u_loo across all (hkv, bk)
  * after load_state_mem/file (shared by C99 CPU, Apple Metal UMA, and NVIDIA CUDA before H2D upload; supports FP32 & BIORTH_FP16).
  * Sets meta_buf GINV_VALID_OFF=1, GINV_WRITES_OFF=0 (or valid_flags[hkv*kb+bk]=1) on SPD success, 0 on failure. */
 int scar_qw4_biorth_rebuild_ginv_all_host(
@@ -1256,6 +1363,7 @@ int scar_qw4_biorth_rebuild_ginv_all_host(
     uint32_t b_tot,
     uint32_t kb,
     uint32_t hd,
+    uint32_t gram_c0,
     const uint32_t* bcnt_direct_opt,
     uint32_t* sc_meta_buf_opt,
     float* biorth_ginv,

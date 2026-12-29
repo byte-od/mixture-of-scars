@@ -1,12 +1,13 @@
 # Catálogo DRY — PoC Qwen4 (Paper 2b) — `scar_qw4_internal.h`, `scar_qw4_shaders.metal` & `scar_qw4_math.inc` (GPU ABI)
 
-> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `POC4`** · **`184` Estado 1 + `17` Estado 2 = `201` símbolos (`0` Estado 3)**
+> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `POC4`** · **`190` Estado 1 + `17` Estado 2 = `207` símbolos (`0` Estado 3)**
 
 ### Estado 1 — Canônico Compartilhado (`>= 2` usos ativos)
 
 | Símbolo Canônico | Fonte Única | Alvos | Contrato / Papel |
 | :--- | :--- | :--- | :--- |
 | `scar_qw4_biorth_fallback_g2_f64` | `native/include/ai/poc/scar_qw4_internal.h` | C/C++/CUDA | Wrapper FP64 `float-cast-overflow`-safe (`scar_isfinite_f64` + `\|g\| < 1.0` pré-cast `float`) para `!ginv_ok` Biorth |
+| `scar_qw4_wfast_surp_f64` | `native/include/ai/poc/scar_qw4_internal.h` | C/C++/CUDA | Surpresa Pitagórica `W_fast` single-pass em hardware-FP64 (`[0, 1]`, overflow/underflow-safe sem 2º pass `amax+ldexp`, C99 == CUDA) |
 | `SCAR_QW4_ELEM_MODE_RMS_2E` | `native/include/ai/poc/scar_qw4_math.inc` | All | Modo `0u` de `k_qw4_elem_op` (`2^E` RMS) |
 | `SCAR_QW4_ELEM_MODE_C1_GATE_MUL` | `native/include/ai/poc/scar_qw4_math.inc` | All | Modo `1u` de `k_qw4_elem_op` (porta $C^1$ MoE) |
 | `SCAR_QW4_ELEM_MODE_RES_ADD` | `native/include/ai/poc/scar_qw4_math.inc` | All | Modo `2u` de `k_qw4_elem_op` (soma residual HC) |
@@ -85,14 +86,14 @@
 | `msl_qw4_rms_apply_weight` | `native/src/ai/poc/metal/scar_qw4_shaders.metal` | MSL | Epílogo único ponderado/sanitizado `RMSNorm 2^E` compartilhado pelos caminhos `rx[8]` e streaming de `msl_qw4_rms_norm_2e_generic` |
 | `msl_qw4_f32_total_order_key` | `native/src/ai/poc/metal/scar_qw4_shaders.metal` | MSL | Chave `uint` de ordem total IEEE-754 imune a AGX-DAZ (`-0.0f == +0.0f`, sentinela vazia `0u < key(-FLT_MAX)`) em `k_qw4_moe_route_tsallis15` |
 | `msl_qw4_sanitize_f32x4` | `native/src/ai/poc/metal/scar_qw4_shaders.metal` | MSL | Sanitizador componente-a-componente `float4` Lei 7 (`NaN -> 0.0f`, `±Inf -> ±FLT_MAX`) na recorrência `packed_float4` de `k_qw4_deltanet_recur` |
-| `msl_qw4_fp16_fast_scale_f32` | `native/src/ai/poc/metal/scar_qw4_shaders.metal` | MSL | Escalador rápido `0.0-ULP` FTZ-imune de expoente `2^E` em `[-30, 30]` para FP16 finito (`msl_qw4_biorth_parallel_chol_trsm` + `k_qw4_scache_mh_biorth_update` + `msl_qw4_scache_accum_cand_tile` `8×`) |
-| `msl_qw4_biorth_load_f32` | `native/src/ai/poc/metal/scar_qw4_shaders.metal` | MSL | Leitor unificado FP32/`2^E`-FP16 de `biorth_k`/`biorth_v` com expoente hoisted (`msl_qw4_biorth_parallel_chol_trsm` + `k_qw4_scache_mh_biorth_update` `9×`) |
-| `msl_qw4_biorth_parallel_chol_trsm` | `native/src/ai/poc/metal/scar_qw4_shaders.metal` | MSL | Cholesky right-looking paralelo `b_stride=bmax` + fast-path DD Lei 7 + TRSM in-place em `ginv_h` + `BIORTH_FP16` (`bk_u16`/`bke_h` via `msl_qw4_biorth_load_f32`, `2×` em `k_qw4_scache_mh_biorth_update`) |
+| `msl_qw4_fp16_fast_scale_f32` | `native/src/ai/poc/metal/scar_qw4_shaders.metal` | MSL | Escalador rápido `0.0-ULP` FTZ-imune de expoente `2^E` em `[-30, 30]` para FP16 finito (`msl_qw4_biorth_parallel_chol_trsm` + `msl_qw4_biorth_adm_dots` + `k_qw4_scache_mh_biorth_update` + `msl_qw4_scache_accum_cand_tile` `10×`) |
+| `msl_qw4_biorth_load_f32` | `native/src/ai/poc/metal/scar_qw4_shaders.metal` | MSL | Leitor unificado FP32/`2^E`-FP16 de `biorth_k`/`biorth_v` com expoente hoisted (`msl_qw4_biorth_parallel_chol_trsm` + `msl_qw4_biorth_adm_dots` + `k_qw4_scache_mh_biorth_update` `15×`) |
+| `msl_qw4_biorth_parallel_chol_trsm` | `native/src/ai/poc/metal/scar_qw4_shaders.metal` | MSL | Cholesky right-looking paralelo `b_stride=bmax` sobre `[gram_c0..hd)` (`NoPE` `2^E` unitário se `gram_c0>0`) + fast-path DD Lei 7 + TRSM in-place em `ginv_h` + `BIORTH_FP16` (`bk_u16`/`bke_h` via `msl_qw4_biorth_load_f32`, `2×` em `k_qw4_scache_mh_biorth_update`) |
 | `msl_qw4_scache_load_meta_prefix` | `native/src/ai/poc/metal/scar_qw4_shaders.metal` | MSL | Loader unificado de metadados de bancos + prefix-sum Biorth in-place em `s_bpref` (`-512 B` SRAM, `6p` + `6c` + `6c_chunk`) |
 | `msl_qw4_scache_load_active_set` | `native/src/ai/poc/metal/scar_qw4_shaders.metal` | MSL | Template `<ChunkEn>` carregador 1-passo (`n_tot<=4352`) / filtro exato 2-passos (`4352<n_tot<=10312`) em `r_sc[17]` (`6c` + `6c_chunk`) |
 | `msl_qw4_scache_reg_tsallis15_accum` | `native/src/ai/poc/metal/scar_qw4_shaders.metal` | MSL | Bisseção `Tsallis-1.5` residente em registradores + Q15 + compactação SIMD + acumulação V em tiles (`6c` + `6c_chunk`) |
 | `msl_qw4_scache_apply_wfast_gist` | `native/src/ai/poc/metal/scar_qw4_shaders.metal` | MSL | Epílogo único de gist associativo `W_fast` com `msl_qw4_simd32_unit_row_2e` + matvec coalescido half-warp 16-lane (`6c` + `6c_chunk`) |
-| `msl_qw4_simd32_unit_row_2e` | `native/src/ai/poc/metal/scar_qw4_shaders.metal` | MSL | Template `<VecPtr>` normalização unitária `2^E` SIMD32 sem barreiras internas (AGX-FTZ & DD exato, `6a` + `msl_qw4_scache_apply_wfast_gist`) |
+| `msl_qw4_simd32_unit_row_2e` | `native/src/ai/poc/metal/scar_qw4_shaders.metal` | MSL | Template `<SrcPtr, DstPtr>` (+ overload in-place) normalização unitária `2^E` SIMD32 sem barreiras internas nem escrita Pass-1 morta (AGX-FTZ & DD exato, `6a` + `msl_qw4_scache_apply_wfast_gist`) |
 | `msl_qw4_simd32_biorth_route_bucket_tg` | `native/src/ai/poc/metal/scar_qw4_shaders.metal` | MSL | Roteamento Walsh–Rademacher `H_8` SIMD32 sem barreiras internas compartilhado por `6a` e `6b` (paridade exata chunked/single-token) |
 | `Qw4LatLutSmem` | `native/src/ai/poc/metal/scar_qw4_shaders.metal` | MSL | União `2 KiB` `0.0-ULP` em SRAM (`char4 e8_2x[512]` / `char4 d4_q[256]` / `ushort e8h_u16[1024]` / `uint4 e8h_u4[128]`) |
 | `msl_qw4_round_clamp_lat_i4` | `native/src/ai/poc/metal/scar_qw4_shaders.metal` | MSL | Arredondador inteiro UB-safe `[-8..+8]` para carga da LUT `E8`/`D4` em SRAM (`msl_qw4_init_lat_lut_smem`) |
@@ -124,6 +125,7 @@
 | `msl_qw4_block_sub4_dot_twisted_gemv` | `native/src/ai/poc/metal/scar_qw4_shaders.metal` | MSL | Dot `Twisted-E8` (`3..6`) e `HOLO4_E8H_14B` (`8`) 16-colunas por dualidade ortogonal sobre planos não-escalados `Q_pl^T x` em `k_qw4_block_gemv` |
 | `msl_qw4_block_sub4_dot_direct` | `native/src/ai/poc/metal/scar_qw4_shaders.metal` | MSL | Dot unificado direto 16-colunas para todos os codecs `0..9` (zero planos `x_rot` extras), compartilhado por `k_qw4_block_gemm` slow e `k_qw4_block_gemm_i4_sgm` Step C |
 | `msl_qw4_ld_u16` | `native/src/ai/poc/metal/scar_qw4_shaders.metal` | `MSL` | Leitor MSL desalinhamento-seguro de `uint16_t` LE (`Lei 8`) |
+| `msl_qw4_biorth_adm_dots` | `native/src/ai/poc/metal/scar_qw4_shaders.metal` | `MSL` | Template `<UseSimd>` unificado (1-passo normal `[2^-24, 1e6]` + fallback $2^E$) de produtos internos de admissão, `g_cos` normalizado (`s_g` se `gram_c0>0`, spill para `d_L_h` morto só se `gram_c0==0` mantendo `7.32 KiB <= 8 KiB` TG SRAM) e `s_mut_mask` em `k_qw4_scache_mh_biorth_update` |
 | `ScarJsonCursor` | `native/include/ai/poc/scar_qw4_internal.h` | C/C++ | Cursor do micro-lexer RFC-8259 |
 | `scar_json_skip_ws` | `native/include/ai/poc/scar_qw4_internal.h` | C/C++ | Avanço de espaços RFC-8259 sobre `ScarJsonCursor` |
 | `scar_json_parse_string` | `native/include/ai/poc/scar_qw4_internal.h` | C/C++ | Parser de string JSON com decodificação UTF-8/surrogates e modo NUL-safe (`allow_nul`) |
@@ -141,7 +143,7 @@
 | `scar_qw4_state_save_file_bind` | `native/include/ai/poc/scar_qw4_internal.h` | C/C++ | Escritor atômico (`scar_write_buffer_atomic`, zero `O_TRUNC`) de arquivo `.qw4state` |
 | `scar_qw4_state_load_file_bind` | `native/include/ai/poc/scar_qw4_internal.h` | C/C++ | Leitor `O_NOFOLLOW` + `S_ISREG` + `read()` exato (zero `SIGBUS`) de arquivo `.qw4state` |
 | `scar_qw4_state_compute_geom_hash` | `native/include/ai/poc/scar_qw4_internal.h` | C/C++ | Fingerprint FNV1a-64 de pesos + geometria + dinâmica + `uscar_fingerprint` |
-| `scar_qw4_biorth_recompute_ginv_head_f64` | `native/include/ai/poc/scar_qw4_internal.h` | C/C++ | Solver Cholesky FP64 por cabeça `(G + lam I)^{-1}` + `u_loo` com guarda de envelope SPD Woodbury |
+| `scar_qw4_biorth_recompute_ginv_head_f64` | `native/include/ai/poc/scar_qw4_internal.h` | C/C++ | Solver Cholesky FP64 por cabeça `(G + lam I)^{-1}` + `u_loo` sobre fatia NoPE `[gram_c0..hd)` com single-pass hardware-FP64 unit-norm e guarda de envelope SPD Woodbury |
 | `scar_json_parse_i64` | `native/include/ai/poc/scar_qw4_internal.h` | `C11/C++20` | Parser overflow-safe JSON `int64_t` em `scar_safetensors.c` |
 | `SCAR_QW4_MIN_RING_LEN` | `native/include/ai/poc/scar_qw4_math.inc` | All | Piso canônico `4u` da capacidade do `SlidingRing` SCache Qw4 |
 | `SCAR_QW4_MAX_RING_LEN` | `native/include/ai/poc/scar_qw4_math.inc` | All | Teto canônico `2048u` da capacidade do `SlidingRing` SCache Qw4 |
@@ -164,12 +166,16 @@
 | `scar_qw4_build_block_gemv_params` | `native/include/ai/poc/scar_qw4_internal.h` | C/C++/CUDA | Wrapper único PoC sobre `scar_sci2d_build_block_gemv_params` aplicando `scar_core_qw4_codec_enabled` fail-closed (C99, Metal, CUDA, Convert) |
 | `scar_qw4_calc_drain_ring_sizes` | `native/include/ai/poc/scar_qw4_internal.h` | C/C++/CUDA | Calculadora overflow-safe única de tamanho do anel drain `Biorth -> .uscar v2` |
 | `scar_qw4_calc_work_sc_bytes` | `native/include/ai/poc/scar_qw4_internal.h` | C/C++/CUDA | Calculadora overflow-safe única de `d_work_sc` (incl. `s_attn_stash` + `surp_stash` + `d_L_h` + `chunk_stash`) |
+| `scar_qw4_calc_uscar_scratch_bytes` | `native/include/ai/poc/scar_qw4_internal.h` | C/C++/CUDA | Calculadora overflow-safe única (via `scar_checked_add_sz` + `mul3`) de `d_uscar_q`/`d_uscar_tmp` (`(max_n_q + 1) * d_model`, C99 + Metal + CUDA) |
+| `scar_qw4_init_scache_finish_params` | `native/include/ai/poc/scar_qw4_internal.h` | C/C++/CUDA | Construtor único de `ScarGpuQw4ElemParams` para `SCAR_QW4_ELEM_MODE_SCACHE_FINISH` (Metal + CUDA + testes) |
+| `scar_qw4_init_uscar_cap_obs_params` | `native/include/ai/poc/scar_qw4_internal.h` | C/C++/CUDA | Construtor único de `ScarGpuQw4ElemParams` para `SCAR_QW4_ELEM_MODE_USCAR_CAP_OBS` (Metal + CUDA + testes) |
+| `scar_qw4_init_uscar_query_params` | `native/include/ai/poc/scar_qw4_internal.h` | C/C++/CUDA | Construtor único de `ScarGpuUscarQueryParams` para consulta $\mathcal{O}(1)$ `.uscar v2` (PoC Metal + CUDA + testes) |
 | `scar_qw4_populate_gpu_step_metrics` | `native/include/ai/poc/scar_qw4_internal.h` | C/C++/CUDA | Preenchedor único de `ScarQw4StepMetrics` a partir dos buffers de telemetria GPU |
 | `scar_qw4_uscar_refresh_hdr` | `native/include/ai/poc/scar_qw4_internal.h` | C/C++/CUDA | Atualização CRC32-verificada de `UScarHeaderV2` em `MAP_SHARED` |
 | `scar_qw4_uscar_plan_capture` | `native/include/ai/poc/scar_qw4_internal.h` | C/C++/CUDA | Planejador único de captura Online RRR `(r_use, max_obs, stride)` |
 | `scar_qw4_uscar_mint_from_cap_rows` | `native/include/ai/poc/scar_qw4_internal.h` | C/C++/CUDA | Unpack + causal targets + `uscar_v2_mint_rrr_cartridge` + refresh + `scar_secure_zero_mem` |
 | `scar_qw4_unit_row_2e_knorm_f32` | `native/include/ai/poc/scar_qw4_internal.h` | C/C++ | Normalização unitária `2^E` host retornando `knorm_u32` empacotado 32-bit sem clamp `FLT_MAX` |
-| `scar_qw4_biorth_rebuild_ginv_all_host` | `native/include/ai/poc/scar_qw4_internal.h` | C/C++/CUDA | Reconstrutor único FP64 Cholesky de `sc_biorth_ginv` + `u_loo` pós-`load_state` |
+| `scar_qw4_biorth_rebuild_ginv_all_host` | `native/include/ai/poc/scar_qw4_internal.h` | C/C++/CUDA | Reconstrutor único FP64 Cholesky NoPE-aware (`gram_c0`) de `sc_biorth_ginv` + `u_loo` pós-`load_state` |
 | `scar_qw4_raw_f16_matvec` | `native/include/ai/poc/scar_qw4_internal.h` | C/C++ | Matvec FP16 bruto com acumulação FP64 |
 | `scar_qw4_moe_route_topk_tsallis15_f32` | `native/include/ai/poc/scar_qw4_internal.h` | C/C++ | Roteador MoE Top-K + `Tsallis-1.5` (`scar_qw4_engine_cpu.c` + sondas QMC `scar_qw4_convert.c`) |
 | `scar_qw4_init_model_info_base` | `native/include/ai/poc/scar_qw4_internal.h` | C/C++/CUDA | Inicializador base único de `ScarQw4ModelInfo` em `scar_qw4_{cpu,metal,cuda}_open` |

@@ -110,10 +110,10 @@ typedef struct ScarGpuQw4ScacheParams {
     SCAR_ABI_U32 kv_in_dim;        /* k_proj.rows (e.g. 512 or D) */
     SCAR_ABI_U32 ring_len;         /* Fixed SlidingRing capacity (<= SCAR_QW4_MAX_RING_LEN = 2048) */
     SCAR_ABI_U32 biorth_slots;     /* Fixed per-KV-head BiorthogonalDualWheel capacity (<= SCAR_QW4_MAX_BIORTH_TOTAL_SLOTS) */
-    SCAR_ABI_U32 sub_d;            /* W_fast block dim in [1..64] dividing head_dim */
+    SCAR_ABI_U32 sub_d;            /* W_fast block dim in [1..256] dividing head_dim */
     SCAR_ABI_U32 q_norm_dim;       /* 0 if absent, else head_dim */
     SCAR_ABI_U32 k_norm_dim;       /* 0 if absent, else head_dim */
-    SCAR_ABI_U32 has_uscar;        /* bit0=SCAR_QW4_SC_USCAR_BIT_QUERY (compute qu_D & query), bit1=SCAR_QW4_SC_USCAR_BIT_DRAIN (record evictions on anchor) */
+    SCAR_ABI_U32 has_uscar;        /* bit0=SCAR_QW4_SC_USCAR_BIT_QUERY (compute per-KV/rem queries & qu_D), bit1=SCAR_QW4_SC_USCAR_BIT_DRAIN (record evictions on anchor) */
     SCAR_ABI_U32 head_dim;         /* Validated GQA head_dim in [1..1024] */
     SCAR_ABI_U32 n_q_heads;        /* q_in_dim / head_dim */
     SCAR_ABI_U32 step_idx;         /* Current token step */

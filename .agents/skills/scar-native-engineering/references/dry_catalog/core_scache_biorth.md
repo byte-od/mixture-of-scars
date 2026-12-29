@@ -1,6 +1,6 @@
 # Catálogo DRY — Core — `SCache` $\mathcal{O}(1)$, `Chunkwise WY`, `Biorthogonal`, `Behrens–Scharf`, `GoldenSlice` & `Ghost-Jump`
 
-> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `CORE3`** · **`129` Estado 1 + `32` Estado 2 = `161` símbolos (`0` Estado 3)**
+> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `CORE3`** · **`131` Estado 1 + `30` Estado 2 = `161` símbolos (`0` Estado 3)**
 
 ### Estado 1 — Canônico Compartilhado (`>= 2` usos ativos)
 
@@ -135,6 +135,8 @@
 | `SCAR_CS_SAT_CEIL_F32` | `native/include/core/scar_math_2e_core.inc` | All | Teto finito anti-saturação `1.0e37f` em selagem e cota Cauchy-Schwarz |
 | `scar_core_cs_ball_upper_bound_f32` | `native/include/core/scar_math_2e_core.inc` | All | Cota superior fail-closed Cauchy-Schwarz com guarda `c_norm` anti-cancelamento (`ScarPhysicalSCacheO1`) |
 | `scar_core_tsallis15_can_prune_f32` | `native/include/core/scar_math_2e_core.inc` | All | Predicado exato fail-closed de poda `Tsallis-1.5` `0.0-ULP` (`ScarPhysicalSCacheO1`) |
+| `SCAR_BIORTH_DD_ABS_MIN_BITS` | `native/include/core/scar_math_2e_core.inc` | All | Piso normal `0x33800000u` (`2^-24`) 48-bit DD FTZ-imune (`scar_core_biorth_dd_is_normal_f32` + fast-paths Metal Biorth `chol_trsm`/`adm_dots`/`biorth_update`) |
+| `SCAR_BIORTH_DD_ABS_MAX_BITS` | `native/include/core/scar_math_2e_core.inc` | All | Teto normal `0x49742400u` (`1e6f`) 48-bit DD anti-overflow (`scar_core_biorth_dd_is_normal_f32` + fast-paths Metal Biorth `chol_trsm`/`adm_dots`/`biorth_update`) |
 
 ### Estado 2 — Uso Único em Header/Shader Compartilhado (`<= 1` consumidor ativo)
 
@@ -167,8 +169,6 @@
 | `scar_core_wy_decay_slope_ex_f32` | `native/include/core/scar_math_2e_core.inc` | Núcleo aberto (`<=1` uso externo pós-separação Titan B2B) |
 | `SCAR_TSALLIS15_VAC_SUM_CEIL_F32` | `native/include/core/scar_math_2e_core.inc` | `1.0f - 1.0e-5f`, `1×` em `scar_core_tsallis15_vac_allows_cap_gain_f32` |
 | `SCAR_BIORTH_WOODBURY_ALPHA_MIN_RATIO_F32` | `native/include/core/scar_math_2e_core.inc` | `0.25f`, `1×` em `scar_core_biorth_woodbury_alpha_ok_f32` |
-| `SCAR_BIORTH_DD_ABS_MAX_BITS` | `native/include/core/scar_math_2e_core.inc` | `0x49742400u` = `1e6f`, `1×` em `scar_core_biorth_dd_is_normal_f32` |
-| `SCAR_BIORTH_DD_ABS_MIN_BITS` | `native/include/core/scar_math_2e_core.inc` | `0x33800000u` = `2^-24`, `1×` em `scar_core_biorth_dd_is_normal_f32` (desacoplado de Block-GEMV) |
 | `SCAR_BIORTH_KNORM_EB_MIN` | `native/include/core/scar_math_2e_core.inc` | `108u` = `e=-148`, `1×` em `scar_core_knorm_valid_u32` |
 | `SCAR_BIORTH_KNORM_EB_MAX` | `native/include/core/scar_math_2e_core.inc` | `392u` = `e=+136`, `1×` em `scar_core_knorm_valid_u32` |
 | `SCAR_CS_PRUNE_MARGIN_F32` | `native/include/core/scar_math_2e_core.inc` | Margem absoluta `1e-3f` em `scar_core_tsallis15_can_prune_f32` |
