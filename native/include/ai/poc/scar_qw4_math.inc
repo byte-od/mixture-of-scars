@@ -179,15 +179,16 @@ SCAR_M2E_FN float scar_core_qw4_repulsion_pen_f32(
 #define SCAR_QW4_PREFILL_MAX_BATCH     128u
 #define SCAR_QW4_GEMM_TM                 8u
 #define SCAR_QW4_RAW_GEMM_TM             8u
-#define SCAR_QW4_GEMV_ROWS_PER_TG        8u
-#define SCAR_QW4_GEMV_MAX_ROWS_PER_TG   16u
-#define SCAR_QW4_GEMV_B4_ROWS_PER_TG    32u
-#define SCAR_QW4_GEMV_B4_MAX_BPR         4u
-#define SCAR_QW4_RAW_GEMV_ROWS_PER_TG   16u
-#define SCAR_QW4_HC_UP_CHANNELS_PER_TG   4u
-#define SCAR_QW4_GEMM_ROWS_PER_TG        4u
-#define SCAR_QW4_SPEC_EWMA_INIT_Q10    768u
-#define SCAR_QW4_ENGRAM_IO_PAGE_BYTES 16384u
+#define SCAR_QW4_GEMV_ROWS_PER_TG          8u
+#define SCAR_QW4_GEMV_MAX_ROWS_PER_TG     16u
+#define SCAR_QW4_GEMV_HW16_MAX_ROWS_PER_TG 32u
+#define SCAR_QW4_REPAIR_IND_STRIDE        16u /* Bytes per MTLDispatchThreadgroupsIndirectArguments slot */
+#define SCAR_QW4_REPAIR_IND_SLOTS         16u /* Disjoint indirect repair slots for concurrent B=1 GEMV waves */
+#define SCAR_QW4_RAW_GEMV_ROWS_PER_TG     16u
+#define SCAR_QW4_HC_UP_CHANNELS_PER_TG     4u
+#define SCAR_QW4_GEMM_ROWS_PER_TG          4u
+#define SCAR_QW4_SPEC_EWMA_INIT_Q10      768u
+#define SCAR_QW4_ENGRAM_IO_PAGE_BYTES  16384u
 #define SCAR_QW4_ENGRAM_BATCH_MAX_LOOKUPS 32768u
 /* Adaptive SC2DSCAR v2 B=1 Block-GEMV rows/SIMDgroup (4 SGs/TG = 128 threads; {4, 8, 16} rows/TG all divide 64):
  *   - work_rows >= 512 (MoE 8x1024/2048, Dense >= 512, lm_head 248320): 4 rows/SG (16 rows/TG), -50% TGs & 2x x_rot reuse
@@ -201,6 +202,41 @@ SCAR_M2E_FN SCAR_M2E_U32 scar_core_qw4_block_gemv_rows_per_sg(SCAR_M2E_U32 rows,
 }
 SCAR_M2E_FN SCAR_M2E_U32 scar_core_qw4_block_gemv_rows_per_tg(SCAR_M2E_U32 rows, SCAR_M2E_U32 n_slots) {
     return scar_core_qw4_block_gemv_rows_per_sg(rows, n_slots) << 2;
+}
+/* Adaptive 16-lane half-warp B=1 Block-GEMV rows/half-warp (8 half-warps/TG = 128 threads; {8, 16, 32} rows/TG divide 64):
+ *   - work_rows > 1024 (MoE GU/DN, Dense >= 2048, HC_UP 8192, lm_head 248320): 4 rows/hw (32 rows/TG, ~92 GB/s)
+ *   - work_rows >  256 (qsa_k/v 512, sh_gate/up 512 -> 32 TGs): 2 rows/hw (16 rows/TG)
+ *   - work_rows <= 256 (hc_down 256 -> 32 TGs, dn_in_a/b 32 -> 4 TGs): 1 row/hw (8 rows/TG). */
+SCAR_M2E_FN SCAR_M2E_U32 scar_core_qw4_block_gemv_hw16_rows_per_hw(SCAR_M2E_U32 rows, SCAR_M2E_U32 n_slots) {
+    SCAR_M2E_U64 work_rows = (SCAR_M2E_U64)rows * (SCAR_M2E_U64)((n_slots > (SCAR_M2E_U32)0u) ? n_slots : (SCAR_M2E_U32)1u);
+    if (work_rows > (SCAR_M2E_U64)1024u) return (SCAR_M2E_U32)(SCAR_QW4_GEMV_HW16_MAX_ROWS_PER_TG >> 3);
+    if (work_rows > (SCAR_M2E_U64)256u)  return (SCAR_M2E_U32)2u;
+    return (SCAR_M2E_U32)1u;
+}
+SCAR_M2E_FN SCAR_M2E_U32 scar_core_qw4_block_gemv_hw16_rows_per_tg(SCAR_M2E_U32 rows, SCAR_M2E_U32 n_slots) {
+    return scar_core_qw4_block_gemv_hw16_rows_per_hw(rows, n_slots) << 3;
+}
+/* Wave M3 DRY: Single-source fast B=1 GEMV slot eligibility shared by host dispatch (scar_qw4_metal_priv.h)
+ * and GPU fail-closed mixed-MoE filtering (scar_qw4_shaders.metal). Returns 1 iff one of the 4 fast B=1 PSOs
+ * (i4, i4_scar, e8h, jrace4) handles this (codec_mode, subflags2d, scar_rank, num_col_spikes) combination. */
+SCAR_M2E_FN int scar_core_qw4_is_fast_gemv_slot(
+    SCAR_M2E_U32 codec_mode,
+    SCAR_M2E_U32 subflags2d,
+    SCAR_M2E_U32 scar_rank,
+    SCAR_M2E_U32 num_col_spikes
+) {
+    if ((subflags2d & (SCAR_M2E_U32)SCAR_SCI2D_SUBFLAG_FP16_SCALES) == (SCAR_M2E_U32)0u) return 0;
+    if (codec_mode == (SCAR_M2E_U32)SCAR_SCI2D_CODEC_INT4_BLK64) {
+        return (scar_rank == (SCAR_M2E_U32)0u ||
+                (subflags2d & (SCAR_M2E_U32)SCAR_SCI2D_SUBFLAG_INT4_SCAR) != (SCAR_M2E_U32)0u) ? 1 : 0;
+    }
+    if (scar_rank == (SCAR_M2E_U32)0u && num_col_spikes == (SCAR_M2E_U32)0u &&
+        (codec_mode == (SCAR_M2E_U32)SCAR_SCI2D_CODEC_E8H_12B ||
+         codec_mode == (SCAR_M2E_U32)SCAR_SCI2D_CODEC_E8H_14B_PURE ||
+         codec_mode == (SCAR_M2E_U32)SCAR_SCI2D_CODEC_JOINT_RACE4_E8)) {
+        return 1;
+    }
+    return 0;
 }
 /* Adaptive RAW_FP16 B=1 GEMV rows/SIMDgroup (4 SGs/TG = 128 threads):
  *   - rows >= 512 (hc_up 8192 -> 512 TGs): 4 rows/SG (16 rows/TG), 4x x_in4 reuse

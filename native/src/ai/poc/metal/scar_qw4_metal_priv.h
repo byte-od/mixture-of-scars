@@ -297,7 +297,7 @@ struct SCAR_MTL_INTERNAL ScarQw4MetalEngine {
     id<MTLBuffer>         d_e8h10_lut = nil;
     id<MTLBuffer>         d_signs64         = nil;
     id<MTLBuffer>         d_dummy           = nil;
-    id<MTLBuffer>         d_gemv_repair_ind = nil; /* 16 B indirect args for zero-TG Law-7 exact 2^E repair */
+    id<MTLBuffer>         d_gemv_repair_ind = nil; /* 16 x 16B disjoint indirect repair slots for concurrent B=1 fast GEMV */
 
     /* Global model tensors */
     Qw4MtlMatSlot         embed_tokens;
@@ -489,23 +489,24 @@ static inline bool qw4_gp_can_use_i4_sgm(const ScarGpuBlockGemvParams& gp) {
 #define SCAR_QW4_FAST_GEMV_FALLBACK ((uint8_t)0x80u)
 
 static inline uint8_t qw4_gp_fast_gemv_mask(const ScarGpuBlockGemvParams& gp) {
-    if ((gp.subflags2d & SCAR_SCI2D_SUBFLAG_FP16_SCALES) == 0u) return SCAR_QW4_FAST_GEMV_FALLBACK;
-    if (gp.codec_mode == SCAR_SCI2D_CODEC_INT4_BLK64) {
-        if (gp.scar_rank == 0u && gp.num_col_spikes == 0u) return SCAR_QW4_FAST_GEMV_I4;
-        if (gp.scar_rank == 0u || (gp.subflags2d & SCAR_SCI2D_SUBFLAG_INT4_SCAR) != 0u) {
-            return SCAR_QW4_FAST_GEMV_I4_SCAR;
-        }
+    if (!scar_core_qw4_is_fast_gemv_slot(gp.codec_mode, gp.subflags2d, gp.scar_rank, gp.num_col_spikes)) {
         return SCAR_QW4_FAST_GEMV_FALLBACK;
     }
-    if (gp.scar_rank == 0u && gp.num_col_spikes == 0u) {
-        if (gp.codec_mode == SCAR_SCI2D_CODEC_E8H_12B || gp.codec_mode == SCAR_SCI2D_CODEC_E8H_14B_PURE) {
-            return SCAR_QW4_FAST_GEMV_E8H;
-        }
-        if (gp.codec_mode == SCAR_SCI2D_CODEC_JOINT_RACE4_E8) {
-            return SCAR_QW4_FAST_GEMV_JRACE4;
-        }
+    if (gp.codec_mode == SCAR_SCI2D_CODEC_INT4_BLK64) {
+        return (gp.scar_rank == 0u && gp.num_col_spikes == 0u) ? SCAR_QW4_FAST_GEMV_I4 : SCAR_QW4_FAST_GEMV_I4_SCAR;
     }
-    return SCAR_QW4_FAST_GEMV_FALLBACK;
+    return (gp.codec_mode == SCAR_SCI2D_CODEC_JOINT_RACE4_E8) ? SCAR_QW4_FAST_GEMV_JRACE4 : SCAR_QW4_FAST_GEMV_E8H;
+}
+
+static inline bool qw4_fast_gemv_mask_eligible(uint8_t fast_mask) {
+    const uint8_t k_fast_all = (uint8_t)(SCAR_QW4_FAST_GEMV_I4 | SCAR_QW4_FAST_GEMV_I4_SCAR |
+                                         SCAR_QW4_FAST_GEMV_E8H | SCAR_QW4_FAST_GEMV_JRACE4);
+    if (fast_mask == 0u || (fast_mask & (uint8_t)(~k_fast_all)) != 0u) return false;
+    const uint32_t n_passes = ((fast_mask & SCAR_QW4_FAST_GEMV_I4) != 0u ? 1u : 0u) +
+                              ((fast_mask & SCAR_QW4_FAST_GEMV_I4_SCAR) != 0u ? 1u : 0u) +
+                              ((fast_mask & SCAR_QW4_FAST_GEMV_E8H) != 0u ? 1u : 0u) +
+                              ((fast_mask & SCAR_QW4_FAST_GEMV_JRACE4) != 0u ? 1u : 0u);
+    return (n_passes <= 2u);
 }
 
 struct SCAR_MTL_INTERNAL Qw4RoutedSlotCaps {

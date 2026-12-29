@@ -1,6 +1,6 @@
 # Catálogo DRY — PoC Qwen4 (Paper 2b) — `scar_qw4_internal.h`, `scar_qw4_shaders.metal` & `scar_qw4_math.inc` (GPU ABI)
 
-> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `POC4`** · **`183` Estado 1 + `14` Estado 2 = `197` símbolos (`0` Estado 3)**
+> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `POC4`** · **`184` Estado 1 + `17` Estado 2 = `201` símbolos (`0` Estado 3)**
 
 ### Estado 1 — Canônico Compartilhado (`>= 2` usos ativos)
 
@@ -38,7 +38,7 @@
 | `msl_qw4_fma_2e_bits` | `native/src/ai/poc/metal/scar_qw4_shaders.metal` | MSL | Acumulador FMA `2^E` bit-level FTZ-imune `(au, bu) -> (acc_m, acc_e)` contra `(+Inf)+(-Inf)=NaN` e subnormais `1e-42f` |
 | `msl_qw4_unit_row_2e_knorm_generic` | `native/src/ai/poc/metal/scar_qw4_shaders.metal` | MSL | Template único `<IsDevice, SatL2 = false, VecPtr>` normalização `2^E` retornando `knorm_u32` empacotado 32-bit (`msl_qw4_unit_row_2e_generic` + `k_qw4_scache_mh_biorth_update`) |
 | `msl_qw4_unit_row_2e_generic` | `native/src/ai/poc/metal/scar_qw4_shaders.metal` | MSL | Template único `<IsDevice, SatL2 = false, VecPtr>` normalização unitária `2^E` delegando a `msl_qw4_unit_row_2e_knorm_generic` |
-| `msl_qw4_resolve_gemv_slot` | `native/src/ai/poc/metal/scar_qw4_shaders.metal` | MSL | Resolvedor indireto zero-copy de slot + multi-pool (`blob_base0..3` por `sl.pool_idx & 3u`) compartilhado por `prep_tiles`/`prep_tiles_blk64`/`prep_scar`/`block_gemv`/`block_gemv_fast_impl`/`resolve_gemm_chunk` |
+| `msl_qw4_resolve_gemv_slot` | `native/src/ai/poc/metal/scar_qw4_shaders.metal` | MSL | Resolvedor indireto zero-copy de slot + multi-pool (`blob_base0..3` por `sl.pool_idx & 3u`) compartilhado por `prep_tiles`/`prep_tiles_blk64`/`prep_scar`/`block_gemv`/`block_gemv_hw16_impl`/`block_gemv_jrace4`/`resolve_gemm_chunk` |
 | `msl_qw4_f16x4_to_f32x4_finite` | `native/src/ai/poc/metal/scar_qw4_shaders.metal` | MSL | Conversão vetorial `ushort4` FP16 -> `float4` finito com máscara NaN/Inf (`k_qw4_raw_f16_gemv` + `k_qw4_raw_f16_gemv_1tg_row` + `k_qw4_raw_f16_gemm`) |
 | `msl_qw4_raw_f16_epilogue` | `native/src/ai/poc/metal/scar_qw4_shaders.metal` | MSL | Epílogo de soma `2^E` (`alpha`) + portas racionais $C^1$ (`raw`/`c1_logistic`/`c1_x_logistic`/`2*c1_logistic`) |
 | `msl_qw4_deltanet_gate_params` | `native/src/ai/poc/metal/scar_qw4_shaders.metal` | MSL | Cálculo exato `2^E` dos gates `(g_decay, beta)` de `Gated DeltaNet` |
@@ -46,8 +46,8 @@
 | `msl_qw4_prep_tile_elem_2e` | `native/src/ai/poc/metal/scar_qw4_shaders.metal` | MSL | Pré-escalonamento `2^E` de coluna |
 | `msl_qw4_scan_tile_e_span` | `native/src/ai/poc/metal/scar_qw4_shaders.metal` | MSL | Varredura SIMD32 única de amplitude `tile_e <= 64` + `SCAR_SCI2D_SUBFLAG_FP16_SCALES` |
 | `msl_qw4_block_accum_2e` | `native/src/ai/poc/metal/scar_qw4_shaders.metal` | MSL | Acumulador exato lento `2^E` por bloco |
-| `msl_qw4_repair_ind_reset` | `native/src/ai/poc/metal/scar_qw4_shaders.metal` | MSL | Reset `atomic_store_explicit(..., memory_order_relaxed)` de `repair_ind[0..2]` compartilhado por `k_qw4_gemv_prep_tiles` e `k_qw4_gemv_prep_tiles_blk64` |
-| `msl_qw4_repair_ind_arm` | `native/src/ai/poc/metal/scar_qw4_shaders.metal` | MSL | Armamento `atomic_store_explicit(..., memory_order_relaxed)` de `repair_ind[0..2] = {num_tgs.x, num_tgs.y, 1u}` em `msl_qw4_block_gemv_fast_impl` |
+| `msl_qw4_hw16_sum_f32` | `native/src/ai/poc/metal/scar_qw4_shaders.metal` | MSL | Redução soma 16-lane half-warp (`simd_shuffle_xor` `8,4,2,1`) compartilhada por `msl_qw4_dn_recur_batch_reg`, `msl_qw4_scache_apply_wfast_gist` e `msl_qw4_block_gemv_hw16_impl` |
+| `msl_qw4_hw16_or_u32` | `native/src/ai/poc/metal/scar_qw4_shaders.metal` | MSL | Redução bitwise OR 16-lane half-warp (`simd_shuffle_xor` `8,4,2,1`) compartilhada por `msl_qw4_block_gemv_hw16_impl` e `msl_qw4_scache_apply_wfast_gist` |
 | `msl_qw4_fwht_inv_sqrt` | `native/src/ai/poc/metal/scar_qw4_shaders.metal` | MSL | Fator de normalização FWHT-64/512/1024 |
 | `msl_qw4_block_accum_hybrid` | `native/src/ai/poc/metal/scar_qw4_shaders.metal` | MSL | Acumulador híbrido normal-range fast-path / fallback Law-7 `2^E` com `t_scale` pré-calculado |
 | `msl_qw4_merge_fast_acc_2e` | `native/src/ai/poc/metal/scar_qw4_shaders.metal` | MSL | Redução única `simd_sum(fast_acc)` + fusão em `(lane_m, lane_e)` apenas na `lane == 0u` compartilhada por `k_qw4_block_gemv` (`sub = 0..rps-1`) e `k_qw4_block_gemm` |
@@ -108,17 +108,18 @@
 | `msl_qw4_e8h_sram_octad_f32` | `native/src/ai/poc/metal/scar_qw4_shaders.metal` | MSL | Decodificador branchless algébrico SRAM `Construction-A E8H` (`7/8/9`) via `Qw4LatLutSmem.e8h_u16` (`4×` menos BW SRAM, fail-closed `0xFFFFu`) |
 | `msl_qw4_e8h_octad_dot_f32` | `native/src/ai/poc/metal/scar_qw4_shaders.metal` | MSL | Produto interno SRAM `0.5f`-escalado `Construction-A E8H` (`7/8/9`, `msl_qw4_block_sub4_dot` e `msl_qw4_block_sub4_dot_twisted_gemv`) |
 | `msl_qw4_e8h_pack_octad_f32` | `native/src/ai/poc/metal/scar_qw4_shaders.metal` | MSL | Desempacotador algébrico branchless de octeto `Construction-A E8H` (`uint16 -> float4 a,b`) compartilhado por `msl_qw4_e8h_sram_octad_f32` e `msl_qw4_e8h_octad_dot_f32` |
-| `msl_qw4_e8h_c4_octad_dot_f32` | `native/src/ai/poc/metal/scar_qw4_shaders.metal` | MSL | Produto interno 4-wide FP32 `E8H` via LUT pré-decodificada `int8[8]` + máscaras `SCAR_MSL_QW4_RM13_SIGN{0,1}` (`msl_qw4_block_gemv_fast_impl`) |
-| `msl_qw4_int4_dot16_u2` | `native/src/ai/poc/metal/scar_qw4_shaders.metal` | MSL | Produto escalar `INT4_BLK64` 16-elementos *word-streamed* `4-GPR` FMA 4-wide (`msl_qw4_block_sub4_dot` + `msl_qw4_block_gemv_fast_impl` + `k_qw4_block_gemv_i4_scar_b4`, `0.0-ULP` == `k_qw4_block_gemm`) |
+| `msl_qw4_e8h_c4_octad_dot_f32` | `native/src/ai/poc/metal/scar_qw4_shaders.metal` | MSL | Produto interno 4-wide FP32 `E8H` via LUT `constant uint2*` pré-decodificada `int8[8]` + máscaras `SCAR_MSL_QW4_RM13_SIGN{0,1}` (par de octetos `oi0`/`oi1` no loop unificado hoisted de `msl_qw4_block_gemv_hw16_impl`, com ou sem `SCALE_TILE512`) |
+| `msl_qw4_int4_dot16_u2` | `native/src/ai/poc/metal/scar_qw4_shaders.metal` | MSL | Produto escalar `INT4_BLK64` 16-elementos *word-streamed* `4-GPR` FMA 4-wide (`msl_qw4_block_sub4_dot` + `msl_qw4_block_gemv_hw16_impl`) |
 | `msl_qw4_raw_f16_x_all_normal_tg` | `native/src/ai/poc/metal/scar_qw4_shaders.metal` | MSL | Verificador cooperativo TG-uniforme de faixa normal `x_in` compartilhado por `k_qw4_raw_f16_gemv` e `k_qw4_raw_f16_gemv_1tg_row` |
 | `msl_qw4_extra_accum_hybrid` | `native/src/ai/poc/metal/scar_qw4_shaders.metal` | MSL | Acumulador híbrido normal-range / Law-7 `2^E` para `INT4_SCAR`/`2-bit` e `COL_SPIKE_FP16` em `k_qw4_block_gemv` |
+| `msl_qw4_repair_ind_reset` | `native/src/ai/poc/metal/scar_qw4_shaders.metal` | MSL | Zerador zero-TG de slot indireto `repair_ind[0..2]` compartilhado por `k_qw4_gemv_prep_tiles` e `k_qw4_gemv_prep_tiles_blk64` |
+| `msl_qw4_repair_ind_arm` | `native/src/ai/poc/metal/scar_qw4_shaders.metal` | MSL | Armador atômico de fallback frio Law-7 `2^E` via `repair_ind` (`rows, gy` -> `rep_gx` interno) compartilhado por `msl_qw4_block_gemv_hw16_impl` e `k_qw4_block_gemv_jrace4` |
 | `SCAR_MSL_QW4_FAST_TERM_MIN_BITS` | `native/src/ai/poc/metal/scar_qw4_shaders.metal` | MSL | Limite inferior `2^-101` (`0x0D000000u`) FTZ-imune de termo/soma no fast-path `B=1` (`msl_qw4_fast_term_accum_or_repair` + `msl_qw4_fast_store_row_or_repair`) |
 | `SCAR_MSL_QW4_FAST_TERM_MAX_BITS` | `native/src/ai/poc/metal/scar_qw4_shaders.metal` | MSL | Limite superior `2^+97` (`0x70000000u`) anti-overflow de termo no fast-path `B=1` (`msl_qw4_fast_term_accum_or_repair` + `msl_qw4_fast_store_row_or_repair`) |
-| `msl_qw4_fast_term_accum_or_repair` | `native/src/ai/poc/metal/scar_qw4_shaders.metal` | MSL | Acumulador normal-range `[2^-101, 2^+97]` com sinalização `need_repair` para reparo indireto zero-sync Law-7 em `msl_qw4_block_gemv_fast_impl` e `k_qw4_block_gemv_i4_scar_b4` |
-| `msl_qw4_fast_int4_scar_tb_accum` | `native/src/ai/poc/metal/scar_qw4_shaders.metal` | MSL | Acumulador normal-range de cicatriz `INT4_SCAR TB` (`lane_id`/`lane_stride`) compartilhado por `msl_qw4_block_gemv_fast_impl<3u>` e `k_qw4_block_gemv_i4_scar_b4` |
-| `msl_qw4_fast_col_spikes_accum` | `native/src/ai/poc/metal/scar_qw4_shaders.metal` | MSL | Acumulador normal-range Law-8 de `COL_SPIKE_FP16` (`lane_id`/`lane_stride`) compartilhado por `msl_qw4_block_gemv_fast_impl<3u>` e `k_qw4_block_gemv_i4_scar_b4` |
-| `msl_qw4_fast_store_row_or_repair` | `native/src/ai/poc/metal/scar_qw4_shaders.metal` | MSL | Epílogo de desquantização bilateral/guarda Law-7 compartilhado por `msl_qw4_block_gemv_fast_impl` e `k_qw4_block_gemv_i4_scar_b4` |
-| `msl_qw4_block_gemv_fast_impl` | `native/src/ai/poc/metal/scar_qw4_shaders.metal` | MSL | Template `<FastKind>` (`0=INT4`/`1=E8H`/`3=INT4_SCAR` `0 B` SRAM; `2=JRACE4` `2 KiB` TG-SRAM) de Block-GEMV `B=1` com reparo indireto `d_gemv_repair_ind` |
+| `msl_qw4_fast_term_accum_or_repair` | `native/src/ai/poc/metal/scar_qw4_shaders.metal` | MSL | Acumulador normal-range `[2^-101, 2^+97]` armando `need_repair` para fallback indireto `2^E` (`msl_qw4_fast_int4_scar_tb_accum` + `msl_qw4_fast_col_spikes_accum`) |
+| `msl_qw4_fast_store_row_or_repair` | `native/src/ai/poc/metal/scar_qw4_shaders.metal` | MSL | Epílogo leve de desquantização bilateral com guarda FTZ/cancelamento (`|row_sum| >= 2^-66`) compartilhado por `msl_qw4_block_gemv_hw16_impl` e `k_qw4_block_gemv_jrace4` |
+| `msl_qw4_fast_gemv_grid_fits_u32` | `native/src/ai/poc/metal/scar_qw4_shaders.metal` | MSL | Guarda unificada de endereçamento 32-bit, cobertura single-shot e alinhamento Law-8 compartilhada por `msl_qw4_block_gemv_hw16_impl` e `k_qw4_block_gemv_jrace4` |
+| `msl_qw4_block_gemv_hw16_impl` | `native/src/ai/poc/metal/scar_qw4_shaders.metal` | MSL | Template `<HwKind>` single-shot 16-lane half-warp `0 B` SRAM (`INT4` sub4 `uint2` / `E8H` hoisted / `INT4_SCAR` / `HwKind=3u` standalone `maxTG=1024`) com fallback frio zero-TG `repair_ind` |
 | `msl_qw4_twisted_load_sub4_codes` | `native/src/ai/poc/metal/scar_qw4_shaders.metal` | MSL | Carregador de códigos `p1`/`p2`/`p3`/`rot16` `Twisted-E8` (`3..6`) com fast-skip compartilhado por `block_gemv`, `block_gemm`, `block_sub4_dot_direct` e `i4_sgm` |
 | `msl_qw4_block_sub4_dot_twisted_gemv` | `native/src/ai/poc/metal/scar_qw4_shaders.metal` | MSL | Dot `Twisted-E8` (`3..6`) e `HOLO4_E8H_14B` (`8`) 16-colunas por dualidade ortogonal sobre planos não-escalados `Q_pl^T x` em `k_qw4_block_gemv` |
 | `msl_qw4_block_sub4_dot_direct` | `native/src/ai/poc/metal/scar_qw4_shaders.metal` | MSL | Dot unificado direto 16-colunas para todos os codecs `0..9` (zero planos `x_rot` extras), compartilhado por `k_qw4_block_gemm` slow e `k_qw4_block_gemm_i4_sgm` Step C |
@@ -206,6 +207,9 @@
 | `SCAR_MSL_QW4_RM13_SIGN1` | `native/src/ai/poc/metal/scar_qw4_shaders.metal` | Tabela exata 16-entradas `uint4` de máscaras de sinal RM(1,3) `[4..7]`, `1×` em `msl_qw4_e8h_c4_octad_dot_f32` |
 | `msl_qw4_d4_quad_dot_f32` | `native/src/ai/poc/metal/scar_qw4_shaders.metal` | Produto interno `0.0-ULP` de quadra `D4 VQ4` via `msl_qw4_d4_unpack_quad_f32x4`, `1×` em `msl_qw4_block_sub4_dot` |
 | `msl_top8_margin_tg_top8` | `native/src/ai/poc/metal/scar_qw4_shaders.metal` | Fusão SRAM Top-8 por TG da Stage 1 (`<= 512` valores, `0` varredura DRAM), `1×` em `k_qw4_tsallis15_stage3` |
+| `msl_qw4_fast_int4_scar_tb_accum` | `native/src/ai/poc/metal/scar_qw4_shaders.metal` | Acumulador `INT4_SCAR` em faixa normal (`lane_stride=16`), `1×` em `msl_qw4_block_gemv_hw16_impl` |
+| `msl_qw4_fast_col_spikes_accum` | `native/src/ai/poc/metal/scar_qw4_shaders.metal` | Acumulador `COL_SPIKE_FP16` em faixa normal (`lane_stride=16`), `1×` em `msl_qw4_block_gemv_hw16_impl` |
+| `SCAR_MSL_QW4_FAST_CANCEL_MIN_BITS` | `native/src/ai/poc/metal/scar_qw4_shaders.metal` | Piso `2^-66` (`0x1E800000u`) de guarda de cancelamento/FTZ, `1×` em `msl_qw4_fast_store_row_or_repair` |
 | `scar_qw4_scache_swap_slot_host` | `native/include/ai/poc/scar_qw4_internal.h` | Swap in-place FP32/FP16 + aux de dois slots `ScarRingBank`, `1×` em `scar_qw4_scache_reverse_range_host` |
 | `scar_qw4_state_v2_flags_from_cfg` | `native/include/ai/poc/scar_qw4_internal.h` | Derivador `1×` em `scar_qw4_state_bind_init_common` |
 

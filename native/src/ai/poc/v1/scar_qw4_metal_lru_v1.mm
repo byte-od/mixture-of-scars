@@ -942,6 +942,15 @@ static int qw4_moe_lru_load_expert_set(
         qw4_merge_routed_slot_caps(meta.gu_slot.gemv, 0u, eng->prep_tg_64, eng->prep_tg_256, &wcaps);
         qw4_merge_routed_slot_caps(meta.dn_slot.gemv, 1u, eng->prep_tg_64, eng->prep_tg_256, &wcaps);
     }
+    /* Preserve 0.0-ULP kernel invariance across LRU hit/miss sub-wave splits, lazy open, and Full-ZC:
+     * if the layer itself is not fast-PSO-eligible (or not yet eagerly validated), keep the universal
+     * k_qw4_block_gemv path across every sub-wave so 16-lane fast vs 32-lane universal never split! */
+    if (!ly.moe_all_validated || !qw4_fast_gemv_mask_eligible(ly.moe_fast_mask_gu)) {
+        wcaps.fast_mask_gu = SCAR_QW4_FAST_GEMV_FALLBACK;
+    }
+    if (!ly.moe_all_validated || !qw4_fast_gemv_mask_eligible(ly.moe_fast_mask_dn)) {
+        wcaps.fast_mask_dn = SCAR_QW4_FAST_GEMV_FALLBACK;
+    }
     if (out_caps != nullptr) *out_caps = wcaps;
     return 0;
 }

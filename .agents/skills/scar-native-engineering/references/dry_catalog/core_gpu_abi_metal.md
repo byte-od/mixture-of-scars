@@ -15,7 +15,7 @@
 | `msl_scale_2e_ftz_safe` | `native/src/core/metal/scar_metal_common.metal.inc` | MSL | Escalonamento `2^E` rápido em faixa normal + bit-exato FTZ-imune em `\|shift_e\| > 118` ou entrada/saída subnormal |
 | `msl_round_u64_norm_to_f32` | `native/src/core/metal/scar_metal_common.metal.inc` | MSL | Arredondador único IEEE-754 RNE `uint64` normalizado (`bit 63 == 1`) + expoente `E` -> `float32` |
 | `msl_f16_to_f32` | `native/src/core/metal/scar_metal_common.metal.inc` | MSL | Decodificador IEEE-754 binary16 -> binary32 em MSL |
-| `msl_f16_mag_to_f32` | `native/src/core/metal/scar_metal_common.metal.inc` | MSL | Decodificador `0.0-ULP` de magnitude FP16 (`0 < mag < 0x7C00`: hardware `fcvt` normal + `2^-24` subnormal) compartilhado por `msl_f16_to_f32_finite` e `msl_qw4_block_gemv_fast_impl` |
+| `msl_f16_mag_to_f32` | `native/src/core/metal/scar_metal_common.metal.inc` | MSL | Decodificador `0.0-ULP` de magnitude FP16 (`0 < mag < 0x7C00`: hardware `fcvt` normal + `2^-24` subnormal) compartilhado por `msl_f16_to_f32_finite`, `msl_qw4_block_gemv_hw16_impl` e `k_qw4_block_gemv_jrace4` |
 | `msl_f16_to_f32_finite` | `native/src/core/metal/scar_metal_common.metal.inc` | MSL | Conversão escalar `0.0-ULP` `ushort` FP16 -> `float` finito (zera `±0`/NaN/Inf; `scar_codec_shaders.metal` + `scar_qw4_shaders.metal`) |
 | `msl_fma_dot4` | `native/src/core/metal/scar_metal_common.metal.inc` | MSL | Produto interno FP32 4-lanes explícito `fma()` (`4` `ffma` vs `8` `fmul+fadd` sob `-fno-fast-math`, `scar_titan_shaders.metal` + `scar_qw4_shaders.metal`) |
 | `ScarGpuIndirectArgs` | `native/include/core/scar_gpu_abi_structs.inc` | All | Despacho indireto GPU (`12B`, `static_assert`) |

@@ -56,6 +56,7 @@ SCAR_M2E_FN int scar_core_v1_enabled(void) {
 #define SCAR_FP16_MAX_F32                     65504.0f
 #endif
 #ifndef SCAR_FP16_ONE_BITS
+#define SCAR_FP16_NORM_MIN_BITS               0x0400u /* Minimum positive normal IEEE-754 binary16 (2^-14) */
 #define SCAR_FP16_ONE_BITS                    0x3C00u
 #define SCAR_FP16_MAX_LT2_BITS                0x3FFFu
 #define SCAR_FP16_TWO_BITS                    0x4000u

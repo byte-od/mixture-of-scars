@@ -1,6 +1,6 @@
 # Catálogo DRY — Core — IEEE-754, `2^E` Sterbenz–Dekker, Normas, `0-ULP`, Cholesky/Jacobi & `Ruiz`
 
-> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `CORE1`** · **`150` Estado 1 + `18` Estado 2 = `168` símbolos (`0` Estado 3)**
+> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `CORE1`** · **`151` Estado 1 + `18` Estado 2 = `169` símbolos (`0` Estado 3)**
 
 ### Estado 1 — Canônico Compartilhado (`>= 2` usos ativos)
 
@@ -149,6 +149,7 @@
 | `scar_core_f16_bits_to_f32_finite` | `native/include/core/scar_math_2e_core.inc` | All | Decodificador sanitizado FP16->FP32 (`NaN`/`Inf` -> `0.0f`, subnormais AGX FTZ-imunes) |
 | `scar_algebraic_sigmoid_f32` | `native/include/core/scar_math_2e.h` | `C11/C++20/CUDA` | Oráculo exclusivo de teste em `test_c99_phase0.c`/overlay `scar_b2b`, `0` chamadores de produção |
 | `SCAR_FP16_EXP_MASK` | `native/include/core/scar_math_2e_core.inc` | `C11/C++20/CUDA/MSL` | Máscara de expoente IEEE-754 binary16 (`0x7C00u`) |
+| `SCAR_FP16_NORM_MIN_BITS` | `native/include/core/scar_math_2e_core.inc` | `C11/C++20/CUDA/MSL` | Mínimo normal positivo IEEE-754 binary16 (`0x0400u`, $2^{-14}$) |
 | `SCAR_FP16_SIGN_MASK` | `native/include/core/scar_math_2e_core.inc` | `C11/C++20/CUDA/MSL` | Máscara de sinal IEEE-754 binary16 (`0x8000u`) |
 | `SCAR_FP16_ABS_MASK` | `native/include/core/scar_math_2e_core.inc` | `C11/C++20/CUDA/MSL` | Máscara de magnitude IEEE-754 binary16 (`0x7FFFu`) |
 | `SCAR_FP16_POS_MAX_BITS` | `native/include/core/scar_math_2e_core.inc` | `C11/C++20/CUDA/MSL` | Máximo finito positivo binary16 (`0x7BFFu`, `+65504`) |
