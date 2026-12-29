@@ -190,6 +190,24 @@ typedef struct {
 void scar_shuttle_dataset_free(ScarShuttleDataset* ds);
 int  scar_io_load_shuttle_zip(const char* zip_path, ScarShuttleDataset* out_ds);
 
+/* Maximum width/height accepted by zero-dep C11 PNG writer (fits < 256 MiB RGBA8) */
+#define SCAR_PNG_MAX_DIM 8192u
+
+/* Zero-dependency C11 PNG writer for raw 8-bit RGB (channels=3) or RGBA (channels=4) buffers:
+ * - RFC 2083 PNG + RFC 1950/1951 uncompressed zlib stored blocks + Adler-32 + scar_crc32_compute
+ * - width, height in [1, SCAR_PNG_MAX_DIM]; row_stride_bytes == 0 means tightly packed (width * channels)
+ * - Rejects symlink/non-regular existing target fail-closed before allocating, and writes atomically
+ *   via scar_write_buffer_atomic (O_EXCL + fsync + rename).
+ * Returns 0 on success, -1 on invalid arguments, overflow, or I/O failure. */
+int  scar_io_write_png_u8(
+    const char* out_png_path,
+    const uint8_t* pixels,
+    uint32_t width,
+    uint32_t height,
+    uint32_t channels,
+    size_t row_stride_bytes
+);
+
 /* Zero-dependency C11 PNG writer for 2D scientific comparison triptych:
  *   [ Original (asinh) | Reconstructed (asinh) | Abs Error |orig - recon| (asinh) ]
  * - Uses RFC 2083 PNG + RFC 1950/1951 uncompressed zlib stored blocks + scar_crc32_compute

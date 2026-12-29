@@ -13,11 +13,11 @@
 
 ---
 
-## 1. Índice Rápido por Categoria (`15` Shards · `2109` E1 + `394` E2 = `2503` Símbolos · `0` E3)
+## 1. Índice Rápido por Categoria (`15` Shards · `2111` E1 + `394` E2 = `2505` Símbolos · `0` E3)
 
 | Cat | Shard | E1 | E2 | E3 | Total | Escopo & Palavras-Chave |
 | :--- | :--- | :---: | :---: | :---: | :---: | :--- |
-| `CODEC` | [`dry_catalog/codec_sci2d_nd_physics.md`](./dry_catalog/codec_sci2d_nd_physics.md) | `89` | `17` | `0` | `106` | Codec (Paper 1/1b) — `scar_scientific_codec.h`, `scar_physics_lab.h` & `scar_codec_shaders.metal` |
+| `CODEC` | [`dry_catalog/codec_sci2d_nd_physics.md`](./dry_catalog/codec_sci2d_nd_physics.md) | `91` | `17` | `0` | `108` | Codec (Paper 1/1b) — `scar_scientific_codec.h`, `scar_physics_lab.h` & `scar_codec_shaders.metal` |
 | `CORE5` | [`dry_catalog/core_containers_io_cli.md`](./dry_catalog/core_containers_io_cli.md) | `233` | `16` | `0` | `249` | Core — Containers `mmap`/Lei 1, `.uscar v2`, `.stel`, I/O Atômico `O_EXCL`, `scar_cli_args.h` & `scar_test_common.h` |
 | `CORE7` | [`dry_catalog/core_cuda_math_e8_uvv.md`](./dry_catalog/core_cuda_math_e8_uvv.md) | `86` | `122` | `0` | `208` | Core CUDA — `scar_cuda_common.cuh` (IEEE-754 `2^E`, `E8`, `FWHT-64`, `Dekker-WMMA`, `MGS2`, `UVV`, `Cayley`, `MoS`) |
 | `CORE8` | [`dry_catalog/core_cuda_scache_wy_rrr.md`](./dry_catalog/core_cuda_scache_wy_rrr.md) | `23` | `68` | `0` | `91` | Core CUDA — `scar_cuda_common.cuh` (`SCache`, `Chunkwise WY`, `Biorth`, `RRR`, `Tsallis-1.5`, Reduções `.shared`) |
@@ -32,7 +32,7 @@
 | `POC1` | [`dry_catalog/poc_qw4_math_scache.md`](./dry_catalog/poc_qw4_math_scache.md) | `216` | `19` | `0` | `235` | PoC Qwen4 (Paper 2b) — `scar_qw4_math.inc` (`SCache MH`, `ScarRingBank`, `Biorth`, Exp 5 & 2^E Math) |
 | `POC5` | [`dry_catalog/poc_qw4_metal_priv_fix.md`](./dry_catalog/poc_qw4_metal_priv_fix.md) | `66` | `10` | `0` | `76` | PoC Qwen4 (Paper 2b) — `scar_qw4_metal_priv.h` & `scar_qw4_test_fixture.h` |
 | `TITAN` | [`dry_catalog/titan_layout_cli_metal.md`](./dry_catalog/titan_layout_cli_metal.md) | `77` | `19` | `0` | `96` | Titan (Paper 2a) — `scar_model_layout.h` (`SCARFD9/10`, `HEAD_SCALARS`, CLI Treino) & `scar_titan_shaders.metal` |
-| **Total** | **`15` shards em `./dry_catalog/`** | **`2109`** | **`394`** | **`0`** | **`2503`** | Todos `< 44 KiB` (leitura em 1 passo) |
+| **Total** | **`15` shards em `./dry_catalog/`** | **`2111`** | **`394`** | **`0`** | **`2505`** | Todos `< 44 KiB` (leitura em 1 passo) |
 
 ---
 
@@ -49,7 +49,7 @@ Ao editar qualquer arquivo em `native/`, abra diretamente o(s) shard(s) listado(
 | `native/include/ai/poc/scar_qw4_internal.h` | [`POC4`](./dry_catalog/poc_qw4_internal_metal_fix.md) (`70/2`) | `72` |
 | `native/include/ai/poc/scar_qw4_math.inc` | [`POC2`](./dry_catalog/poc_qw4_containers_abi.md) (`87/6`), [`POC4`](./dry_catalog/poc_qw4_internal_metal_fix.md) (`25/4`), [`POC1`](./dry_catalog/poc_qw4_math_scache.md) (`216/19`) | `357` |
 | `native/include/ai/titan/scar_model_layout.h` | [`TITAN`](./dry_catalog/titan_layout_cli_metal.md) (`48/14`) | `62` |
-| `native/include/codec/scar_physics_lab.h` | [`CODEC`](./dry_catalog/codec_sci2d_nd_physics.md) (`7/0`) | `7` |
+| `native/include/codec/scar_physics_lab.h` | [`CODEC`](./dry_catalog/codec_sci2d_nd_physics.md) (`9/0`) | `9` |
 | `native/include/codec/scar_scientific_codec.h` | [`CODEC`](./dry_catalog/codec_sci2d_nd_physics.md) (`52/6`) | `58` |
 | `native/include/core/scar_api.h` | [`CORE5`](./dry_catalog/core_containers_io_cli.md) (`14/6`), [`CORE4`](./dry_catalog/core_e8_d4_ternary_cayley.md) (`2/0`), [`CORE3`](./dry_catalog/core_scache_biorth.md) (`3/0`) | `25` |
 | `native/include/core/scar_cli_args.h` | [`CORE5`](./dry_catalog/core_containers_io_cli.md) (`9/2`) | `11` |

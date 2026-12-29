@@ -2148,9 +2148,9 @@ static inline void png_error_colormap(double te, uint8_t rgb[3]) {
     }
 }
 
-static uint32_t png_adler32(const uint8_t* data, size_t len) {
-    uint32_t s1 = 1u;
-    uint32_t s2 = 0u;
+static uint32_t png_adler32_update(uint32_t adler, const uint8_t* data, size_t len) {
+    uint32_t s1 = adler & 0xFFFFu;
+    uint32_t s2 = (adler >> 16) & 0xFFFFu;
     size_t off = 0u;
     while (off < len) {
         size_t chunk = len - off;
@@ -2164,6 +2164,145 @@ static uint32_t png_adler32(const uint8_t* data, size_t len) {
         off += chunk;
     }
     return (s2 << 16) | s1;
+}
+
+int scar_io_write_png_u8(
+    const char* out_png_path,
+    const uint8_t* pixels,
+    uint32_t width,
+    uint32_t height,
+    uint32_t channels,
+    size_t row_stride_bytes
+) {
+    if (out_png_path == NULL || out_png_path[0] == '\0' || pixels == NULL ||
+        width == 0u || height == 0u || width > SCAR_PNG_MAX_DIM || height > SCAR_PNG_MAX_DIM ||
+        (channels != 3u && channels != 4u)) {
+        return -1;
+    }
+    if (scar_dst_path_reject_nonreg(out_png_path) != 0) {
+        return -1;
+    }
+
+    size_t row_bytes = 0u;
+    if (scar_checked_mul_sz((size_t)width, (size_t)channels, &row_bytes) != 0 || row_bytes == 0u) {
+        return -1;
+    }
+    size_t eff_stride = (row_stride_bytes == 0u) ? row_bytes : row_stride_bytes;
+    if (eff_stride < row_bytes) return -1;
+
+    size_t last_row_off = 0u;
+    size_t src_span = 0u;
+    if (scar_checked_mul_sz((size_t)(height - 1u), eff_stride, &last_row_off) != 0 ||
+        scar_checked_add_sz(last_row_off, row_bytes, &src_span) != 0) {
+        return -1;
+    }
+    if ((uintptr_t)pixels > UINTPTR_MAX - src_span) return -1;
+
+    size_t scan_stride = 0u;
+    size_t raw_len = 0u;
+    if (scar_checked_add_sz(row_bytes, 1u, &scan_stride) != 0 ||
+        scar_checked_mul_sz((size_t)height, scan_stride, &raw_len) != 0) {
+        return -1;
+    }
+
+    size_t n_blocks = (raw_len - 1u) / 65535u + 1u;
+    size_t blk_hdrs = 0u, zlib_body = 0u, zlib_len = 0u, idat_crc_len = 0u, png_len = 0u;
+    if (scar_checked_mul_sz(n_blocks, 5u, &blk_hdrs) != 0 ||
+        scar_checked_add_sz(raw_len, blk_hdrs, &zlib_body) != 0 ||
+        scar_checked_add_sz(zlib_body, 6u, &zlib_len) != 0 ||
+        zlib_len > (size_t)0x7FFFFFFFu ||
+        scar_checked_add_sz(zlib_len, 4u, &idat_crc_len) != 0 ||
+        scar_checked_add_sz(zlib_len, 8u + 25u + 12u + 12u, &png_len) != 0) {
+        return -1;
+    }
+
+    uint8_t* png_buf = (uint8_t*)malloc(png_len);
+    if (!png_buf) return -1;
+
+    size_t pos = 0u;
+    static const uint8_t png_sig[8] = { 0x89u, 'P', 'N', 'G', '\r', '\n', 0x1Au, '\n' };
+    memcpy(png_buf + pos, png_sig, 8u);
+    pos += 8u;
+
+    /* IHDR chunk (13 bytes payload) */
+    scar_st_be32(png_buf + pos, 13u);
+    pos += 4u;
+    uint8_t* ihdr_type = png_buf + pos;
+    memcpy(png_buf + pos, "IHDR", 4u);
+    pos += 4u;
+    scar_st_be32(png_buf + pos, width);  pos += 4u;
+    scar_st_be32(png_buf + pos, height); pos += 4u;
+    png_buf[pos++] = 8u;                                /* bit depth */
+    png_buf[pos++] = (channels == 4u) ? 6u : 2u;        /* color type: 6=RGBA, 2=RGB */
+    png_buf[pos++] = 0u;                                /* compression method: deflate */
+    png_buf[pos++] = 0u;                                /* filter method: adaptive */
+    png_buf[pos++] = 0u;                                /* interlace: none */
+    scar_st_be32(png_buf + pos, scar_crc32_compute(ihdr_type, 17u, 0u));
+    pos += 4u;
+
+    /* IDAT chunk: stream scanlines (filter 0x00 + row bytes) into 65535B stored DEFLATE blocks + Adler-32 */
+    scar_st_be32(png_buf + pos, (uint32_t)zlib_len);
+    pos += 4u;
+    uint8_t* idat_type = png_buf + pos;
+    memcpy(png_buf + pos, "IDAT", 4u);
+    pos += 4u;
+    png_buf[pos++] = 0x78u; /* CMF: CM=8, CINFO=7 */
+    png_buf[pos++] = 0x01u; /* FLG: FCHECK=1 ((0x7801 % 31) == 0) */
+
+    uint32_t adler = 1u;
+    size_t rem_raw = raw_len;
+    uint32_t cur_row = 0u;
+    size_t cur_col = 0u; /* 0 = filter byte, 1..row_bytes = pixel byte index + 1 */
+    while (rem_raw > 0u) {
+        uint16_t blen = (rem_raw > 65535u) ? 65535u : (uint16_t)rem_raw;
+        uint16_t nlen = (uint16_t)(~blen);
+        png_buf[pos++] = (rem_raw <= 65535u) ? 0x01u : 0x00u; /* BFINAL | BTYPE=00 (stored) */
+        scar_st_le16(png_buf + pos, blen); pos += 2u;
+        scar_st_le16(png_buf + pos, nlen); pos += 2u;
+
+        size_t blk_rem = (size_t)blen;
+        uint8_t* blk_dst = png_buf + pos;
+        size_t blk_off = 0u;
+        while (blk_rem > 0u && cur_row < height) {
+            if (cur_col == 0u) {
+                blk_dst[blk_off++] = 0u; /* PNG filter type 0 (None) */
+                cur_col = 1u;
+                --blk_rem;
+            }
+            if (blk_rem == 0u) break;
+            size_t row_rem = row_bytes - (cur_col - 1u);
+            size_t take = (blk_rem < row_rem) ? blk_rem : row_rem;
+            const uint8_t* src_row = pixels + (size_t)cur_row * eff_stride + (cur_col - 1u);
+            memcpy(blk_dst + blk_off, src_row, take);
+            blk_off += take;
+            blk_rem -= take;
+            cur_col += take;
+            if (cur_col > row_bytes) {
+                cur_col = 0u;
+                ++cur_row;
+            }
+        }
+        adler = png_adler32_update(adler, blk_dst, (size_t)blen);
+        pos += (size_t)blen;
+        rem_raw -= (size_t)blen;
+    }
+    scar_st_be32(png_buf + pos, adler);
+    pos += 4u;
+    scar_st_be32(png_buf + pos, scar_crc32_compute(idat_type, idat_crc_len, 0u));
+    pos += 4u;
+
+    /* IEND chunk */
+    scar_st_be32(png_buf + pos, 0u);
+    pos += 4u;
+    uint8_t* iend_type = png_buf + pos;
+    memcpy(png_buf + pos, "IEND", 4u);
+    pos += 4u;
+    scar_st_be32(png_buf + pos, scar_crc32_compute(iend_type, 4u, 0u));
+    pos += 4u;
+
+    int wrc = (pos == png_len) ? scar_write_buffer_atomic(out_png_path, png_buf, png_len) : -1;
+    free(png_buf);
+    return wrc;
 }
 
 static inline double png_map_asinh01(double v, double lo, double span, double soft, double denom) {
@@ -2277,21 +2416,18 @@ int scar_io_write_comparison_png_ex_f32(
     free(samp_v);
     free(samp_e);
 
-    /* 2. Allocate raw PNG scanlines (filter byte 0x00 + RGB per pixel) */
-    size_t rgb_row = 0u, scan_stride = 0u, raw_len = 0u;
+    /* 2. Allocate tightly packed RGB8 image buffer and delegate PNG framing to scar_io_write_png_u8 */
+    size_t rgb_row = 0u, rgb_len = 0u;
     if (scar_checked_mul_sz((size_t)total_w, 3u, &rgb_row) != 0 ||
-        scar_checked_add_sz(rgb_row, 1u, &scan_stride) != 0 ||
-        scar_checked_mul_sz((size_t)total_h, scan_stride, &raw_len) != 0) {
+        scar_checked_mul_sz((size_t)total_h, rgb_row, &rgb_len) != 0) {
         return -1;
     }
 
-    uint8_t* raw_scan = (uint8_t*)malloc(raw_len);
-    if (!raw_scan) return -1;
+    uint8_t* rgb_buf = (uint8_t*)malloc(rgb_len);
+    if (!rgb_buf) return -1;
 
     for (uint32_t py = 0u; py < ph; ++py) {
-        uint8_t* row_ptr = raw_scan + (size_t)py * scan_stride;
-        row_ptr[0] = 0u; /* PNG filter type 0 (None) */
-        uint8_t* px_base = row_ptr + 1u;
+        uint8_t* px_base = rgb_buf + (size_t)py * rgb_row;
         uint32_t r = (uint32_t)(((uint64_t)py * (uint64_t)rows) / (uint64_t)ph);
         if (r >= rows) r = rows - 1u;
         if (flip_y != 0) r = rows - 1u - r;
@@ -2374,84 +2510,8 @@ int scar_io_write_comparison_png_ex_f32(
         }
     }
 
-    /* 3. Wrap raw scanlines in RFC 1950/1951 uncompressed zlib stored blocks + PNG chunks */
-    size_t n_blocks = (raw_len - 1u) / 65535u + 1u;
-    size_t blk_hdrs = 0u, zlib_body = 0u, zlib_len = 0u, png_len = 0u;
-    if (scar_checked_mul_sz(n_blocks, 5u, &blk_hdrs) != 0 ||
-        scar_checked_add_sz(raw_len, blk_hdrs, &zlib_body) != 0 ||
-        scar_checked_add_sz(zlib_body, 6u, &zlib_len) != 0 ||
-        zlib_len > (size_t)0x7FFFFFFFu ||
-        scar_checked_add_sz(zlib_len, 8u + 25u + 12u + 12u, &png_len) != 0) {
-        free(raw_scan);
-        return -1;
-    }
-
-    uint8_t* png_buf = (uint8_t*)malloc(png_len);
-    if (!png_buf) {
-        free(raw_scan);
-        return -1;
-    }
-
-    size_t pos = 0u;
-    /* PNG signature */
-    static const uint8_t png_sig[8] = { 0x89u, 'P', 'N', 'G', '\r', '\n', 0x1Au, '\n' };
-    memcpy(png_buf + pos, png_sig, 8u);
-    pos += 8u;
-
-    /* IHDR chunk (13 bytes payload) */
-    scar_st_be32(png_buf + pos, 13u);
-    pos += 4u;
-    uint8_t* ihdr_type = png_buf + pos;
-    memcpy(png_buf + pos, "IHDR", 4u);
-    pos += 4u;
-    scar_st_be32(png_buf + pos, total_w); pos += 4u;
-    scar_st_be32(png_buf + pos, total_h); pos += 4u;
-    png_buf[pos++] = 8u; /* bit depth */
-    png_buf[pos++] = 2u; /* color type: Truecolor RGB */
-    png_buf[pos++] = 0u; /* compression method: deflate */
-    png_buf[pos++] = 0u; /* filter method: adaptive */
-    png_buf[pos++] = 0u; /* interlace: none */
-    scar_st_be32(png_buf + pos, scar_crc32_compute(ihdr_type, 17u, 0u));
-    pos += 4u;
-
-    /* IDAT chunk (zlib header + stored DEFLATE blocks + Adler-32) */
-    scar_st_be32(png_buf + pos, (uint32_t)zlib_len);
-    pos += 4u;
-    uint8_t* idat_type = png_buf + pos;
-    memcpy(png_buf + pos, "IDAT", 4u);
-    pos += 4u;
-    png_buf[pos++] = 0x78u; /* CMF: CM=8, CINFO=7 */
-    png_buf[pos++] = 0x01u; /* FLG: FCHECK=1 ((0x7801 % 31) == 0) */
-    size_t rem = raw_len;
-    size_t src_off = 0u;
-    while (rem > 0u) {
-        uint16_t blen = (rem > 65535u) ? 65535u : (uint16_t)rem;
-        uint16_t nlen = (uint16_t)(~blen);
-        png_buf[pos++] = (rem <= 65535u) ? 0x01u : 0x00u; /* BFINAL | BTYPE=00 (stored) */
-        scar_st_le16(png_buf + pos, blen); pos += 2u;
-        scar_st_le16(png_buf + pos, nlen); pos += 2u;
-        memcpy(png_buf + pos, raw_scan + src_off, (size_t)blen);
-        pos += (size_t)blen;
-        src_off += (size_t)blen;
-        rem -= (size_t)blen;
-    }
-    scar_st_be32(png_buf + pos, png_adler32(raw_scan, raw_len));
-    pos += 4u;
-    scar_st_be32(png_buf + pos, scar_crc32_compute(idat_type, 4u + zlib_len, 0u));
-    pos += 4u;
-
-    /* IEND chunk */
-    scar_st_be32(png_buf + pos, 0u);
-    pos += 4u;
-    uint8_t* iend_type = png_buf + pos;
-    memcpy(png_buf + pos, "IEND", 4u);
-    pos += 4u;
-    scar_st_be32(png_buf + pos, scar_crc32_compute(iend_type, 4u, 0u));
-    pos += 4u;
-
-    free(raw_scan);
-    int wrc = (pos == png_len) ? scar_write_buffer_atomic(out_png_path, png_buf, png_len) : -1;
-    free(png_buf);
+    int wrc = scar_io_write_png_u8(out_png_path, rgb_buf, total_w, total_h, 3u, rgb_row);
+    free(rgb_buf);
     return wrc;
 }
 

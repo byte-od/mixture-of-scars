@@ -7884,6 +7884,40 @@ static int test_t21_npy_autodetect_and_metrics(void) {
             unlink(png_p);
             free(strip);
         }
+
+        /* T21-8: Direct scar_io_write_png_u8 (RGBA8 + padded stride + SCAR_PNG_MAX_DIM + symlink reject) */
+        {
+            uint8_t rgba_pad[2u * 12u];
+            memset(rgba_pad, 0xAA, sizeof(rgba_pad));
+            rgba_pad[0] = 10u; rgba_pad[1] = 20u; rgba_pad[2] = 30u; rgba_pad[3] = 255u;
+            rgba_pad[4] = 40u; rgba_pad[5] = 50u; rgba_pad[6] = 60u; rgba_pad[7] = 128u;
+            rgba_pad[12] = 70u; rgba_pad[13] = 80u; rgba_pad[14] = 90u; rgba_pad[15] = 0u;
+            rgba_pad[16] = 100u; rgba_pad[17] = 110u; rgba_pad[18] = 120u; rgba_pad[19] = 64u;
+            CHECK(scar_io_write_png_u8(png_p, rgba_pad, SCAR_PNG_MAX_DIM + 1u, 2u, 4u, 0u) != 0 &&
+                  scar_io_write_png_u8(png_p, rgba_pad, 2u, SCAR_PNG_MAX_DIM + 1u, 4u, 0u) != 0 &&
+                  scar_io_write_png_u8(png_p, rgba_pad, 2u, 2u, 2u, 0u) != 0 &&
+                  scar_io_write_png_u8(png_p, rgba_pad, 2u, 2u, 4u, 4u) != 0,
+                  "T21-8 scar_io_write_png_u8 rejects >SCAR_PNG_MAX_DIM, bad channels, short stride");
+            CHECK(scar_io_write_png_u8(png_p, rgba_pad, 2u, 2u, 4u, 12u) == 0 &&
+                  scar_mmap_open(png_p, 0, &mv) == 0 && mv.byte_len >= 67u &&
+                  scar_ld_be32((const uint8_t*)mv.base_ptr + 16u) == 2u &&
+                  scar_ld_be32((const uint8_t*)mv.base_ptr + 20u) == 2u &&
+                  ((const uint8_t*)mv.base_ptr)[25] == 6u,
+                  "T21-8 scar_io_write_png_u8 RGBA8 padded-stride write");
+            scar_mmap_close(&mv);
+            unlink(png_p);
+#if !defined(_WIN32)
+            char sym_p[320];
+            CHECK(scar_fmt_tmp_path(sym_p, sizeof(sym_p), "scar_t21_png_sym_%d.png", (int)getpid()) == 0,
+                  "T21-8 fmt symlink path");
+            unlink(sym_p);
+            if (symlink("/tmp", sym_p) == 0) {
+                CHECK(scar_io_write_png_u8(sym_p, rgba_pad, 2u, 2u, 4u, 12u) != 0,
+                      "T21-8 scar_io_write_png_u8 rejects symlink target fail-closed");
+                unlink(sym_p);
+            }
+#endif
+        }
     }
 
     printf("[PASS] T21: Fail-Closed NPY (v1/v2/v3, 12 dtypes, LE/BE), Magic Format Detector, NetCDF-3 Auto-Var, FP64 Metrics & Zero-Dep PNG\n");

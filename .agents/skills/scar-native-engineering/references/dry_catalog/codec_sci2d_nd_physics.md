@@ -1,6 +1,6 @@
 # Catálogo DRY — Codec (Paper 1/1b) — `scar_scientific_codec.h`, `scar_physics_lab.h` & `scar_codec_shaders.metal`
 
-> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `CODEC`** · **`89` Estado 1 + `17` Estado 2 = `106` símbolos (`0` Estado 3)**
+> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `CODEC`** · **`91` Estado 1 + `17` Estado 2 = `108` símbolos (`0` Estado 3)**
 
 ### Estado 1 — Canônico Compartilhado (`>= 2` usos ativos)
 
@@ -20,6 +20,8 @@
 | `msl_szr6_store_scalar` | `native/src/codec/metal/scar_codec_shaders.metal` | MSL | Gravador escalar unificado por largura `{1,2,4,8}` + `scar_core_maybe_bswap*` em `SZR6 v2` unpack & patch MSL |
 | `msl_unscale_bilateral_prod_2e_f32` | `native/src/codec/metal/scar_codec_shaders.metal` | MSL | Unscale bilateral 0-ULP FP64-equivalente `((double)v*bscale*rmq)*cmq*2^(re+ce)` em `uint64` puro |
 | `msl_popcnt_lookup` | `native/src/codec/metal/scar_codec_shaders.metal` | MSL | Consulta O(1) de máscara POPCNT 64-bit delegando a `scar_core_popcnt_dir_slot_u64` |
+| `SCAR_PNG_MAX_DIM` | `native/include/codec/scar_physics_lab.h` | C11/C++20 | Dimensão máxima (`8192u`) aceita pelo escritor PNG zero-dep `scar_io_write_png_u8` |
+| `scar_io_write_png_u8` | `native/include/codec/scar_physics_lab.h` | C11/C++20 | Escritor PNG RFC 2083/1950/1951 zero-dep RGB/RGBA atômico (`O_EXCL` + fail-closed `lstat`) com streaming Adler-32 |
 | `scar_oblique_proj_validate_apply_args` | `native/include/codec/scar_scientific_codec.h` | C11 / ObjC++ / CUDA | Validador único fail-closed de argumentos de projeção oblíqua |
 | `ScarPhysCsBall` | `native/include/codec/scar_scientific_codec.h` | C11 (`libscar_codec`) | Descritor selado Cauchy-Schwarz de bloco imutável com metadados de staleness para `ScarPhysicalSCacheO1` |
 | `scar_phys_scache_build_cs_balls` | `native/include/codec/scar_scientific_codec.h` | C11 (`libscar_codec`) | Construtor FP64-exato de bolas Cauchy-Schwarz sobre slots de `ScarPhysicalSCacheO1` |
