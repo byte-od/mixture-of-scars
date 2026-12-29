@@ -62,6 +62,22 @@ inline float msl_sanitize_f32(float x) { return scar_core_sanitize_f32(x); }
 inline float msl_abs_f32(float x) { return scar_core_abs_f32(x); }
 inline float msl_pow2_exact_f32(int e) { return scar_core_pow2_exact_f32(e); }
 inline float msl_f16_to_f32(ushort h) { return float(as_type<half>(h)); }
+/* Single-source 0.0-ULP unsigned FP16 magnitude -> finite FP32 decoder (1-cycle hardware fcvt normal + exact 2^-24
+ * dyadic subnormal scale; caller guarantees 0 < mag < 0x7C00). Shared across codec & inference shaders. */
+inline float msl_f16_mag_to_f32(ushort mag) {
+    return (mag >= ushort(0x0400u)) ? float(as_type<half>(mag)) : (float(mag) * 5.9604644775390625e-8f);
+}
+/* Single-source 0.0-ULP scalar IEEE FP16 -> finite FP32 across all 65,536 ushort values (0.0f for +/-0, Inf & NaN). */
+inline float msl_f16_to_f32_finite(ushort sh) {
+    ushort m = sh & ushort(SCAR_FP16_ABS_MASK);
+    if (m == ushort(0u) || m >= ushort(SCAR_FP16_EXP_MASK)) return 0.0f;
+    float v = msl_f16_mag_to_f32(m);
+    return ((sh & ushort(SCAR_FP16_SIGN_MASK)) != ushort(0u)) ? -v : v;
+}
+/* Single-source explicit-FMA 4-lane FP32 dot product (4 ffma vs 8 fmul+fadd under -fno-fast-math / MTLMathModeSafe). */
+inline float msl_fma_dot4(float4 a, float4 b, float acc) {
+    return fma(a.w, b.w, fma(a.z, b.z, fma(a.y, b.y, fma(a.x, b.x, acc))));
+}
 /* Bit-exact IEEE-754 frexp immune to Apple Silicon GPU hardware FTZ on subnormals (delegates to scar_math_2e_core.inc) */
 inline float msl_frexp_ieee_bits(uint bits, thread int& out_e) {
     return scar_core_frexp_ieee_bits(bits, &out_e);
@@ -308,7 +324,7 @@ inline float2 msl_tg_reduce_sum_dd(
  * ============================================================================ */
 
 inline uint msl_num_simdgroups(uint tg_size) {
-    return max(tg_size >> 5u, 1u);
+    return (tg_size > 0u) ? ((tg_size + 31u) >> 5u) : 1u;
 }
 inline float msl_tg_reduce_sum(
     float val,

@@ -1728,10 +1728,11 @@ kernel void k_e8_fwht64_ternary_gemm(
                             uint l1 = uint(c4.y) * SCAR_MSL_E8_LUT_H4_STRIDE;
                             uint l2 = uint(c4.z) * SCAR_MSL_E8_LUT_H4_STRIDE;
                             uint l3 = uint(c4.w) * SCAR_MSL_E8_LUT_H4_STRIDE;
-                            dot_lane += m0 * (dot(rx0, float4(s_lut_h4[l0 + 0u])) + dot(rx1, float4(s_lut_h4[l0 + 1u])))
-                                      + m1 * (dot(rx2, float4(s_lut_h4[l1 + 0u])) + dot(rx3, float4(s_lut_h4[l1 + 1u])))
-                                      + m2 * (dot(rx4, float4(s_lut_h4[l2 + 0u])) + dot(rx5, float4(s_lut_h4[l2 + 1u])))
-                                      + m3 * (dot(rx6, float4(s_lut_h4[l3 + 0u])) + dot(rx7, float4(s_lut_h4[l3 + 1u])));
+                            dot_lane = fma(m0, msl_fma_dot4(rx1, float4(s_lut_h4[l0 + 1u]), msl_fma_dot4(rx0, float4(s_lut_h4[l0 + 0u]), 0.0f)),
+                                       fma(m1, msl_fma_dot4(rx3, float4(s_lut_h4[l1 + 1u]), msl_fma_dot4(rx2, float4(s_lut_h4[l1 + 0u]), 0.0f)),
+                                       fma(m2, msl_fma_dot4(rx5, float4(s_lut_h4[l2 + 1u]), msl_fma_dot4(rx4, float4(s_lut_h4[l2 + 0u]), 0.0f)),
+                                       fma(m3, msl_fma_dot4(rx7, float4(s_lut_h4[l3 + 1u]), msl_fma_dot4(rx6, float4(s_lut_h4[l3 + 0u]), 0.0f)),
+                                           dot_lane))));
                         }
                     }
                     float dot_e8 = simd_sum(msl_sanitize_f32(dot_lane));

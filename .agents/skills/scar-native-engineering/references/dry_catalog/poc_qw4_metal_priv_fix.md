@@ -21,10 +21,10 @@
 | `qw4_layer_read_routed_caps` | `native/src/ai/poc/metal/scar_qw4_metal_priv.h` | ObjC++ | Leitor único de `Qw4RoutedSlotCaps` a partir de `Qw4MtlLayer` (Full-ZC + `lru_v1.mm`) |
 | `SCAR_QW4_FAST_GEMV_I4` | `native/src/ai/poc/metal/scar_qw4_metal_priv.h` | ObjC++ | Bitmask `0x01u` de especialização zero-SRAM `B=1` `INT4_BLK64` puro (`r==0 && sp==0`) |
 | `SCAR_QW4_FAST_GEMV_E8H` | `native/src/ai/poc/metal/scar_qw4_metal_priv.h` | ObjC++ | Bitmask `0x02u` de especialização zero-SRAM `B=1` `E8H_12B`/`E8H_14B_PURE` |
-| `SCAR_QW4_FAST_GEMV_JRACE4` | `native/src/ai/poc/metal/scar_qw4_metal_priv.h` | ObjC++ | Bitmask `0x04u` de especialização zero-SRAM `B=1` `JOINT_RACE4_E8` |
+| `SCAR_QW4_FAST_GEMV_JRACE4` | `native/src/ai/poc/metal/scar_qw4_metal_priv.h` | ObjC++ | Bitmask `0x04u` de especialização `B=1` `JOINT_RACE4_E8` (`2 KiB` TG-SRAM `char4 e8_2x`) |
 | `SCAR_QW4_FAST_GEMV_I4_SCAR` | `native/src/ai/poc/metal/scar_qw4_metal_priv.h` | ObjC++ | Bitmask `0x08u` de especialização zero-SRAM `B=1` `INT4_BLK64 + INT4_SCAR/COL_SPIKE` |
 | `SCAR_QW4_FAST_GEMV_FALLBACK` | `native/src/ai/poc/metal/scar_qw4_metal_priv.h` | ObjC++ | Bitmask `0x80u` de fallback universal `k_qw4_block_gemv` (`FP32` scales, `2-bit` scar ou codecs legados) |
-| `qw4_gp_fast_gemv_mask` | `native/src/ai/poc/metal/scar_qw4_metal_priv.h` | ObjC++ | Classificador único de bitmask zero-SRAM `B=1` por `ScarGpuBlockGemvParams` (standalone + MoE caps) |
+| `qw4_gp_fast_gemv_mask` | `native/src/ai/poc/metal/scar_qw4_metal_priv.h` | ObjC++ | Classificador único de bitmask fast-PSO `B=1` por `ScarGpuBlockGemvParams` (standalone + MoE caps) |
 | `qw4_cap_moe_win_for_x_col` | `native/src/ai/poc/metal/scar_qw4_metal_priv.h` | ObjC++ | Limite de janela MoE sob reutilização de `d_x_col` em modelos com cicatriz/spike (Full-ZC + `lru_v1.mm`) |
 | `qw4_next_moe_indirect_win` | `native/src/ai/poc/metal/scar_qw4_metal_priv.h` | ObjC++ | Alinhamento de janelas MoE indiretas evitando caudas sub-SGM (Full-ZC + `lru_v1.mm`) |
 | `qw4_encode_rms_2e` | `native/src/ai/poc/metal/scar_qw4_metal_priv.h` | ObjC++ | Codificador cross-TU `SCAR_MTL_INTERNAL` de norma RMS `2^E` (`scar_qw4_metal.mm` -> `lru_v1.mm`) |

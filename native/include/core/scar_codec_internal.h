@@ -534,6 +534,26 @@ const float (*scar_get_canonical_e8_lut(void))[8];
 const uint16_t* scar_get_canonical_e8h_orbits_u16(void);
 const uint16_t* scar_get_canonical_e8h10_orbits_u16(void);
 
+/* Single-source Metal packed E8H LUT builder (12,288 B = 2,048 B uint16 E8H-10b orbits [0..1023]
+ * followed at SCAR_E8H_PACKED_C4_BYTE_OFF=2048 by 10,240 B pre-decoded signed int8_t[8] 2*E8H octads
+ * ([0..1023]=10b, [1024..1279]=8b, fail-closed 0 for all 0xFFFFu vacuum/forbidden sentinels)). */
+static inline void scar_fill_e8h_packed_metal_lut(uint8_t out_buf[SCAR_E8H_PACKED_METAL_LUT_BYTES]) {
+    if (out_buf == NULL) return;
+    scar_ensure_global_luts();
+    const uint16_t* lut10 = scar_get_canonical_e8h10_orbits_u16();
+    const uint16_t* lut8  = scar_get_canonical_e8h_orbits_u16();
+    memcpy(out_buf, lut10, (size_t)SCAR_E8H10_LUT_LEN * sizeof(uint16_t));
+    int8_t* c4_dst = (int8_t*)(out_buf + SCAR_E8H_PACKED_C4_BYTE_OFF);
+    memset(c4_dst, 0, (size_t)(SCAR_E8H10_LUT_LEN + 256u) * 8u);
+    for (uint32_t i = 0u; i < SCAR_E8H10_LUT_LEN + 256u; ++i) {
+        uint16_t pk = (i < SCAR_E8H10_LUT_LEN) ? lut10[i] : lut8[i - SCAR_E8H10_LUT_LEN];
+        if (pk == 0xFFFFu) continue;
+        for (uint32_t k = 0u; k < 8u; ++k) {
+            c4_dst[(size_t)i * 8u + k] = (int8_t)scar_core_e8h10_digit_to_signed_i32(((uint32_t)pk >> (k * 2u)) & 3u);
+        }
+    }
+}
+
 /* Single-source bit-exact 24-op 8-point FWHT for RM(1,3) [8,4,4] antipodal inner search
  * (PERM={7,4,5,2,6,1,0,3} matches scar_core_e8h_hamming84_mask(0..7) with 0 ULP error). */
 static inline void scar_e8h_rm13_fwht8_f64(const double z[8], double out_t[8]) {

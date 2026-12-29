@@ -1,6 +1,6 @@
 # Catálogo DRY — Core — `scar_gpu_abi_structs.inc`, `scar_metal_loader.h` & `scar_metal_common.metal.inc`
 
-> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `CORE6`** · **`82` Estado 1 + `4` Estado 2 = `86` símbolos (`0` Estado 3)**
+> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `CORE6`** · **`85` Estado 1 + `4` Estado 2 = `89` símbolos (`0` Estado 3)**
 
 ### Estado 1 — Canônico Compartilhado (`>= 2` usos ativos)
 
@@ -15,6 +15,9 @@
 | `msl_scale_2e_ftz_safe` | `native/src/core/metal/scar_metal_common.metal.inc` | MSL | Escalonamento `2^E` rápido em faixa normal + bit-exato FTZ-imune em `\|shift_e\| > 118` ou entrada/saída subnormal |
 | `msl_round_u64_norm_to_f32` | `native/src/core/metal/scar_metal_common.metal.inc` | MSL | Arredondador único IEEE-754 RNE `uint64` normalizado (`bit 63 == 1`) + expoente `E` -> `float32` |
 | `msl_f16_to_f32` | `native/src/core/metal/scar_metal_common.metal.inc` | MSL | Decodificador IEEE-754 binary16 -> binary32 em MSL |
+| `msl_f16_mag_to_f32` | `native/src/core/metal/scar_metal_common.metal.inc` | MSL | Decodificador `0.0-ULP` de magnitude FP16 (`0 < mag < 0x7C00`: hardware `fcvt` normal + `2^-24` subnormal) compartilhado por `msl_f16_to_f32_finite` e `msl_qw4_block_gemv_fast_impl` |
+| `msl_f16_to_f32_finite` | `native/src/core/metal/scar_metal_common.metal.inc` | MSL | Conversão escalar `0.0-ULP` `ushort` FP16 -> `float` finito (zera `±0`/NaN/Inf; `scar_codec_shaders.metal` + `scar_qw4_shaders.metal`) |
+| `msl_fma_dot4` | `native/src/core/metal/scar_metal_common.metal.inc` | MSL | Produto interno FP32 4-lanes explícito `fma()` (`4` `ffma` vs `8` `fmul+fadd` sob `-fno-fast-math`, `scar_titan_shaders.metal` + `scar_qw4_shaders.metal`) |
 | `ScarGpuIndirectArgs` | `native/include/core/scar_gpu_abi_structs.inc` | All | Despacho indireto GPU (`12B`, `static_assert`) |
 | `ScarGpuFrontendParams` | `native/include/core/scar_gpu_abi_structs.inc` | All | ABI Frontend + `F2 CSR` (`48B`) |
 | `ScarGpuGemmParams` | `native/include/core/scar_gpu_abi_structs.inc` | All | ABI GEMM `E8+Ternário` (`32B`) |
@@ -50,7 +53,7 @@
 | `msl_frexp_ieee_bits` | `native/src/core/metal/scar_metal_common.metal.inc` | MSL | Extração bit-exata de expoente `2^E` em MSL |
 | `msl_fwht64_simd32_norm` | `native/src/core/metal/scar_metal_common.metal.inc` | MSL | `FWHT-64` 32-lane SIMD normalizada prescale-safe |
 | `msl_tg_reduce_sum` | `native/src/core/metal/scar_metal_common.metal.inc` | MSL | Redução threadgroup soma FP32 |
-| `msl_num_simdgroups` | `native/src/core/metal/scar_metal_common.metal.inc` | MSL | Contador único `max(tg_size >> 5u, 1u)` de SIMD groups ativos por threadgroup |
+| `msl_num_simdgroups` | `native/src/core/metal/scar_metal_common.metal.inc` | MSL | Contador único `(tg_size > 0u) ? ((tg_size + 31u) >> 5u) : 1u` de SIMD groups ativos por threadgroup |
 | `msl_tg_reduce_max` | `native/src/core/metal/scar_metal_common.metal.inc` | MSL | Redução threadgroup máximo FP32 |
 | `msl_tg_reduce_min_uint` | `native/src/core/metal/scar_metal_common.metal.inc` | MSL | Redução threadgroup mínimo `uint` para desempate/limites determinísticos |
 | `msl_tg_reduce_max_uint` | `native/src/core/metal/scar_metal_common.metal.inc` | MSL | Redução threadgroup máximo `uint` 100% FTZ-imune para bit-max IEEE-754 |

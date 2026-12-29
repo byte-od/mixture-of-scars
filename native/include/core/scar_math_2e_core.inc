@@ -78,6 +78,8 @@ SCAR_M2E_FN int scar_core_v1_enabled(void) {
 #define SCAR_SCI2D_CODEC_E8H_14B_PURE         9u /* 12 B/blk64 [oi_lo8[8],h4_pack[4]] + 2 B shells_offset oi_hi2_u16 + 2 B scale (1019 S8-isotropic odd orbits, FWHT_WIDE mandatory, 1.781 bpw w/ TILE512) */
 #define SCAR_E8H10_MAX_ORBIT                  1019u /* Max valid 10-bit S8-isotropic odd orbit index (oi=0 vacuum, 1..1019 active, 1020..1023 forbidden) */
 #define SCAR_E8H10_LUT_LEN                    1024u /* 1024 x uint16_t = 2048 B canonical E8H-10b orbit table (0 extra SRAM in 2 KiB E8 LUT SMEM) */
+#define SCAR_E8H_PACKED_C4_BYTE_OFF           (SCAR_E8H10_LUT_LEN * 2u) /* 2048 B (2 KiB-aligned): start of pre-decoded int8[8] 2*E8H table */
+#define SCAR_E8H_PACKED_METAL_LUT_BYTES       (SCAR_E8H_PACKED_C4_BYTE_OFF + (SCAR_E8H10_LUT_LEN + 256u) * 8u) /* 12288 B (12 KiB) */
 #define SCAR_TWISTED_E8_RHO1_F32              0.5625f /* Exact dyadic 9/16 (2^-1 + 2^-4) for Leaf-2 twisted residual */
 #define SCAR_TWISTED_E8_RHO2_F32              0.3125f /* Exact dyadic 5/16 (2^-2 + 2^-4) for Leaf-3 twisted residual */
 #define SCAR_TWISTED_E8_NUM_ORIENTS           4u      /* Discrete orientation choices m in {0..3} for RACE4 / JOINT_RACE4 / HOLO4_E8H */

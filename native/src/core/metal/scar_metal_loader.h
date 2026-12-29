@@ -2,8 +2,7 @@
  * native/src/core/metal/scar_metal_loader.h
  *
  * Single-Source Domain AOT (.metallib) + Runtime MSL JIT Loader (MTLMathModeSafe / fastMathEnabled=NO)
- * Shared across scar_metal_infer.mm (scar_titan), scar_scientific_metal.mm (scar_codec),
- * and scar_qw4_metal.mm (scar_qw4) (Phase 1 / AGENTS.md §4.1).
+ * Shared across all Metal domain dylibs (Phase 1 / AGENTS.md §4.1; 100% domain-agnostic).
  */
 
 #ifndef SCAR_METAL_LOADER_H
@@ -82,14 +81,14 @@ static inline bool scar_metal_lib_has_required_fns(
 /* Fast comment-aware, once-per-TU `#include "*.inc"` expander for runtime MSL JIT.
  * Tracks multi-line block comments, line comments, `#<ws>include`, and trailing tokens
  * directly on UTF-8 bytes (0 per-line ObjC allocations; prevents cycles & duplicate .inc expansion).
- * Returns: 0 = OK, +1 = cross-domain missing `scar_qw4_*.inc` (only when allow_poc_inc_miss), -1 = fatal error. */
+ * Returns: 0 = OK, +1 = cross-domain missing `.inc` (only when allow_ambiguous_inc_miss), -1 = fatal error. */
 static inline int scar_metal_expand_jit_includes(
     const char* buf,
     size_t len,
     NSArray<NSString*>* inc_dirs,
     NSFileManager* fm,
     const char* tag,
-    bool allow_poc_inc_miss,
+    bool allow_ambiguous_inc_miss,
     NSMutableSet<NSString*>* included_once,
     std::string& out
 ) {
@@ -167,7 +166,7 @@ static inline int scar_metal_expand_jit_includes(
                                     }
                                 }
                                 if (ibuf == nullptr) {
-                                    if (allow_poc_inc_miss && [inc_name hasPrefix:@"scar_qw4_"]) {
+                                    if (allow_ambiguous_inc_miss) {
                                         return 1;
                                     }
                                     fprintf(stderr, "[%s] Could not locate %s for runtime MSL JIT\n", tag, [inc_name UTF8String]);
@@ -175,7 +174,7 @@ static inline int scar_metal_expand_jit_includes(
                                 }
                                 [included_once addObject:inc_name];
                                 const int sub_rc = scar_metal_expand_jit_includes(
-                                    ibuf, ilen, inc_dirs, fm, tag, allow_poc_inc_miss, included_once, out);
+                                    ibuf, ilen, inc_dirs, fm, tag, allow_ambiguous_inc_miss, included_once, out);
                                 if (sub_rc != 0) {
                                     return sub_rc;
                                 }
@@ -327,19 +326,6 @@ static inline id<MTLLibrary> scar_metal_load_library_domain(
         }
     }
 
-    const bool is_poc_domain = (strcmp(domain_stem, "scar_qw4") == 0);
-    NSString* domain_sub = nil;
-    if (strcmp(domain_stem, "scar_codec") == 0) {
-        domain_sub = @"codec/metal";
-    } else if (strcmp(domain_stem, "scar_titan") == 0) {
-        domain_sub = @"ai/titan/metal";
-    } else if (is_poc_domain) {
-        domain_sub = @"ai/poc/metal";
-    }
-    NSString* domain_rel_dir = (domain_sub != nil)
-        ? [@"src" stringByAppendingPathComponent:domain_sub]
-        : nil;
-
     NSString* (^abs_norm_path)(NSString*) = ^NSString*(NSString* p) {
         if (p == nil) return nil;
         NSString* s = ([p length] == 0u) ? @"." : p;
@@ -349,6 +335,48 @@ static inline id<MTLLibrary> scar_metal_load_library_domain(
             s = [cwd stringByAppendingPathComponent:s];
         }
         return [s stringByStandardizingPath];
+    };
+    bool (^is_real_dir_nosym)(NSString*) = ^bool(NSString* p) {
+        if (p == nil || [p length] == 0u) return false;
+        struct stat st;
+        if (lstat([p fileSystemRepresentation], &st) != 0) return false;
+        return S_ISDIR(st.st_mode) != 0;
+    };
+    bool (^has_metal_shader)(NSString*) = ^bool(NSString* dir) {
+        NSString* mdir = [dir stringByAppendingPathComponent:@"metal"];
+        if (!is_real_dir_nosym(mdir)) return false;
+        BOOL is_d = NO;
+        NSString* cand = [mdir stringByAppendingPathComponent:shader_name];
+        return ([fm fileExistsAtPath:cand isDirectory:&is_d] && !is_d);
+    };
+    NSString* (^discover_domain_in_src_dir)(NSString*) = ^NSString*(NSString* src_dir) {
+        if (!is_real_dir_nosym(src_dir)) return nil;
+        NSArray<NSString*>* lv1 = [[fm contentsOfDirectoryAtPath:src_dir error:nil]
+            sortedArrayUsingSelector:@selector(compare:)];
+        for (NSString* d1 in lv1) {
+            if ([d1 hasPrefix:@"."]) continue;
+            NSString* p1 = [src_dir stringByAppendingPathComponent:d1];
+            if (!is_real_dir_nosym(p1)) continue;
+            if (has_metal_shader(p1)) return d1;
+            NSArray<NSString*>* lv2 = [[fm contentsOfDirectoryAtPath:p1 error:nil]
+                sortedArrayUsingSelector:@selector(compare:)];
+            for (NSString* d2 in lv2) {
+                if ([d2 hasPrefix:@"."]) continue;
+                NSString* p2 = [p1 stringByAppendingPathComponent:d2];
+                if (!is_real_dir_nosym(p2)) continue;
+                if (has_metal_shader(p2)) return [d1 stringByAppendingPathComponent:d2];
+            }
+        }
+        return nil;
+    };
+    NSMutableDictionary<NSString*, id>* drel_cache = [NSMutableDictionary dictionary];
+    NSString* (^discover_domain_rel)(NSString*) = ^NSString*(NSString* root) {
+        if (root == nil || [root length] == 0u) return nil;
+        id cached = drel_cache[root];
+        if (cached != nil) return (cached == [NSNull null]) ? nil : (NSString*)cached;
+        NSString* res = discover_domain_in_src_dir([root stringByAppendingPathComponent:@"src"]);
+        drel_cache[root] = (res != nil) ? (id)res : (id)[NSNull null];
+        return res;
     };
     NSString* (^find_native_root)(NSString*) = ^NSString*(NSString* start_dir) {
         if (start_dir == nil) return nil;
@@ -382,6 +410,12 @@ static inline id<MTLLibrary> scar_metal_load_library_domain(
     add_native_root(find_native_root(@"."));
     add_native_root(find_native_root(@"native"));
 
+    NSString* matched_domain_rel = nil;
+    for (NSString* root in native_roots) {
+        matched_domain_rel = discover_domain_rel(root);
+        if (matched_domain_rel != nil) break;
+    }
+
     NSMutableArray<NSString*>* shader_paths = [NSMutableArray array];
     NSMutableSet<NSString*>* seen_sh_paths = [NSMutableSet set];
     NSString* env_ambiguous_file = nil;
@@ -396,11 +430,9 @@ static inline id<MTLLibrary> scar_metal_load_library_domain(
         return norm;
     };
     bool (^is_other_known_domain_name)(NSString*) = ^bool(NSString* b) {
-        if (b == nil || [b length] == 0u) return false;
-        return ([b isEqualToString:@"scar_codec_shaders.metal"] ||
-                [b isEqualToString:@"scar_titan_shaders.metal"] ||
-                [b isEqualToString:@"scar_qw4_shaders.metal"]) &&
-               ![b isEqualToString:shader_name];
+        /* 5-byte "scar_" + >=1 stem char + 14-byte "_shaders.metal" == >= 20 chars (no prefix/suffix overlap). */
+        if (b == nil || [b length] < 20u) return false;
+        return [b hasPrefix:@"scar_"] && [b hasSuffix:@"_shaders.metal"] && ![b isEqualToString:shader_name];
     };
     const char* env_src = getenv("SCAR_METAL_SHADER_PATH");
     if (env_src != nullptr && env_src[0] != '\0') {
@@ -409,10 +441,15 @@ static inline id<MTLLibrary> scar_metal_load_library_domain(
             BOOL is_dir = NO;
             if ([fm fileExistsAtPath:es isDirectory:&is_dir] && is_dir) {
                 (void)add_shader_path([es stringByAppendingPathComponent:shader_name]);
-                if (domain_sub != nil) {
-                    (void)add_shader_path([[es stringByAppendingPathComponent:domain_sub]
+                NSString* es_rel = discover_domain_rel(es);
+                if (es_rel == nil) es_rel = discover_domain_in_src_dir(es);
+                if (es_rel == nil) es_rel = matched_domain_rel;
+                if (es_rel != nil) {
+                    NSString* rel_metal = [es_rel stringByAppendingPathComponent:@"metal"];
+                    (void)add_shader_path([[es stringByAppendingPathComponent:rel_metal]
                         stringByAppendingPathComponent:shader_name]);
-                    (void)add_shader_path([[es stringByAppendingPathComponent:domain_rel_dir]
+                    (void)add_shader_path([[[es stringByAppendingPathComponent:@"src"]
+                        stringByAppendingPathComponent:rel_metal]
                         stringByAppendingPathComponent:shader_name]);
                 }
             } else {
@@ -431,12 +468,14 @@ static inline id<MTLLibrary> scar_metal_load_library_domain(
             }
         }
     }
-    NSArray<NSString*>* search_rel_dirs = (domain_rel_dir != nil)
-        ? @[ domain_rel_dir ]
-        : @[ @"src/codec/metal", @"src/ai/titan/metal", @"src/ai/poc/metal" ];
     for (NSString* root in native_roots) {
-        for (NSString* rd in search_rel_dirs) {
-            (void)add_shader_path([[root stringByAppendingPathComponent:rd] stringByAppendingPathComponent:shader_name]);
+        NSString* drel = discover_domain_rel(root);
+        if (drel != nil) {
+            NSString* sh_p = [[[[root stringByAppendingPathComponent:@"src"]
+                stringByAppendingPathComponent:drel]
+                stringByAppendingPathComponent:@"metal"]
+                stringByAppendingPathComponent:shader_name];
+            (void)add_shader_path(sh_p);
         }
     }
     if (dylib_dir != nil) {
@@ -491,8 +530,15 @@ static inline id<MTLLibrary> scar_metal_load_library_domain(
             if (root == nil || [root length] == 0u) return;
             add_inc_dir([root stringByAppendingPathComponent:@"src/core/metal"]);
             add_inc_dir([root stringByAppendingPathComponent:@"include/core"]);
-            if (is_poc_domain) {
-                add_inc_dir([root stringByAppendingPathComponent:@"include/ai/poc"]);
+            NSString* drel = discover_domain_rel(root);
+            if (drel == nil) drel = matched_domain_rel;
+            if (drel != nil) {
+                NSString* dom_inc = [[root stringByAppendingPathComponent:@"include"]
+                    stringByAppendingPathComponent:drel];
+                BOOL is_d = NO;
+                if ([fm fileExistsAtPath:dom_inc isDirectory:&is_d] && is_d) {
+                    add_inc_dir(dom_inc);
+                }
             }
         };
         add_inc_dir(sh_dir);
@@ -510,9 +556,8 @@ static inline id<MTLLibrary> scar_metal_load_library_domain(
         std::string expanded_utf8;
         expanded_utf8.reserve(raw_len + 65536u);
         NSMutableSet<NSString*>* included_once = [NSMutableSet set];
-        const bool allow_poc_inc_miss = is_ambiguous_env_file && !is_poc_domain;
         const int exp_rc = scar_metal_expand_jit_includes(
-            raw_utf8, raw_len, inc_dirs, fm, tag, allow_poc_inc_miss, included_once, expanded_utf8);
+            raw_utf8, raw_len, inc_dirs, fm, tag, is_ambiguous_env_file, included_once, expanded_utf8);
         if (exp_rc == 1) {
             continue;
         }
@@ -550,7 +595,7 @@ static inline id<MTLLibrary> scar_metal_load_library_domain(
     return nil;
 }
 
-/* Single-source Metal compute pipeline state builder shared across scar_metal_infer.mm, scar_scientific_metal.mm & scar_qw4_metal.mm. */
+/* Single-source Metal compute pipeline state builder shared across all Metal domain dylibs. */
 static inline id<MTLComputePipelineState> scar_metal_make_pso_common(
     id<MTLDevice> device,
     id<MTLLibrary> lib,
@@ -579,7 +624,7 @@ static inline id<MTLComputePipelineState> scar_metal_make_pso_common(
     return pso;
 }
 
-/* Single-source Metal command buffer commit/wait/status check (shared by scar_metal_infer.mm, scar_scientific_metal.mm & scar_qw4_metal.mm). */
+/* Single-source Metal command buffer commit/wait/status check shared across all Metal domain dylibs. */
 static inline int scar_metal_commit_and_wait_common(
     id<MTLCommandBuffer> cmd,
     int err_code

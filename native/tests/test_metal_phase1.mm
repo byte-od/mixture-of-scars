@@ -2953,9 +2953,24 @@ int main(void) {
                     id<MTLLibrary> lib_jit_qw4 = (dev_jit != nil) ? scar_metal_load_library_domain(
                         dev_jit, (const void*)&scar_qw4_metal_is_available, "Gate15a-Qw4JIT", "scar_qw4",
                         @[@"k_qw4_block_gemv", @"k_qw4_block_gemv_i4", @"k_qw4_block_gemv_i4_scar",
-                          @"k_qw4_block_gemv_e8h", @"k_qw4_block_gemv_jrace4",
+                          @"k_qw4_block_gemv_e8h", @"k_qw4_block_gemv_jrace4", @"k_qw4_raw_f16_gemv_1tg_row",
                           @"k_uscar_v2_query_o1", @"k_qw4_tsallis15_stage1"]) : nil;
-                    if (dev_jit == nil || lib_jit_codec == nil || lib_jit_qw4 == nil) {
+                    /* Cross-domain isolation + ambiguous SCAR_METAL_SHADER_PATH skip test (0 hard-coded PoC names in loader). */
+                    ScopedTempFile f_amb("g15a_amb_sh", ".metal");
+                    const char* amb_src = "#include \"scar_qw4_math.inc\"\nkernel void k_dummy() {}\n";
+                    id<MTLLibrary> lib_jit_amb = nil;
+                    if (scar_write_buffer_atomic(f_amb.path, amb_src, strlen(amb_src)) == 0 && dev_jit != nil) {
+                        const char* prev_sp = getenv("SCAR_METAL_SHADER_PATH");
+                        std::string saved_sp = prev_sp ? std::string(prev_sp) : std::string();
+                        setenv("SCAR_METAL_SHADER_PATH", f_amb.path, 1);
+                        lib_jit_amb = scar_metal_load_library_domain(
+                            dev_jit, (const void*)&scar_metal_is_available, "Gate15a-CodecAmb", "scar_codec",
+                            @[@"scar_metal_sci2d_decode_kernel"]);
+                        if (prev_sp) setenv("SCAR_METAL_SHADER_PATH", saved_sp.c_str(), 1);
+                        else         unsetenv("SCAR_METAL_SHADER_PATH");
+                    }
+                    if (dev_jit == nil || lib_jit_codec == nil || lib_jit_qw4 == nil || lib_jit_amb == nil ||
+                        [lib_jit_codec newFunctionWithName:@"k_uscar_v2_query_o1"] != nil) {
                         ok_15a = false;
                     }
                 }
@@ -17447,44 +17462,45 @@ int main(void) {
                             }
                         }
 
-                        /* Gate 27aw: Zero-SRAM Specialized B=1 Block-GEMV PSOs (i4, i4_scar, e8h, jrace4)
-                         * + Zero-TG Indirect Law-7 Exact 2^E Repair (d_gemv_repair_ind, 0 CPU-GPU sync) */
+                        /* Gate 27aw: Specialized B=1 Block-GEMV PSOs (i4/i4_scar/e8h 0B SRAM + jrace4 2KiB SRAM)
+                         * + Zero-TG Indirect Law-7 Exact 2^E Repair + k_qw4_raw_f16_gemv_1tg_row (Wave M1) */
                         bool fastgemv_ok = false;
                         if (wave2c_ok) @autoreleasepool {
-                            bool ok_aw1 = false, ok_aw2 = false, ok_aw3 = false;
+                            bool ok_aw1 = false, ok_aw2 = false, ok_aw3 = false, ok_aw4 = false;
                             id<MTLDevice> dev_aw = MTLCreateSystemDefaultDevice();
                             id<MTLCommandQueue> q_aw = (dev_aw != nil) ? [dev_aw newCommandQueue] : nil;
                             NSArray<NSString*>* req_aw = @[
                                 @"k_qw4_gemv_prep_tiles", @"k_qw4_gemv_prep_tiles_blk64", @"k_qw4_gemv_prep_scar",
                                 @"k_qw4_block_gemv", @"k_qw4_block_gemv_i4", @"k_qw4_block_gemv_i4_scar",
-                                @"k_qw4_block_gemv_e8h", @"k_qw4_block_gemv_jrace4"
+                                @"k_qw4_block_gemv_e8h", @"k_qw4_block_gemv_jrace4", @"k_qw4_raw_f16_gemv_1tg_row"
                             ];
                             id<MTLLibrary> lib_aw = (dev_aw != nil)
                                 ? scar_metal_load_library_domain(dev_aw, (const void*)&scar_qw4_metal_is_available, "Gate27aw", "scar_qw4", req_aw)
                                 : nil;
-                            id<MTLComputePipelineState> p_pt   = (lib_aw != nil) ? scar_metal_make_pso_common(dev_aw, lib_aw, "k_qw4_gemv_prep_tiles",       "Gate27aw") : nil;
-                            id<MTLComputePipelineState> p_pb64 = (lib_aw != nil) ? scar_metal_make_pso_common(dev_aw, lib_aw, "k_qw4_gemv_prep_tiles_blk64", "Gate27aw") : nil;
-                            id<MTLComputePipelineState> p_ps   = (lib_aw != nil) ? scar_metal_make_pso_common(dev_aw, lib_aw, "k_qw4_gemv_prep_scar",        "Gate27aw") : nil;
-                            id<MTLComputePipelineState> p_base = (lib_aw != nil) ? scar_metal_make_pso_common(dev_aw, lib_aw, "k_qw4_block_gemv",            "Gate27aw") : nil;
-                            id<MTLComputePipelineState> p_i4   = (lib_aw != nil) ? scar_metal_make_pso_common(dev_aw, lib_aw, "k_qw4_block_gemv_i4",         "Gate27aw") : nil;
-                            id<MTLComputePipelineState> p_i4s  = (lib_aw != nil) ? scar_metal_make_pso_common(dev_aw, lib_aw, "k_qw4_block_gemv_i4_scar",    "Gate27aw") : nil;
-                            id<MTLComputePipelineState> p_e8h  = (lib_aw != nil) ? scar_metal_make_pso_common(dev_aw, lib_aw, "k_qw4_block_gemv_e8h",        "Gate27aw") : nil;
-                            id<MTLComputePipelineState> p_jr4  = (lib_aw != nil) ? scar_metal_make_pso_common(dev_aw, lib_aw, "k_qw4_block_gemv_jrace4",     "Gate27aw") : nil;
+                            id<MTLComputePipelineState> p_pt     = (lib_aw != nil) ? scar_metal_make_pso_common(dev_aw, lib_aw, "k_qw4_gemv_prep_tiles",       "Gate27aw") : nil;
+                            id<MTLComputePipelineState> p_pb64   = (lib_aw != nil) ? scar_metal_make_pso_common(dev_aw, lib_aw, "k_qw4_gemv_prep_tiles_blk64", "Gate27aw") : nil;
+                            id<MTLComputePipelineState> p_ps     = (lib_aw != nil) ? scar_metal_make_pso_common(dev_aw, lib_aw, "k_qw4_gemv_prep_scar",        "Gate27aw") : nil;
+                            id<MTLComputePipelineState> p_base   = (lib_aw != nil) ? scar_metal_make_pso_common(dev_aw, lib_aw, "k_qw4_block_gemv",            "Gate27aw") : nil;
+                            id<MTLComputePipelineState> p_i4     = (lib_aw != nil) ? scar_metal_make_pso_common(dev_aw, lib_aw, "k_qw4_block_gemv_i4",         "Gate27aw") : nil;
+                            id<MTLComputePipelineState> p_i4s    = (lib_aw != nil) ? scar_metal_make_pso_common(dev_aw, lib_aw, "k_qw4_block_gemv_i4_scar",    "Gate27aw") : nil;
+                            id<MTLComputePipelineState> p_e8h    = (lib_aw != nil) ? scar_metal_make_pso_common(dev_aw, lib_aw, "k_qw4_block_gemv_e8h",        "Gate27aw") : nil;
+                            id<MTLComputePipelineState> p_jr4    = (lib_aw != nil) ? scar_metal_make_pso_common(dev_aw, lib_aw, "k_qw4_block_gemv_jrace4",     "Gate27aw") : nil;
+                            id<MTLComputePipelineState> p_raw1tg = (lib_aw != nil) ? scar_metal_make_pso_common(dev_aw, lib_aw, "k_qw4_raw_f16_gemv_1tg_row",  "Gate27aw") : nil;
 
-                            /* aw1: Zero static TG SRAM + >= 128 threads/TG invariant on all 4 fast PSOs */
+                            /* aw1: Static TG SRAM (0B for i4/i4_scar/e8h, 2048B for jrace4) + threadgroup capacity invariants */
                             ok_aw1 = (q_aw != nil && p_pt != nil && p_pb64 != nil && p_ps != nil && p_base != nil &&
-                                      p_i4 != nil && p_i4s != nil && p_e8h != nil && p_jr4 != nil &&
-                                      p_i4.staticThreadgroupMemoryLength  == 0u && p_i4.maxTotalThreadsPerThreadgroup  >= 128u &&
-                                      p_i4s.staticThreadgroupMemoryLength == 0u && p_i4s.maxTotalThreadsPerThreadgroup >= 128u &&
-                                      p_e8h.staticThreadgroupMemoryLength == 0u && p_e8h.maxTotalThreadsPerThreadgroup >= 128u &&
-                                      p_jr4.staticThreadgroupMemoryLength == 0u && p_jr4.maxTotalThreadsPerThreadgroup >= 128u);
+                                      p_i4 != nil && p_i4s != nil && p_e8h != nil && p_jr4 != nil && p_raw1tg != nil &&
+                                      p_i4.staticThreadgroupMemoryLength  == 0u    && p_i4.maxTotalThreadsPerThreadgroup  >= 128u &&
+                                      p_i4s.staticThreadgroupMemoryLength == 0u    && p_i4s.maxTotalThreadsPerThreadgroup >= 128u &&
+                                      p_e8h.staticThreadgroupMemoryLength == 0u    && p_e8h.maxTotalThreadsPerThreadgroup >= 128u &&
+                                      p_jr4.staticThreadgroupMemoryLength == 2048u && p_jr4.maxTotalThreadsPerThreadgroup >= 128u &&
+                                      p_raw1tg.maxTotalThreadsPerThreadgroup >= 256u && p_raw1tg.threadExecutionWidth == 32u);
 
                             if (ok_aw1) {
                                 MTLResourceOptions shr = MTLResourceStorageModeShared;
                                 scar_ensure_global_luts();
-                                uint16_t e8h_packed[SCAR_E8H10_LUT_LEN + 256u];
-                                memcpy(e8h_packed, scar_get_canonical_e8h10_orbits_u16(), SCAR_E8H10_LUT_LEN * sizeof(uint16_t));
-                                memcpy(e8h_packed + SCAR_E8H10_LUT_LEN, scar_get_canonical_e8h_orbits_u16(), 256u * sizeof(uint16_t));
+                                uint8_t e8h_packed[SCAR_E8H_PACKED_METAL_LUT_BYTES];
+                                scar_fill_e8h_packed_metal_lut(e8h_packed);
                                 id<MTLBuffer> b_e8    = [dev_aw newBufferWithBytes:scar_get_canonical_e8_lut()      length:256u * 8u * sizeof(float) options:shr];
                                 id<MTLBuffer> b_d4    = [dev_aw newBufferWithLength:256u * 4u * sizeof(float) options:shr];
                                 id<MTLBuffer> b_e8hp  = [dev_aw newBufferWithBytes:e8h_packed                       length:sizeof(e8h_packed) options:shr];
@@ -17498,7 +17514,8 @@ int main(void) {
                                                                id<MTLComputePipelineState> p_fast,
                                                                const float* x_in,
                                                                std::vector<float>& out_y,
-                                                               uint32_t& out_rep_x) -> bool {
+                                                               uint32_t& out_rep_x,
+                                                               uint32_t gx_override = 0u) -> bool {
                                     const uint32_t pcols = gp.blocks_per_row << 6;
                                     const uint32_t tw    = scar_core_qw4_gemv_tile_w(gp.subflags2d, gp.fwht_width);
                                     const uint32_t nt    = scar_core_qw4_gemv_num_tiles(gp.blocks_per_row, gp.subflags2d, gp.fwht_width);
@@ -17513,7 +17530,9 @@ int main(void) {
                                     id<MTLBuffer> b_zs = [dev_aw newBufferWithLength:64u * sizeof(float) options:shr];
                                     id<MTLBuffer> b_ze = [dev_aw newBufferWithLength:64u * sizeof(int32_t) options:shr];
                                     id<MTLBuffer> b_y  = [dev_aw newBufferWithLength:(size_t)gp.rows * sizeof(float) options:shr];
-                                    /* Pre-poison repair_ind to prove prep_tiles zeroes it before fast kernel runs! */
+                                    /* Pre-poison b_y & repair_ind to reject vacuous zero-initialized passes! */
+                                    float* yp_init = static_cast<float*>([b_y contents]);
+                                    for (uint32_t r = 0u; r < gp.rows; ++r) yp_init[r] = 12345.0f;
                                     uint32_t* rp = static_cast<uint32_t*>([b_rep contents]);
                                     rp[0] = 777u; rp[1] = 888u; rp[2] = 999u; rp[3] = 0u;
                                     ScarGpuQw4ElemParams ep = {};
@@ -17560,7 +17579,7 @@ int main(void) {
                                             threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
                                     }
                                     const uint32_t rptg = scar_core_qw4_block_gemv_rows_per_tg(gp.rows, 1u);
-                                    const uint32_t gx   = scar_core_qw4_row_tgs_u32(gp.rows, rptg);
+                                    const uint32_t gx   = (gx_override > 0u) ? gx_override : scar_core_qw4_row_tgs_u32(gp.rows, rptg);
                                     [enc setComputePipelineState:p_fast];
                                     [enc setBytes:&gp length:sizeof(gp) atIndex:0];
                                     [enc setBuffer:b_bl offset:0 atIndex:1];
@@ -17688,6 +17707,76 @@ int main(void) {
                                                 all_n = false;
                                             }
                                             free(blob);
+                                        }
+                                    }
+                                    /* (4b) Exhaustive E8H-10b RM(1,3) h4 in [0..15] + digit-3 (-7) high orbits + vacuum oi==0
+                                     * + defense-in-depth GPU fail-closed zero for forbidden oi in [1020..1023] */
+                                    if (all_n) {
+                                        /* Verify packed int8[8] LUT zeroes all 0xFFFFu vacuum/forbidden entries */
+                                        const uint32_t vac_idxs[6] = { 0u, 1020u, 1021u, 1022u, 1023u, 1024u };
+                                        for (uint32_t vi : vac_idxs) {
+                                            for (uint32_t k = 0u; k < 8u; ++k) {
+                                                if (e8h_packed[SCAR_E8H_PACKED_C4_BYTE_OFF + vi * 8u + k] != 0u) all_n = false;
+                                            }
+                                        }
+                                        const uint32_t R = 16u, C = 512u, bpr = 8u, nb = R * bpr;
+                                        std::vector<uint16_t> rm(R, SCAR_FP16_ONE_BITS), cm(C, SCAR_FP16_ONE_BITS), sc(R, 0x3800u /* 0.5 */);
+                                        std::vector<int16_t>  re(R, 0), ce(C, 0);
+                                        std::vector<uint8_t>  codes((size_t)nb * 12u, 0u);
+                                        std::vector<uint16_t> hi16(nb, 0u);
+                                        for (uint32_t r = 0u; r < R; ++r) {
+                                            for (uint32_t cb = 0u; cb < bpr; ++cb) {
+                                                uint32_t blk = r * bpr + cb;
+                                                uint16_t hbits = 0u;
+                                                for (uint32_t g = 0u; g < 8u; ++g) {
+                                                    const bool is_vac = (r == 15u && cb == 0u && g < 4u);
+                                                    uint32_t oi = is_vac ? 0u : (1u + ((r * 67u + cb * 19u + g * 131u) % 1019u));
+                                                    uint8_t  h4 = is_vac ? 0u : (uint8_t)((r + g) & 15u); /* ALL 16 RM(1,3) codewords 0..15! */
+                                                    codes[(size_t)blk * 12u + g] = (uint8_t)(oi & 0xFFu);
+                                                    hbits |= (uint16_t)(((oi >> 8u) & 3u) << (g * 2u));
+                                                    if ((g & 1u) == 0u) codes[(size_t)blk * 12u + 8u + (g >> 1)] |= h4;
+                                                    else                codes[(size_t)blk * 12u + 8u + (g >> 1)] |= (uint8_t)(h4 << 4u);
+                                                }
+                                                hi16[blk] = hbits;
+                                            }
+                                        }
+                                        ScarSci2DPrecomputedSpec sp = {};
+                                        sp.rows = R; sp.cols = C; sp.codec_mode = SCAR_SCI2D_CODEC_E8H_14B_PURE;
+                                        sp.subflags2d = SCAR_SCI2D_SUBFLAG_BILATERAL_DEQ | SCAR_SCI2D_SUBFLAG_FP16_SCALES |
+                                                        SCAR_SCI2D_SUBFLAG_FWHT_WIDE | SCAR_SCI2D_SUBFLAG_SCALE_TILE512;
+                                        sp.row_m_f16 = rm.data(); sp.row_exp2 = re.data();
+                                        sp.col_m_f16 = cm.data(); sp.col_exp2 = ce.data();
+                                        sp.codes_u8 = codes.data(); sp.e8_shells_u16 = hi16.data(); sp.block_scales = sc.data();
+                                        size_t need = scar_sci2d_pack_precomputed_to_buf(&sp, nullptr, 0u);
+                                        std::vector<uint8_t> blob(need, 0u);
+                                        ScarBlockViewV6 bv = {}; ScarGpuBlockGemvParams gp = {};
+                                        std::vector<float> x(C), yc(R), ym, yf;
+                                        scar_test_qw4_fill_harmonic(x.data(), 1u, C, 27947u, 0.7f);
+                                        uint32_t rep_x = 99u;
+                                        if (!all_n || need == 0u || scar_sci2d_pack_precomputed_to_buf(&sp, blob.data(), need) != need ||
+                                            scar_block_view_v6_bind(blob.data(), need, 1, &bv) != 0 ||
+                                            scar_sci2d_build_block_gemv_params(&bv, &gp) != 0 ||
+                                            scar_qw4_cpu_block_gemv_f32(&bv, x.data(), yc.data()) != 0 ||
+                                            !run_fast_and_repair(blob.data(), need, gp, p_e8h, x.data(), ym, rep_x) ||
+                                            rep_x != 0u || scar_test_cos_strict_f64(yc.data(), ym.data(), R) < 0.999999) {
+                                            all_n = false;
+                                        }
+                                        /* Forged GPU copy: overwrite ALL 8 blocks of row 0 with forbidden oi in [1020..1023] -> must yield exact 0.0f */
+                                        if (all_n) {
+                                            std::vector<uint8_t> fblob = blob;
+                                            for (uint32_t cb = 0u; cb < bpr; ++cb) {
+                                                uint8_t* cp = fblob.data() + gp.codes_offset + (size_t)cb * 12u;
+                                                uint16_t hbits = 0xFFFFu; /* hi2 = 3 -> oi = 768 + lo8 */
+                                                for (uint32_t g = 0u; g < 8u; ++g) cp[g] = (uint8_t)(252u + (g & 3u)); /* 1020..1023! */
+                                                cp[8] = 0x31u; cp[9] = 0x75u; cp[10] = 0xB9u; cp[11] = 0xFDu;
+                                                scar_st_u16(fblob.data() + gp.shells_offset + (size_t)cb * 2u, hbits);
+                                            }
+                                            uint32_t rep_f = 99u;
+                                            if (!run_fast_and_repair(fblob.data(), need, gp, p_e8h, x.data(), yf, rep_f) ||
+                                                rep_f != 0u || yf[0] != 0.0f ||
+                                                scar_test_cos_strict_f64(yc.data() + 1, yf.data() + 1, R - 1u) < 0.999999) {
+                                                all_n = false;
+                                            }
                                         }
                                     }
                                     ok_aw2 = all_n;
@@ -17901,13 +17990,178 @@ int main(void) {
                                         }
                                         free(b0); free(b1);
                                     }
+                                    /* (f) Under-dispatched grid guard (gx=1 < ceil(64/rptg)): proves fail-closed repair_ind
+                                     * arming + zero barrier hang on p_jr4 (2 KiB SRAM) + indirect grid-stride parity across all 64 rows! */
+                                    if (all_a) {
+                                        const uint32_t R = 64u, C = 512u;
+                                        const uint32_t modes_u[2] = { SCAR_SCI2D_CODEC_E8H_14B_PURE, SCAR_SCI2D_CODEC_JOINT_RACE4_E8 };
+                                        id<MTLComputePipelineState> psos_u[2] = { p_e8h, p_jr4 };
+                                        for (int mi = 0; all_a && mi < 2; ++mi) {
+                                            size_t blen = 0u;
+                                            uint8_t* blob = scar_test_qw4_encode_mat(R, C, modes_u[mi], 1, 0, 0u, 0, 1, 0u, 27986u + (uint32_t)mi, 0.35f, &blen);
+                                            ScarBlockViewV6 bv = {}; ScarGpuBlockGemvParams gp = {};
+                                            std::vector<float> x(C), yc(R), ym;
+                                            scar_test_qw4_fill_harmonic(x.data(), 1u, C, 27988u + (uint32_t)mi, 0.7f);
+                                            uint32_t rep_x = 0u;
+                                            if (!blob || scar_block_view_v6_bind(blob, blen, 1, &bv) != 0 ||
+                                                scar_sci2d_build_block_gemv_params(&bv, &gp) != 0 ||
+                                                scar_qw4_cpu_block_gemv_f32(&bv, x.data(), yc.data()) != 0 ||
+                                                !run_fast_and_repair(blob, blen, gp, psos_u[mi], x.data(), ym, rep_x, 1u) ||
+                                                rep_x != 1u || scar_test_cos_strict_f64(yc.data(), ym.data(), R) < 0.99999) {
+                                                all_a = false;
+                                            }
+                                            free(blob);
+                                        }
+                                    }
                                     ok_aw3 = all_a;
                                 }
+
+                                /* aw4: k_qw4_raw_f16_gemv_1tg_row ([4x2048] HC_INJECT, [1x2048] shared_gate, modes 0..3,
+                                 * use_alpha=1, FP16 subnormal 0x0001u, grid-stride WAR barrier, fast-path adversarial w_f16,
+                                 * odd cols=5 & per-row isolated Law-7 [1e-42, 0x0001u*1e-20, 1e25+NaN, -Inf*-1+FLT_MAX*0]) */
+                                if (ok_aw3) {
+                                    bool all_r = true;
+                                    auto run_raw1tg = [&](uint32_t R, uint32_t C, const uint16_t* w_h, const float* x_f,
+                                                          uint32_t mode, uint32_t use_alpha, float alpha, uint32_t aux1,
+                                                          std::vector<float>& out_y, uint32_t gx_override = 0u) -> bool {
+                                        id<MTLBuffer> bw = [dev_aw newBufferWithBytes:w_h length:(size_t)R * C * sizeof(uint16_t) options:shr];
+                                        id<MTLBuffer> bx = [dev_aw newBufferWithBytes:x_f length:(size_t)C * sizeof(float) options:shr];
+                                        id<MTLBuffer> by = [dev_aw newBufferWithLength:(size_t)R * sizeof(float) options:shr];
+                                        float* yp = static_cast<float*>([by contents]);
+                                        for (uint32_t r = 0u; r < R; ++r) yp[r] = 12345.0f;
+                                        ScarGpuQw4ElemParams ep = {};
+                                        ep.dim = R; ep.group_dim = C; ep.mode = mode;
+                                        ep.aux0 = use_alpha; ep.aux1 = aux1; ep.alpha = alpha;
+                                        id<MTLCommandBuffer> cb = [q_aw commandBuffer];
+                                        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                                        [enc setComputePipelineState:p_raw1tg];
+                                        [enc setBuffer:bw offset:0 atIndex:0];
+                                        [enc setBuffer:bx offset:0 atIndex:1];
+                                        [enc setBuffer:by offset:0 atIndex:2];
+                                        [enc setBytes:&ep length:sizeof(ep) atIndex:3];
+                                        const uint32_t gx = (gx_override > 0u) ? gx_override : R;
+                                        [enc dispatchThreadgroups:MTLSizeMake(gx, 1u, 1u) threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
+                                        [enc endEncoding];
+                                        if (scar_metal_commit_and_wait_common(cb, -1) != 0) return false;
+                                        out_y.assign(static_cast<const float*>([by contents]),
+                                                     static_cast<const float*>([by contents]) + R);
+                                        return true;
+                                    };
+                                    /* (1) Normal + FP16 subnormal 0x0001u weights on [4x2048] & [1x2048], modes 0..3 & alpha,
+                                     * plus grid-stride gx=2 on R=4 exercising inter-row WAR barrier */
+                                    const uint32_t r_cases[2] = { 4u, 1u };
+                                    for (int ci = 0; all_r && ci < 2; ++ci) {
+                                        const uint32_t R = r_cases[ci], C = 2048u;
+                                        std::vector<float> wf(R * C), xf(C);
+                                        std::vector<uint16_t> wh(R * C);
+                                        scar_test_qw4_fill_harmonic(wf.data(), R, C, 27991u + (uint32_t)ci, 0.25f);
+                                        scar_test_qw4_fill_harmonic(xf.data(), 1u, C, 27995u + (uint32_t)ci, 0.6f);
+                                        for (size_t k = 0u; k < (size_t)R * C; ++k) {
+                                            wh[k] = (k % 257u == 0u) ? (uint16_t)0x0001u
+                                                                     : (uint16_t)scar_core_f32_to_f16_finite_bits(wf[k]);
+                                        }
+                                        for (uint32_t mode = 0u; all_r && mode <= 3u; ++mode) {
+                                            const uint32_t ua = (mode & 1u);
+                                            const float    al = ua ? 0.75f : 1.0f;
+                                            const uint32_t gx = (R == 4u && mode == 2u) ? 2u : R;
+                                            std::vector<float> yc(R, 0.0f), ym;
+                                            scar_qw4_raw_f16_matvec(reinterpret_cast<const uint8_t*>(wh.data()), R, C, xf.data(), yc.data());
+                                            for (uint32_t r = 0u; r < R; ++r) {
+                                                double v = ua ? ((double)yc[r] * (double)al) : (double)yc[r];
+                                                yc[r] = scar_core_qw4_apply_raw_act_f32((float)v, mode);
+                                            }
+                                            if (!run_raw1tg(R, C, wh.data(), xf.data(), mode, ua, al, 1u, ym, gx)) {
+                                                all_r = false; break;
+                                            }
+                                            for (uint32_t r = 0u; r < R; ++r) {
+                                                double tol = 1.0e-4 * fmax(1.0, fabs((double)yc[r]));
+                                                if (!scar_isfinite_f32(ym[r]) || fabs((double)ym[r] - (double)yc[r]) > tol) {
+                                                    all_r = false; break;
+                                                }
+                                            }
+                                        }
+                                    }
+                                    /* (1b) Fast-path (x_all_normal==true) adversarial w_f16 (+Inf/-Inf/NaN/-0.0) + isolated
+                                     * 0x0001u * 2^-40 = 2^-64 subnormal-weight row with pure relative tolerance (no 1.0 floor!) */
+                                    if (all_r) {
+                                        const uint32_t R = 2u, C = 2048u;
+                                        std::vector<uint16_t> wh(R * C, 0u);
+                                        std::vector<float> xf(C, 0.0f), yc(R, 0.0f), ym;
+                                        const float x_small = ldexpf(1.0f, -40);
+                                        xf[0] = x_small; xf[1] = 1.0f; xf[2] = -2.0f; xf[3] = 3.0f; xf[4] = 4.0f;
+                                        /* Row 0: pure 0x0001u * 2^-40 == 2^-64 (plus poisoned Inf/NaN/-0.0 weights that must zero) */
+                                        wh[0] = 0x0001u; wh[1] = 0x7C00u; wh[2] = 0xFC00u; wh[3] = 0x7E00u; wh[4] = 0x8000u;
+                                        /* Row 1: exact normal value 1.0 * 1.0 + (-2.0) * 0.5 == 0.0 + 3.0 * 0.5 == 1.5 */
+                                        wh[C + 1] = 0x3C00u; wh[C + 2] = 0x3800u; wh[C + 3] = 0x3800u; wh[C + 4] = 0x7E00u;
+                                        scar_qw4_raw_f16_matvec(reinterpret_cast<const uint8_t*>(wh.data()), R, C, xf.data(), yc.data());
+                                        const double exp0 = ldexp(1.0, -64);
+                                        const double exp1 = 1.5;
+                                        if (!run_raw1tg(R, C, wh.data(), xf.data(), 0u, 0u, 1.0f, 1u, ym, 1u) ||
+                                            !scar_isfinite_f32(ym[0]) || !scar_isfinite_f32(ym[1]) ||
+                                            !(yc[0] > 0.0f) || !(yc[1] > 0.0f) ||
+                                            !(ym[0] > 0.0f) || !(ym[1] > 0.0f) ||
+                                            fabs((double)yc[0] - exp0) > 1.0e-4 * exp0 ||
+                                            fabs((double)yc[1] - exp1) > 1.0e-4 * exp1 ||
+                                            fabs((double)ym[0] - (double)yc[0]) > 1.0e-4 * fabs((double)yc[0]) ||
+                                            fabs((double)ym[1] - (double)yc[1]) > 1.0e-4 * fabs((double)yc[1])) {
+                                            all_r = false;
+                                        }
+                                    }
+                                    /* (2) Odd cols=5 (aux1=0) + per-row isolated Law-7 regimes (zero swamping, pure relative tol!) */
+                                    if (all_r) {
+                                        const uint32_t R = 4u, C = 5u;
+                                        std::vector<uint16_t> wh(R * C, 0u);
+                                        float xf[5] = { 1.0e-42f, 1.0e-20f, 1.0e25f, static_cast<float>(NAN), -static_cast<float>(INFINITY) };
+                                        wh[0 * C + 0] = SCAR_FP16_ONE_BITS; /* Row 0: pure 1e-42f */
+                                        wh[1 * C + 1] = 0x0001u;            /* Row 1: pure 2^-24 * 1e-20f (FTZ test!) */
+                                        wh[2 * C + 2] = SCAR_FP16_ONE_BITS; wh[2 * C + 3] = SCAR_FP16_ONE_BITS; /* Row 2: 1e25 + NaN */
+                                        wh[3 * C + 4] = 0xBC00u;            /* Row 3: -Inf * -1.0 -> +FLT_MAX */
+                                        std::vector<float> yc(R, 0.0f), ym;
+                                        scar_qw4_raw_f16_matvec(reinterpret_cast<const uint8_t*>(wh.data()), R, C, xf, yc.data());
+                                        if (!run_raw1tg(R, C, wh.data(), xf, 0u, 0u, 1.0f, 0u, ym)) {
+                                            all_r = false;
+                                        } else {
+                                            for (uint32_t r = 0u; r < R; ++r) {
+                                                double tol = 1.0e-4 * fabs((double)yc[r]);
+                                                if (!scar_isfinite_f32(ym[r]) || !(ym[r] > 0.0f) ||
+                                                    fabs((double)ym[r] - (double)yc[r]) > tol) {
+                                                    all_r = false; break;
+                                                }
+                                            }
+                                        }
+                                    }
+                                    /* (3) Wide C=2048 (aux1=1) cold exact-2^E fallback with per-row isolated Law-7 regimes */
+                                    if (all_r) {
+                                        const uint32_t R = 4u, C = 2048u;
+                                        std::vector<uint16_t> wh(R * C, 0u);
+                                        std::vector<float> xf(C, 0.0f), yc(R, 0.0f), ym;
+                                        xf[0] = 1.0e-42f; xf[1] = 1.0e-20f; xf[2] = 1.0e25f;
+                                        xf[3] = static_cast<float>(NAN); xf[4] = -static_cast<float>(INFINITY);
+                                        xf[5] = 3.4e38f; xf[6] = -0.0f;
+                                        wh[0 * C + 0] = SCAR_FP16_ONE_BITS; /* Row 0: pure 1e-42f */
+                                        wh[1 * C + 1] = 0x0001u;            /* Row 1: pure 2^-24 * 1e-20f */
+                                        wh[2 * C + 2] = SCAR_FP16_ONE_BITS; wh[2 * C + 3] = SCAR_FP16_ONE_BITS; /* Row 2: 1e25 + NaN */
+                                        wh[3 * C + 4] = 0xBC00u; wh[3 * C + 5] = 0x0000u; /* Row 3: -Inf*-1 + FLT_MAX*0 */
+                                        scar_qw4_raw_f16_matvec(reinterpret_cast<const uint8_t*>(wh.data()), R, C, xf.data(), yc.data());
+                                        if (!run_raw1tg(R, C, wh.data(), xf.data(), 0u, 0u, 1.0f, 1u, ym)) {
+                                            all_r = false;
+                                        } else {
+                                            for (uint32_t r = 0u; r < R; ++r) {
+                                                double tol = 1.0e-4 * fabs((double)yc[r]);
+                                                if (!scar_isfinite_f32(ym[r]) || !(ym[r] > 0.0f) ||
+                                                    fabs((double)ym[r] - (double)yc[r]) > tol) {
+                                                    all_r = false; break;
+                                                }
+                                            }
+                                        }
+                                    }
+                                    ok_aw4 = all_r;
+                                }
                             }
-                            fastgemv_ok = (ok_aw1 && ok_aw2 && ok_aw3);
+                            fastgemv_ok = (ok_aw1 && ok_aw2 && ok_aw3 && ok_aw4);
                             if (!fastgemv_ok) {
-                                fprintf(stderr, "  [Gate 27aw Zero-SRAM Fast GEMV detail] aw1=%d aw2=%d aw3=%d\n",
-                                        ok_aw1?1:0, ok_aw2?1:0, ok_aw3?1:0);
+                                fprintf(stderr, "  [Gate 27aw Wave M1 Fast GEMV detail] aw1=%d aw2=%d aw3=%d aw4=%d\n",
+                                        ok_aw1?1:0, ok_aw2?1:0, ok_aw3?1:0, ok_aw4?1:0);
                             }
                         }
 

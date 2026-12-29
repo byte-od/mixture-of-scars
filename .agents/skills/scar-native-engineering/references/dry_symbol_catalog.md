@@ -13,7 +13,7 @@
 
 ---
 
-## 1. Índice Rápido por Categoria (`15` Shards · `2066` E1 + `391` E2 = `2457` Símbolos · `0` E3)
+## 1. Índice Rápido por Categoria (`15` Shards · `2071` E1 + `393` E2 = `2464` Símbolos · `0` E3)
 
 | Cat | Shard | E1 | E2 | E3 | Total | Escopo & Palavras-Chave |
 | :--- | :--- | :---: | :---: | :---: | :---: | :--- |
@@ -21,18 +21,18 @@
 | `CORE5` | [`dry_catalog/core_containers_io_cli.md`](./dry_catalog/core_containers_io_cli.md) | `233` | `16` | `0` | `249` | Core — Containers `mmap`/Lei 1, `.uscar v2`, `.stel`, I/O Atômico `O_EXCL`, `scar_cli_args.h` & `scar_test_common.h` |
 | `CORE7` | [`dry_catalog/core_cuda_math_e8_uvv.md`](./dry_catalog/core_cuda_math_e8_uvv.md) | `86` | `122` | `0` | `208` | Core CUDA — `scar_cuda_common.cuh` (IEEE-754 `2^E`, `E8`, `FWHT-64`, `Dekker-WMMA`, `MGS2`, `UVV`, `Cayley`, `MoS`) |
 | `CORE8` | [`dry_catalog/core_cuda_scache_wy_rrr.md`](./dry_catalog/core_cuda_scache_wy_rrr.md) | `23` | `68` | `0` | `91` | Core CUDA — `scar_cuda_common.cuh` (`SCache`, `Chunkwise WY`, `Biorth`, `RRR`, `Tsallis-1.5`, Reduções `.shared`) |
-| `CORE4` | [`dry_catalog/core_e8_d4_ternary_cayley.md`](./dry_catalog/core_e8_d4_ternary_cayley.md) | `159` | `28` | `0` | `187` | Core — `Gosset E8/E8H`, `D4 VQ4`, `FWHT-64`, Ternário $C^1$ `2-bit`, `UVV`, `Cayley`, `MoS` & `Point3D` |
+| `CORE4` | [`dry_catalog/core_e8_d4_ternary_cayley.md`](./dry_catalog/core_e8_d4_ternary_cayley.md) | `162` | `28` | `0` | `190` | Core — `Gosset E8/E8H`, `D4 VQ4`, `FWHT-64`, Ternário $C^1$ `2-bit`, `UVV`, `Cayley`, `MoS` & `Point3D` |
 | `CORE2` | [`dry_catalog/core_frontend_tsallis.md`](./dry_catalog/core_frontend_tsallis.md) | `173` | `15` | `0` | `188` | Core — `ByteShockFrontEnd`, `F2 CSR`, `Tsallis-1.5` $L_{\text{FY}}$, `Gate G0/S1/S2` & `SC2DSCAR` Core |
-| `CORE6` | [`dry_catalog/core_gpu_abi_metal.md`](./dry_catalog/core_gpu_abi_metal.md) | `82` | `4` | `0` | `86` | Core — `scar_gpu_abi_structs.inc`, `scar_metal_loader.h` & `scar_metal_common.metal.inc` |
+| `CORE6` | [`dry_catalog/core_gpu_abi_metal.md`](./dry_catalog/core_gpu_abi_metal.md) | `85` | `4` | `0` | `89` | Core — `scar_gpu_abi_structs.inc`, `scar_metal_loader.h` & `scar_metal_common.metal.inc` |
 | `CORE1` | [`dry_catalog/core_math_ieee754.md`](./dry_catalog/core_math_ieee754.md) | `150` | `18` | `0` | `168` | Core — IEEE-754, `2^E` Sterbenz–Dekker, Normas, `0-ULP`, Cholesky/Jacobi & `Ruiz` |
 | `CORE3` | [`dry_catalog/core_scache_biorth.md`](./dry_catalog/core_scache_biorth.md) | `129` | `32` | `0` | `161` | Core — `SCache` $\mathcal{O}(1)$, `Chunkwise WY`, `Biorthogonal`, `Behrens–Scharf`, `GoldenSlice` & `Ghost-Jump` |
 | `POC2` | [`dry_catalog/poc_qw4_containers_abi.md`](./dry_catalog/poc_qw4_containers_abi.md) | `195` | `7` | `0` | `202` | PoC Qwen4 (Paper 2b) — `scar_qw4_containers.h`, `scar_qw4_gpu_abi.inc` & `scar_qw4_math.inc` (SLAB/SGM/M2) |
 | `POC3` | [`dry_catalog/poc_qw4_engine_agent_tools.md`](./dry_catalog/poc_qw4_engine_agent_tools.md) | `224` | `4` | `0` | `228` | PoC Qwen4 (Paper 2b) — `scar_qw4_engine.h`, `scar_qw4_agent.h` & `scar_qw4_tool_common.h` |
-| `POC4` | [`dry_catalog/poc_qw4_internal_metal_fix.md`](./dry_catalog/poc_qw4_internal_metal_fix.md) | `179` | `12` | `0` | `191` | PoC Qwen4 (Paper 2b) — `scar_qw4_internal.h`, `scar_qw4_shaders.metal` & `scar_qw4_math.inc` (GPU ABI) |
+| `POC4` | [`dry_catalog/poc_qw4_internal_metal_fix.md`](./dry_catalog/poc_qw4_internal_metal_fix.md) | `178` | `14` | `0` | `192` | PoC Qwen4 (Paper 2b) — `scar_qw4_internal.h`, `scar_qw4_shaders.metal` & `scar_qw4_math.inc` (GPU ABI) |
 | `POC1` | [`dry_catalog/poc_qw4_math_scache.md`](./dry_catalog/poc_qw4_math_scache.md) | `202` | `19` | `0` | `221` | PoC Qwen4 (Paper 2b) — `scar_qw4_math.inc` (`SCache MH`, `ScarRingBank`, `Biorth`, Exp 5 & 2^E Math) |
 | `POC5` | [`dry_catalog/poc_qw4_metal_priv_fix.md`](./dry_catalog/poc_qw4_metal_priv_fix.md) | `65` | `10` | `0` | `75` | PoC Qwen4 (Paper 2b) — `scar_qw4_metal_priv.h` & `scar_qw4_test_fixture.h` |
 | `TITAN` | [`dry_catalog/titan_layout_cli_metal.md`](./dry_catalog/titan_layout_cli_metal.md) | `77` | `19` | `0` | `96` | Titan (Paper 2a) — `scar_model_layout.h` (`SCARFD9/10`, `HEAD_SCALARS`, CLI Treino) & `scar_titan_shaders.metal` |
-| **Total** | **`15` shards em `./dry_catalog/`** | **`2066`** | **`391`** | **`0`** | **`2457`** | Todos `< 44 KiB` (leitura em 1 passo) |
+| **Total** | **`15` shards em `./dry_catalog/`** | **`2071`** | **`393`** | **`0`** | **`2464`** | Todos `< 44 KiB` (leitura em 1 passo) |
 
 ---
 
@@ -53,18 +53,18 @@ Ao editar qualquer arquivo em `native/`, abra diretamente o(s) shard(s) listado(
 | `native/include/codec/scar_scientific_codec.h` | [`CODEC`](./dry_catalog/codec_sci2d_nd_physics.md) (`52/6`) | `58` |
 | `native/include/core/scar_api.h` | [`CORE5`](./dry_catalog/core_containers_io_cli.md) (`14/6`), [`CORE4`](./dry_catalog/core_e8_d4_ternary_cayley.md) (`2/0`), [`CORE3`](./dry_catalog/core_scache_biorth.md) (`3/0`) | `25` |
 | `native/include/core/scar_cli_args.h` | [`CORE5`](./dry_catalog/core_containers_io_cli.md) (`9/2`) | `11` |
-| `native/include/core/scar_codec_internal.h` | [`CORE5`](./dry_catalog/core_containers_io_cli.md) (`100/2`), [`CORE4`](./dry_catalog/core_e8_d4_ternary_cayley.md) (`11/0`), [`CORE2`](./dry_catalog/core_frontend_tsallis.md) (`18/0`), [`CORE1`](./dry_catalog/core_math_ieee754.md) (`2/0`), [`CORE3`](./dry_catalog/core_scache_biorth.md) (`1/0`) | `134` |
+| `native/include/core/scar_codec_internal.h` | [`CORE5`](./dry_catalog/core_containers_io_cli.md) (`100/2`), [`CORE4`](./dry_catalog/core_e8_d4_ternary_cayley.md) (`12/0`), [`CORE2`](./dry_catalog/core_frontend_tsallis.md) (`18/0`), [`CORE1`](./dry_catalog/core_math_ieee754.md) (`2/0`), [`CORE3`](./dry_catalog/core_scache_biorth.md) (`1/0`) | `135` |
 | `native/include/core/scar_containers.h` | [`CORE5`](./dry_catalog/core_containers_io_cli.md) (`25/0`) | `25` |
 | `native/include/core/scar_gpu_abi_structs.inc` | [`CORE6`](./dry_catalog/core_gpu_abi_metal.md) (`27/0`) | `27` |
 | `native/include/core/scar_math_2e.h` | [`CORE5`](./dry_catalog/core_containers_io_cli.md) (`6/0`), [`CORE4`](./dry_catalog/core_e8_d4_ternary_cayley.md) (`25/11`), [`CORE2`](./dry_catalog/core_frontend_tsallis.md) (`22/3`), [`CORE1`](./dry_catalog/core_math_ieee754.md) (`45/4`), [`CORE3`](./dry_catalog/core_scache_biorth.md) (`4/12`) | `132` |
-| `native/include/core/scar_math_2e_core.inc` | [`CORE5`](./dry_catalog/core_containers_io_cli.md) (`35/1`), [`CORE4`](./dry_catalog/core_e8_d4_ternary_cayley.md) (`100/17`), [`CORE2`](./dry_catalog/core_frontend_tsallis.md) (`127/12`), [`CORE1`](./dry_catalog/core_math_ieee754.md) (`93/14`), [`CORE3`](./dry_catalog/core_scache_biorth.md) (`112/20`) | `531` |
+| `native/include/core/scar_math_2e_core.inc` | [`CORE5`](./dry_catalog/core_containers_io_cli.md) (`35/1`), [`CORE4`](./dry_catalog/core_e8_d4_ternary_cayley.md) (`102/17`), [`CORE2`](./dry_catalog/core_frontend_tsallis.md) (`127/12`), [`CORE1`](./dry_catalog/core_math_ieee754.md) (`93/14`), [`CORE3`](./dry_catalog/core_scache_biorth.md) (`112/20`) | `533` |
 | `native/include/core/scar_operator_core.h` | [`CORE5`](./dry_catalog/core_containers_io_cli.md) (`22/0`), [`CORE4`](./dry_catalog/core_e8_d4_ternary_cayley.md) (`21/0`), [`CORE2`](./dry_catalog/core_frontend_tsallis.md) (`6/0`), [`CORE1`](./dry_catalog/core_math_ieee754.md) (`10/0`), [`CORE3`](./dry_catalog/core_scache_biorth.md) (`9/0`) | `68` |
 | `native/src/ai/poc/metal/scar_qw4_metal_priv.h` | [`POC5`](./dry_catalog/poc_qw4_metal_priv_fix.md) (`45/9`) | `54` |
-| `native/src/ai/poc/metal/scar_qw4_shaders.metal` | [`POC4`](./dry_catalog/poc_qw4_internal_metal_fix.md) (`89/6`) | `95` |
+| `native/src/ai/poc/metal/scar_qw4_shaders.metal` | [`POC4`](./dry_catalog/poc_qw4_internal_metal_fix.md) (`88/8`) | `96` |
 | `native/src/ai/titan/metal/scar_titan_shaders.metal` | [`TITAN`](./dry_catalog/titan_layout_cli_metal.md) (`29/5`) | `34` |
 | `native/src/codec/metal/scar_codec_shaders.metal` | [`CODEC`](./dry_catalog/codec_sci2d_nd_physics.md) (`30/11`) | `41` |
 | `native/src/core/cuda/scar_cuda_common.cuh` | [`CORE7`](./dry_catalog/core_cuda_math_e8_uvv.md) (`86/122`), [`CORE8`](./dry_catalog/core_cuda_scache_wy_rrr.md) (`23/68`) | `299` |
-| `native/src/core/metal/scar_metal_common.metal.inc` | [`CORE6`](./dry_catalog/core_gpu_abi_metal.md) (`30/3`) | `33` |
+| `native/src/core/metal/scar_metal_common.metal.inc` | [`CORE6`](./dry_catalog/core_gpu_abi_metal.md) (`33/3`) | `36` |
 | `native/src/core/metal/scar_metal_loader.h` | [`CORE6`](./dry_catalog/core_gpu_abi_metal.md) (`25/1`) | `26` |
 | `native/tests/core/scar_test_common.h` | [`CORE5`](./dry_catalog/core_containers_io_cli.md) (`22/5`) | `27` |
 | `native/tests/poc/scar_qw4_test_fixture.h` | [`POC5`](./dry_catalog/poc_qw4_metal_priv_fix.md) (`20/1`) | `21` |

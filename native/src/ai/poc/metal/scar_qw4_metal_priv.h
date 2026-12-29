@@ -239,6 +239,7 @@ struct SCAR_MTL_INTERNAL ScarQw4MetalEngine {
     id<MTLComputePipelineState> pso_block_gemm           = nil;
     id<MTLComputePipelineState> pso_block_gemm_i4_sgm    = nil;
     id<MTLComputePipelineState> pso_raw_f16_gemv         = nil;
+    id<MTLComputePipelineState> pso_raw_f16_gemv_1tg_row = nil;
     id<MTLComputePipelineState> pso_raw_f16_gemm         = nil;
     id<MTLComputePipelineState> pso_raw_f16_gemm_sgm     = nil;
     bool                        supports_sgm             = false;
@@ -479,7 +480,7 @@ static inline bool qw4_gp_can_use_i4_sgm(const ScarGpuBlockGemvParams& gp) {
            (gp.blocks_per_row >= SCAR_QW4_SGM_BLOCK_MIN_BPR);
 }
 
-/* Zero-SRAM B=1 Block-GEMV specialization bitmask (shared by standalone qw4_encode_block_gemv & MoE caps). */
+/* Specialized B=1 Block-GEMV bitmask (0 B SRAM for i4/i4_scar/e8h, 2 KiB TG-SRAM for jrace4; standalone & MoE caps). */
 #define SCAR_QW4_FAST_GEMV_I4       ((uint8_t)0x01u)
 #define SCAR_QW4_FAST_GEMV_E8H      ((uint8_t)0x02u)
 #define SCAR_QW4_FAST_GEMV_JRACE4   ((uint8_t)0x04u)

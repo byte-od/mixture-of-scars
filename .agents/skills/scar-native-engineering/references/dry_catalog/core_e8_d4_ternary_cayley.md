@@ -1,6 +1,6 @@
 # Catálogo DRY — Core — `Gosset E8/E8H`, `D4 VQ4`, `FWHT-64`, Ternário $C^1$ `2-bit`, `UVV`, `Cayley`, `MoS` & `Point3D`
 
-> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `CORE4`** · **`159` Estado 1 + `28` Estado 2 = `187` símbolos (`0` Estado 3)**
+> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `CORE4`** · **`162` Estado 1 + `28` Estado 2 = `190` símbolos (`0` Estado 3)**
 
 ### Estado 1 — Canônico Compartilhado (`>= 2` usos ativos)
 
@@ -165,6 +165,9 @@
 | `scar_encode_e8_vec8` | `native/include/core/scar_math_2e.h` | `C11/C++20/CUDA` | Oráculo de referência 8D exercitado em `test_c99_phase0.c`/overlay `scar_b2b` |
 | `SCAR_P3D_FREQ_SILVER` | `native/include/core/scar_math_2e_core.inc` | `C11/C++20/CUDA/MSL` | Constante de razão de prata `2.41421356f` (`PointScarFlow 3D`) |
 | `scar_core_e8_ms_should_use_lm_block64` | `native/include/core/scar_math_2e_core.inc` | `C11/C++20/CUDA/MSL` | Gate Block-64 por curtose + fração de baixa energia `2^E`-prescalado para `M_LM` vs `M_canon` |
+| `SCAR_E8H_PACKED_C4_BYTE_OFF` | `native/include/core/scar_math_2e_core.inc` | All | Offset `2048u` (alinhado 2 KiB) da tabela `int8[8]` pré-decodificada `2*E8H` no buffer LUT E8H empacotado |
+| `SCAR_E8H_PACKED_METAL_LUT_BYTES` | `native/include/core/scar_math_2e_core.inc` | All | Tamanho total `12288u` (`12 KiB`) do buffer LUT E8H empacotado (`2048 B` `uint16` E8H-10b + `10240 B` `int8[8]`) |
+| `scar_fill_e8h_packed_metal_lut` | `native/include/core/scar_codec_internal.h` | C/C++/ObjC++ | Construtor único do buffer LUT E8H `12288 B` (`2048 B` órbitas `uint16` + `10240 B` octetos `2*E8H` `int8[8]` fail-closed `0xFFFFu -> 0`) |
 
 ### Estado 2 — Uso Único em Header/Shader Compartilhado (`<= 1` consumidor ativo)
 

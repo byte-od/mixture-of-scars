@@ -1294,7 +1294,7 @@ static inline void scar_qw4_raw_f16_matvec(
         const uint8_t* rp = raw_f16_le + (size_t)r * (size_t)cols * 2u;
         double acc = 0.0;
         for (uint32_t c = 0u; c < cols; ++c) {
-            float w = scar_f16_bits_to_f32(scar_ld_le16(rp + (size_t)c * 2u));
+            float w = scar_core_f16_bits_to_f32_finite((uint32_t)scar_ld_le16(rp + (size_t)c * 2u));
             acc += (double)w * (double)scar_core_sanitize_f32(x[c]);
         }
         out_y[r] = scar_clamp_f64_to_f32(acc);

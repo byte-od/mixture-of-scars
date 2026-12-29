@@ -284,7 +284,7 @@ inline void msl_sci2d_decode_one_block64(
                         }
                     }
                     if (mu_nz) {
-                        float mu_f = scar_core_f16_bits_to_f32(uint(mu_h));
+                        float mu_f = msl_f16_to_f32_finite(mu_h);
                         int mu_e = 0;
                         float mu_m = msl_frexp_ieee_bits(as_type<uint>(mu_f), mu_e);
                         if (mu_m != 0.0f) {
@@ -2211,7 +2211,7 @@ kernel void scar_metal_sci2d_enc_center_blk64_kernel(
         uint valid = (c0 + 64u <= P.cols) ? 64u : (P.cols - c0);
         ulong skip = block_zmask[blk] | block_nan[blk];
         bool active_lane = (tid < valid && (((skip >> tid) & 1UL) == 0UL));
-        float mu_q = scar_core_f16_bits_to_f32(uint(io_blk_means[blk]));
+        float mu_q = msl_f16_to_f32_finite(io_blk_means[blk]);
         float v = active_lane ? msl_sanitize_f32(as_type<float>(io_blk64_u[ulong(blk) * 64UL + tid]) - mu_q) : 0.0f;
         io_blk64_u[ulong(blk) * 64UL + tid] = as_type<uint>(v);
     }
@@ -2292,7 +2292,7 @@ kernel void scar_metal_sci2d_enc_rec_bits_kernel(
                 if (bs_pos) {
                     msl_sci2d_frexp_prod_f32(v_lat, bs_raw, lat_m, lat_e);
                 }
-                float mu_f = scar_core_f16_bits_to_f32(uint(mu_h));
+                float mu_f = msl_f16_to_f32_finite(mu_h);
                 int mu_e = 0;
                 float mu_m = msl_frexp_ieee_bits(as_type<uint>(mu_f), mu_e);
                 float eq_m = 0.0f;
