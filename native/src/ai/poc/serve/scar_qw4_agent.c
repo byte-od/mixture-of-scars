@@ -5572,6 +5572,7 @@ int scar_qw4_live_think_router_step_spec(
     }
 
     if (k_safe == 0u) {
+        memset(&out_step_metrics[0], 0, sizeof(out_step_metrics[0]));
         if (scar_qw4_live_think_router_step_token(
                 rt, ops, cur_tok, cur_tok_bytes_opt, cur_tok_len, &out_step_metrics[0]) != 0) {
             return -1;
@@ -5584,6 +5585,7 @@ int scar_qw4_live_think_router_step_spec(
 
     uint32_t step_flags = scar_qw4_step_flags_pack_route_bank((uint32_t)base_wbank);
     uint32_t n_acc = 0u;
+    memset(out_step_metrics, 0, (size_t)(1u + k_safe) * sizeof(*out_step_metrics));
     if (ops->spec_verify_tokens(ops->ctx, batch_toks, 1u + k_safe, step_flags, out_step_metrics, &n_acc) != 0 ||
         n_acc == 0u || n_acc > 1u + k_safe) {
         return -1;
@@ -5615,9 +5617,14 @@ int scar_qw4_live_think_router_step_spec(
         drafter_opt->ewma_acc_q10 = (uint16_t)((next_q10 > 1024u) ? 1024u : next_q10);
     }
     if (io_stats_opt != NULL) {
-        io_stats_opt->spec_rounds++;
-        io_stats_opt->drafted_tokens  += (uint64_t)k_safe;
-        io_stats_opt->accepted_drafts += (uint64_t)(n_acc - 1u);
+        if (out_step_metrics[0].spec_batched != 0u) {
+            io_stats_opt->spec_rounds++;
+            io_stats_opt->drafted_tokens  += (uint64_t)k_safe;
+            io_stats_opt->accepted_drafts += (uint64_t)(n_acc - 1u);
+        } else {
+            io_stats_opt->seq_fallback_rounds++;
+            io_stats_opt->fallback_steps += (uint64_t)n_acc;
+        }
     }
     return 0;
 }

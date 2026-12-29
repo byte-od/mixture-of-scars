@@ -1736,8 +1736,9 @@ struct Qw4MetalSharedCtx {
     id<MTLComputePipelineState> pso_scache_update        = nil;
     id<MTLComputePipelineState> pso_scache_biorth        = nil;
     id<MTLComputePipelineState> pso_scache_score_precomp = nil;
-    id<MTLComputePipelineState> pso_scache_recall        = nil;
-    id<MTLComputePipelineState> pso_scache_recall_chunk  = nil;
+    id<MTLComputePipelineState> pso_scache_recall           = nil;
+    id<MTLComputePipelineState> pso_scache_recall_chunk     = nil;
+    id<MTLComputePipelineState> pso_scache_spec_q15_commit  = nil;
     id<MTLComputePipelineState> pso_engram_fuse    = nil;
     id<MTLComputePipelineState> pso_elem_op        = nil;
     id<MTLComputePipelineState> pso_sample_s1      = nil;
@@ -1785,6 +1786,7 @@ static const Qw4MetalSharedCtx* qw4_get_shared_metal_ctx(void) {
                 @"k_qw4_scache_score_precomp",
                 @"k_qw4_scache_mh_recall",
                 @"k_qw4_scache_mh_recall_chunk",
+                @"k_qw4_scache_spec_q15_commit",
                 @"k_qw4_engram_fuse",
                 @"k_qw4_elem_op",
                 @"k_qw4_tsallis15_stage1",
@@ -1834,8 +1836,9 @@ static const Qw4MetalSharedCtx* qw4_get_shared_metal_ctx(void) {
             c->pso_scache_update        = scar_metal_make_pso_common(c->device, c->lib, "k_qw4_scache_mh_update", "ScarQw4Metal");
             c->pso_scache_biorth        = scar_metal_make_pso_common(c->device, c->lib, "k_qw4_scache_mh_biorth_update", "ScarQw4Metal");
             c->pso_scache_score_precomp = scar_metal_make_pso_common(c->device, c->lib, "k_qw4_scache_score_precomp", "ScarQw4Metal");
-            c->pso_scache_recall        = scar_metal_make_pso_common(c->device, c->lib, "k_qw4_scache_mh_recall", "ScarQw4Metal");
-            c->pso_scache_recall_chunk  = scar_metal_make_pso_common(c->device, c->lib, "k_qw4_scache_mh_recall_chunk", "ScarQw4Metal");
+            c->pso_scache_recall           = scar_metal_make_pso_common(c->device, c->lib, "k_qw4_scache_mh_recall", "ScarQw4Metal");
+            c->pso_scache_recall_chunk     = scar_metal_make_pso_common(c->device, c->lib, "k_qw4_scache_mh_recall_chunk", "ScarQw4Metal");
+            c->pso_scache_spec_q15_commit  = scar_metal_make_pso_common(c->device, c->lib, "k_qw4_scache_spec_q15_commit", "ScarQw4Metal");
             c->pso_engram_fuse    = scar_metal_make_pso_common(c->device, c->lib, "k_qw4_engram_fuse", "ScarQw4Metal");
             c->pso_elem_op        = scar_metal_make_pso_common(c->device, c->lib, "k_qw4_elem_op", "ScarQw4Metal");
             c->pso_sample_s1      = scar_metal_make_pso_common(c->device, c->lib, "k_qw4_tsallis15_stage1", "ScarQw4Metal");
@@ -1861,7 +1864,7 @@ static const Qw4MetalSharedCtx* qw4_get_shared_metal_ctx(void) {
                 !c->pso_moe_route || c->pso_moe_route.maxTotalThreadsPerThreadgroup < 32u ||
                 c->pso_moe_route.threadExecutionWidth != 32u ||
                 !c->pso_moe_group_sort || !c->pso_dn_conv || !c->pso_dn_recur ||
-                !c->pso_dn_recur_batch || !c->pso_scache_update || !c->pso_scache_biorth || !c->pso_scache_score_precomp || !c->pso_scache_recall || !c->pso_scache_recall_chunk ||
+                !c->pso_dn_recur_batch || !c->pso_scache_update || !c->pso_scache_biorth || !c->pso_scache_score_precomp || !c->pso_scache_recall || !c->pso_scache_recall_chunk || !c->pso_scache_spec_q15_commit ||
                 !c->pso_engram_fuse || !c->pso_elem_op || !c->pso_sample_s1 || !c->pso_sample_s2 ||
                 !c->pso_sample_s3 || !c->pso_uscar_query) {
                 delete c;
@@ -1906,8 +1909,9 @@ static int qw4_load_psos(ScarQw4MetalEngine* eng) {
     eng->pso_scache_update        = c->pso_scache_update;
     eng->pso_scache_biorth        = c->pso_scache_biorth;
     eng->pso_scache_score_precomp = c->pso_scache_score_precomp;
-    eng->pso_scache_recall        = c->pso_scache_recall;
-    eng->pso_scache_recall_chunk  = c->pso_scache_recall_chunk;
+    eng->pso_scache_recall           = c->pso_scache_recall;
+    eng->pso_scache_recall_chunk     = c->pso_scache_recall_chunk;
+    eng->pso_scache_spec_q15_commit  = c->pso_scache_spec_q15_commit;
     eng->pso_engram_fuse    = c->pso_engram_fuse;
     eng->pso_elem_op        = c->pso_elem_op;
     eng->pso_sample_s1      = c->pso_sample_s1;
@@ -2957,6 +2961,7 @@ int scar_qw4_metal_open(
                         &has_ple_i, &p_rows, &ly.ple_conv_k, &ly.ple_conv_dil, &ly.ple_conv_ring_len) != 0) {
                     goto fail;
                 }
+                if (p_rows > 0u) eng->info.expects_engram = 1u;
                 if (has_ple_i != 0) {
                     ly.has_ple   = true;
                     eng->any_ple = true;
@@ -3494,7 +3499,7 @@ void scar_qw4_metal_close(ScarQw4MetalEngine* eng) {
         eng->supports_sgm = false;
         eng->pso_moe_route = nil; eng->pso_moe_group_sort = nil;
         eng->pso_dn_conv = nil; eng->pso_dn_recur = nil; eng->pso_dn_recur_batch = nil;
-        eng->pso_scache_update = nil; eng->pso_scache_biorth = nil; eng->pso_scache_score_precomp = nil; eng->pso_scache_recall = nil; eng->pso_scache_recall_chunk = nil;
+        eng->pso_scache_update = nil; eng->pso_scache_biorth = nil; eng->pso_scache_score_precomp = nil; eng->pso_scache_recall = nil; eng->pso_scache_recall_chunk = nil; eng->pso_scache_spec_q15_commit = nil;
         eng->pso_engram_fuse = nil; eng->pso_elem_op = nil;
         eng->pso_sample_s1 = nil; eng->pso_sample_s2 = nil; eng->pso_sample_s3 = nil;
         eng->pso_uscar_query = nil;
@@ -4216,7 +4221,7 @@ static ScarGpuQw4ScacheParams qw4_encode_scache_score_precomp_pair(
     const uint32_t pre_extra_ctrl =
         (ly.qsa_has_gate ? (uint32_t)SCAR_QW4_SC_CTRL_HAS_Q_GATE : 0u) |
         (use_q_pre_f16 ? (uint32_t)SCAR_QW4_SC_CTRL_Q_PRE_F16 : 0u) |
-        (spec_mode ? (uint32_t)SCAR_QW4_SC_CTRL_Q15_ONLY_SB0 : 0u) |
+        (spec_mode ? (uint32_t)SCAR_QW4_SC_CTRL_SPEC_Q15_STASH : 0u) |
         (use_chunk ? (uint32_t)SCAR_QW4_SC_CTRL_CHUNK_BIT : 0u);
     ScarGpuQw4ScacheParams psp = qw4_init_scache_chunk_params(
         eng, ly, step0, wb, has_uscar_bits, pre_extra_ctrl, t_cnt);
@@ -4307,7 +4312,7 @@ static void qw4_encode_scache_mh_step(
     [enc setBuffer:sink_k_buf offset:0 atIndex:12];
     [enc setBuffer:sink_v_buf offset:0 atIndex:13];
     [enc setBuffer:dirty_buf offset:0 atIndex:14];
-    [enc setBuffer:eng->d_sc_intra_q15 offset:0 atIndex:15];
+    [enc setBuffer:eng->d_dummy offset:0 atIndex:15];
     [enc setBuffer:(eng->has_uscar ? eng->d_uscar_q : eng->d_dummy) offset:0 atIndex:16];
     [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1)
         threadsPerThreadgroup:MTLSizeMake(scar_metal_clamped_tg_256(eng->pso_scache_update), 1, 1)];
@@ -5211,10 +5216,10 @@ int scar_qw4_metal_step_token(
     return scar_qw4_metal_step_token_ex(eng, token_id, 0u, out_logits_opt, out_metrics);
 }
 
-/* Stage 2F-3 / Wave 2J-3 DRY: Single-source per-layer Attention/Recurrence/PLE batched prefill & spec-verify encoder (1 <= B_m <= 128).
+/* Stage 2F-3 / Wave 2J-3 / S2 DRY: Single-source per-layer Attention/Recurrence/PLE batched prefill & spec-verify encoder (1 <= B_m <= 128).
  * Operates on slice [m_tok_off .. m_tok_off + B_m - 1] inside d_batch_h_state & d_engram_cat; pure enc (0 CB splits!).
- * When spec_opt != nullptr (Wave 2J-3): binds stash buffers directly as projection outputs (0 mid-layer Blit switches!),
- * forces read-only single-chunk 6p->6c_chunk with SCAR_QW4_SC_CTRL_Q15_ONLY_SB0, and defers SCache 6a+6b to Commit CB. */
+ * When spec_opt != nullptr (Wave 2J-3/S2): binds stash buffers directly as projection outputs (0 mid-layer Blit switches!),
+ * forces read-only single-chunk 6p->6c_chunk with SCAR_QW4_SC_CTRL_SPEC_Q15_STASH (sb>=1 stashed to d_spec_q15_stash), and defers SCache commit to Commit CB. */
 extern "C++" SCAR_MTL_INTERNAL void qw4_metal_encode_layer_attn_batch(
     ScarQw4MetalEngine* eng,
     uint32_t l,
@@ -5432,6 +5437,8 @@ extern "C++" SCAR_MTL_INTERNAL void qw4_metal_encode_layer_attn_batch(
                     const NSUInteger q0_off  = (NSUInteger)((size_t)b0 * (size_t)q_stride * sizeof(float));
                     const NSUInteger kv0_off = (NSUInteger)((size_t)b0 * (size_t)ly.qsa_kv_out * sizeof(float));
                     const NSUInteger o0_off  = (NSUInteger)((size_t)b0 * (size_t)ly.qsa_o_in * sizeof(float));
+                    const bool use_spec_q15 = spec_mode && (spec_opt->d_spec_q15_stash != nil) &&
+                                              ((size_t)l < spec_opt->sc_q15_off.size());
                     ScarGpuQw4ScacheParams psp = qw4_encode_scache_score_precomp_pair(
                         eng, enc, ly, step0, wb,
                         (use_chunk && !spec_mode && want_drain) ? (uint32_t)SCAR_QW4_SC_USCAR_BIT_DRAIN : 0u,
@@ -5439,7 +5446,7 @@ extern "C++" SCAR_MTL_INTERNAL void qw4_metal_encode_layer_attn_batch(
                         use_chunk, spec_mode);
 
                     if (use_chunk) {
-                        /* Wave 2H-2/2J-1a/2J-3: Chunked Parallel SCache (6p -> 6c_chunk; 6a+6b deferred in spec_mode!) */
+                        /* Wave 2H-2/2J-1a/2J-3/S2: Chunked Parallel SCache (6p -> 6c_chunk; spec Q15 fold + 6a+6b deferred in spec_mode!) */
                         id<MTLBuffer> sink_k_buf = (ly.sc_sink_k != nil) ? ly.sc_sink_k : eng->d_dummy;
                         id<MTLBuffer> sink_v_buf = (ly.sc_sink_v != nil) ? ly.sc_sink_v : eng->d_dummy;
 
@@ -5462,7 +5469,8 @@ extern "C++" SCAR_MTL_INTERNAL void qw4_metal_encode_layer_attn_batch(
                         [enc setBuffer:ly.sc_biorth_attn_q15 offset:0 atIndex:12];
                         [enc setBuffer:eng->d_sc_pre_scores offset:0 atIndex:13];
                         [enc setBuffer:ly.sc_biorth_knorm offset:0 atIndex:14];
-                        [enc setBuffer:eng->d_sc_intra_q15 offset:0 atIndex:15];
+                        [enc setBuffer:(spec_mode ? (use_spec_q15 ? spec_opt->d_spec_q15_stash : nil) : eng->d_sc_intra_q15)
+                                offset:(use_spec_q15 ? spec_opt->sc_q15_off[l] : 0u) atIndex:15];
                         [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)std::max(ly.qsa_n_q, 1u), (NSUInteger)t_cnt, 1)
                             threadsPerThreadgroup:MTLSizeMake(chk_tg, 1, 1)];
 
@@ -5924,6 +5932,7 @@ static bool qw4_metal_ensure_spec_arena(ScarQw4MetalEngine* eng) {
     a.dn_b_off.assign(L, 0u);
     a.sc_k_off.assign(L, 0u);
     a.sc_v_off.assign(L, 0u);
+    a.sc_q15_off.assign(L, 0u);
     a.ple_conv_off.assign(L, 0u);
     a.ple_k_off.assign(L, 0u);
 
@@ -5938,8 +5947,16 @@ static bool qw4_metal_ensure_spec_arena(ScarQw4MetalEngine* eng) {
         return true;
     };
 
+    const uint32_t rl_q15   = std::min(std::max(eng->cfg.ring_len, 1u), (uint32_t)SCAR_QW4_MAX_RING_LEN);
+    const uint32_t bmax_q15 = std::min(std::max(eng->cfg.biorth_slots, 1u), (uint32_t)SCAR_QW4_MAX_BIORTH_TOTAL_SLOTS);
+    const uint32_t h_str_q15 = scar_core_qw4_spec_q15_head_stride(rl_q15, bmax_q15);
+    size_t row_q15_b = 0u;
+    if (h_str_q15 == 0u || scar_checked_mul_sz((size_t)h_str_q15, sizeof(uint32_t), &row_q15_b) != 0) {
+        a.clear(); return false;
+    }
+
     size_t dn_state_tot = 0u, dn_conv_tot = 0u, dn_qkv_tot = 0u, dn_a_tot = 0u, dn_b_tot = 0u;
-    size_t sc_k_tot = 0u, sc_v_tot = 0u, ple_conv_tot = 0u, ple_k_tot = 0u;
+    size_t sc_k_tot = 0u, sc_v_tot = 0u, sc_q15_tot = 0u, ple_conv_tot = 0u, ple_k_tot = 0u;
     for (size_t l = 0u; l < L; ++l) {
         const Qw4MtlLayer& ly = eng->layers[l];
         if (ly.has_deltanet) {
@@ -5957,10 +5974,12 @@ static bool qw4_metal_ensure_spec_arena(ScarQw4MetalEngine* eng) {
             }
         }
         if (ly.has_scache) {
-            size_t kv_b = 0u;
+            size_t kv_b = 0u, q15_b = 0u;
             if (scar_checked_mul3_sz((size_t)SCAR_QW4_SPEC_MAX_BATCH, (size_t)ly.qsa_kv_out, sizeof(float), &kv_b) != 0 ||
+                scar_checked_mul3_sz((size_t)SCAR_QW4_SPEC_MAX_DRAFT, (size_t)std::max(ly.qsa_n_kv, 1u), row_q15_b, &q15_b) != 0 ||
                 !bump64(sc_k_tot, kv_b, a.sc_k_off[l]) ||
-                !bump64(sc_v_tot, kv_b, a.sc_v_off[l])) {
+                !bump64(sc_v_tot, kv_b, a.sc_v_off[l]) ||
+                !bump64(sc_q15_tot, q15_b, a.sc_q15_off[l])) {
                 a.clear(); return false;
             }
         }
@@ -5995,6 +6014,7 @@ static bool qw4_metal_ensure_spec_arena(ScarQw4MetalEngine* eng) {
         ok = ok && alloc_opt(dn_b_tot,     a.d_dn_b_stash);
         ok = ok && alloc_opt(sc_k_tot,     a.d_sc_k_stash);
         ok = ok && alloc_opt(sc_v_tot,     a.d_sc_v_stash);
+        ok = ok && alloc_opt(sc_q15_tot,   a.d_spec_q15_stash);
         ok = ok && alloc_opt(ple_conv_tot, a.d_ple_conv_shadow);
         ok = ok && alloc_opt(ple_k_tot,    a.d_ple_k_stash);
         ok = ok && alloc_opt(logits_b,     a.d_spec_logits);
@@ -6018,17 +6038,18 @@ static bool qw4_metal_spec_verify_eligible(
     const bool mute_uscar = ((step_flags & SCAR_QW4_STEP_MUTE_USCAR) != 0u);
     if (qw4_metal_has_active_uscar(eng, mute_uscar) || eng->d_cap_qy != nil) return false;
     if (eng->pso_scache_recall_chunk == nil || eng->pso_scache_score_precomp == nil ||
+        eng->pso_scache_spec_q15_commit == nil ||
         eng->d_sc_pre_scores == nil || eng->d_sc_dirty_log == nil) {
         return false;
     }
     if (qw4_scache_precomp_tg(eng) < 32u) return false;
 
+    /* Wave S2 (B6.4): Exact monoid-preserving SPEC_Q15_STASH (sb >= 1 stashed, folded in Phase 4 before 6a+6b)
+     * unlocks batched GPU spec-verify on --ring-elastic (0-ULP equivalent to chunked prefill_tokens(n_acc) for
+     * chunked SGM regimes, causal pre-eviction parity vs B=1, and bounded n_acc <= 9 steady-state lookahead).
+     * On elastic write banks, require tail_len = scar_core_qw4_elastic_tail_len(b_cap_eff) >= count (b_cap_eff >= 4*count)
+     * matching prefill_tokens so newly written intra-chunk tokens can never self-evict inside the same commit chunk. */
     const uint32_t nb = (eng->cfg.num_ring_banks > 0u) ? eng->cfg.num_ring_banks : 1u;
-    if (scar_qw4_banks_have_flag(eng->cfg.ring_banks, nb, SCAR_QW4_BANK_ELASTIC) != 0) {
-        /* Q15_ONLY_SB0 suppresses draft Q15 updates (pre-eviction & across readable elastic banks), which would diverge
-         * future elastic victim selection from sequential (sd0 == sd8). Fall back cleanly to sequential verify! */
-        return false;
-    }
     const uint32_t wb = (nb >= 2u) ? scar_qw4_step_flags_route_bank(step_flags) : 0u;
     if (wb >= nb) return false;
     const uint32_t kb = (eng->cfg.biorth_buckets > 0u) ? eng->cfg.biorth_buckets : 1u;
@@ -6041,7 +6062,12 @@ static bool qw4_metal_spec_verify_eligible(
             b_cap_eff = std::min(b_cap_eff, eng->cfg.ring_banks[0].cap);
         }
     }
+    const bool wb_elastic = (nb >= 2u)
+        ? (((eng->cfg.ring_banks[wb].policy_flags & SCAR_QW4_BANK_ELASTIC) != 0u) ||
+           (wb_freeze && (eng->cfg.ring_banks[0].policy_flags & SCAR_QW4_BANK_ELASTIC) != 0u))
+        : (eng->cfg.ring_elastic != 0);
     if (b_cap_eff < std::max<uint32_t>(16u, 2u * count)) return false;
+    if (wb_elastic && scar_core_qw4_elastic_tail_len(b_cap_eff) < count) return false;
 
     for (const Qw4MtlLayer& ly : eng->layers) {
         if (ly.has_scache) {
@@ -6208,6 +6234,9 @@ int scar_qw4_metal_spec_verify_tokens(
                         destinationOffset:sa.ple_conv_off[l] size:[ly.ple_conv_ring length]];
                 }
             }
+            if (sa.d_spec_q15_stash != nil) {
+                [blit fillBuffer:sa.d_spec_q15_stash range:NSMakeRange(0, [sa.d_spec_q15_stash length]) value:0];
+            }
             [blit endEncoding];
         }
 
@@ -6217,7 +6246,7 @@ int scar_qw4_metal_spec_verify_tokens(
         /* 2a. Batched embed_tokens into d_batch_h_state[B * hc * D] */
         qw4_encode_embed_batch(eng, cbs.enc, B);
 
-        /* 2b. All layers: direct-to-stash Attention/PLE (read-only SCache 6p+6c_chunk, Q15_ONLY_SB0) + unmodified MoE */
+        /* 2b. All layers: direct-to-stash Attention/PLE (read-only SCache 6p+6c_chunk, SPEC_Q15_STASH) + unmodified MoE */
         for (uint32_t l = 0u; l < eng->info.num_layers; ++l) {
             Qw4MtlLayer& ly = eng->layers[l];
             qw4_metal_encode_layer_attn_batch(eng, l, 0u, B, base_step, true, step_flags, cbs.enc, &sa);
@@ -6335,7 +6364,11 @@ int scar_qw4_metal_spec_verify_tokens(
             }
         }
 
-        /* 4b. Always commit SCache 6a + conditional 6b strictly for t_cnt = n_acc tokens (zero Ring/Biorth/W_fast rollback!) */
+        /* 4b. Commit accepted draft Q15 deltas (n_acc > 1 only) + SCache 6a + conditional 6b strictly for t_cnt = n_acc tokens */
+        const uint32_t q15_rl    = std::min(std::max(eng->cfg.ring_len, 1u), (uint32_t)SCAR_QW4_MAX_RING_LEN);
+        const uint32_t q15_bmax  = std::min(std::max(eng->cfg.biorth_slots, 1u), (uint32_t)SCAR_QW4_MAX_BIORTH_TOTAL_SLOTS);
+        const uint32_t q15_h_str = scar_core_qw4_spec_q15_head_stride(q15_rl, q15_bmax);
+        const NSUInteger q15_tg  = scar_metal_clamped_tg_256(eng->pso_scache_spec_q15_commit);
         for (size_t l = 0u; l < eng->layers.size(); ++l) {
             const Qw4MtlLayer& ly = eng->layers[l];
             if (!ly.has_scache) continue;
@@ -6344,7 +6377,18 @@ int scar_qw4_metal_spec_verify_tokens(
             ScarGpuQw4ScacheParams psp = qw4_init_scache_chunk_params(
                 eng, ly, base_step, wb,
                 want_drain ? (uint32_t)SCAR_QW4_SC_USCAR_BIT_DRAIN : 0u,
-                (uint32_t)(SCAR_QW4_SC_CTRL_CHUNK_BIT | SCAR_QW4_SC_CTRL_Q15_ONLY_SB0), n_acc);
+                (uint32_t)SCAR_QW4_SC_CTRL_CHUNK_BIT, n_acc);
+            if (n_acc > 1u && q15_h_str > 0u && sa.d_spec_q15_stash != nil && l < sa.sc_q15_off.size()) {
+                [cenc setComputePipelineState:eng->pso_scache_spec_q15_commit];
+                [cenc setBytes:&psp length:sizeof(psp) atIndex:0];
+                [cenc setBuffer:sa.d_spec_q15_stash offset:sa.sc_q15_off[l] atIndex:1];
+                [cenc setBuffer:ly.sc_ring_attn_q15 offset:0 atIndex:2];
+                [cenc setBuffer:ly.sc_biorth_attn_q15 offset:0 atIndex:3];
+                [cenc setBuffer:eng->d_sc_intra_q15 offset:0 atIndex:4];
+                [cenc dispatchThreadgroups:MTLSizeMake(((NSUInteger)q15_h_str + q15_tg - 1u) / q15_tg,
+                                                       (NSUInteger)std::max(ly.qsa_n_kv, 1u), 1)
+                     threadsPerThreadgroup:MTLSizeMake(q15_tg, 1, 1)];
+            }
             qw4_encode_scache_chunk_commit(
                 eng, cenc, ly, psp,
                 eng->d_dummy, 0u,
@@ -6386,6 +6430,7 @@ int scar_qw4_metal_spec_verify_tokens(
             scar_qw4_populate_gpu_step_metrics(
                 0, smb, uh, innov_sum, innov_cnt,
                 eng->state_bytes, eng->init_state_bytes, base_step + (uint64_t)b, &out_metrics[b]);
+            out_metrics[b].spec_batched = 1u;
         }
         *out_n_accepted = n_acc;
         return 0;

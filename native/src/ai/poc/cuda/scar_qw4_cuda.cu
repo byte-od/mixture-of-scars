@@ -5512,11 +5512,16 @@ struct Qw4CudaLayer {
     size_t         ple_conv_bytes    = 0u;
 };
 
+static constexpr uint32_t QW4_CU_ENGRAM_RING_SLOTS = 2u;
+static_assert((QW4_CU_ENGRAM_RING_SLOTS & (QW4_CU_ENGRAM_RING_SLOTS - 1u)) == 0u,
+              "QW4_CU_ENGRAM_RING_SLOTS must be a power of 2");
+
 struct ScarQw4CudaEngine {
-    int                   device_id = 0;
-    int                   cc_major  = 0;
-    int                   cc_minor  = 0;
-    cudaStream_t          stream    = nullptr;
+    int                   device_id  = 0;
+    int                   cc_major   = 0;
+    int                   cc_minor   = 0;
+    cudaStream_t          stream     = nullptr;
+    cudaStream_t          h2d_stream = nullptr;
 
     ScarQw4EngineConfig   cfg       = {};
     ScarQw4ModelInfo      info      = {};
@@ -5529,9 +5534,10 @@ struct ScarQw4CudaEngine {
     uint64_t              vram_total_open    = 0ULL;
 
     /* Optional CPU-side containers */
-    ScarEngramReader      eng_reader  = SCAR_ENGRAM_READER_INIT;
-    bool                  has_engram  = false;
-    bool                  any_ple     = false;
+    ScarEngramReader      eng_reader     = SCAR_ENGRAM_READER_INIT;
+    bool                  has_engram     = false;
+    bool                  any_ple        = false;
+    uint32_t              last_ple_layer = 0u;
 
     ScarMmapView          bpe_mm      = SCAR_MMAP_VIEW_INIT;
     ScarBpeView           bpe_view    = {};
@@ -5612,7 +5618,7 @@ struct ScarQw4CudaEngine {
     float*                d_uscar_q     = nullptr;
     float*                d_uscar_tmp   = nullptr;
     uint32_t*             d_uscar_hits  = nullptr; /* 8 u32 (32B): [0] last-step hits, [4] prefill non-last hits */
-    float*                d_engram_cat  = nullptr;
+    float*                d_engram_cat[QW4_CU_ENGRAM_RING_SLOTS] = {};
     float*                d_cal_gu_me   = nullptr; /* Transient O(1) [L * 2 * D] (m, e) */
     float*                d_cal_exp_me  = nullptr; /* Transient O(1) [L * 2 * max(E, 1)] (m, e) */
 
@@ -5643,10 +5649,11 @@ struct ScarQw4CudaEngine {
     float*                d_samp_cand_val = nullptr;
 
     /* Pre-allocated pinned host staging buffers (ZERO stack-local cudaMemcpyAsync!) */
-    uint32_t*             h_pin_recent        = nullptr;
-    float*                h_pin_engram_cat[2] = { nullptr, nullptr };
-    cudaEvent_t           engram_h2d_ev[2]    = { nullptr, nullptr };
-    uint32_t*             h_pin_sample_meta   = nullptr;
+    uint32_t*             h_pin_recent                                 = nullptr;
+    float*                h_pin_engram_cat[QW4_CU_ENGRAM_RING_SLOTS]   = {};
+    cudaEvent_t           engram_h2d_done_ev[QW4_CU_ENGRAM_RING_SLOTS] = {};
+    cudaEvent_t           engram_ple_done_ev[QW4_CU_ENGRAM_RING_SLOTS] = {};
+    uint32_t*             h_pin_sample_meta                            = nullptr;
     uint32_t*             h_pin_uscar_hits    = nullptr;
     uint32_t*             h_pin_sc_innov      = nullptr;
 };
@@ -6788,7 +6795,8 @@ int scar_qw4_cuda_open(
     memset(&dev_prop, 0, sizeof(dev_prop));
     if (cudaGetDevice(&eng->device_id) != cudaSuccess ||
         cudaGetDeviceProperties(&dev_prop, eng->device_id) != cudaSuccess ||
-        cudaStreamCreateWithFlags(&eng->stream, cudaStreamNonBlocking) != cudaSuccess) {
+        cudaStreamCreateWithFlags(&eng->stream, cudaStreamNonBlocking) != cudaSuccess ||
+        cudaStreamCreateWithFlags(&eng->h2d_stream, cudaStreamNonBlocking) != cudaSuccess) {
         goto fail;
     }
     eng->cc_major = dev_prop.major;
@@ -7376,9 +7384,11 @@ int scar_qw4_cuda_open(
                         &has_ple_i, &p_rows, &ly.ple_conv_k, &ly.ple_conv_dil, &ly.ple_conv_ring_len) != 0) {
                     goto fail;
                 }
+                if (p_rows > 0u) eng->info.expects_engram = 1u;
                 if (has_ple_i != 0) {
-                    ly.has_ple   = true;
-                    eng->any_ple = true;
+                    ly.has_ple          = true;
+                    eng->any_ple        = true;
+                    eng->last_ple_layer = l;
                     if (ly.ple_conv_ring_len > 0u) {
                         if (scar_checked_mul3_sz((size_t)ly.ple_conv_ring_len, (size_t)p_rows, sizeof(float), &ly.ple_conv_bytes) != 0) goto fail;
                         if (qw4_cu_alloc_zero((void**)&ly.d_ple_conv_ring, ly.ple_conv_bytes, eng->stream) != cudaSuccess) goto fail;
@@ -7523,7 +7533,6 @@ int scar_qw4_cuda_open(
             cudaMalloc((void**)&eng->d_uscar_q,         uscar_buf_bytes) != cudaSuccess ||
             cudaMalloc((void**)&eng->d_uscar_tmp,       uscar_buf_bytes) != cudaSuccess ||
             qw4_cu_alloc_zero((void**)&eng->d_uscar_hits, SCAR_QW4_HIT_BUF_WORDS * sizeof(uint32_t), eng->stream) != cudaSuccess ||
-            cudaMalloc((void**)&eng->d_engram_cat,      sz_eng) != cudaSuccess ||
             cudaMalloc((void**)&eng->d_moe_scores,      sz_msc) != cudaSuccess ||
             cudaMalloc((void**)&eng->d_moe_topk_ids,    (size_t)B_max * (size_t)SCAR_MOE_MAX_TOPK * sizeof(uint32_t)) != cudaSuccess ||
             cudaMalloc((void**)&eng->d_moe_topk_w,      (size_t)B_max * (size_t)SCAR_MOE_MAX_TOPK * sizeof(float)) != cudaSuccess ||
@@ -7551,12 +7560,17 @@ int scar_qw4_cuda_open(
             goto fail;
         }
 
+        for (uint32_t s = 0u; s < QW4_CU_ENGRAM_RING_SLOTS; ++s) {
+            if (cudaMalloc((void**)&eng->d_engram_cat[s], sz_eng) != cudaSuccess ||
+                cudaHostAlloc((void**)&eng->h_pin_engram_cat[s], sz_eng, cudaHostAllocDefault) != cudaSuccess ||
+                cudaEventCreateWithFlags(&eng->engram_h2d_done_ev[s], cudaEventDisableTiming) != cudaSuccess ||
+                cudaEventCreateWithFlags(&eng->engram_ple_done_ev[s], cudaEventDisableTiming) != cudaSuccess) {
+                goto fail;
+            }
+        }
+
         const size_t n_sc_pin = (eng->info.scache_layers > 0u) ? (size_t)eng->info.scache_layers : 1u;
         if (cudaHostAlloc((void**)&eng->h_pin_recent,        SCAR_QW4_RECENT_RING_CAP * sizeof(uint32_t), cudaHostAllocDefault) != cudaSuccess ||
-            cudaHostAlloc((void**)&eng->h_pin_engram_cat[0], sz_eng,                                      cudaHostAllocDefault) != cudaSuccess ||
-            cudaHostAlloc((void**)&eng->h_pin_engram_cat[1], sz_eng,                                      cudaHostAllocDefault) != cudaSuccess ||
-            cudaEventCreateWithFlags(&eng->engram_h2d_ev[0], cudaEventDisableTiming) != cudaSuccess ||
-            cudaEventCreateWithFlags(&eng->engram_h2d_ev[1], cudaEventDisableTiming) != cudaSuccess ||
             cudaHostAlloc((void**)&eng->h_pin_sample_meta,   (size_t)SCAR_QW4_SAMP_META_WORDS * sizeof(uint32_t), cudaHostAllocDefault) != cudaSuccess ||
             cudaHostAlloc((void**)&eng->h_pin_uscar_hits,    SCAR_QW4_HIT_BUF_WORDS * sizeof(uint32_t),    cudaHostAllocDefault) != cudaSuccess ||
             cudaHostAlloc((void**)&eng->h_pin_sc_innov,      n_sc_pin * sizeof(uint32_t),                 cudaHostAllocDefault) != cudaSuccess) {
@@ -7593,6 +7607,9 @@ fail:
 
 void scar_qw4_cuda_close(ScarQw4CudaEngine* eng) {
     if (eng == nullptr) return;
+    if (eng->h2d_stream != nullptr) {
+        (void)cudaStreamSynchronize(eng->h2d_stream);
+    }
     if (eng->stream != nullptr) {
         (void)cudaStreamSynchronize(eng->stream);
     }
@@ -7656,7 +7673,9 @@ void scar_qw4_cuda_close(ScarQw4CudaEngine* eng) {
     if (eng->d_uscar_q)        (void)cudaFree(eng->d_uscar_q);
     if (eng->d_uscar_tmp)      (void)cudaFree(eng->d_uscar_tmp);
     if (eng->d_uscar_hits)     (void)cudaFree(eng->d_uscar_hits);
-    if (eng->d_engram_cat)     (void)cudaFree(eng->d_engram_cat);
+    for (uint32_t s = 0u; s < QW4_CU_ENGRAM_RING_SLOTS; ++s) {
+        if (eng->d_engram_cat[s]) (void)cudaFree(eng->d_engram_cat[s]);
+    }
     if (eng->d_moe_scores)     (void)cudaFree(eng->d_moe_scores);
     if (eng->d_moe_topk_ids)   (void)cudaFree(eng->d_moe_topk_ids);
     if (eng->d_moe_topk_w)     (void)cudaFree(eng->d_moe_topk_w);
@@ -7682,14 +7701,16 @@ void scar_qw4_cuda_close(ScarQw4CudaEngine* eng) {
     if (eng->d_samp_cand_idx)  (void)cudaFree(eng->d_samp_cand_idx);
     if (eng->d_samp_cand_val)  (void)cudaFree(eng->d_samp_cand_val);
 
-    if (eng->engram_h2d_ev[0])    (void)cudaEventDestroy(eng->engram_h2d_ev[0]);
-    if (eng->engram_h2d_ev[1])    (void)cudaEventDestroy(eng->engram_h2d_ev[1]);
+    for (uint32_t s = 0u; s < QW4_CU_ENGRAM_RING_SLOTS; ++s) {
+        if (eng->engram_h2d_done_ev[s]) (void)cudaEventDestroy(eng->engram_h2d_done_ev[s]);
+        if (eng->engram_ple_done_ev[s]) (void)cudaEventDestroy(eng->engram_ple_done_ev[s]);
+        if (eng->h_pin_engram_cat[s])   (void)cudaFreeHost(eng->h_pin_engram_cat[s]);
+    }
     if (eng->h_pin_recent)        (void)cudaFreeHost(eng->h_pin_recent);
-    if (eng->h_pin_engram_cat[0]) (void)cudaFreeHost(eng->h_pin_engram_cat[0]);
-    if (eng->h_pin_engram_cat[1]) (void)cudaFreeHost(eng->h_pin_engram_cat[1]);
     if (eng->h_pin_sample_meta)   (void)cudaFreeHost(eng->h_pin_sample_meta);
     if (eng->h_pin_uscar_hits)    (void)cudaFreeHost(eng->h_pin_uscar_hits);
     if (eng->h_pin_sc_innov)      (void)cudaFreeHost(eng->h_pin_sc_innov);
+    if (eng->h2d_stream)          (void)cudaStreamDestroy(eng->h2d_stream);
     if (eng->stream)              (void)cudaStreamDestroy(eng->stream);
 
     scar_mmap_close(&eng->uscar_rw_mm);
@@ -7916,7 +7937,7 @@ int scar_qw4_cuda_step_token_ex(
             return -1;
         }
         size_t e_bytes = (size_t)eng->eng_reader.view.hdr.num_heads * (size_t)eng->eng_reader.view.hdr.row_dim * sizeof(float);
-        if (cudaMemcpyAsync(eng->d_engram_cat, eng->h_pin_engram_cat[0], e_bytes,
+        if (cudaMemcpyAsync(eng->d_engram_cat[0], eng->h_pin_engram_cat[0], e_bytes,
                             cudaMemcpyHostToDevice, eng->stream) != cudaSuccess) {
             return -1;
         }
@@ -7952,8 +7973,8 @@ int scar_qw4_cuda_step_token_ex(
         Qw4CudaLayer& ly = eng->layers[l];
 
         if (ly.has_ple) {
-            qw4_cu_launch_block_gemv(eng, ly.ple_key_proj, eng->d_engram_cat, eng->d_work_b);
-            qw4_cu_launch_block_gemv(eng, ly.ple_value_proj, eng->d_engram_cat, eng->d_work_c);
+            qw4_cu_launch_block_gemv(eng, ly.ple_key_proj, eng->d_engram_cat[0], eng->d_work_b);
+            qw4_cu_launch_block_gemv(eng, ly.ple_value_proj, eng->d_engram_cat[0], eng->d_work_c);
             ScarGpuEngramFuseParams fp = {};
             fp.d_model       = D;
             fp.hc_count      = eng->info.hc_count;
@@ -8195,7 +8216,8 @@ static int qw4_cu_prefill_chunk_async(
     uint32_t chunk_offset,
     uint32_t B,
     uint32_t engram_slot,
-    bool engram_ev_armed[2],
+    bool h2d_ev_armed[QW4_CU_ENGRAM_RING_SLOTS],
+    bool ple_ev_armed[QW4_CU_ENGRAM_RING_SLOTS],
     uint32_t cur_ple_hist[3],
     bool is_last_chunk,
     uint32_t step_flags,
@@ -8211,9 +8233,10 @@ static int qw4_cu_prefill_chunk_async(
     const uint32_t eos_id = eng->has_bpe ? eng->bpe_view.hdr.eos_id : 0u;
 
     if (eng->has_engram && eng->any_ple) {
-        /* Wait ONLY on the prior H2D copy of this ping-pong slot (never blocks GPU layer pipeline!) */
-        if (engram_ev_armed[engram_slot]) {
-            if (cudaEventSynchronize(eng->engram_h2d_ev[engram_slot]) != cudaSuccess) {
+        /* Wave S2 (B7): Dual-stream 2-slot Engram ring — host syncs ONLY on prior H2D completion
+         * on h2d_stream (zero 40-layer compute stall!); GPU-side anti-WAR waits for last PLE layer. */
+        if (h2d_ev_armed[engram_slot]) {
+            if (cudaEventSynchronize(eng->engram_h2d_done_ev[engram_slot]) != cudaSuccess) {
                 return -1;
             }
         }
@@ -8228,13 +8251,18 @@ static int qw4_cu_prefill_chunk_async(
         if (scar_qw4_decode_engram_reader_batch_f32(&eng->eng_reader, &step_h_all[0][0], B, h_slot) != 0) {
             return -1;
         }
-        if (cudaMemcpyAsync(eng->d_engram_cat, h_slot,
+        if (ple_ev_armed[engram_slot]) {
+            if (cudaStreamWaitEvent(eng->h2d_stream, eng->engram_ple_done_ev[engram_slot], 0) != cudaSuccess) {
+                return -1;
+            }
+        }
+        if (cudaMemcpyAsync(eng->d_engram_cat[engram_slot], h_slot,
                             (size_t)B * (size_t)e_dim * sizeof(float),
-                            cudaMemcpyHostToDevice, eng->stream) != cudaSuccess ||
-            cudaEventRecord(eng->engram_h2d_ev[engram_slot], eng->stream) != cudaSuccess) {
+                            cudaMemcpyHostToDevice, eng->h2d_stream) != cudaSuccess ||
+            cudaEventRecord(eng->engram_h2d_done_ev[engram_slot], eng->h2d_stream) != cudaSuccess) {
             return -1;
         }
-        engram_ev_armed[engram_slot] = true;
+        h2d_ev_armed[engram_slot] = true;
     } else {
         for (uint32_t b = 0u; b < B; ++b) {
             uint32_t step_h[3], next_h[3];
@@ -8250,14 +8278,27 @@ static int qw4_cu_prefill_chunk_async(
         qw4_cu_launch_embed_lookup(eng, 1u, 0u, batch_toks, B, eng->d_batch_h_state);
     }
 
-    /* 2. All layers batched across B tokens on the SINGLE stream (Zero-Sync!) */
+    /* 2. All layers batched across B tokens on compute stream (overlapped with h2d_stream Engram DMA!) */
+    bool waited_h2d = false;
     for (uint32_t l = 0u; l < eng->info.num_layers; ++l) {
         Qw4CudaLayer& ly = eng->layers[l];
 
         if (ly.has_ple) {
+            if (eng->has_engram && eng->any_ple && !waited_h2d) {
+                if (cudaStreamWaitEvent(eng->stream, eng->engram_h2d_done_ev[engram_slot], 0) != cudaSuccess) {
+                    return -1;
+                }
+                waited_h2d = true;
+            }
             const uint32_t pr = ly.ple_key_proj.rows;
-            qw4_cu_launch_block_gemm(eng, ly.ple_key_proj, eng->d_engram_cat, eng->d_work_b, B, pr);
-            qw4_cu_launch_block_gemm(eng, ly.ple_value_proj, eng->d_engram_cat, eng->d_work_c, B, D);
+            qw4_cu_launch_block_gemm(eng, ly.ple_key_proj, eng->d_engram_cat[engram_slot], eng->d_work_b, B, pr);
+            qw4_cu_launch_block_gemm(eng, ly.ple_value_proj, eng->d_engram_cat[engram_slot], eng->d_work_c, B, D);
+            if (eng->has_engram && eng->any_ple && l == eng->last_ple_layer) {
+                if (cudaEventRecord(eng->engram_ple_done_ev[engram_slot], eng->stream) != cudaSuccess) {
+                    return -1;
+                }
+                ple_ev_armed[engram_slot] = true;
+            }
             ScarGpuEngramFuseParams fp = {};
             fp.d_model       = D;
             fp.hc_count      = hc;
@@ -8551,15 +8592,17 @@ int scar_qw4_cuda_prefill_tokens(
     const bool final_skip_readout = ((step_flags & SCAR_QW4_STEP_SKIP_READOUT) != 0u);
     uint32_t cur_ple_hist[3];
     memcpy(cur_ple_hist, eng->ple_tok_hist, sizeof(cur_ple_hist));
-    bool engram_ev_armed[2] = { false, false };
+    bool h2d_ev_armed[QW4_CU_ENGRAM_RING_SLOTS] = {};
+    bool ple_ev_armed[QW4_CU_ENGRAM_RING_SLOTS] = {};
     uint32_t chunk_idx = 0u;
     uint32_t pos = 0u;
     bool ok = true;
     while (pos < count) {
         const uint32_t B = qw4_cu_host_min_u32((uint32_t)SCAR_QW4_PREFILL_MAX_BATCH, count - pos);
         const bool is_last_chunk = (pos + B >= count);
+        const uint32_t slot = chunk_idx & (QW4_CU_ENGRAM_RING_SLOTS - 1u);
         if (qw4_cu_prefill_chunk_async(
-                eng, token_ids + pos, pos, B, (chunk_idx & 1u), engram_ev_armed, cur_ple_hist,
+                eng, token_ids + pos, pos, B, slot, h2d_ev_armed, ple_ev_armed, cur_ple_hist,
                 is_last_chunk, step_flags, is_last_chunk ? out_last_logits_opt : nullptr) != 0) {
             ok = false;
             break;
@@ -8572,7 +8615,8 @@ int scar_qw4_cuda_prefill_tokens(
                qw4_cu_enqueue_telemetry_d2h(eng, final_skip_readout) != cudaSuccess)) {
         ok = false;
     }
-    /* Single prefill-boundary synchronization after all chunks finish on stream */
+    /* Non-short-circuiting prefill-boundary synchronization across BOTH h2d_stream and compute stream */
+    if (eng->h2d_stream != nullptr && cudaStreamSynchronize(eng->h2d_stream) != cudaSuccess) ok = false;
     if (cudaStreamSynchronize(eng->stream) != cudaSuccess) ok = false;
     if (!ok) {
         memcpy(eng->h_pin_recent, saved_recent, sizeof(saved_recent));

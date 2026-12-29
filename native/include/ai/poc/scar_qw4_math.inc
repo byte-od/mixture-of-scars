@@ -787,9 +787,9 @@ SCAR_M2E_FN int scar_core_qw4_bank_ctrl_has_q_gate(SCAR_M2E_U32 bank_ctrl_flags)
 SCAR_M2E_FN SCAR_M2E_U32 scar_core_qw4_bank_ctrl_clear_mask(SCAR_M2E_U32 bank_ctrl_flags) {
     return (bank_ctrl_flags >> (SCAR_M2E_U32)SCAR_QW4_SC_CTRL_CLEAR_SHIFT) & (SCAR_M2E_U32)0xFFu;
 }
-/* Wave 2G-1/2H-1/2H-2/2I-1/2I-2/2J-3 DRY: Upper bits [16..26] of ScarGpuQw4ScacheParams.bank_ctrl_flags for T_blk<=64 score precompute,
- * chunked SCache, pre-quantized Q_rot FP16, and sb==0-only Q15 reinforcement (0 ABI struct growth: bit 16 = pre_en,
- * bits [17..23] = sub_b / t_blk in [0..127], bit 24 = chunk_en, bit 25 = q_pre_f16, bit 26 = q15_only_sb0). */
+/* Wave 2G-1/2H-1/2H-2/2I-1/2I-2/2J-3/S2 DRY: Upper bits [16..26] of ScarGpuQw4ScacheParams.bank_ctrl_flags for
+ * T_blk<=64 score precompute, chunked SCache, pre-quantized Q_rot FP16, and exact per-draft Q15 stash (0 ABI growth:
+ * bit 16 = pre_en, bits [17..23] = sub_b / t_blk in [0..127], bit 24 = chunk_en, bit 25 = q_pre_f16, bit 26 = spec_q15_stash). */
 #define SCAR_QW4_SC_PRE_BLK                 64u
 #define SCAR_QW4_MAX_CHUNK_JOINT_SLOTS      (SCAR_QW4_MAX_JOINT_SLOTS + SCAR_QW4_SC_PRE_BLK)
 #define SCAR_QW4_SC_CTRL_PRE_EN_BIT         0x00010000u
@@ -797,7 +797,7 @@ SCAR_M2E_FN SCAR_M2E_U32 scar_core_qw4_bank_ctrl_clear_mask(SCAR_M2E_U32 bank_ct
 #define SCAR_QW4_SC_CTRL_PRE_SUB_MASK       0x7Fu
 #define SCAR_QW4_SC_CTRL_CHUNK_BIT          0x01000000u
 #define SCAR_QW4_SC_CTRL_Q_PRE_F16          0x02000000u
-#define SCAR_QW4_SC_CTRL_Q15_ONLY_SB0       0x04000000u
+#define SCAR_QW4_SC_CTRL_SPEC_Q15_STASH     0x04000000u
 #define SCAR_QW4_Q_PRE_F16_MIN_HD           4u
 #define SCAR_QW4_SO2_PREP_QPRE_F16_BIT      0x80000000u
 SCAR_M2E_FN SCAR_M2E_U32 scar_core_qw4_pack_sc_pre_ctrl(
@@ -821,8 +821,16 @@ SCAR_M2E_FN int scar_core_qw4_sc_pre_ctrl_chunk(SCAR_M2E_U32 bank_ctrl_flags) {
 SCAR_M2E_FN int scar_core_qw4_bank_ctrl_q_pre_f16(SCAR_M2E_U32 bank_ctrl_flags) {
     return ((bank_ctrl_flags & (SCAR_M2E_U32)SCAR_QW4_SC_CTRL_Q_PRE_F16) != (SCAR_M2E_U32)0u) ? 1 : 0;
 }
-SCAR_M2E_FN int scar_core_qw4_bank_ctrl_q15_only_sb0(SCAR_M2E_U32 bank_ctrl_flags) {
-    return ((bank_ctrl_flags & (SCAR_M2E_U32)SCAR_QW4_SC_CTRL_Q15_ONLY_SB0) != (SCAR_M2E_U32)0u) ? 1 : 0;
+SCAR_M2E_FN int scar_core_qw4_bank_ctrl_spec_q15_stash(SCAR_M2E_U32 bank_ctrl_flags) {
+    return ((bank_ctrl_flags & (SCAR_M2E_U32)SCAR_QW4_SC_CTRL_SPEC_Q15_STASH) != (SCAR_M2E_U32)0u) ? 1 : 0;
+}
+/* Wave S2 (B6.4): Per-KV-head uint32 word stride of lazy spec_verify Q15 draft stash
+ * [SCAR_QW4_SPEC_MAX_DRAFT, n_kv, rl + bmax + SCAR_QW4_SPEC_MAX_DRAFT] (sb >= 1 only;
+ * u < sb <= 8 -> u in [0..7]). Returns 0 on invalid/overflowing inputs (fail-closed). */
+SCAR_M2E_FN SCAR_M2E_U32 scar_core_qw4_spec_q15_head_stride(SCAR_M2E_U32 rl, SCAR_M2E_U32 bmax) {
+    if (rl == (SCAR_M2E_U32)0u || bmax == (SCAR_M2E_U32)0u) return (SCAR_M2E_U32)0u;
+    SCAR_M2E_U64 tot = (SCAR_M2E_U64)rl + (SCAR_M2E_U64)bmax + (SCAR_M2E_U64)SCAR_QW4_SPEC_MAX_DRAFT;
+    return (tot > (SCAR_M2E_U64)0xFFFFFFFFULL) ? (SCAR_M2E_U32)0u : (SCAR_M2E_U32)tot;
 }
 /* Wave 2J-3 / 2K-2 DRY: Single-source speculative draft horizon selector with positive 2-gram continuation consensus,
  * SSD MoE-LRU awareness, and EWMA rolling acceptance throttling (Component 7 m_8 / max_prob + vacuum guard). */

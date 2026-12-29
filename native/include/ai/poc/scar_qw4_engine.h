@@ -78,6 +78,7 @@ typedef struct {
     uint32_t hier_prune;       /* Reserved (0; retired in Wave 2C / Exp 6) */
     uint32_t biorth_fp16;      /* 1 iff 2^E-equilibrated FP16 Biorth K/V is active */
     uint32_t moe_lru_active;   /* Wave 2K-2: 1 iff SSD-streamed MoE S3-FIFO LRU is active (0 on Full-ZC / CPU / CUDA) */
+    uint32_t expects_engram;   /* Wave S2 (B6.2): 1 iff SCAR_QW4_FLAG_HAS_ENGRAM_EXT is set or any layer carries PLE tensors */
 } ScarQw4ModelInfo;
 
 typedef struct {
@@ -93,6 +94,7 @@ typedef struct {
     uint64_t batch_uscar_hits; /* Total .uscar v2 recall hits across all tokens in prefill batch (or == uscar_hits on 1-token step) */
     float    cap_margin_m8;    /* Wave 2D-3/2M-3: Exact top-8 Tsallis cap margin m_8 (always computed across C99/Metal/CUDA; 0.0-ULP logit invariance when auto_cap_gain == 0.0f) */
     uint32_t hier_pruned_blocks; /* Reserved (0; retired in Wave 2C / Exp 6) */
+    uint32_t spec_batched;     /* Wave S2 (B6.4): 1 iff produced by batched GPU speculative verify; 0 on sequential step / fallback */
 } ScarQw4StepMetrics;
 
 static inline void scar_qw4_default_engine_config(ScarQw4EngineConfig* cfg) {

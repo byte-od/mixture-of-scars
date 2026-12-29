@@ -358,7 +358,22 @@ static void test_gate_c2_to_c7_e2e(void) {
         C_CHECK(scar_qw4_cpu_get_info(cpu, &ic) == 0 && scar_qw4_cuda_get_info(gpu, &ig) == 0, "C2: get_info");
         C_CHECK(ic.d_model == ig.d_model && ic.num_layers == ig.num_layers &&
                 ic.vocab_size == ig.vocab_size && ic.has_engram == ig.has_engram &&
-                ic.has_uscar == ig.has_uscar, "C2: ModelInfo parity");
+                ic.expects_engram == 1u && ig.expects_engram == 1u &&
+                ic.has_uscar == ig.has_uscar, "C2: ModelInfo parity (incl. expects_engram)");
+
+        /* Wave S2: Verify expects_engram == 1u && has_engram == 0u when PLE container is opened without engram_path */
+        {
+            ScarQw4CudaEngine* gpu_noeng = NULL;
+            C_CHECK(scar_qw4_cuda_open(p_m1, NULL, p_bpe, NULL, &cfg, &gpu_noeng) == 0 && gpu_noeng != NULL,
+                    "C2: open CUDA PLE bundle without engram_path");
+            if (gpu_noeng != NULL) {
+                ScarQw4ModelInfo ig_ne;
+                C_CHECK(scar_qw4_cuda_get_info(gpu_noeng, &ig_ne) == 0 &&
+                        ig_ne.expects_engram == 1u && ig_ne.has_engram == 0u,
+                        "C2: CUDA expects_engram == 1u && has_engram == 0u without --engram");
+                scar_qw4_cuda_close(gpu_noeng);
+            }
+        }
 
         /* C7: Stats sanity */
         ScarQw4CudaStats st;
@@ -423,13 +438,13 @@ static void test_gate_c2_to_c7_e2e(void) {
                 "C3: restore readout params");
         C_CHECK(scar_qw4_cuda_clear_recent_tokens(gpu) == 0, "C3: clear_recent_tokens");
 
-        /* C4: Batched prefill_tokens (B=1, 7, 33, 133) vs sequential + atomic pre-validation */
+        /* C4: Batched prefill_tokens (B=1, 7, 33, 133, 520 -> 5 chunks exercising 2-slot dual-stream Engram ring wraps) */
         {
             uint32_t bad_toks[4] = { 1u, 2u, 3u, 128u }; /* tail >= vocab_size */
             C_CHECK(scar_qw4_cuda_prefill_tokens(gpu, bad_toks, 4u, SCAR_QW4_STEP_SKIP_READOUT, NULL, NULL) != 0,
                     "C4: atomic pre-validation rejects out-of-range tail token");
 
-            const uint32_t batch_lens[] = { 1u, 7u, 33u, 133u };
+            const uint32_t batch_lens[] = { 1u, 7u, 33u, 133u, 520u };
             for (size_t bi = 0u; bi < sizeof(batch_lens) / sizeof(batch_lens[0]); ++bi) {
                 uint32_t B = batch_lens[bi];
                 uint32_t* toks = (uint32_t*)malloc((size_t)B * sizeof(uint32_t));

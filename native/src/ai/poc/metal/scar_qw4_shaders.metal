@@ -6438,7 +6438,6 @@ kernel void k_qw4_scache_mh_update(
     uint sub_d    = max(sp.sub_d, 1u);
     uint h_kv_sub = max(sp.h_kv_sub, 1u);
     bool chunk_en  = (scar_core_qw4_sc_pre_ctrl_chunk(sp.bank_ctrl_flags) != 0);
-    bool drain_iq15 = chunk_en && (scar_core_qw4_bank_ctrl_q15_only_sb0(sp.bank_ctrl_flags) == 0);
     uint t_cnt     = chunk_en ? min(max(scar_core_qw4_sc_pre_ctrl_sub_b(sp.bank_ctrl_flags), 1u), (uint)SCAR_QW4_SC_PRE_BLK) : 1u;
 
     device float* qu_D          = d_work_sc + 0UL;
@@ -6925,7 +6924,7 @@ kernel void k_qw4_scache_mh_update(
         }
         for (uint hkv = tid; hkv < n_kv; hkv += tg_size) {
             uint init_q15 = 0u;
-            if (drain_iq15) {
+            if (chunk_en) {
                 ulong iq_idx = ulong(hkv) * ulong(SCAR_QW4_SC_PRE_BLK) + ulong(sb);
                 init_q15 = d_intra_q15[iq_idx];
                 d_intra_q15[iq_idx] = 0u;
@@ -8468,34 +8467,51 @@ inline bool msl_qw4_scache_load_active_set(
     return false;
 }
 
-/* Wave 2H-1/2H-2/2M-2 DRY: Single-source non-local Q15 attention reinforcement update (ring, biorth & intra-chunk [0..sb-1]!). */
+/* Wave 2H-1/2H-2/2M-2/S2 DRY: Single-source non-local Q15 attention reinforcement update (ring, biorth & intra-chunk [0..sb-1]!).
+ * When spec_q15_stash is true, d_intra_q15 ALREADY points to the pre-offset per-(sb-1, hkv) stash row inside d_spec_q15_stash
+ * [rl | bmax | SCAR_QW4_SPEC_MAX_DRAFT], reading ring_attn_q15[birth_off + gs] strictly READ-ONLY (0 live SCache writes for sb >= 1). */
 inline void msl_qw4_scache_add_q15_slot(
     uint j, float pr, uint q15_unit, uint rval_now, uint sink_cnt, uint bcnt, uint nb, uint kb, uint b_sub,
     bool bio_all_full, uint rl, uint hkv, uint bmax, int has_birth, uint birth_off, uint step_idx, uint cur_slot,
-    uint ring_age_extra, uint sb_chunk,
+    uint ring_age_extra, uint sb_chunk, bool spec_q15_stash,
     threadgroup const uint* s_boff, threadgroup const uint* s_brval, threadgroup const uint* s_bpref,
     device atomic_uint* ring_attn_q15, device atomic_uint* biorth_attn_q15, device atomic_uint* d_intra_q15
 ) {
     uint qv = scar_core_qw4_prob_to_q15_u32(pr, q15_unit);
     if (qv == 0u) return;
+    if (spec_q15_stash && d_intra_q15 == nullptr) return;
     if (j < rval_now) {
         uint gs = msl_qw4_map_ring_slot(j, nb, s_boff, s_brval);
+        if (gs >= rl) return;
         uint ring_age = (has_birth != 0)
             ? scar_core_qw4_ring_birth_age_u32(step_idx, atomic_load_explicit(&ring_attn_q15[ulong(birth_off) + ulong(gs)], memory_order_relaxed))
             : (scar_core_qw4_ring_age_u32(cur_slot, gs, rl) + ring_age_extra);
         uint q_scaled = scar_core_qw4_ring_age_scale_q15_u32(qv, ring_age);
         if (q_scaled > 0u) {
-            msl_atomic_sat_add_q15_u32(&ring_attn_q15[ulong(hkv) * ulong(rl) + ulong(gs)], q_scaled);
+            if (spec_q15_stash) {
+                msl_atomic_sat_add_q15_u32(&d_intra_q15[ulong(gs)], q_scaled);
+            } else {
+                msl_atomic_sat_add_q15_u32(&ring_attn_q15[ulong(hkv) * ulong(rl) + ulong(gs)], q_scaled);
+            }
         }
     } else if (j >= rval_now + sink_cnt && j < rval_now + sink_cnt + bcnt) {
         uint m_phys = msl_qw4_map_biorth_slot_pref(j - (rval_now + sink_cnt), kb, b_sub, bio_all_full, s_bpref);
-        msl_atomic_sat_add_q15_u32(&biorth_attn_q15[ulong(hkv) * ulong(bmax) + ulong(m_phys)], qv);
+        if (m_phys >= bmax) return;
+        if (spec_q15_stash) {
+            msl_atomic_sat_add_q15_u32(&d_intra_q15[ulong(rl) + ulong(m_phys)], qv);
+        } else {
+            msl_atomic_sat_add_q15_u32(&biorth_attn_q15[ulong(hkv) * ulong(bmax) + ulong(m_phys)], qv);
+        }
     } else if (d_intra_q15 != nullptr && j >= rval_now + sink_cnt + bcnt) {
-        uint u = j - (rval_now + sink_cnt + bcnt);
-        if (u < sb_chunk && u < (uint)SCAR_QW4_SC_PRE_BLK) {
+        uint u     = j - (rval_now + sink_cnt + bcnt);
+        uint u_cap = spec_q15_stash ? (uint)SCAR_QW4_SPEC_MAX_DRAFT : (uint)SCAR_QW4_SC_PRE_BLK;
+        if (u < sb_chunk && u < u_cap) {
             uint q_scaled = scar_core_qw4_ring_age_scale_q15_u32(qv, sb_chunk - u);
             if (q_scaled > 0u) {
-                msl_atomic_sat_add_q15_u32(&d_intra_q15[ulong(hkv) * ulong(SCAR_QW4_SC_PRE_BLK) + ulong(u)], q_scaled);
+                ulong dst_idx = spec_q15_stash
+                    ? (ulong(rl) + ulong(bmax) + ulong(u))
+                    : (ulong(hkv) * ulong(SCAR_QW4_SC_PRE_BLK) + ulong(u));
+                msl_atomic_sat_add_q15_u32(&d_intra_q15[dst_idx], q_scaled);
             }
         }
     }
@@ -8577,7 +8593,7 @@ inline void msl_qw4_scache_reg_tsallis15_accum(
     uint rval_now, uint sink_cnt, uint bcnt, uint nb, uint kb, uint b_sub, bool bio_all_full,
     uint hd, uint kv_dim, ulong kv_hoff, uint rl, uint hkv, uint bmax,
     bool is_fp16, bool is_bfp16, int has_birth, uint birth_off, uint kvexp_off,
-    uint step_eff, uint cur_slot_eff, uint ring_age_extra, uint sb_chunk,
+    uint step_eff, uint cur_slot_eff, uint ring_age_extra, uint sb_chunk, bool spec_q15_stash,
     threadgroup const uint* s_boff, threadgroup const uint* s_brval, threadgroup const uint* s_bpref,
     threadgroup float* s_red, threadgroup uint* s_ured,
     threadgroup ushort* s_cand_idx, threadgroup float* s_cand_val, threadgroup atomic_uint* s_v_slow_mask,
@@ -8633,7 +8649,7 @@ inline void msl_qw4_scache_reg_tsallis15_accum(
                     l_pns32 += p * sqrt(p);
                 }
                 msl_qw4_scache_add_q15_slot(sidx, p, q15_unit, rval_now, sink_cnt, bcnt, nb, kb, b_sub, bio_all_full,
-                                            rl, hkv, bmax, has_birth, birth_off, step_eff, cur_slot_eff, ring_age_extra, sb_chunk,
+                                            rl, hkv, bmax, has_birth, birth_off, step_eff, cur_slot_eff, ring_age_extra, sb_chunk, spec_q15_stash,
                                             s_boff, s_brval, s_bpref, ring_attn_q15, biorth_attn_q15, d_intra_q15);
             }
         }
@@ -8650,7 +8666,7 @@ inline void msl_qw4_scache_reg_tsallis15_accum(
                     l_pns32 += p * sqrt(p);
                 }
                 msl_qw4_scache_add_q15_slot(sidx, p, q15_unit, rval_now, sink_cnt, bcnt, nb, kb, b_sub, bio_all_full,
-                                            rl, hkv, bmax, has_birth, birth_off, step_eff, cur_slot_eff, ring_age_extra, sb_chunk,
+                                            rl, hkv, bmax, has_birth, birth_off, step_eff, cur_slot_eff, ring_age_extra, sb_chunk, spec_q15_stash,
                                             s_boff, s_brval, s_bpref, ring_attn_q15, biorth_attn_q15, d_intra_q15);
             }
         }
@@ -9081,7 +9097,7 @@ kernel void k_qw4_scache_mh_recall(
             s_cand_idx[0] = 0u;
             s_cand_val[0] = 1.0f;
             msl_qw4_scache_add_q15_slot(0u, 1.0f, q15_unit, rval_now, sink_cnt, bcnt, nb, kb, b_sub, bio_all_full,
-                                        rl, hkv, bmax, has_birth, birth_off, sp.step_idx, cur_slot, 0u, 0u,
+                                        rl, hkv, bmax, has_birth, birth_off, sp.step_idx, cur_slot, 0u, 0u, false,
                                         s_boff, s_brval, s_bpref, ring_attn_q15, biorth_attn_q15, nullptr);
         }
         for (uint w = tid; w < 32u; w += tg_size) atomic_store_explicit(&s_v_slow_mask[w], 0u, memory_order_relaxed);
@@ -9127,7 +9143,7 @@ kernel void k_qw4_scache_mh_recall(
                 rval_now, sink_cnt, bcnt, nb, kb, b_sub, bio_all_full,
                 hd, kv_dim, kv_hoff, rl, hkv, bmax,
                 is_fp16, is_bfp16, has_birth, birth_off, kvexp_off,
-                sp.step_idx, cur_slot, 0u, 0u,
+                sp.step_idx, cur_slot, 0u, 0u, false,
                 s_boff, s_brval, s_bpref, s_red, s_ured, s_cand_idx, s_cand_val, s_v_slow_mask,
                 ring_v, rv_u16, ring_attn_q15, sink_v, bv_h, bv_u16, bke_h, biorth_attn_q15, nullptr, nullptr,
                 yh, tid, lane, sg_id,
@@ -9176,7 +9192,7 @@ kernel void k_qw4_scache_mh_recall(
                     l_pns32 += pr * sqrt(pr);
                 }
                 msl_qw4_scache_add_q15_slot(j, pr, q15_unit, rval_now, sink_cnt, bcnt, nb, kb, b_sub, bio_all_full,
-                                            rl, hkv, bmax, has_birth, birth_off, sp.step_idx, cur_slot, 0u, 0u,
+                                            rl, hkv, bmax, has_birth, birth_off, sp.step_idx, cur_slot, 0u, 0u, false,
                                             s_boff, s_brval, s_bpref, ring_attn_q15, biorth_attn_q15, nullptr);
             }
         }
@@ -9280,8 +9296,12 @@ kernel void k_qw4_scache_mh_recall_chunk(
     uint kvexp_off = scar_core_qw4_ring_aux_kvexp_off(n_kv, rl, has_birth, has_tag ? 1 : 0);
     uint sink_cnt  = min(d_sc_meta[2], sink_len);
     uint evicted   = d_sc_meta[4];
-    uint q15_unit  = scar_core_qw4_q15_unit_u32(gqa_rep);
-    if (scar_core_qw4_bank_ctrl_q15_only_sb0(sp.bank_ctrl_flags) != 0 && sb != 0u) {
+    uint q15_unit      = scar_core_qw4_q15_unit_u32(gqa_rep);
+    bool spec_stash_en = (scar_core_qw4_bank_ctrl_spec_q15_stash(sp.bank_ctrl_flags) != 0);
+    uint q15_h_str     = spec_stash_en ? scar_core_qw4_spec_q15_head_stride(rl, bmax) : 0u;
+    bool stash_row     = spec_stash_en && (d_intra_q15 != nullptr) && (sb > 0u) &&
+                         (sb <= (uint)SCAR_QW4_SPEC_MAX_DRAFT) && (q15_h_str > 0u);
+    if (spec_stash_en && sb > 0u && !stash_row) {
         q15_unit = 0u;
     }
     uint q_stride  = has_qgate ? (2u * o_in) : o_in;
@@ -9300,6 +9320,9 @@ kernel void k_qw4_scache_mh_recall_chunk(
     threadgroup atomic_uint       s_v_slow_mask[32];                         /* 128 B */
 
     uint hkv = hq / gqa_rep;
+    device atomic_uint* q15_aux = spec_stash_en
+        ? (stash_row ? (d_intra_q15 + (ulong(sb - 1u) * ulong(n_kv) + ulong(hkv)) * ulong(q15_h_str)) : nullptr)
+        : d_intra_q15;
     uint rval_now = 0u;
     uint bcnt     = 0u;
     bool bio_all_full = false;
@@ -9399,9 +9422,9 @@ kernel void k_qw4_scache_mh_recall_chunk(
                 rval_now, sink_cnt, bcnt, nb, kb, b_sub, bio_all_full,
                 hd, kv_dim, kv_hoff, rl, hkv, bmax,
                 is_fp16, is_bfp16, has_birth, birth_off, kvexp_off,
-                step_sb, cur_slot_pre, 1u + sb, sb,
+                step_sb, cur_slot_pre, 1u + sb, sb, stash_row,
                 s_boff, s_brval, s_bpref, s_red, s_ured, s_cand_idx, s_cand_val, s_v_slow_mask,
-                ring_v, rv_u16, ring_attn_q15, sink_v, bv_h, bv_u16, bke_h, biorth_attn_q15, d_intra_q15, v_chunk,
+                ring_v, rv_u16, ring_attn_q15, sink_v, bv_h, bv_u16, bke_h, biorth_attn_q15, q15_aux, v_chunk,
                 yh, tid, lane, sg_id,
                 tau, inv_p, uval, use_tie, p_ns, p_ns_32);
         } else {
@@ -9468,8 +9491,8 @@ kernel void k_qw4_scache_mh_recall_chunk(
                                 l_pns32 += pr * sqrt(pr);
                             }
                             msl_qw4_scache_add_q15_slot(j, pr, q15_unit, rval_now, sink_cnt, bcnt, nb, kb, b_sub, bio_all_full,
-                                                        rl, hkv, bmax, has_birth, birth_off, step_sb, cur_slot_pre, 1u + sb, sb,
-                                                        s_boff, s_brval, s_bpref, ring_attn_q15, biorth_attn_q15, d_intra_q15);
+                                                        rl, hkv, bmax, has_birth, birth_off, step_sb, cur_slot_pre, 1u + sb, sb, stash_row,
+                                                        s_boff, s_brval, s_bpref, ring_attn_q15, biorth_attn_q15, q15_aux);
                             s_cand_idx[t_nz] = ushort(j);
                             s_cand_val[t_nz] = pr;
                             t_nz++;
@@ -9536,6 +9559,49 @@ kernel void k_qw4_scache_mh_recall_chunk(
     msl_qw4_scache_apply_wfast_gist(evicted, p_ns, p_ns_32, hd, sub_d, blk_per_h, hkv,
                                     q_raw + ulong(sb) * ulong(q_stride) + ulong(hq) * ulong(hd),
                                     w_fast, yh, s_qtmp, s_red, s_ured, tid, tg_size);
+}
+
+/* Kernel QW4-6q (Wave S2 B6.4): Commutative-monoid Q15 commit for accepted speculative drafts sb in [1..n_acc-1]
+ * (0 B TG SRAM, 0 barriers, skipped entirely on n_acc == 1; folds d_spec_q15[0..n_acc-2] into ring_attn_q15,
+ * biorth_attn_q15, and d_intra_q15[hkv * 64 + u] BEFORE serial 6a+6b runs -> 0-ULP parity with chunked prefill!). */
+kernel void k_qw4_scache_spec_q15_commit(
+    constant ScarGpuQw4ScacheParams& sp [[buffer(0)]],
+    device const uint* d_spec_q15       [[buffer(1)]],
+    device uint*       ring_attn_q15    [[buffer(2)]],
+    device uint*       biorth_attn_q15  [[buffer(3)]],
+    device uint*       d_intra_q15      [[buffer(4)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    uint n_kv  = max(sp.n_kv_heads, 1u);
+    uint rl    = min(max(sp.ring_len, 1u), (uint)SCAR_QW4_MAX_RING_LEN);
+    uint bmax  = min(max(sp.biorth_slots, 1u), (uint)SCAR_QW4_MAX_BIORTH_TOTAL_SLOTS);
+    uint n_acc = min(scar_core_qw4_sc_pre_ctrl_sub_b(sp.bank_ctrl_flags), (uint)SCAR_QW4_SPEC_MAX_BATCH);
+    uint h_str = scar_core_qw4_spec_q15_head_stride(rl, bmax);
+    uint hkv   = gid.y;
+    uint idx   = gid.x;
+    if (n_acc <= 1u || h_str == 0u || hkv >= n_kv || idx >= h_str) return;
+
+    uint  n_draft = n_acc - 1u;
+    ulong sb_str  = ulong(n_kv) * ulong(h_str);
+    ulong h_off   = ulong(hkv) * ulong(h_str) + ulong(idx);
+    uint  acc     = 0u;
+    for (uint s = 0u; s < n_draft; ++s) {
+        acc = scar_core_qw4_q15_sat_add_u32(acc, d_spec_q15[ulong(s) * sb_str + h_off]);
+    }
+    if (idx < rl) {
+        if (acc > 0u) {
+            ulong off = ulong(hkv) * ulong(rl) + ulong(idx);
+            ring_attn_q15[off] = scar_core_qw4_q15_sat_add_u32(ring_attn_q15[off], acc);
+        }
+    } else if (idx < rl + bmax) {
+        if (acc > 0u) {
+            ulong off = ulong(hkv) * ulong(bmax) + ulong(idx - rl);
+            biorth_attn_q15[off] = scar_core_qw4_q15_sat_add_u32(biorth_attn_q15[off], acc);
+        }
+    } else {
+        uint u = idx - (rl + bmax);
+        d_intra_q15[ulong(hkv) * ulong(SCAR_QW4_SC_PRE_BLK) + ulong(u)] = (u < n_acc) ? acc : 0u;
+    }
 }
 
 /* Single-source per-stream PLE/Engram RMS + 2^E gate + gv + norm_conv helper (shared by B <= 1 and B > 1 Phase 1). */

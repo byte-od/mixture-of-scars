@@ -252,8 +252,9 @@ struct SCAR_MTL_INTERNAL ScarQw4MetalEngine {
     id<MTLComputePipelineState> pso_scache_update        = nil;
     id<MTLComputePipelineState> pso_scache_biorth        = nil;
     id<MTLComputePipelineState> pso_scache_score_precomp = nil;
-    id<MTLComputePipelineState> pso_scache_recall        = nil;
-    id<MTLComputePipelineState> pso_scache_recall_chunk  = nil;
+    id<MTLComputePipelineState> pso_scache_recall           = nil;
+    id<MTLComputePipelineState> pso_scache_recall_chunk     = nil;
+    id<MTLComputePipelineState> pso_scache_spec_q15_commit  = nil;
     id<MTLComputePipelineState> pso_engram_fuse          = nil;
     id<MTLComputePipelineState> pso_elem_op              = nil;
     id<MTLComputePipelineState> pso_sample_s1            = nil;
@@ -399,6 +400,7 @@ struct SCAR_MTL_INTERNAL ScarQw4MetalEngine {
         std::vector<NSUInteger> dn_b_off;
         std::vector<NSUInteger> sc_k_off;
         std::vector<NSUInteger> sc_v_off;
+        std::vector<NSUInteger> sc_q15_off;
         std::vector<NSUInteger> ple_conv_off;
         std::vector<NSUInteger> ple_k_off;
         id<MTLBuffer>           d_dn_state_shadow    = nil;
@@ -408,6 +410,7 @@ struct SCAR_MTL_INTERNAL ScarQw4MetalEngine {
         id<MTLBuffer>           d_dn_b_stash         = nil;
         id<MTLBuffer>           d_sc_k_stash         = nil;
         id<MTLBuffer>           d_sc_v_stash         = nil;
+        id<MTLBuffer>           d_spec_q15_stash     = nil;
         id<MTLBuffer>           d_ple_conv_shadow    = nil;
         id<MTLBuffer>           d_ple_k_stash        = nil;
         id<MTLBuffer>           d_spec_logits        = nil;
@@ -416,11 +419,11 @@ struct SCAR_MTL_INTERNAL ScarQw4MetalEngine {
         void clear() {
             d_dn_state_shadow = nil; d_dn_conv_shadow = nil;
             d_dn_qkv_stash = nil; d_dn_a_stash = nil; d_dn_b_stash = nil;
-            d_sc_k_stash = nil; d_sc_v_stash = nil;
+            d_sc_k_stash = nil; d_sc_v_stash = nil; d_spec_q15_stash = nil;
             d_ple_conv_shadow = nil; d_ple_k_stash = nil;
             d_spec_logits = nil; d_spec_recent_tokens = nil; d_spec_sample_meta = nil;
             dn_state_off.clear(); dn_conv_off.clear(); dn_qkv_off.clear(); dn_a_off.clear(); dn_b_off.clear();
-            sc_k_off.clear(); sc_v_off.clear(); ple_conv_off.clear(); ple_k_off.clear();
+            sc_k_off.clear(); sc_v_off.clear(); sc_q15_off.clear(); ple_conv_off.clear(); ple_k_off.clear();
             initialized = false;
         }
     } spec_arena;

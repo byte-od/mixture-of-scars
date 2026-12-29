@@ -17383,13 +17383,17 @@ static int test_gate38_wave2j3_speculative_decode_c99(void) {
         CHECK_TRUE(scar_qw4_live_think_router_step_spec(
                        &rt, &ops, ops.get_bpe(ops.ctx), dr, 4u, 6u, gt_in[0], NULL, 0u, NULL,
                        stepped_toks, stepped_m, &n_st, &st_s) == 0 &&
-                   n_st >= 2u && st_s.spec_rounds == 1ULL && st_s.accepted_drafts == (uint64_t)(n_st - 1u),
-                   "Gate 38d: router_step_spec accepted drafted tokens");
+                   n_st >= 2u && stepped_m[0].spec_batched == 0u &&
+                   st_s.spec_rounds == 0ULL && st_s.seq_fallback_rounds == 1ULL &&
+                   st_s.fallback_steps == (uint64_t)n_st && st_s.accepted_drafts == 0ULL,
+                   "Gate 38d: CPU sequential spec_verify reports honest seq_fallback telemetry");
         /* rem_gen_budget == 1 MUST fall back to 1-token step (never overstep max_tokens!) */
+        const uint64_t prev_fb = st_s.fallback_steps;
         CHECK_TRUE(scar_qw4_live_think_router_step_spec(
                        &rt, &ops, ops.get_bpe(ops.ctx), dr, 4u, 1u, stepped_m[n_st - 1u].chosen_token,
                        NULL, 0u, &stepped_m[n_st - 1u], stepped_toks, stepped_m, &n_st, &st_s) == 0 &&
-                   n_st == 1u && st_s.fallback_steps == 1ULL,
+                   n_st == 1u && st_s.fallback_steps == prev_fb + 1ULL &&
+                   st_s.seq_fallback_rounds == 1ULL,
                    "Gate 38d: rem_gen_budget==1 must fall back to 1-token step");
 
         scar_qw4_token_drafter_destroy(dr);
@@ -18689,6 +18693,7 @@ static int gate41_mock_spec_verify(
         out_metrics[i].max_prob      = 0.95f;
         out_metrics[i].cap_margin_m8 = 2.0f;
         out_metrics[i].delta_bytes   = 0;
+        out_metrics[i].spec_batched  = 1u;
     }
     *out_n_accepted = n_acc;
     return 0;
@@ -19057,11 +19062,12 @@ static int test_gate41_wave2k2_gemv_hc4_engram_batch_and_spec_consensus(void) {
             uint32_t stoks[SCAR_QW4_SPEC_MAX_BATCH];
             ScarQw4StepMetrics smets[SCAR_QW4_SPEC_MAX_BATCH];
             uint32_t n_st = 0u;
-            ScarQw4SpecStats st = { 0ULL, 0ULL, 0ULL, 0ULL };
+            ScarQw4SpecStats st = { 0ULL, 0ULL, 0ULL, 0ULL, 0ULL };
             CHECK_TRUE(scar_qw4_live_think_router_step_spec(
                            &srt, &sops, NULL, d_auto, 8u, 32u, 7u, (const uint8_t*)"x", 1u, &hi_m,
-                           stoks, smets, &n_st, &st) == 0 && n_st == 1u,
-                       "Gate 41d: step_spec round");
+                           stoks, smets, &n_st, &st) == 0 && n_st == 1u &&
+                       st.spec_rounds == 1ULL && st.seq_fallback_rounds == 0ULL,
+                       "Gate 41d: step_spec batched round");
             /* Restore 6-gram suffix for next round */
             const uint32_t suf[5] = { 2u, 3u, 4u, 5u, 6u };
             scar_qw4_token_drafter_push_batch(d_auto, suf, 5u);
@@ -22057,6 +22063,97 @@ static int test_gate53_wave_s1_scache_precision_surgery(void) {
     return 0;
 }
 
+/* ============================================================================
+ * Gate 54: Wave S2 — Exact SPEC_Q15_STASH Helpers, expects_engram Discovery,
+ *          Honest spec_batched Telemetry & Decoupled Think Cycle Brake
+ * ============================================================================ */
+static int test_gate54_wave_s2_sane_defaults_spec_q15_and_engram(void) {
+    /* 54a: SPEC_Q15_STASH bit-26 helper + overflow-safe 64-bit head stride */
+    CHECK_TRUE(SCAR_QW4_SC_CTRL_SPEC_Q15_STASH == 0x04000000u &&
+               scar_core_qw4_bank_ctrl_spec_q15_stash(0u) == 0 &&
+               scar_core_qw4_bank_ctrl_spec_q15_stash(SCAR_QW4_SC_CTRL_SPEC_Q15_STASH) == 1 &&
+               scar_core_qw4_bank_ctrl_spec_q15_stash(SCAR_QW4_SC_CTRL_CHUNK_BIT | SCAR_QW4_SC_CTRL_SPEC_Q15_STASH) == 1,
+               "Gate 54a: SCAR_QW4_SC_CTRL_SPEC_Q15_STASH bit-26 contract");
+    CHECK_TRUE(scar_core_qw4_spec_q15_head_stride(0u, 16u) == 0u &&
+               scar_core_qw4_spec_q15_head_stride(32u, 0u) == 0u &&
+               scar_core_qw4_spec_q15_head_stride(0u, 0u) == 0u &&
+               scar_core_qw4_spec_q15_head_stride(UINT32_MAX, 1u) == 0u &&
+               scar_core_qw4_spec_q15_head_stride(UINT32_MAX - (uint32_t)SCAR_QW4_SPEC_MAX_DRAFT, 1u) == 0u &&
+               scar_core_qw4_spec_q15_head_stride(128u, 16u) == (128u + 16u + (uint32_t)SCAR_QW4_SPEC_MAX_DRAFT) &&
+               scar_core_qw4_spec_q15_head_stride((uint32_t)SCAR_QW4_MAX_RING_LEN, (uint32_t)SCAR_QW4_MAX_BIORTH_TOTAL_SLOTS) ==
+                   ((uint32_t)SCAR_QW4_MAX_RING_LEN + (uint32_t)SCAR_QW4_MAX_BIORTH_TOTAL_SLOTS + (uint32_t)SCAR_QW4_SPEC_MAX_DRAFT),
+               "Gate 54a: scar_core_qw4_spec_q15_head_stride valid + zero/overflow fail-closed");
+
+    /* 54b: expects_engram discovery on PLE vs non-PLE SCARQW41 containers (with and without --engram) + spec_batched==0 on CPU */
+    {
+        const unsigned long pid54 = (unsigned long)getpid();
+        char pm_ple[512], pe_ple[512], pb_ple[512], pm_nople[512];
+        CHECK_TRUE(scar_fmt_tmp_path(pm_ple,   sizeof(pm_ple),   "scar_g54_ple_%lu.qw4.scar",   pid54) == 0 &&
+                   scar_fmt_tmp_path(pe_ple,   sizeof(pe_ple),   "scar_g54_ple_%lu.eng.scar",   pid54) == 0 &&
+                   scar_fmt_tmp_path(pb_ple,   sizeof(pb_ple),   "scar_g54_ple_%lu.bpe.scar",   pid54) == 0 &&
+                   scar_fmt_tmp_path(pm_nople, sizeof(pm_nople), "scar_g54_nople_%lu.qw4.scar", pid54) == 0,
+                   "Gate 54b: tmp paths");
+        (void)unlink(pm_ple); (void)unlink(pe_ple); (void)unlink(pb_ple); (void)unlink(pm_nople);
+        CHECK_TRUE(scar_test_qw4_build_full_fixture(pm_ple, pe_ple, pb_ple, NULL, NULL) == 0 &&
+                   scar_test_qw4_build_active_pareto_v3_fixture(pm_nople, NULL, NULL) == 0,
+                   "Gate 54b: build PLE & non-PLE fixtures");
+
+        ScarQw4EngineConfig c54;
+        scar_qw4_default_engine_config(&c54);
+        c54.ring_len = 16u; c54.sink_len = 2u; c54.biorth_slots = 8u;
+
+        ScarQw4CpuEngine *e_no_eng = NULL, *e_with_eng = NULL, *e_no_ple = NULL;
+        CHECK_TRUE(scar_qw4_cpu_open(pm_ple,   NULL,   pb_ple, NULL, &c54, &e_no_eng)   == 0 && e_no_eng   != NULL &&
+                   scar_qw4_cpu_open(pm_ple,   pe_ple, pb_ple, NULL, &c54, &e_with_eng) == 0 && e_with_eng != NULL &&
+                   scar_qw4_cpu_open(pm_nople, NULL,   NULL,   NULL, &c54, &e_no_ple)   == 0 && e_no_ple   != NULL,
+                   "Gate 54b: open PLE (without/with engram) and non-PLE CPU engines");
+        ScarQw4ModelInfo i_ne, i_we, i_np;
+        memset(&i_ne, 0, sizeof(i_ne));
+        memset(&i_we, 0, sizeof(i_we));
+        memset(&i_np, 0, sizeof(i_np));
+        CHECK_TRUE(scar_qw4_cpu_get_info(e_no_eng,   &i_ne) == 0 && i_ne.expects_engram == 1u && i_ne.has_engram == 0u &&
+                   scar_qw4_cpu_get_info(e_with_eng, &i_we) == 0 && i_we.expects_engram == 1u && i_we.has_engram == 1u &&
+                   scar_qw4_cpu_get_info(e_no_ple,   &i_np) == 0 && i_np.expects_engram == 0u && i_np.has_engram == 0u,
+                   "Gate 54b: expects_engram == 1 iff PLE/ENGRAM_EXT present; 0 on non-PLE container");
+
+        /* Confirm step_token_ex explicitly zeros spec_batched (even if caller passes pre-dirtied struct!) */
+        ScarQw4StepMetrics dirty_m;
+        memset(&dirty_m, 0xA5, sizeof(dirty_m));
+        CHECK_TRUE(scar_qw4_cpu_step_token_ex(e_no_eng, 3u, 0u, NULL, &dirty_m) == 0 &&
+                   dirty_m.spec_batched == 0u && dirty_m.delta_bytes == 0,
+                   "Gate 54b: CPU step_token_ex explicitly clears spec_batched == 0");
+
+        scar_qw4_cpu_close(e_no_ple);
+        scar_qw4_cpu_close(e_with_eng);
+        scar_qw4_cpu_close(e_no_eng);
+        (void)unlink(pm_ple); (void)unlink(pe_ple); (void)unlink(pb_ple); (void)unlink(pm_nople);
+    }
+
+    /* 54c: Decoupled think_cycle_brake on ScarQw4LiveThinkRouter (fires MDL cycle brake independently of reactive_anti_loop!) */
+    {
+        ScarQw4RingBankRoles roles;
+        memset(&roles, 0xFF, sizeof(roles));
+        roles.ctx_bank = 0u;
+        ScarQw4LiveThinkRouter rt_on, rt_off;
+        scar_qw4_live_think_router_init(&rt_on,  &roles, 1);
+        scar_qw4_live_think_router_init(&rt_off, &roles, 1);
+        scar_qw4_live_think_router_configure_brake(&rt_on,  0u, 1, 1); /* think_cycle_brake=1, budget=0 */
+        scar_qw4_live_think_router_configure_brake(&rt_off, 0u, 0, 1); /* think_cycle_brake=0, budget=0 */
+        (void)scar_qw4_live_think_router_advance(&rt_on,  (const uint8_t*)SCAR_QW4_THINK_OPEN_TAG, SCAR_QW4_THINK_OPEN_TAG_LEN, NULL);
+        (void)scar_qw4_live_think_router_advance(&rt_off, (const uint8_t*)SCAR_QW4_THINK_OPEN_TAG, SCAR_QW4_THINK_OPEN_TAG_LEN, NULL);
+        int fired_on = 0, fired_off = 0;
+        for (uint32_t i = 0u; i < 16u; ++i) {
+            if (scar_qw4_live_think_router_check_brake(&rt_on,  42u)) fired_on  = 1;
+            if (scar_qw4_live_think_router_check_brake(&rt_off, 42u)) fired_off = 1;
+        }
+        CHECK_TRUE(fired_on == 1 && fired_off == 0,
+                   "Gate 54c: think_cycle_brake triggers MDL cycle brake independently without prose repulsion");
+    }
+
+    printf("[PASS] Gate 54: Wave S2 Exact SPEC_Q15_STASH Helpers, expects_engram Discovery, Honest Telemetry & Decoupled Think Brake\n");
+    return 0;
+}
+
 int main(void) {
     printf("=== Sovereign Native C99/C11 Phase 0 & Phase 4 Verification Suite ===\n");
     if (test_gate1_math_2e_and_tsallis() != 0) return 1;
@@ -22112,6 +22209,7 @@ int main(void) {
     if (test_gate51_wave_u2c1_e8h_14b_pure() != 0) return 1;
     if (test_gate52_wave2c_v1_v2_v3_boundary_and_active_pareto_e2e() != 0) return 1;
     if (test_gate53_wave_s1_scache_precision_surgery() != 0) return 1;
-    printf("=== ALL 53 SOVEREIGN C99 PHASE 0 & PHASE 4 GATES PASSED 100%% ===\n");
+    if (test_gate54_wave_s2_sane_defaults_spec_q15_and_engram() != 0) return 1;
+    printf("=== ALL 54 SOVEREIGN C99 PHASE 0 & PHASE 4 GATES PASSED 100%% ===\n");
     return 0;
 }

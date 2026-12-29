@@ -1,6 +1,6 @@
 # Catálogo DRY — PoC Qwen4 (Paper 2b) — `scar_qw4_engine.h`, `scar_qw4_agent.h` & `scar_qw4_tool_common.h`
 
-> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `POC3`** · **`224` Estado 1 + `4` Estado 2 = `228` símbolos (`0` Estado 3)**
+> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `POC3`** · **`225` Estado 1 + `4` Estado 2 = `229` símbolos (`0` Estado 3)**
 
 ### Estado 1 — Canônico Compartilhado (`>= 2` usos ativos)
 
@@ -215,6 +215,7 @@
 | `scar_qw4_tool_effective_ring_len` | `native/tools/poc/scar_qw4_tool_common.h` | C/C++ | Resolvedor único de `ring_len` efetivo CLI (`512u` single / `1280u` multi-banco aditivo / preservação de override explícito) |
 | `scar_qw4_tool_sync_prefix_after_uscar` | `native/tools/poc/scar_qw4_tool_common.h` | C/C++ | Sincronização única pós-mutação `.uscar v2` (`purge` + `uscar_epoch` + `reset_engine_state` opcional) |
 | `scar_qw4_tool_run_auto_rrr_drain` | `native/tools/poc/scar_qw4_tool_common.h` | C/C++ | Orquestrador fail-closed único de dreno `--auto-rrr` (`Biorth -> .uscar v2`) + sincronização de `ScarQw4PrefixCache` (compartilhado por `scar_qw4_infer.c` e `scar_qw4_serve.c`) |
+| `SCAR_QW4_DEFAULT_SERVE_THINK_BUDGET` | `native/tools/poc/scar_qw4_tool_common.h` | C/C++ | Orçamento padrão `2048u` tokens de `<think>` em `scar-qw4-serve` (compartilhado por `scar_qw4_tool_print_common_opts` e `scar_qw4_serve.c`) |
 | `scar_qw4_prefix_cache_put` | `native/include/ai/poc/scar_qw4_agent.h` | C/C++ | Inserção LRU RAM+disco `is_root=0` em `ScarQw4PrefixCache` |
 | `ScarQw4TokenDrafter` | `native/include/ai/poc/scar_qw4_agent.h` | C/C++ | Índice rolling dual-hash `O(1)` (`896 KiB`, `prev2` + cadeia 4-hop `prev4`) sem modelo draft |
 | `ScarQw4SpecStats` | `native/include/ai/poc/scar_qw4_agent.h` | C/C++ | Telemetria especulativa |

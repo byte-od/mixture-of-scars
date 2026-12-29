@@ -31,6 +31,9 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+/* Wave S2 (B6.1): Single-source default <think> token budget for scar-qw4-serve (overridable via --think-budget 0|<N>). */
+#define SCAR_QW4_DEFAULT_SERVE_THINK_BUDGET 2048u
+
 typedef struct {
     const char*         model_path;
     const char*         engram_path;
@@ -55,6 +58,8 @@ typedef struct {
     int                 auto_rrr_drain;
     int                 biorth_buckets_set;
     int                 ring_len_set;
+    int                 think_cycle_brake;
+    int                 ring_elastic_set;
 } ScarQw4ToolOpts;
 
 /* Wave 2M-2 DRY: Single-source effective CLI ring_len. Preserves exact 512 default for single-bank & explicit
@@ -73,16 +78,22 @@ static inline uint32_t scar_qw4_tool_effective_ring_len(const ScarQw4ToolOpts* o
 static inline void scar_qw4_tool_opts_init(ScarQw4ToolOpts* o) {
     memset(o, 0, sizeof(*o));
     scar_qw4_default_engine_config(&o->cfg);
-    /* Single-source CLI defaults: fast header/Law-1 open (full multi-GB payload CRC opt-in via --verify-crc)
-     * and high-horizon SCache + persistent SCARQW4P stride defaults (library defaults remain untouched). */
-    o->cfg.verify_crc     = 0;
-    o->cfg.ring_len       = SCAR_QW4_DEFAULT_CLI_RING_LEN;
-    o->cfg.biorth_slots   = SCAR_QW4_DEFAULT_CLI_BIORTH_SLOTS;
-    o->backend_str        = "auto";
-    o->disk_cache_entries = 16u;
-    o->disk_cache_mb      = 4096u;
-    o->prefix_stride      = SCAR_QW4_DEFAULT_PREFIX_STRIDE;
-    o->temp               = 1.0f;
+    /* Single-source CLI defaults (Wave S2 B6.1): fast header/Law-1 open (full multi-GB payload CRC opt-in via
+     * --verify-crc), high-horizon 2^E FP16 + Elastic SCache (proven live to rescue 2.6K NIAH & save -15.7 MB state),
+     * and decoupled <think> MDL cycle brake ON by default (library scar_qw4_default_engine_config remains untouched!). */
+    o->cfg.verify_crc         = 0;
+    o->cfg.ring_len           = SCAR_QW4_DEFAULT_CLI_RING_LEN;
+    o->cfg.biorth_slots       = SCAR_QW4_DEFAULT_CLI_BIORTH_SLOTS;
+    o->cfg.ring_fp16          = 1;
+    o->cfg.biorth_fp16        = 1;
+    o->cfg.ring_elastic       = 1;
+    o->cfg.reactive_anti_loop = 0;
+    o->think_cycle_brake      = 1;
+    o->backend_str            = "auto";
+    o->disk_cache_entries     = 16u;
+    o->disk_cache_mb          = 4096u;
+    o->prefix_stride          = SCAR_QW4_DEFAULT_PREFIX_STRIDE;
+    o->temp                   = 1.0f;
 }
 
 /* Returns 1 if flag matched & parsed, 0 if not a common flag, -1 on parse error. */
@@ -241,10 +252,18 @@ static inline int scar_qw4_tool_parse_common_opt(
         }
     } else if (strcmp(a, "--ring-fp16") == 0) {
         o->cfg.ring_fp16 = 1;
+    } else if (strcmp(a, "--no-ring-fp16") == 0) {
+        o->cfg.ring_fp16 = 0;
     } else if (strcmp(a, "--biorth-fp16") == 0) {
         o->cfg.biorth_fp16 = 1;
+    } else if (strcmp(a, "--no-biorth-fp16") == 0) {
+        o->cfg.biorth_fp16 = 0;
     } else if (strcmp(a, "--ring-elastic") == 0) {
         o->cfg.ring_elastic = 1;
+        o->ring_elastic_set = 1;
+    } else if (strcmp(a, "--no-ring-elastic") == 0) {
+        o->cfg.ring_elastic = 0;
+        o->ring_elastic_set = 1;
     } else if (strcmp(a, "--hier-prune") == 0) {
         fprintf(stderr, "%s --hier-prune was retired in v3 (Exp 6: -7.5%% decode regression)\n", prog_tag);
         return -1;
@@ -256,6 +275,12 @@ static inline int scar_qw4_tool_parse_common_opt(
         }
     } else if (strcmp(a, "--reactive-anti-loop") == 0) {
         o->cfg.reactive_anti_loop = 1;
+    } else if (strcmp(a, "--no-reactive-anti-loop") == 0) {
+        o->cfg.reactive_anti_loop = 0;
+    } else if (strcmp(a, "--think-cycle-brake") == 0) {
+        o->think_cycle_brake = 1;
+    } else if (strcmp(a, "--no-think-cycle-brake") == 0) {
+        o->think_cycle_brake = 0;
     } else if (strcmp(a, "--think-budget") == 0) {
         if (++(*io_idx) >= argc ||
             scar_cli_parse_u32_bounded(prog_tag, "--think-budget", argv[*io_idx],
@@ -344,14 +369,29 @@ static inline int scar_qw4_tool_open_engine(
     if (!o->biorth_buckets_set && cfg.biorth_buckets <= 1u) {
         cfg.biorth_buckets = scar_core_qw4_auto_biorth_buckets(cfg.biorth_slots);
     }
-    if (o->ring_profile != SCAR_QW4_RING_PROFILE_SINGLE) {
-        if (scar_qw4_apply_ring_profile(&cfg, o->ring_profile) != 0) {
-            fprintf(stderr, "%s --ring-profile incompatible with --ring-len=%u / --sink-len=%u\n",
-                    prog_tag, cfg.ring_len, cfg.sink_len);
+    cfg.inv_temp = scar_qw4_map_temp_to_tsallis_inv_temp(o->temp);
+    if (scar_qw4_apply_ring_profile(&cfg, o->ring_profile) != 0) {
+        /* Wave S2 (B6.1): If default --ring-elastic fails only because of a small explicit --ring-len,
+         * probe a non-elastic copy atomically (including full validate_engine_config) before auto-disabling;
+         * explicit --ring-elastic remains strictly Law-10 fail-closed! */
+        int auto_disabled_elastic = 0;
+        if (!o->ring_elastic_set && cfg.ring_elastic != 0 && cfg.ring_len >= SCAR_QW4_MIN_RING_LEN) {
+            ScarQw4EngineConfig probe = cfg;
+            probe.ring_elastic = 0;
+            if (scar_qw4_apply_ring_profile(&probe, o->ring_profile) == 0 &&
+                scar_qw4_validate_engine_config(&probe, &probe) == 0) {
+                cfg = probe;
+                auto_disabled_elastic = 1;
+                fprintf(stderr, "%s note: auto-disabling default --ring-elastic for small --ring-len=%u\n",
+                        prog_tag, cfg.ring_len);
+            }
+        }
+        if (!auto_disabled_elastic) {
+            fprintf(stderr, "%s --ring-profile incompatible with --ring-len=%u / --sink-len=%u / --ring-elastic=%d\n",
+                    prog_tag, cfg.ring_len, cfg.sink_len, cfg.ring_elastic);
             return -1;
         }
     }
-    cfg.inv_temp = scar_qw4_map_temp_to_tsallis_inv_temp(o->temp);
     if (scar_qw4_validate_engine_config(&cfg, &cfg) != 0) {
         fprintf(stderr, "%s invalid engine configuration (check --ring-len/--sink-len/--biorth-slots/--biorth-buckets/--sal-decay/--surp-thresh/--ring-elastic/--auto-cap-gain/--temp)\n", prog_tag);
         return -1;
@@ -512,6 +552,42 @@ static inline int scar_qw4_tool_open_engine(
             fprintf(stderr, "%s failed to load SCARQW4S state snapshot '%s'\n", prog_tag, o->load_state_path);
             scar_qw4_tool_close_engine(out_te);
             return -1;
+        }
+    }
+
+    /* Wave S2 (B6.2 & B6.4): Single-source fail-loud missing-Engram warning & honest --spec-draft advisory. */
+    {
+        ScarQw4ModelInfo open_info;
+        memset(&open_info, 0, sizeof(open_info));
+        if (out_te->ops.get_info != NULL && out_te->ops.get_info(out_te->ops.ctx, &open_info) == 0) {
+            if (open_info.expects_engram != 0u && open_info.has_engram == 0u) {
+                fprintf(stderr,
+                        "%s WARNING: model '%s' carries Layer-1 PLE/Engram weights (SCAR_QW4_FLAG_HAS_ENGRAM_EXT), "
+                        "but --engram <file.eng.scar> was NOT provided — Layer-1 PLE is bypassed and output quality "
+                        "(JSON/math/reasoning) will be degraded. Pass --engram <path> for full fidelity.\n",
+                        prog_tag, o->model_path);
+            }
+            if (o->spec_draft > 0u) {
+                if (!out_te->use_metal) {
+                    fprintf(stderr,
+                            "%s advisory: --spec-draft %u requested on non-Metal backend '%s' — batched GPU speculative verify is Metal-only; running sequential verification.\n",
+                            prog_tag, o->spec_draft, out_te->ops.backend_name ? out_te->ops.backend_name : "unknown");
+                } else if (open_info.has_uscar != 0u) {
+                    UScarStatsV2 us;
+                    memset(&us, 0, sizeof(us));
+                    if (out_te->ops.uscar_get_stats != NULL &&
+                        out_te->ops.uscar_get_stats(out_te->ops.ctx, &us) == 0 &&
+                        us.active_cartridges > 0u) {
+                        fprintf(stderr,
+                                "%s advisory: --spec-draft %u with active --uscar cartridges (%u) disables batched GPU speculative verify; running sequential verification.\n",
+                                prog_tag, o->spec_draft, us.active_cartridges);
+                    } else {
+                        fprintf(stderr,
+                                "%s advisory: --spec-draft %u with empty --uscar runs batched GPU verify until .uscar cartridges are minted.\n",
+                                prog_tag, o->spec_draft);
+                    }
+                }
+            }
         }
     }
     return 0;
@@ -905,10 +981,13 @@ static inline void scar_qw4_tool_print_common_opts(FILE* fp) {
         "  --disk-cache-mb <N>       Max persisted disk prefix bytes in MiB [0..16384] (default: 4096)\n"
         "  --prefix-stride <N>       Disk-only intermediate prefix checkpoint stride (0=off, default: 4096)\n"
         "  --ring-len <4..2048>      SCache SlidingRing capacity (default: 512 single, 1280 multi-bank)\n"
-        "  --ring-profile <mode>     ScarRingBank profile: single|think|agent|agent-pro (default: single)\n"
-        "  --ring-fp16               Store SCache Ring K/V in 2^E-equilibrated FP16 (-50%% ring RAM/BW)\n"
-        "  --biorth-fp16             Store SCache Biorth K/V in 2^E-equilibrated FP16 (-50%% Biorth RAM/BW)\n"
-        "  --ring-elastic            Enable 2-Zone Elastic Bank-0 + EPHEMERAL ThinkRing (cap>=16) retention\n"
+        "  --ring-profile <mode>     ScarRingBank profile: single|think|agent|agent-pro (default: single in infer, think in serve)\n"
+        "  --ring-fp16               Store SCache Ring K/V in 2^E-equilibrated FP16 (-50%% ring RAM/BW, default)\n"
+        "  --no-ring-fp16            Store SCache Ring K/V in FP32\n"
+        "  --biorth-fp16             Store SCache Biorth K/V in 2^E-equilibrated FP16 (-50%% Biorth RAM/BW, default)\n"
+        "  --no-biorth-fp16          Store SCache Biorth K/V in FP32\n"
+        "  --ring-elastic            Enable 2-Zone Elastic Bank-0 + EPHEMERAL ThinkRing (cap>=16) retention (default)\n"
+        "  --no-ring-elastic         Use strict FIFO SlidingRing eviction\n"
         "  --biorth-slots <4..8192>  Per-KV-head BiorthogonalDualWheel total slots (default: 256)\n"
         "  --biorth-buckets <1..128> Power-of-2 Walsh-Rademacher Biorth buckets (auto-derived when >64 slots)\n"
         "  --sink-len <0..8>         Pinned attention sink slots (default: 4)\n"
@@ -918,8 +997,11 @@ static inline void scar_qw4_tool_print_common_opts(FILE* fp) {
         "  --auto-cap-gain <0..4>    Zero-Sync m_8 adaptive cap gain (default: 0.0)\n"
         "  --vacuum-kappa <0..1>     Epistemic abstention floor (default: 0.0)\n"
         "  --anti-loop <f32>         Generation-only presence repulsion penalty >= 0 (default: 0.0)\n"
-        "  --reactive-anti-loop      Enable reactive cycle repulsion & circular <think> brake\n"
-        "  --think-budget <u32>      Hard token budget for <think> before deterministic </think> close (0=off)\n"
+        "  --reactive-anti-loop      Enable reactive exact suffix-cycle logit repulsion (opt-in)\n"
+        "  --no-reactive-anti-loop   Disable reactive suffix-cycle logit repulsion (default)\n"
+        "  --think-cycle-brake       Enable decoupled MDL circular <think> brake (default)\n"
+        "  --no-think-cycle-brake    Disable decoupled MDL circular <think> brake\n"
+        "  --think-budget <u32>      Hard token budget for <think> before deterministic </think> close (default: 0=off in infer, %u in serve)\n"
         "  --spec-draft <0..8>       Sovereign bounded O(1) speculative draft horizon (0=off, lossless GPU verify)\n"
         "  --so2-phase <0|mult64>    Component-5 planar SO(2) phase dim (default: 64)\n"
         "  --ring-beta <f32>         SCache SlidingRing Tsallis-1.5 scale in (0,4] (default: 0.5)\n"
@@ -927,7 +1009,8 @@ static inline void scar_qw4_tool_print_common_opts(FILE* fp) {
         "  --moe-lru-mb <auto|0|MB>  Metal MoE S3-FIFO budget (auto=87.5%% RWSS, 0|off=force Full-ZC, >0=MiB [SCAR_ENABLE_V1=1])\n"
         "  --verify-crc              Verify full multi-GB payload CRC32 at open (opt-in; Law-1 always on)\n"
         "  --no-verify-crc           Skip full payload CRC32 at open (default; Law-1 checks remain)\n"
-        "  --self-test               Run deterministic synthetic end-to-end verification\n"
+        "  --self-test               Run deterministic synthetic end-to-end verification\n",
+        (unsigned)SCAR_QW4_DEFAULT_SERVE_THINK_BUDGET
     );
 }
 

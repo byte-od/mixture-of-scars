@@ -19,7 +19,6 @@
 #endif
 
 #include "scar_qw4_tool_common.h"
-#include "scar_qw4_internal.h"
 
 #include <arpa/inet.h>
 #include <ctype.h>
@@ -444,6 +443,7 @@ typedef struct {
     ScarQw4TokenDrafter* drafter;
     ScarQw4SpecStats    spec_stats;
     int                 reactive_anti_loop;
+    int                 think_cycle_brake;
     uint64_t            init_state_bytes;
     uint64_t            uscar_epoch;
     uint64_t            uscar_drain_mints;
@@ -546,8 +546,9 @@ static int serve_handle_health(int cfd, ServeState* st) {
         "\"d_model\":%u,\"num_layers\":%u,\"vocab_size\":%u,"
         "\"ring_profile\":\"%s\",\"num_ring_banks\":%u,\"ring_fp16\":%s,\"biorth_fp16\":%s,"
         "\"ring_elastic\":%s,\"hier_prune\":%s,\"biorth_buckets\":%u,\"auto_cap_gain\":%.3f,"
-        "\"reactive_anti_loop\":%s,\"think_budget\":%u,\"spec_draft\":%u,"
-        "\"spec_rounds\":%llu,\"spec_fallback_steps\":%llu,\"spec_drafted\":%llu,\"spec_accepted\":%llu,"
+        "\"reactive_anti_loop\":%s,\"think_cycle_brake\":%s,\"think_budget\":%u,\"spec_draft\":%u,"
+        "\"spec_rounds\":%llu,\"spec_seq_fallback_rounds\":%llu,\"spec_fallback_steps\":%llu,\"spec_drafted\":%llu,\"spec_accepted\":%llu,"
+        "\"has_engram\":%s,\"expects_engram\":%s,"
         "\"has_uscar\":%s,\"uscar_epoch\":%llu,"
         "\"uscar_active_cartridges\":%u,\"uscar_capacity\":%u,\"uscar_drain_mints\":%llu,"
         "\"scache_state_bytes\":%llu,\"delta_bytes\":%lld,"
@@ -561,11 +562,14 @@ static int serve_handle_health(int cfd, ServeState* st) {
         st->info.biorth_fp16 ? "true" : "false",
         st->info.ring_elastic ? "true" : "false", st->info.hier_prune ? "true" : "false",
         st->info.biorth_buckets, (double)st->auto_cap_gain,
-        st->reactive_anti_loop ? "true" : "false", st->think_budget, st->spec_draft,
+        st->reactive_anti_loop ? "true" : "false", st->think_cycle_brake ? "true" : "false",
+        st->think_budget, st->spec_draft,
         (unsigned long long)st->spec_stats.spec_rounds,
+        (unsigned long long)st->spec_stats.seq_fallback_rounds,
         (unsigned long long)st->spec_stats.fallback_steps,
         (unsigned long long)st->spec_stats.drafted_tokens,
         (unsigned long long)st->spec_stats.accepted_drafts,
+        st->info.has_engram ? "true" : "false", st->info.expects_engram ? "true" : "false",
         st->info.has_uscar ? "true" : "false", (unsigned long long)eff_epoch,
         us.active_cartridges, us.capacity, (unsigned long long)st->uscar_drain_mints,
         (unsigned long long)sb, (long long)delta_b,
@@ -1041,7 +1045,7 @@ static int serve_handle_chat_completions(int cfd, ServeState* st, const ServeHtt
     scar_qw4_stream_decoder_init_ex(&sdec, 0, (req.tool_choice_mode == SCAR_QW4_TOOL_CHOICE_NONE) ? 1 : 0);
     ScarQw4LiveThinkRouter think_rt;
     scar_qw4_live_think_router_init(&think_rt, &roles, req.enable_thinking);
-    scar_qw4_live_think_router_configure_brake(&think_rt, st->think_budget, st->reactive_anti_loop, req.enable_thinking);
+    scar_qw4_live_think_router_configure_brake(&think_rt, st->think_budget, st->think_cycle_brake, req.enable_thinking);
 
     if (req.stream) {
         const char* sse_hdr =
@@ -1717,12 +1721,17 @@ static void* serve_selftest_client_thread(void* arg) {
     }
 
     if (ca->phase == 8) {
-        /* Phase 8 (Wave 2D-3/2C): Elastic Bank-0 + retired hier_prune==false + Multi-Bucket Biorth (kb=2) + m_8 Auto-Temp + Reactive Brake */
+        /* Phase 8 (Wave 2D-3/2C/S2): Elastic Bank-0 + retired hier_prune==false + Multi-Bucket Biorth (kb=2) + m_8 Auto-Temp + Decoupled Think Brake */
         if (st_http_roundtrip(ca->port, "GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n", resp, sizeof(resp)) != 0 ||
             strstr(resp, "\"ring_elastic\":true") == NULL ||
+            strstr(resp, "\"biorth_fp16\":true") == NULL ||
             strstr(resp, "\"hier_prune\":false") == NULL ||
             strstr(resp, "\"biorth_buckets\":2") == NULL ||
             strstr(resp, "\"reactive_anti_loop\":true") == NULL ||
+            strstr(resp, "\"think_cycle_brake\":true") == NULL ||
+            strstr(resp, "\"has_engram\":false") == NULL ||
+            strstr(resp, "\"expects_engram\":false") == NULL ||
+            strstr(resp, "\"spec_seq_fallback_rounds\":0") == NULL ||
             strstr(resp, "\"think_budget\":2") == NULL) {
             fprintf(stderr, "scar-qw4-serve --self-test: Phase 8 /health mismatch: %s\n", resp);
             ca->done = 1;
@@ -2434,6 +2443,7 @@ static int serve_selftest_run_profile_pair(
     st_p.base_inv_temp      = 1.0f;
     st_p.base_vacuum_kappa  = 0.0f;
     st_p.base_anti_loop     = 0.0f;
+    st_p.think_cycle_brake  = opts_p.think_cycle_brake;
     st_p.init_state_bytes   = st_p.ops.state_bytes(st_p.ops.ctx);
     if (!serve_selftest_run_phase(lfd, port, &st_p, phase_cold)) goto done;
 
@@ -2527,6 +2537,7 @@ static int serve_run_self_test(void) {
     st.base_inv_temp      = 1.0f;
     st.base_vacuum_kappa  = 0.0f;
     st.base_anti_loop     = 0.0f;
+    st.think_cycle_brake  = opts.think_cycle_brake;
     st.init_state_bytes   = st.ops.state_bytes(st.ops.ctx);
 
     lfd = socket(AF_INET, SOCK_STREAM, 0);
@@ -2591,6 +2602,7 @@ static int serve_run_self_test(void) {
         st3.base_inv_temp      = 1.0f;
         st3.base_vacuum_kappa  = 0.0f;
         st3.base_anti_loop     = 0.0f;
+        st3.think_cycle_brake  = opts3.think_cycle_brake;
         st3.init_state_bytes   = st3.ops.state_bytes(st3.ops.ctx);
         st3.auto_rrr_drain     = 1;
 
@@ -2653,6 +2665,7 @@ static int serve_run_self_test(void) {
             st8.base_inv_temp      = 1.0f;
             st8.auto_cap_gain      = opts8.cfg.auto_cap_gain;
             st8.reactive_anti_loop = opts8.cfg.reactive_anti_loop;
+            st8.think_cycle_brake  = opts8.think_cycle_brake;
             st8.think_budget       = opts8.think_budget;
             st8.init_state_bytes   = st8.ops.state_bytes(st8.ops.ctx);
             ok = serve_selftest_run_phase(lfd, port, &st8, 8);
@@ -2690,6 +2703,9 @@ int main(int argc, char** argv) {
 
     ScarQw4ToolOpts opts;
     scar_qw4_tool_opts_init(&opts);
+    /* Wave S2 (B6.1): Server defaults to THINK multi-bank profile + 2048 think budget (overrideable via CLI) */
+    opts.ring_profile = SCAR_QW4_RING_PROFILE_THINK;
+    opts.think_budget = SCAR_QW4_DEFAULT_SERVE_THINK_BUDGET;
     const char* host_str      = "127.0.0.1";
     uint32_t port_u32         = 8080u;
     const char* model_name    = "qwen4-35b-scache";
@@ -2824,6 +2840,7 @@ int main(int argc, char** argv) {
         scar_qw4_token_drafter_set_ssd_mode(st.drafter, (st.info.moe_lru_active != 0u) ? 1 : 0);
     }
     st.reactive_anti_loop = opts.cfg.reactive_anti_loop;
+    st.think_cycle_brake  = opts.think_cycle_brake;
     st.init_state_bytes   = st.ops.state_bytes(st.ops.ctx);
     st.allow_remote_admin = allow_remote_adm;
     st.auto_rrr_drain     = opts.auto_rrr_drain;
@@ -2859,13 +2876,13 @@ int main(int argc, char** argv) {
     (void)sigaction(SIGTERM, &sigact, NULL);
 
     printf("[scar-qw4-serve] listening on http://%s:%u | backend=%s | model=%s | d=%u L=%u V=%u | "
-           "profile=%s (K=%u, ring_fp16=%u, biorth_fp16=%u, elastic=%u, kb=%u, cap_gain=%.2f, react=%u, tbud=%u) | SCache=%.2f MiB (O(1) delta_bytes=0) | snap=%.2f MiB | ram_cache=%u (%u MiB) | "
+           "profile=%s (K=%u, ring_fp16=%u, biorth_fp16=%u, elastic=%u, kb=%u, cap_gain=%.2f, react=%u, tbrake=%u, tbud=%u) | SCache=%.2f MiB (O(1) delta_bytes=0) | snap=%.2f MiB | ram_cache=%u (%u MiB) | "
            "disk_cache=%u (%u MiB, dir=%s) | uscar=%s\n",
            host_str, port_u32, st.ops.backend_name, model_name,
            st.info.d_model, st.info.num_layers, st.info.vocab_size,
            scar_qw4_ring_profile_name_from_banks(st.info.num_ring_banks, st.info.ring_banks),
            st.info.num_ring_banks, st.info.ring_fp16, st.info.biorth_fp16, st.info.ring_elastic, st.info.biorth_buckets,
-           (double)st.auto_cap_gain, st.reactive_anti_loop ? 1u : 0u, st.think_budget,
+           (double)st.auto_cap_gain, st.reactive_anti_loop ? 1u : 0u, st.think_cycle_brake ? 1u : 0u, st.think_budget,
            (double)st.ops.state_bytes(st.ops.ctx) / (1024.0 * 1024.0),
            (double)st.ops.state_snapshot_bytes(st.ops.ctx) / (1024.0 * 1024.0),
            want_ram_cache ? cache_entries : 0u, want_ram_cache ? cache_mb : 0u,

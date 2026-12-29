@@ -264,6 +264,76 @@ static int qw4_run_self_test(void) {
     }
 
     scar_qw4_cpu_close(cpu);
+
+    /* Wave S2 (B6): Single-source CLI sane-defaults, opt-out flags, --self-test exclusion & auto-elastic guard */
+    {
+        ScarQw4ToolOpts o_def;
+        scar_qw4_tool_opts_init(&o_def);
+        if (o_def.cfg.ring_fp16 != 1 || o_def.cfg.biorth_fp16 != 1 ||
+            o_def.cfg.ring_elastic != 1 || o_def.think_cycle_brake != 1 ||
+            o_def.cfg.reactive_anti_loop != 0 || o_def.ring_elastic_set != 0) {
+            fprintf(stderr, "scar-qw4-infer --self-test: Wave S2 sane CLI defaults mismatch\n");
+            goto cleanup;
+        }
+        const char* neg_flags[7] = {
+            "--no-ring-fp16", "--no-biorth-fp16", "--no-ring-elastic",
+            "--no-think-cycle-brake", "--think-cycle-brake",
+            "--reactive-anti-loop", "--no-reactive-anti-loop"
+        };
+        for (size_t fi = 0u; fi < 7u; ++fi) {
+            ScarQw4ToolOpts o_f;
+            scar_qw4_tool_opts_init(&o_f);
+            /* Pre-invert target fields that already match defaults so toggle assertions are non-vacuous */
+            if (fi == 4u) o_f.think_cycle_brake = 0;
+            if (fi == 6u) o_f.cfg.reactive_anti_loop = 1;
+            char* fargv[2] = { (char*)"scar-qw4-infer", (char*)neg_flags[fi] };
+            int idx = 1;
+            int prc = scar_qw4_tool_parse_common_opt("scar-qw4-infer:", 2, fargv, &idx, &o_f);
+            if (prc != 1 || o_f.non_selftest_opt_set != 1) {
+                fprintf(stderr, "scar-qw4-infer --self-test: parse failed for %s\n", neg_flags[fi]);
+                goto cleanup;
+            }
+            if ((fi == 0u && o_f.cfg.ring_fp16 != 0) ||
+                (fi == 1u && o_f.cfg.biorth_fp16 != 0) ||
+                (fi == 2u && (o_f.cfg.ring_elastic != 0 || o_f.ring_elastic_set != 1)) ||
+                (fi == 3u && o_f.think_cycle_brake != 0) ||
+                (fi == 4u && o_f.think_cycle_brake != 1) ||
+                (fi == 5u && o_f.cfg.reactive_anti_loop != 1) ||
+                (fi == 6u && o_f.cfg.reactive_anti_loop != 0)) {
+                fprintf(stderr, "scar-qw4-infer --self-test: flag state mismatch for %s\n", neg_flags[fi]);
+                goto cleanup;
+            }
+        }
+        /* Small-ring default auto-elastic fallback (ring_len=8 < 16) vs explicit --ring-elastic fail-closed */
+        ScarQw4ToolOpts o_small;
+        scar_qw4_tool_opts_init(&o_small);
+        o_small.model_path       = p_model;
+        o_small.backend_str      = "cpu";
+        o_small.cfg.ring_len     = 8u;
+        o_small.cfg.biorth_slots = 4u;
+        o_small.cfg.sink_len     = 2u;
+        ScarQw4ToolEngine te_small;
+        memset(&te_small, 0, sizeof(te_small));
+        if (scar_qw4_tool_open_engine("scar-qw4-infer:", &o_small, &te_small) != 0) {
+            fprintf(stderr, "scar-qw4-infer --self-test: auto-elastic small-ring fallback failed\n");
+            goto cleanup;
+        }
+        ScarQw4ModelInfo info_small;
+        memset(&info_small, 0, sizeof(info_small));
+        (void)te_small.ops.get_info(te_small.ops.ctx, &info_small);
+        scar_qw4_tool_close_engine(&te_small);
+        if (info_small.ring_elastic != 0u || info_small.ring_fp16 != 1u || info_small.biorth_fp16 != 1u) {
+            fprintf(stderr, "scar-qw4-infer --self-test: auto-elastic small-ring info mismatch\n");
+            goto cleanup;
+        }
+        o_small.ring_elastic_set = 1;
+        if (scar_qw4_tool_open_engine("scar-qw4-infer:", &o_small, &te_small) == 0) {
+            scar_qw4_tool_close_engine(&te_small);
+            fprintf(stderr, "scar-qw4-infer --self-test: explicit --ring-elastic on ring_len=8 MUST fail closed\n");
+            goto cleanup;
+        }
+    }
+
     ok = 1;
 
 cleanup:
@@ -512,7 +582,7 @@ int main(int argc, char** argv) {
         memset(&lru_st, 0, sizeof(lru_st));
         (void)scar_qw4_metal_get_lru_stats(te.mtl_eng, &lru_st);
         if (lru_st.enabled != 0u) {
-            printf("[scar-qw4-infer] backend=metal-moe-lru windows=%zu zc_dense=1 wired_mb=%.1f/%.1f lru_pool_mb=%.1f lru_slots=%u pools=%u d_model=%u layers=%u (dn=%u scache=%u moe=%u hc=%u) vocab=%u ring_len=%u biorth=%u kb=%u sink=%u state_bytes=%llu\n",
+            printf("[scar-qw4-infer] backend=metal-moe-lru windows=%zu zc_dense=1 wired_mb=%.1f/%.1f lru_pool_mb=%.1f lru_slots=%u pools=%u d_model=%u layers=%u (dn=%u scache=%u moe=%u hc=%u) vocab=%u ring_len=%u biorth=%u kb=%u sink=%u rf16=%u bf16=%u el=%u state_bytes=%llu\n",
                    scar_qw4_metal_window_count(te.mtl_eng),
                    (double)lru_st.wired_zc_bytes / (1024.0 * 1024.0),
                    (double)lru_st.file_bytes / (1024.0 * 1024.0),
@@ -520,14 +590,16 @@ int main(int argc, char** argv) {
                    lru_st.pool_slots, lru_st.num_pools,
                    info.d_model, info.num_layers, info.deltanet_layers, info.scache_layers,
                    info.moe_layers, info.hc_count, info.vocab_size, eff_ring_len, opts.cfg.biorth_slots, info.biorth_buckets, opts.cfg.sink_len,
+                   info.ring_fp16, info.biorth_fp16, info.ring_elastic,
                    (unsigned long long)te.ops.state_bytes(te.ops.ctx));
         } else {
-            printf("[scar-qw4-infer] backend=metal-zc windows=%zu zc=%d wired_mb=%.1f/%.1f d_model=%u layers=%u (dn=%u scache=%u moe=%u hc=%u) vocab=%u ring_len=%u biorth=%u kb=%u sink=%u state_bytes=%llu\n",
+            printf("[scar-qw4-infer] backend=metal-zc windows=%zu zc=%d wired_mb=%.1f/%.1f d_model=%u layers=%u (dn=%u scache=%u moe=%u hc=%u) vocab=%u ring_len=%u biorth=%u kb=%u sink=%u rf16=%u bf16=%u el=%u state_bytes=%llu\n",
                    scar_qw4_metal_window_count(te.mtl_eng), scar_qw4_metal_is_zero_copy(te.mtl_eng),
                    (double)lru_st.wired_zc_bytes / (1024.0 * 1024.0),
                    (double)lru_st.file_bytes / (1024.0 * 1024.0),
                    info.d_model, info.num_layers, info.deltanet_layers, info.scache_layers,
                    info.moe_layers, info.hc_count, info.vocab_size, eff_ring_len, opts.cfg.biorth_slots, info.biorth_buckets, opts.cfg.sink_len,
+                   info.ring_fp16, info.biorth_fp16, info.ring_elastic,
                    (unsigned long long)te.ops.state_bytes(te.ops.ctx));
         }
         (void)fflush(stdout);
@@ -539,22 +611,24 @@ int main(int argc, char** argv) {
         ScarQw4CudaStats cu_st;
         memset(&cu_st, 0, sizeof(cu_st));
         (void)scar_qw4_cuda_get_stats(te.cuda_eng, &cu_st);
-        printf("[scar-qw4-infer] backend=cuda dev=%d sm_%d%d weights_mb=%.1f vram_free_mb=%.1f/%.1f d_model=%u layers=%u (dn=%u scache=%u moe=%u hc=%u) vocab=%u ring_len=%u biorth=%u kb=%u sink=%u state_bytes=%llu\n",
+        printf("[scar-qw4-infer] backend=cuda dev=%d sm_%d%d weights_mb=%.1f vram_free_mb=%.1f/%.1f d_model=%u layers=%u (dn=%u scache=%u moe=%u hc=%u) vocab=%u ring_len=%u biorth=%u kb=%u sink=%u rf16=%u bf16=%u el=%u state_bytes=%llu\n",
                cu_st.device_id, cu_st.cc_major, cu_st.cc_minor,
                (double)cu_st.vram_weights_bytes / (1024.0 * 1024.0),
                (double)cu_st.vram_free_bytes / (1024.0 * 1024.0),
                (double)cu_st.vram_total_bytes / (1024.0 * 1024.0),
                info.d_model, info.num_layers, info.deltanet_layers, info.scache_layers,
                info.moe_layers, info.hc_count, info.vocab_size, eff_ring_len, opts.cfg.biorth_slots, info.biorth_buckets, opts.cfg.sink_len,
+               info.ring_fp16, info.biorth_fp16, info.ring_elastic,
                (unsigned long long)te.ops.state_bytes(te.ops.ctx));
         (void)fflush(stdout);
         banner_printed = 1;
     }
 #endif
     if (!banner_printed) {
-        printf("[scar-qw4-infer] backend=c99 d_model=%u layers=%u (dn=%u scache=%u moe=%u hc=%u) vocab=%u ring_len=%u biorth=%u kb=%u sink=%u state_bytes=%llu\n",
+        printf("[scar-qw4-infer] backend=c99 d_model=%u layers=%u (dn=%u scache=%u moe=%u hc=%u) vocab=%u ring_len=%u biorth=%u kb=%u sink=%u rf16=%u bf16=%u el=%u state_bytes=%llu\n",
                info.d_model, info.num_layers, info.deltanet_layers, info.scache_layers,
                info.moe_layers, info.hc_count, info.vocab_size, eff_ring_len, opts.cfg.biorth_slots, info.biorth_buckets, opts.cfg.sink_len,
+               info.ring_fp16, info.biorth_fp16, info.ring_elastic,
                (unsigned long long)te.ops.state_bytes(te.ops.ctx));
     }
     if (opts.ring_profile == SCAR_QW4_RING_PROFILE_AGENT || opts.ring_profile == SCAR_QW4_RING_PROFILE_AGENT_PRO) {
@@ -883,7 +957,7 @@ int main(int argc, char** argv) {
         scar_qw4_ring_bank_roles(info.num_ring_banks, info.ring_banks, &infer_roles);
         ScarQw4LiveThinkRouter infer_think_rt;
         scar_qw4_live_think_router_init(&infer_think_rt, &infer_roles, (bpe != NULL) ? 1 : 0);
-        scar_qw4_live_think_router_configure_brake(&infer_think_rt, opts.think_budget, opts.cfg.reactive_anti_loop, (bpe != NULL) ? 1 : 0);
+        scar_qw4_live_think_router_configure_brake(&infer_think_rt, opts.think_budget, opts.think_cycle_brake, (bpe != NULL) ? 1 : 0);
         if (bpe != NULL && !infer_think_rt.think_closed && raw_prompt_bytes != NULL && raw_prompt_len > 0u) {
             /* Length-bounded sync over an unclosed assistant header tail (works identically for --prompt & --prompt-file) */
             const char* marker = "<|im_start|>assistant\n";
@@ -1032,8 +1106,9 @@ int main(int argc, char** argv) {
         if (opts.spec_draft > 0u) {
             double acc_pct = (spec_stats.drafted_tokens > 0ULL)
                 ? (100.0 * (double)spec_stats.accepted_drafts / (double)spec_stats.drafted_tokens) : 0.0;
-            printf(" spec(rounds=%llu drafted=%llu accepted=%llu rate=%.1f%% fallback=%llu)",
+            printf(" spec(rounds=%llu seq_fallback=%llu drafted=%llu accepted=%llu rate=%.1f%% fallback=%llu)",
                    (unsigned long long)spec_stats.spec_rounds,
+                   (unsigned long long)spec_stats.seq_fallback_rounds,
                    (unsigned long long)spec_stats.drafted_tokens,
                    (unsigned long long)spec_stats.accepted_drafts,
                    acc_pct,

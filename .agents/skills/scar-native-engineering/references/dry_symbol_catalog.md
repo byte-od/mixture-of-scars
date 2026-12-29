@@ -13,7 +13,7 @@
 
 ---
 
-## 1. Índice Rápido por Categoria (`15` Shards · `2107` E1 + `394` E2 = `2501` Símbolos · `0` E3)
+## 1. Índice Rápido por Categoria (`15` Shards · `2109` E1 + `394` E2 = `2503` Símbolos · `0` E3)
 
 | Cat | Shard | E1 | E2 | E3 | Total | Escopo & Palavras-Chave |
 | :--- | :--- | :---: | :---: | :---: | :---: | :--- |
@@ -26,13 +26,13 @@
 | `CORE6` | [`dry_catalog/core_gpu_abi_metal.md`](./dry_catalog/core_gpu_abi_metal.md) | `85` | `4` | `0` | `89` | Core — `scar_gpu_abi_structs.inc`, `scar_metal_loader.h` & `scar_metal_common.metal.inc` |
 | `CORE1` | [`dry_catalog/core_math_ieee754.md`](./dry_catalog/core_math_ieee754.md) | `151` | `18` | `0` | `169` | Core — IEEE-754, `2^E` Sterbenz–Dekker, Normas, `0-ULP`, Cholesky/Jacobi & `Ruiz` |
 | `CORE3` | [`dry_catalog/core_scache_biorth.md`](./dry_catalog/core_scache_biorth.md) | `131` | `30` | `0` | `161` | Core — `SCache` $\mathcal{O}(1)$, `Chunkwise WY`, `Biorthogonal`, `Behrens–Scharf`, `GoldenSlice` & `Ghost-Jump` |
-| `POC2` | [`dry_catalog/poc_qw4_containers_abi.md`](./dry_catalog/poc_qw4_containers_abi.md) | `201` | `7` | `0` | `208` | PoC Qwen4 (Paper 2b) — `scar_qw4_containers.h`, `scar_qw4_gpu_abi.inc` & `scar_qw4_math.inc` (SLAB/SGM/M2) |
-| `POC3` | [`dry_catalog/poc_qw4_engine_agent_tools.md`](./dry_catalog/poc_qw4_engine_agent_tools.md) | `224` | `4` | `0` | `228` | PoC Qwen4 (Paper 2b) — `scar_qw4_engine.h`, `scar_qw4_agent.h` & `scar_qw4_tool_common.h` |
+| `POC2` | [`dry_catalog/poc_qw4_containers_abi.md`](./dry_catalog/poc_qw4_containers_abi.md) | `202` | `7` | `0` | `209` | PoC Qwen4 (Paper 2b) — `scar_qw4_containers.h`, `scar_qw4_gpu_abi.inc` & `scar_qw4_math.inc` (SLAB/SGM/M2) |
+| `POC3` | [`dry_catalog/poc_qw4_engine_agent_tools.md`](./dry_catalog/poc_qw4_engine_agent_tools.md) | `225` | `4` | `0` | `229` | PoC Qwen4 (Paper 2b) — `scar_qw4_engine.h`, `scar_qw4_agent.h` & `scar_qw4_tool_common.h` |
 | `POC4` | [`dry_catalog/poc_qw4_internal_metal_fix.md`](./dry_catalog/poc_qw4_internal_metal_fix.md) | `190` | `17` | `0` | `207` | PoC Qwen4 (Paper 2b) — `scar_qw4_internal.h`, `scar_qw4_shaders.metal` & `scar_qw4_math.inc` (GPU ABI) |
 | `POC1` | [`dry_catalog/poc_qw4_math_scache.md`](./dry_catalog/poc_qw4_math_scache.md) | `216` | `19` | `0` | `235` | PoC Qwen4 (Paper 2b) — `scar_qw4_math.inc` (`SCache MH`, `ScarRingBank`, `Biorth`, Exp 5 & 2^E Math) |
 | `POC5` | [`dry_catalog/poc_qw4_metal_priv_fix.md`](./dry_catalog/poc_qw4_metal_priv_fix.md) | `66` | `10` | `0` | `76` | PoC Qwen4 (Paper 2b) — `scar_qw4_metal_priv.h` & `scar_qw4_test_fixture.h` |
 | `TITAN` | [`dry_catalog/titan_layout_cli_metal.md`](./dry_catalog/titan_layout_cli_metal.md) | `77` | `19` | `0` | `96` | Titan (Paper 2a) — `scar_model_layout.h` (`SCARFD9/10`, `HEAD_SCALARS`, CLI Treino) & `scar_titan_shaders.metal` |
-| **Total** | **`15` shards em `./dry_catalog/`** | **`2107`** | **`394`** | **`0`** | **`2501`** | Todos `< 44 KiB` (leitura em 1 passo) |
+| **Total** | **`15` shards em `./dry_catalog/`** | **`2109`** | **`394`** | **`0`** | **`2503`** | Todos `< 44 KiB` (leitura em 1 passo) |
 
 ---
 
@@ -47,7 +47,7 @@ Ao editar qualquer arquivo em `native/`, abra diretamente o(s) shard(s) listado(
 | `native/include/ai/poc/scar_qw4_engine.h` | [`POC3`](./dry_catalog/poc_qw4_engine_agent_tools.md) (`124/1`) | `125` |
 | `native/include/ai/poc/scar_qw4_gpu_abi.inc` | [`POC2`](./dry_catalog/poc_qw4_containers_abi.md) (`10/0`) | `10` |
 | `native/include/ai/poc/scar_qw4_internal.h` | [`POC4`](./dry_catalog/poc_qw4_internal_metal_fix.md) (`70/2`) | `72` |
-| `native/include/ai/poc/scar_qw4_math.inc` | [`POC2`](./dry_catalog/poc_qw4_containers_abi.md) (`86/6`), [`POC4`](./dry_catalog/poc_qw4_internal_metal_fix.md) (`25/4`), [`POC1`](./dry_catalog/poc_qw4_math_scache.md) (`216/19`) | `356` |
+| `native/include/ai/poc/scar_qw4_math.inc` | [`POC2`](./dry_catalog/poc_qw4_containers_abi.md) (`87/6`), [`POC4`](./dry_catalog/poc_qw4_internal_metal_fix.md) (`25/4`), [`POC1`](./dry_catalog/poc_qw4_math_scache.md) (`216/19`) | `357` |
 | `native/include/ai/titan/scar_model_layout.h` | [`TITAN`](./dry_catalog/titan_layout_cli_metal.md) (`48/14`) | `62` |
 | `native/include/codec/scar_physics_lab.h` | [`CODEC`](./dry_catalog/codec_sci2d_nd_physics.md) (`7/0`) | `7` |
 | `native/include/codec/scar_scientific_codec.h` | [`CODEC`](./dry_catalog/codec_sci2d_nd_physics.md) (`52/6`) | `58` |
@@ -68,7 +68,7 @@ Ao editar qualquer arquivo em `native/`, abra diretamente o(s) shard(s) listado(
 | `native/src/core/metal/scar_metal_loader.h` | [`CORE6`](./dry_catalog/core_gpu_abi_metal.md) (`25/1`) | `26` |
 | `native/tests/core/scar_test_common.h` | [`CORE5`](./dry_catalog/core_containers_io_cli.md) (`22/5`) | `27` |
 | `native/tests/poc/scar_qw4_test_fixture.h` | [`POC5`](./dry_catalog/poc_qw4_metal_priv_fix.md) (`20/1`) | `21` |
-| `native/tools/poc/scar_qw4_tool_common.h` | [`POC3`](./dry_catalog/poc_qw4_engine_agent_tools.md) (`13/0`) | `13` |
+| `native/tools/poc/scar_qw4_tool_common.h` | [`POC3`](./dry_catalog/poc_qw4_engine_agent_tools.md) (`14/0`) | `14` |
 
 ---
 

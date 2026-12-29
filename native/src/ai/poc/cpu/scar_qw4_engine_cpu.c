@@ -1506,6 +1506,7 @@ int scar_qw4_cpu_open(
                     &ly->has_ple, &p_rows, &ly->ple_conv_k, &ly->ple_conv_dil, &ly->ple_conv_ring_len) != 0) {
                 goto fail;
             }
+            if (p_rows > 0u) eng->info.expects_engram = 1u;
             if (p_rows > max_work) max_work = p_rows;
             if (ly->has_ple) {
                 if (ly->ple_key_proj.cols > max_work) max_work = ly->ple_key_proj.cols;
@@ -3665,6 +3666,7 @@ int scar_qw4_cpu_step_token_ex(
         out_metrics->batch_uscar_hits    = (uint64_t)uscar_hits;
         out_metrics->cap_margin_m8       = cap_m8;
         out_metrics->hier_pruned_blocks  = 0u;
+        out_metrics->spec_batched        = 0u;
     }
     eng->step_idx++;
     return 0;
@@ -3735,6 +3737,7 @@ int scar_qw4_spec_verify_seq_cb(
         if (step_fn(ctx, token_ids[b], step_flags, NULL, &out_metrics[b]) != 0) {
             return -1;
         }
+        out_metrics[b].spec_batched = 0u;
         n_acc = b + 1u;
         if (b + 1u < count) {
             if (!scar_core_qw4_spec_accept_match(

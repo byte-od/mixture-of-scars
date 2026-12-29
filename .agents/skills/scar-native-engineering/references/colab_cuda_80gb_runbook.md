@@ -17,7 +17,7 @@
    GIT_LFS_SKIP_SMUDGE=1 GIT_TERMINAL_PROMPT=0 git clone --depth 1 --branch main <repo_url> /content/scar-cache
    ```
 2. **Build Paralelo Seguro em 2 Etapas (Sem Corrida em `libscar_codec.so`):**
-   - **Proibido:** `make -j8 c99 cuda` em invocação única (`nvcc -lscar_codec` tenta linkar `libscar_titan_cuda.so` antes de `gcc` concluir `build/libscar_codec.so`).
+   - **Proibido:** `make -j8 c99 cuda` em invocação única (`nvcc` tenta linkar `libscar_{scientific,qw4}_cuda.so` ou `libscar_titan_cuda.so` no overlay `byte-od/scar_b2b` antes de `gcc` concluir `build/libscar_{core,codec,titan,qw4}.so`).
    - **Obrigatório:**
      ```bash
      make -C /content/scar-cache/native clean
@@ -25,7 +25,7 @@
      make -C /content/scar-cache/native -j8 CC=gcc CUDA_ARCH_FLAGS="-gencode arch=compute_120,code=sm_120" cuda
      ```
 3. **Diretório de Trabalho (`cwd = native/`) para Cobertura Completa:**
-   - Execute `test_c99_phase0` (`18/18`, incl. `Gate 9` Avaliação Canônica, `Gate 10` Cicatrizes Unificadas + Frontier Scouts, `Gate 11–14` `scar_operator_core`/DRY/Arena/`SC2DSCAR v3`, `Gate 15–16` `M7-1/M7-2`, `Gate 17–18` `v7.0.1` R1–R3), `test_scar_lean_native` (`7/7`, incl. `Gate 7` `M=2` inline + Stiefel `GoldenSlice` + `--auto-grow` dual `best`+`final`), `test_scar_scientific_adversarial` (`17/17`, `70.959` asserções), `test_metal_phase1` (`18/18` no macOS) e `test_titan_cuda` (`Gate 11` M7-1/M7-2/R2/R3 + `Gate 10.9r`/`10.9s`) sempre com **`cwd = /content/scar-cache/native`** e `SCAR_TEST_TMPDIR=/content/scar_tmp` (`Gate 10.8`, `Gate 10.9o` e `Gate 11.4` verificam `./build/scar_train` e `./build/scar_lean_cuda` por caminho relativo a `native/`).
+   - Execute `test_c99_phase0` (`54/54`), `test_scar_lean_native` (`7/7`, incl. `Gate 7` `M=2` inline + Stiefel `GoldenSlice` + `--auto-grow` dual `best`+`final`), `test_scar_scientific_adversarial` (`25/25`, `188.407` asserções), `test_metal_phase1` (`27/27` no macOS), `test_qw4_cuda` (open-core) e `test_titan_cuda` (`118/118`, no overlay `byte-od/scar_b2b`) sempre com **`cwd = /content/scar-cache/native`** e `SCAR_TEST_TMPDIR=/content/scar_tmp` (`Gate 10.8`, `Gate 10.9o` e `Gate 11.4` no overlay B2B verificam `./build/scar_train` e `./build/scar_lean_cuda` por caminho relativo a `native/`).
 
 ---
 
@@ -67,7 +67,7 @@ Instâncias `G4` (`96 GiB Blackwell`, `~12.35 CU/hr`) e `A100`/`H100` **jamais**
       --exclude='*.DS_Store' -czf /tmp/scar_ai_cuda_payload.tar.gz -C "$(git rev-parse --show-toplevel)" native
   ```
 - **Execução desacoplada anti-hang WebSocket:** jamais deixe `colab exec` preso em jobs longos; lance o script remoto via `nohup` (gravando `PID` + log), faça polling com `timeout` curto no OS (`<= 60s` + retries) e garanta `trap cleanup EXIT` (`colab stop`) para impedir idle burn mesmo em falha.
-- **Verificação rápida pós-refatoração (`sm_80` `-O3`):** valide sempre o pipeline completo em 2 estágios (`make clean && make -j4 c99 && make -j8 CUDA_ARCH_FLAGS='-gencode arch=compute_80,code=sm_80' cuda`) + inspeção `nvcc -Xptxas -v` nos kernels quentes (`0 B stack / 0 B spill`) seguido de `test_c99_phase0`, `test_scar_lean_native`, `test_titan_cuda` (**`109/109`**), `compute-sanitizer --tool memcheck --error-exitcode=1` e `--tool racecheck --error-exitcode=1` nos kernels GEMM/WMMA tocados e smoke `memcheck` em `scar_train`.
+- **Verificação rápida pós-refatoração (`sm_80` `-O3`):** valide sempre o pipeline completo em 2 estágios (`make clean && make -j4 c99 && make -j8 CUDA_ARCH_FLAGS='-gencode arch=compute_80,code=sm_80' cuda`) + inspeção `nvcc -Xptxas -v` nos kernels quentes (`0 B stack / 0 B spill`) seguido de `test_c99_phase0` (`54/54`), `test_scar_lean_native` (`7/7`), `test_qw4_cuda` (open-core) e `test_titan_cuda` (**`118/118`** no overlay `byte-od/scar_b2b`, `SCARFD10`), `compute-sanitizer --tool memcheck --error-exitcode=1` e `--tool racecheck --error-exitcode=1` nos kernels GEMM/WMMA tocados e smoke `memcheck` em `scar_train` (overlay `byte-od/scar_b2b`).
 - **Higiene local pré-auditoria e `git push` (macOS):** ao alterar geometria de tiles (`64x128` → `64x64`), faça `grep` por referências/comentários residuais em `native/` e `.agents/` antes da revisão 5-papéis; no macOS, inclua `export PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"` ao executar `git push` para garantir `git-lfs` no `PATH`.
 
 ---

@@ -66,7 +66,7 @@
 | `SCAR_QW4_BIORTH_MUT_NOPE_COS_F32` | `native/include/ai/poc/scar_qw4_math.inc` | All | Limiar cosseno NoPE `0.975f` de superseding factual in-place no `BiorthogonalDualWheel` (`C99/Metal/CUDA`) |
 | `scar_core_qw4_biorth_supersede_eligible_ex_f32` | `native/include/ai/poc/scar_qw4_math.inc` | All | Predicado único latency-invariant de supersede in-place por idade relativa + guarda de frase (`<=12` -> exato `1.0x`, `>12` -> `age*0.75x`, `2^E` sem clamp) |
 | `SCAR_QW4_WFAST_LR_F32` | `native/include/ai/poc/scar_qw4_math.inc` | All | Taxa fixa `0.25f` de atualização `W_fast` em `SCache MH` |
-| `scar_core_qw4_biorth_ridge_f32` | `native/include/ai/poc/scar_qw4_math.inc` | All | Ridge adaptativo de Gram Cholesky (`5e-3f` quando `bcnt > hd`, else `1e-3f`) |
+| `scar_core_qw4_biorth_ridge_f32` | `native/include/ai/poc/scar_qw4_math.inc` | All | Ridge adaptativo de Gram Cholesky (`5e-3f` quando `bcnt > gram_dim`, else `1e-3f`) |
 | `SCAR_QW4_BIORTH_WOODBURY_REFRESH_PERIOD` | `native/include/ai/poc/scar_qw4_math.inc` | All | Período `64u` de refresh Cholesky anti-drift de `G_inv` |
 | `scar_core_qw4_biorth_all_full` | `native/include/ai/poc/scar_qw4_math.inc` | All | Predicado $\mathcal{O}(1)$ `kb <= 1 \|\| bcnt == kb * b_sub` dispensando mapeamento de baldes |
 | `scar_core_qw4_biorth_geom_valid` | `native/include/ai/poc/scar_qw4_math.inc` | All | Validador único `kb ∈ {1..128}` potência de 2 + `biorth_slots % kb == 0` + `b_sub ∈ [4,256]` |

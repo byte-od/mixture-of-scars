@@ -1267,6 +1267,7 @@ static inline void scar_qw4_populate_gpu_step_metrics(
     out_metrics->step_idx           = reported_step_idx;
     out_metrics->batch_uscar_hits   = (uint64_t)h_cur + (uint64_t)h_acc;
     out_metrics->hier_pruned_blocks = 0u;
+    out_metrics->spec_batched       = 0u;
 }
 
 /* Stage B-2 DRY (H4b): Single-source CRC32-verified UScarHeaderV2 refresh from MAP_SHARED mmap (Metal + CUDA). */
@@ -1476,6 +1477,7 @@ static inline void scar_qw4_init_model_info_base(
     out_info->ring_elastic   = cfg->ring_elastic ? 1u : 0u;
     out_info->hier_prune     = 0u;
     out_info->moe_lru_active = 0u;
+    out_info->expects_engram = ((h->flags & SCAR_QW4_FLAG_HAS_ENGRAM_EXT) != 0u) ? 1u : 0u;
 }
 
 /* Wave 2J-4 DRY: Single-source fail-closed validator (bounds + overflow + aliasing) for collect_calib_stats across C99, Metal & CUDA. */

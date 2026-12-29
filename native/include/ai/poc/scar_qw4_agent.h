@@ -981,10 +981,11 @@ static inline void scar_qw4_live_think_router_wipe_ephemeral(
 typedef struct ScarQw4TokenDrafter ScarQw4TokenDrafter;
 
 typedef struct {
-    uint64_t spec_rounds;      /* Number of speculative multi-token rounds (K >= 1) executed */
-    uint64_t fallback_steps;   /* Number of 1-token rounds (K == 0) executed */
-    uint64_t drafted_tokens;   /* Total draft tokens proposed across all spec rounds */
-    uint64_t accepted_drafts;  /* Total draft tokens verified & accepted (excluding guaranteed cur_tok) */
+    uint64_t spec_rounds;         /* Number of batched GPU speculative rounds (K >= 1, spec_batched == 1) executed */
+    uint64_t fallback_steps;      /* Number of 1-token or sequential-fallback steps executed */
+    uint64_t drafted_tokens;      /* Total draft tokens proposed across batched GPU spec rounds */
+    uint64_t accepted_drafts;     /* Total draft tokens verified & accepted across batched GPU spec rounds */
+    uint64_t seq_fallback_rounds; /* Wave S2 (B6.4): Rounds where spec_verify_tokens ran sequential 1-by-1 fallback */
 } ScarQw4SpecStats;
 
 ScarQw4TokenDrafter* scar_qw4_token_drafter_create(void);

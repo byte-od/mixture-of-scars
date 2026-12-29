@@ -1,6 +1,6 @@
 # Catálogo DRY — PoC Qwen4 (Paper 2b) — `scar_qw4_containers.h`, `scar_qw4_gpu_abi.inc` & `scar_qw4_math.inc` (SLAB/SGM/M2)
 
-> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `POC2`** · **`201` Estado 1 + `7` Estado 2 = `208` símbolos (`0` Estado 3)**
+> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `POC2`** · **`202` Estado 1 + `7` Estado 2 = `209` símbolos (`0` Estado 3)**
 
 ### Estado 1 — Canônico Compartilhado (`>= 2` usos ativos)
 
@@ -157,7 +157,7 @@
 | `SCAR_QW4_SPEC_RING_CAP` | `native/include/ai/poc/scar_qw4_math.inc` | All | Janela circular `O(1)` `32768u` do rascunhador `ScarQw4TokenDrafter` |
 | `scar_core_qw4_spec_draft_horizon` | `native/include/ai/poc/scar_qw4_math.inc` | All | Seletor adaptativo de horizonte especulativo via `match_len` + `m_8`/`max_prob` + vácuo |
 | `scar_core_qw4_spec_accept_match` | `native/include/ai/poc/scar_qw4_math.inc` | All | Predicado único lossless de aceite especulativo |
-| `SCAR_QW4_SC_CTRL_Q15_ONLY_SB0` | `native/include/ai/poc/scar_qw4_math.inc` | All | Bit `0x04000000u` restringindo reforço Q15 em `6c_chunk` ao token garantido `sb==0` |
+| `SCAR_QW4_SC_CTRL_SPEC_Q15_STASH` | `native/include/ai/poc/scar_qw4_math.inc` | All | Bit `0x04000000u` ativando stash exato fail-closed dos drafts `sb >= 1` em `6c_chunk` + redução monoidal `k_qw4_scache_spec_q15_commit` |
 | `SCAR_QW4_RAW_GEMV_ROWS_PER_TG` | `native/include/ai/poc/scar_qw4_math.inc` | All | Teto `16u` linhas/TG (`4` linhas/SG em `rows >= 512`) de `k_qw4_raw_f16_gemv` |
 | `scar_core_qw4_raw_gemv_rows_per_sg` | `native/include/ai/poc/scar_qw4_math.inc` | All | Seletor adaptativo `{1, 2, 4}` linhas/SG (`rows <= 256`, `257..511`, `>= 512`) de `k_qw4_raw_f16_gemv` saturando Apple Silicon |
 | `scar_core_qw4_raw_gemv_rows_per_tg` | `native/include/ai/poc/scar_qw4_math.inc` | All | Largura adaptativa `{4, 8, 16}` linhas/TG de `k_qw4_raw_f16_gemv` |
@@ -205,7 +205,8 @@
 | `SCAR_ENGRAM_FLAG_KNOWN_MASK` | `native/include/ai/poc/scar_qw4_containers.h` | `C11/Metal/CUDA` | Máscara `0x0001u` de flags conhecidas em `ScarEngramHeaderV1` |
 | `SCAR_QW4_SPEC_H2_SIZE` | `native/include/ai/poc/scar_qw4_math.inc` | `C11/C++20/CUDA/MSL` | Tabela 2-gram `65536u` em `ScarQw4TokenDrafter` |
 | `SCAR_QW4_SPEC_H4_SIZE` | `native/include/ai/poc/scar_qw4_math.inc` | `C11/C++20/CUDA/MSL` | Tabela 4-gram `65536u` em `ScarQw4TokenDrafter` |
-| `scar_core_qw4_bank_ctrl_q15_only_sb0` | `native/include/ai/poc/scar_qw4_math.inc` | `C11/C++20/CUDA/MSL` | Extrator bit 26 `Q15_ONLY_SB0` em `k_qw4_scache_mh_recall_chunk` |
+| `scar_core_qw4_bank_ctrl_spec_q15_stash` | `native/include/ai/poc/scar_qw4_math.inc` | `C11/C++20/CUDA/MSL` | Extrator bit 26 `SPEC_Q15_STASH` em `k_qw4_scache_mh_recall_chunk` |
+| `scar_core_qw4_spec_q15_head_stride` | `native/include/ai/poc/scar_qw4_math.inc` | `C11/C++20/CUDA/MSL` | Stride 64-bit overflow-safe `rl + bmax + SCAR_QW4_SPEC_MAX_DRAFT` do stash Q15 por cabeça KV |
 | `scar_core_ple_conv_ring_len` | `native/include/ai/poc/scar_qw4_math.inc` | `C11/C++20/CUDA/MSL` | Comprimento canônico do anel causal PLE Conv1D |
 
 ### Estado 2 — Uso Único em Header/Shader Compartilhado (`<= 1` consumidor ativo)
