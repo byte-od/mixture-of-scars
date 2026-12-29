@@ -60,6 +60,9 @@ typedef struct {
     int                 ring_len_set;
     int                 think_cycle_brake;
     int                 ring_elastic_set;
+    int                 temp_set;
+    int                 ring_profile_set;
+    int                 think_budget_set;
 } ScarQw4ToolOpts;
 
 /* Wave 2M-2 DRY: Single-source effective CLI ring_len. Preserves exact 512 default for single-bank & explicit
@@ -218,6 +221,7 @@ static inline int scar_qw4_tool_parse_common_opt(
             scar_cli_parse_f32_bounded(prog_tag, "--temp", argv[*io_idx], 0.0f, 1000.0f, &o->temp) != 0) {
             return -1;
         }
+        o->temp_set = 1;
     } else if (strcmp(a, "--vacuum-kappa") == 0) {
         if (++(*io_idx) >= argc ||
             scar_cli_parse_f32_bounded(prog_tag, "--vacuum-kappa", argv[*io_idx], 0.0f, 1.0f, &o->cfg.vacuum_kappa) != 0) {
@@ -250,6 +254,7 @@ static inline int scar_qw4_tool_parse_common_opt(
                     prog_tag, (*io_idx < argc) ? argv[*io_idx] : "(missing)");
             return -1;
         }
+        o->ring_profile_set = 1;
     } else if (strcmp(a, "--ring-fp16") == 0) {
         o->cfg.ring_fp16 = 1;
     } else if (strcmp(a, "--no-ring-fp16") == 0) {
@@ -287,6 +292,7 @@ static inline int scar_qw4_tool_parse_common_opt(
                                        0u, SCAR_QW4_AGENT_HARD_MAX_TOKENS, &o->think_budget) != 0) {
             return -1;
         }
+        o->think_budget_set = 1;
     } else if (strcmp(a, "--spec-draft") == 0) {
         if (++(*io_idx) >= argc ||
             scar_cli_parse_u32_bounded(prog_tag, "--spec-draft", argv[*io_idx],
@@ -1052,5 +1058,336 @@ static inline void scar_qw4_tool_selftest_env_restore(ScarQw4SelfTestEnvGuard* g
         g->had[i] = 0;
     }
 }
+
+/* ============================================================================
+ * DRY-First ChatML -> BPE -> ScarRingBank Preparation & Decode Loop Helpers
+ * Shared by scar-qw4-serve, scar-qw4-infer, and scar_qw4_agent_gates.c
+ * ============================================================================ */
+
+typedef struct {
+    char*                prompt;
+    size_t               prompt_len;
+    uint32_t*            ptoks;
+    size_t               n_toks;
+    uint8_t*             route_ids;
+    uint32_t*            route_tags;
+    uint32_t             sys_prefix_toks;
+    uint32_t             turn_prefix_toks;
+    uint32_t             n_supersede_bounds;
+    uint32_t             n_diag_bounds;
+    uint32_t             n_goal_toks;
+    ScarQw4RingBankRoles roles;
+} ScarQw4PreparedChatPrompt;
+
+static inline void scar_qw4_tool_prepared_chat_prompt_free(ScarQw4PreparedChatPrompt* p) {
+    if (p == NULL) return;
+    free(p->prompt);
+    free(p->ptoks);
+    free(p->route_ids);
+    free(p->route_tags);
+    memset(p, 0, sizeof(*p));
+}
+
+/* Single-source ChatML + BPE + ScarRingBank structural span-to-route preparation.
+ * Returns: 0 on success, -1 on invalid args / ChatML format failure, -2 on BPE empty/cap failure, -3 on OOM/route failure. */
+static inline int scar_qw4_tool_prepare_chat_prompt(
+    const ScarQw4ModelInfo* info,
+    const ScarBpeView* bpe,
+    const ScarQw4ChatRequest* req,
+    size_t max_tokens_cap,
+    int resolve_prefix_toks,
+    int keep_prompt_text,
+    ScarQw4PreparedChatPrompt* out_prep
+) {
+    if (info == NULL || bpe == NULL || req == NULL || out_prep == NULL ||
+        max_tokens_cap == 0u || max_tokens_cap > (size_t)UINT32_MAX) return -1;
+    memset(out_prep, 0, sizeof(*out_prep));
+
+    scar_qw4_ring_bank_roles(info->num_ring_banks, info->ring_banks, &out_prep->roles);
+    const int use_routed = (info->num_ring_banks >= 2u) ? 1 : 0;
+    const int want_spans = (use_routed &&
+                            (out_prep->roles.tool_bank != (uint8_t)SCAR_QW4_BANK_NONE ||
+                             out_prep->roles.diag_bank != (uint8_t)SCAR_QW4_BANK_NONE ||
+                             out_prep->roles.goal_bank != (uint8_t)SCAR_QW4_BANK_NONE)) ? 1 : 0;
+    uint32_t span_flags = 0u;
+    if (out_prep->roles.has_supersede || out_prep->roles.diag_bank != (uint8_t)SCAR_QW4_BANK_NONE) {
+        span_flags |= SCAR_QW4_SPAN_OPT_SPECIALIZE;
+    }
+    if (out_prep->roles.goal_bank != (uint8_t)SCAR_QW4_BANK_NONE) {
+        span_flags |= SCAR_QW4_SPAN_OPT_GOAL;
+    }
+
+    char* prompt_buf = NULL;
+    size_t prompt_len = 0u;
+    size_t sys_prefix_bytes = 0u;
+    size_t turn_prefix_bytes = 0u;
+    ScarQw4PromptSpan* spans = NULL;
+    uint32_t num_spans = 0u;
+    if (scar_qw4_format_chat_prompt_spans_ex(
+            req, span_flags, &prompt_buf, &prompt_len, &sys_prefix_bytes, &turn_prefix_bytes,
+            want_spans ? &spans : NULL, want_spans ? &num_spans : NULL) != 0) {
+        return -1;
+    }
+
+    uint32_t* ptoks = NULL;
+    size_t n_tok_sz = 0u;
+    const int bpe_rc = scar_bpe_encode_alloc_capped(
+        bpe, (const uint8_t*)prompt_buf, prompt_len, max_tokens_cap, &ptoks, &n_tok_sz);
+    if (bpe_rc != 0) {
+        free(spans);
+        free(prompt_buf);
+        return (bpe_rc == -2 || bpe_rc == -3) ? -2 : -3;
+    }
+
+    uint8_t*  route_ids  = NULL;
+    uint32_t* route_tags = NULL;
+    uint32_t  n_sup = 0u, n_diag = 0u, n_goal = 0u;
+    if (use_routed) {
+        route_ids = (uint8_t*)malloc(n_tok_sz);
+        if (out_prep->roles.has_supersede) {
+            size_t tag_bytes = 0u;
+            if (scar_checked_mul_sz(n_tok_sz, sizeof(uint32_t), &tag_bytes) == 0) {
+                route_tags = (uint32_t*)malloc(tag_bytes);
+            }
+        }
+        if (route_ids == NULL || (out_prep->roles.has_supersede && route_tags == NULL) ||
+            scar_qw4_map_spans_to_token_routes(
+                bpe, prompt_buf, prompt_len, ptoks, (uint32_t)n_tok_sz,
+                spans, num_spans, &out_prep->roles, route_ids, route_tags) != 0) {
+            free(route_tags);
+            free(route_ids);
+            free(spans);
+            free(prompt_buf);
+            free(ptoks);
+            return -3;
+        }
+        for (size_t ti = 0u; ti < n_tok_sz; ++ti) {
+            const uint8_t r = route_ids[ti];
+            if ((r & (uint8_t)SCAR_QW4_ROUTE_SUPERSEDE_BEFORE) != 0u) n_sup++;
+            if ((r & (uint8_t)SCAR_QW4_ROUTE_CLEAR_BEFORE) != 0u)     n_diag++;
+            if (out_prep->roles.goal_bank != (uint8_t)SCAR_QW4_BANK_NONE &&
+                (uint8_t)(r & (uint8_t)SCAR_QW4_ROUTE_BANK_MASK) == out_prep->roles.goal_bank) {
+                n_goal++;
+            }
+        }
+    }
+    free(spans);
+
+    uint32_t sys_toks = 0u;
+    uint32_t turn_toks = 0u;
+    if (resolve_prefix_toks != 0) {
+        sys_toks  = scar_qw4_resolve_prefix_token_len(bpe, prompt_buf, prompt_len, ptoks, (uint32_t)n_tok_sz, sys_prefix_bytes);
+        turn_toks = scar_qw4_resolve_prefix_token_len(bpe, prompt_buf, prompt_len, ptoks, (uint32_t)n_tok_sz, turn_prefix_bytes);
+    }
+
+    if (keep_prompt_text != 0) {
+        out_prep->prompt     = prompt_buf;
+        out_prep->prompt_len = prompt_len;
+    } else {
+        free(prompt_buf);
+    }
+    out_prep->ptoks              = ptoks;
+    out_prep->n_toks             = n_tok_sz;
+    out_prep->route_ids          = route_ids;
+    out_prep->route_tags         = route_tags;
+    out_prep->sys_prefix_toks    = sys_toks;
+    out_prep->turn_prefix_toks   = turn_toks;
+    out_prep->n_supersede_bounds = n_sup;
+    out_prep->n_diag_bounds      = n_diag;
+    out_prep->n_goal_toks        = n_goal;
+    return 0;
+}
+
+typedef int (*ScarQw4ToolEmitTokFn)(
+    uint32_t tok,
+    const uint8_t* bytes_opt,
+    uint32_t len,
+    int is_brake_close,
+    const ScarQw4StepMetrics* pred_m,
+    void* user_ctx
+);
+
+typedef struct {
+    const ScarQw4BackendOps* ops;
+    const ScarBpeView*       bpe_opt;
+    ScarQw4LiveThinkRouter*  think_rt;
+    ScarQw4TokenDrafter*     drafter_opt;
+    uint32_t                 max_tokens;
+    uint32_t                 spec_draft;
+    ScarQw4StepMetrics       init_metrics;
+    ScarQw4ToolEmitTokFn     on_token;
+    void*                    user_ctx;
+} ScarQw4ToolGenParams;
+
+typedef struct {
+    uint32_t           gen_tokens;
+    uint32_t           vacuum_hit;
+    uint32_t           think_brake_fired;
+    int64_t            max_delta_bytes;
+    uint64_t           total_uscar_hits;
+    double             m8_sum;
+    float              m8_min;
+    uint32_t           m8_cnt;
+    double             decode_ms;
+    ScarQw4StepMetrics last_metrics;
+    ScarQw4SpecStats   spec_stats;
+} ScarQw4ToolGenStats;
+
+/* Single-source Law-9 vacuum-first + ThinkRing + speculative verify + MDL/budget brake decode loop.
+ * Always calls scar_qw4_live_think_router_wipe_ephemeral() before returning. */
+static inline int scar_qw4_tool_generate_loop(
+    const ScarQw4ToolGenParams* p,
+    ScarQw4ToolGenStats* out_st
+) {
+    if (p == NULL || out_st == NULL || p->ops == NULL || p->think_rt == NULL) return -1;
+    memset(out_st, 0, sizeof(*out_st));
+
+    ScarQw4StepMetrics last_m     = p->init_metrics;
+    ScarQw4StepMetrics cur_pred_m = p->init_metrics;
+    uint32_t           cur_tok    = last_m.chosen_token;
+    uint32_t           cur_vac    = last_m.is_vacuum;
+    out_st->m8_sum                = (double)last_m.cap_margin_m8;
+    out_st->m8_min                = last_m.cap_margin_m8;
+    out_st->m8_cnt                = 1u;
+    if (last_m.delta_bytes != 0) out_st->max_delta_bytes = last_m.delta_bytes;
+
+    const double t_dec0 = scar_monotonic_ms();
+    int rc = 0;
+    while (out_st->gen_tokens < p->max_tokens) {
+        /* Law-9 strict precedence: check 0xFFFFFFFFu epistemic vacuum BEFORE stop-token or BPE lookup. */
+        if (cur_vac != 0u || cur_tok == SCAR_QW4_VACUUM_TOKEN_SENTINEL) {
+            out_st->vacuum_hit = 1u;
+            break;
+        }
+        const uint8_t* ptr = NULL;
+        uint32_t       tlen = 0u;
+        if (p->bpe_opt != NULL) {
+            if (scar_qw4_is_stop_token(p->bpe_opt, cur_tok)) {
+                break;
+            }
+            (void)scar_bpe_token_bytes(p->bpe_opt, cur_tok, &ptr, &tlen);
+        }
+        if (p->on_token != NULL) {
+            int cb_rc = p->on_token(cur_tok, ptr, tlen, 0, &cur_pred_m, p->user_ctx);
+            if (cb_rc < 0) { rc = -1; break; }
+            if (cb_rc > 0) { break; }
+        }
+        if (p->drafter_opt != NULL) scar_qw4_token_drafter_push(p->drafter_opt, cur_tok);
+        out_st->gen_tokens++;
+
+        if (out_st->gen_tokens < p->max_tokens) {
+            uint32_t           stepped_toks[SCAR_QW4_SPEC_MAX_BATCH];
+            ScarQw4StepMetrics stepped_m[SCAR_QW4_SPEC_MAX_BATCH];
+            uint32_t           n_stepped = 0u;
+            if (scar_qw4_live_think_router_step_spec(
+                    p->think_rt, p->ops, p->bpe_opt, p->drafter_opt, p->spec_draft,
+                    p->max_tokens - out_st->gen_tokens, cur_tok, ptr, (size_t)tlen, &last_m,
+                    stepped_toks, stepped_m, &n_stepped, &out_st->spec_stats) != 0 || n_stepped == 0u) {
+                rc = -1;
+                break;
+            }
+            for (uint32_t si = 0u; si < n_stepped; ++si) {
+                if (stepped_m[si].delta_bytes != 0) out_st->max_delta_bytes = stepped_m[si].delta_bytes;
+                if (stepped_m[si].cap_margin_m8 < out_st->m8_min) out_st->m8_min = stepped_m[si].cap_margin_m8;
+                out_st->m8_sum += (double)stepped_m[si].cap_margin_m8;
+                out_st->m8_cnt++;
+                out_st->total_uscar_hits += (uint64_t)stepped_m[si].uscar_hits;
+            }
+            int early_stop = 0;
+            for (uint32_t si = 1u; si < n_stepped && out_st->gen_tokens < p->max_tokens; ++si) {
+                const uint32_t dtok = stepped_toks[si];
+                const uint8_t* dptr = NULL;
+                uint32_t       dtlen = 0u;
+                if (p->bpe_opt != NULL) (void)scar_bpe_token_bytes(p->bpe_opt, dtok, &dptr, &dtlen);
+                if (p->on_token != NULL) {
+                    int cb_rc = p->on_token(dtok, dptr, dtlen, 0, &stepped_m[si - 1u], p->user_ctx);
+                    if (cb_rc < 0) { rc = -1; early_stop = 1; break; }
+                    if (cb_rc > 0) { early_stop = 1; break; }
+                }
+                if (p->drafter_opt != NULL) scar_qw4_token_drafter_push(p->drafter_opt, dtok);
+                out_st->gen_tokens++;
+            }
+            if (early_stop != 0) {
+                last_m = stepped_m[n_stepped - 1u];
+                break;
+            }
+            last_m = stepped_m[n_stepped - 1u];
+            const uint32_t last_stepped_tok = stepped_toks[n_stepped - 1u];
+            /* Law-9 strict precedence: NEVER mask a 0xFFFFFFFFu epistemic vacuum or stop token via think-brake injection. */
+            if (p->bpe_opt != NULL && out_st->gen_tokens < p->max_tokens &&
+                last_m.is_vacuum == 0u && last_m.chosen_token != SCAR_QW4_VACUUM_TOKEN_SENTINEL &&
+                !scar_qw4_is_stop_token(p->bpe_opt, last_m.chosen_token) &&
+                scar_qw4_live_think_router_check_brake(p->think_rt, last_stepped_tok)) {
+                uint32_t close_toks[SCAR_QW4_THINK_CLOSE_MAX_TOKS];
+                uint32_t n_close = 0u;
+                const uint32_t rem_budget = p->max_tokens - out_st->gen_tokens;
+                const int brc = scar_qw4_live_think_router_force_close_think(
+                    p->think_rt, p->ops, p->bpe_opt, rem_budget, close_toks, &n_close, &last_m);
+                if (brc < 0) { rc = -1; break; }
+                if (brc > 0) {
+                    out_st->think_brake_fired = 1u;
+                    if (last_m.delta_bytes != 0) out_st->max_delta_bytes = last_m.delta_bytes;
+                    if (last_m.cap_margin_m8 < out_st->m8_min) out_st->m8_min = last_m.cap_margin_m8;
+                    out_st->m8_sum += (double)last_m.cap_margin_m8;
+                    out_st->m8_cnt++;
+                    out_st->total_uscar_hits += last_m.batch_uscar_hits;
+                    for (uint32_t ci = 0u; ci < n_close; ++ci) {
+                        const uint8_t* cptr = NULL;
+                        uint32_t       ctlen = 0u;
+                        (void)scar_bpe_token_bytes(p->bpe_opt, close_toks[ci], &cptr, &ctlen);
+                        if (p->on_token != NULL) {
+                            int cb_rc = p->on_token(close_toks[ci], cptr, ctlen, 1, &last_m, p->user_ctx);
+                            if (cb_rc < 0) { rc = -1; early_stop = 1; break; }
+                            if (cb_rc > 0) { early_stop = 1; break; }
+                        }
+                        if (p->drafter_opt != NULL) scar_qw4_token_drafter_push(p->drafter_opt, close_toks[ci]);
+                        out_st->gen_tokens++;
+                    }
+                    if (rc != 0 || early_stop != 0) break;
+                }
+            }
+            cur_tok    = last_m.chosen_token;
+            cur_vac    = last_m.is_vacuum;
+            cur_pred_m = last_m;
+        }
+    }
+    out_st->decode_ms    = scar_monotonic_ms() - t_dec0;
+    out_st->last_metrics = last_m;
+    scar_qw4_live_think_router_wipe_ephemeral(p->think_rt, p->ops);
+    return rc;
+}
+
+/* Backend-agnostic Daily Agentic Intelligence Gate Suite (implemented in tools/poc/scar_qw4_agent_gates.c). */
+typedef struct {
+    const char* selector;       /* "core", "long", "all", or "G01".."G10" / full gate ID */
+    uint32_t    long_tokens;    /* Horizon target for G09/G10 [256..65536] (0 => default 16384) */
+    uint32_t    max_tokens_ovr; /* 0 => per-gate default; >0 => explicit CLI override */
+    uint32_t    think_budget;   /* Effective <think> token cap (0 = off) */
+    uint32_t    spec_draft;     /* Sovereign O(1) speculative draft horizon [0..8] */
+    uint32_t    seed;           /* 0 = deterministic regression baseline; >0 = permutation seed */
+    int         think_cycle_brake;
+    int         verbose;
+    float       base_inv_temp;
+    float       base_vacuum_kappa;
+    float       base_anti_loop;
+} ScarQw4AgentGatesOpts;
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+int scar_qw4_agent_gates_selector_valid(const char* selector);
+
+int scar_qw4_run_agent_gates(
+    const ScarQw4BackendOps* ops,
+    const ScarQw4ModelInfo* info,
+    const ScarQw4AgentGatesOpts* opts
+);
+
+int scar_qw4_agent_gates_selftest(void);
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif /* SCAR_QW4_TOOL_COMMON_H */

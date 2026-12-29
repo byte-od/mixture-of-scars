@@ -334,6 +334,8 @@ static int qw4_run_self_test(void) {
         }
     }
 
+    if (scar_qw4_agent_gates_selftest() != 0) goto cleanup;
+
     ok = 1;
 
 cleanup:
@@ -371,6 +373,10 @@ static void qw4_print_usage(void) {
         "  --max-tokens <u32>        Maximum tokens to generate (default: 16)\n"
         "  --bench-o1 <steps>        Run N-step O(1) streaming benchmark (verifies delta_bytes==0)\n"
         "  --bench-prefill <tokens>  Run N-token batched prompt prefill benchmark (verifies delta_bytes==0)\n"
+        "  --agent-gates <sel>       Run sovereign Daily Agentic Intelligence Gates (core|long|all|G01..G10)\n"
+        "  --long-tokens <256..65536> Horizon token target for G09/G10 under --agent-gates (default: 16384)\n"
+        "  --agent-seed <u32>        Deterministic permutation seed for --agent-gates (default: 0)\n"
+        "  --verbose                 Print full visible output even for PASS gates under --agent-gates\n"
         "  --collect-calib <path>    Collect empirical MoE channel RMS & router mass over prompt (<=8192 toks) -> SCARQW4C\n"
         "  --gdpr-wipe <hex64>       Execute live <1 ms GDPR 0x00 wipe on attached .uscar v2\n"
     );
@@ -378,31 +384,46 @@ static void qw4_print_usage(void) {
     printf("  -h, --help                Show this help\n");
 }
 
-static void infer_emit_bpe_token(
-    const ScarBpeView* bpe,
+typedef struct {
+    const ScarBpeView* bpe;
+    uint8_t*           gen_audit;
+    size_t             gen_audit_cap;
+    size_t*            gen_audit_len;
+} InferEmitCtx;
+
+static int infer_on_gen_token(
     uint32_t tok,
-    int print_fallback_id,
-    uint8_t* gen_audit,
-    size_t gen_audit_cap,
-    size_t* io_gen_audit_len,
-    const uint8_t** out_ptr_opt,
-    uint32_t* out_len_opt
+    const uint8_t* bytes_opt,
+    uint32_t len,
+    int is_brake_close,
+    const ScarQw4StepMetrics* pred_m,
+    void* user_ctx
 ) {
-    const uint8_t* ptr = NULL;
-    uint32_t tlen = 0u;
-    if (scar_bpe_token_bytes(bpe, tok, &ptr, &tlen) == 0 && ptr != NULL) {
-        (void)fwrite(ptr, 1u, tlen, stdout);
-        if (*io_gen_audit_len < gen_audit_cap) {
-            size_t cpy = (tlen < gen_audit_cap - *io_gen_audit_len)
-                             ? (size_t)tlen : (gen_audit_cap - *io_gen_audit_len);
-            memcpy(gen_audit + *io_gen_audit_len, ptr, cpy);
-            *io_gen_audit_len += cpy;
+    (void)pred_m;
+    InferEmitCtx* ctx = (InferEmitCtx*)user_ctx;
+    if (ctx == NULL) return -1;
+    if (ctx->bpe != NULL) {
+        if (bytes_opt != NULL) {
+            if (len > 0u) {
+                (void)fwrite(bytes_opt, 1u, len, stdout);
+                if (*ctx->gen_audit_len < ctx->gen_audit_cap) {
+                    const size_t avail = ctx->gen_audit_cap - *ctx->gen_audit_len;
+                    const size_t cpy   = ((size_t)len < avail) ? (size_t)len : avail;
+                    memcpy(ctx->gen_audit + *ctx->gen_audit_len, bytes_opt, cpy);
+                    *ctx->gen_audit_len += cpy;
+                }
+            }
+        } else if (!is_brake_close) {
+            printf(" [%u]", tok);
         }
-    } else if (print_fallback_id) {
-        printf(" [%u]", tok);
+    } else {
+        printf(" %u", tok);
+        if (*ctx->gen_audit_len < ctx->gen_audit_cap) {
+            ctx->gen_audit[(*ctx->gen_audit_len)++] = (uint8_t)(tok & 0xFFu);
+        }
     }
-    if (out_ptr_opt != NULL) *out_ptr_opt = ptr;
-    if (out_len_opt != NULL) *out_len_opt = tlen;
+    (void)fflush(stdout);
+    return 0;
 }
 
 int main(int argc, char** argv) {
@@ -412,7 +433,13 @@ int main(int argc, char** argv) {
     const char* prompt_str  = NULL;
     const char* prompt_csv  = NULL;
     const char* collect_calib_path = NULL;
+    const char* agent_gates_sel    = NULL;
     uint32_t max_tokens     = 16u;
+    int      max_tokens_set = 0;
+    uint32_t long_tokens    = 0u;
+    uint32_t agent_seed     = 0u;
+    int      agent_seed_set = 0;
+    int      verbose_flag   = 0;
     uint32_t bench_steps    = 0u;
     uint32_t bench_prefill  = 0u;
     int do_gdpr_wipe        = 0;
@@ -438,10 +465,21 @@ int main(int argc, char** argv) {
             prompt_csv = argv[i];
         } else if (strcmp(a, "--max-tokens") == 0) {
             if (++i >= argc || scar_cli_parse_u32_bounded("scar-qw4-infer:", "--max-tokens", argv[i], 0u, 1048576u, &max_tokens) != 0) return 1;
+            max_tokens_set = 1;
         } else if (strcmp(a, "--bench-o1") == 0) {
             if (++i >= argc || scar_cli_parse_u32_bounded("scar-qw4-infer:", "--bench-o1", argv[i], 1u, 10000000u, &bench_steps) != 0) return 1;
         } else if (strcmp(a, "--bench-prefill") == 0) {
             if (++i >= argc || scar_cli_parse_u32_bounded("scar-qw4-infer:", "--bench-prefill", argv[i], 1u, 10000000u, &bench_prefill) != 0) return 1;
+        } else if (strcmp(a, "--agent-gates") == 0) {
+            if (++i >= argc || argv[i][0] == '\0') { fprintf(stderr, "scar-qw4-infer: missing value for --agent-gates\n"); return 1; }
+            agent_gates_sel = argv[i];
+        } else if (strcmp(a, "--long-tokens") == 0) {
+            if (++i >= argc || scar_cli_parse_u32_bounded("scar-qw4-infer:", "--long-tokens", argv[i], 256u, 65536u, &long_tokens) != 0) return 1;
+        } else if (strcmp(a, "--agent-seed") == 0) {
+            if (++i >= argc || scar_cli_parse_u32_bounded("scar-qw4-infer:", "--agent-seed", argv[i], 0u, UINT32_MAX, &agent_seed) != 0) return 1;
+            agent_seed_set = 1;
+        } else if (strcmp(a, "--verbose") == 0) {
+            verbose_flag = 1;
         } else if (strcmp(a, "--collect-calib") == 0) {
             if (scar_cli_parse_path_arg("scar-qw4-infer:", "--collect-calib", argc, argv, &i, &collect_calib_path) != 0) return 1;
         } else if (strcmp(a, "--gdpr-wipe") == 0) {
@@ -499,6 +537,47 @@ int main(int argc, char** argv) {
     if (opts.model_path == NULL) {
         fprintf(stderr, "scar-qw4-infer: --model <path> is required (or pass --self-test)\n");
         return 1;
+    }
+    if ((long_tokens > 0u || agent_seed_set || verbose_flag) && agent_gates_sel == NULL) {
+        fprintf(stderr, "scar-qw4-infer: --long-tokens/--agent-seed/--verbose require --agent-gates <sel>\n");
+        return 1;
+    }
+    if (agent_gates_sel != NULL) {
+        if (!scar_qw4_agent_gates_selector_valid(agent_gates_sel)) {
+            fprintf(stderr, "scar-qw4-infer: invalid --agent-gates selector '%s' (expected core|long|all|G01..G10)\n",
+                    agent_gates_sel);
+            return 1;
+        }
+        if (prompt_str != NULL || opts.prompt_file_path != NULL || prompt_csv != NULL ||
+            bench_steps > 0u || bench_prefill > 0u || collect_calib_path != NULL ||
+            do_gdpr_wipe || opts.load_state_path != NULL || opts.save_state_path != NULL ||
+            opts.state_dir != NULL || opts.auto_rrr_drain != 0 || opts.uscar_create != 0) {
+            fprintf(stderr, "scar-qw4-infer: --agent-gates cannot be combined with prompt/bench/calib/gdpr/state/auto-rrr options\n");
+            return 1;
+        }
+        if (opts.bpe_path == NULL || opts.bpe_path[0] == '\0') {
+            fprintf(stderr, "scar-qw4-infer: --agent-gates requires --bpe <path>\n");
+            return 1;
+        }
+        if (max_tokens_set && (max_tokens == 0u || max_tokens > SCAR_QW4_AGENT_HARD_MAX_TOKENS)) {
+            fprintf(stderr, "scar-qw4-infer: --max-tokens under --agent-gates must be in [1..%u]\n",
+                    (unsigned)SCAR_QW4_AGENT_HARD_MAX_TOKENS);
+            return 1;
+        }
+        if (!opts.temp_set)         opts.temp         = 0.0f;
+        if (!opts.ring_profile_set) opts.ring_profile = SCAR_QW4_RING_PROFILE_AGENT_PRO;
+        if (!opts.think_budget_set) {
+            uint32_t def_tb = 384u;
+            if (max_tokens_set) {
+                if (max_tokens < 64u) def_tb = 0u;
+                else if (def_tb > (max_tokens * 3u) / 4u) def_tb = (max_tokens * 3u) / 4u;
+            }
+            opts.think_budget = def_tb;
+        } else if (max_tokens_set && opts.think_budget > 0u && max_tokens < opts.think_budget + 64u) {
+            fprintf(stderr, "scar-qw4-infer: --max-tokens (%u) must be >= --think-budget (%u) + 64 under --agent-gates\n",
+                    max_tokens, opts.think_budget);
+            return 1;
+        }
     }
     if (collect_calib_path != NULL) {
         if (bench_steps > 0u || bench_prefill > 0u || do_gdpr_wipe || opts.auto_rrr_drain ||
@@ -631,7 +710,8 @@ int main(int argc, char** argv) {
                info.ring_fp16, info.biorth_fp16, info.ring_elastic,
                (unsigned long long)te.ops.state_bytes(te.ops.ctx));
     }
-    if (opts.ring_profile == SCAR_QW4_RING_PROFILE_AGENT || opts.ring_profile == SCAR_QW4_RING_PROFILE_AGENT_PRO) {
+    if (agent_gates_sel == NULL &&
+        (opts.ring_profile == SCAR_QW4_RING_PROFILE_AGENT || opts.ring_profile == SCAR_QW4_RING_PROFILE_AGENT_PRO)) {
         fprintf(stderr,
                 "scar-qw4-infer: advisory: --ring-profile %s reserves multi-role banks (tool/diag/goal) that unstructured CLI prompts do not populate (routing all prompt tokens to Bank 0); prefer --ring-profile think for CLI or scar-qw4-serve for structured messages[] routing.\n",
                 (opts.ring_profile == SCAR_QW4_RING_PROFILE_AGENT_PRO) ? "agent-pro" : "agent");
@@ -639,6 +719,24 @@ int main(int argc, char** argv) {
 
     int exit_code = 0;
     ScarQw4PrefixCache* prefix_cache = NULL;
+
+    if (agent_gates_sel != NULL) {
+        ScarQw4AgentGatesOpts aopts;
+        memset(&aopts, 0, sizeof(aopts));
+        aopts.selector          = agent_gates_sel;
+        aopts.long_tokens       = long_tokens;
+        aopts.max_tokens_ovr    = max_tokens_set ? max_tokens : 0u;
+        aopts.think_budget      = opts.think_budget;
+        aopts.spec_draft        = opts.spec_draft;
+        aopts.seed              = agent_seed;
+        aopts.think_cycle_brake = opts.think_cycle_brake;
+        aopts.verbose           = verbose_flag;
+        aopts.base_inv_temp     = scar_qw4_map_temp_to_tsallis_inv_temp(opts.temp);
+        aopts.base_vacuum_kappa = opts.cfg.vacuum_kappa;
+        aopts.base_anti_loop    = opts.cfg.anti_loop_pen;
+        exit_code = scar_qw4_run_agent_gates(&te.ops, &info, &aopts);
+        goto done;
+    }
 
     if (do_gdpr_wipe) {
         double t0 = scar_monotonic_ms();
@@ -951,8 +1049,6 @@ int main(int argc, char** argv) {
         uint8_t gen_audit[4096];
         size_t  gen_audit_len = 0u;
 
-        uint32_t cur_tok = last_m.chosen_token;
-        uint32_t cur_vac = last_m.is_vacuum;
         ScarQw4RingBankRoles infer_roles;
         scar_qw4_ring_bank_roles(info.num_ring_banks, info.ring_banks, &infer_roles);
         ScarQw4LiveThinkRouter infer_think_rt;
@@ -980,8 +1076,6 @@ int main(int argc, char** argv) {
             }
         }
         ScarQw4TokenDrafter* drafter = NULL;
-        ScarQw4SpecStats     spec_stats;
-        memset(&spec_stats, 0, sizeof(spec_stats));
         if (opts.spec_draft > 0u) {
             drafter = scar_qw4_token_drafter_create();
             if (drafter == NULL) {
@@ -993,104 +1087,45 @@ int main(int argc, char** argv) {
             scar_qw4_token_drafter_set_ssd_mode(drafter, (info.moe_lru_active != 0u) ? 1 : 0);
             scar_qw4_token_drafter_push_batch(drafter, prompt_ids, prompt_len);
         }
-        uint32_t gen_tokens = 0u;
-        double   m8_sum     = (double)last_m.cap_margin_m8;
-        float    m8_min     = last_m.cap_margin_m8;
-        uint32_t m8_cnt     = 1u;
-        double   t_dec0     = scar_monotonic_ms();
-        while (gen_tokens < max_tokens) {
-            if (cur_vac != 0u || cur_tok == SCAR_QW4_VACUUM_TOKEN_SENTINEL) {
-                printf(" <VACUUM:0xFFFFFFFF>");
-                (void)fflush(stdout);
-                break;
-            }
-            const uint8_t* ptr = NULL;
-            uint32_t tlen = 0u;
-            if (bpe != NULL) {
-                if (scar_qw4_is_stop_token(bpe, cur_tok)) break;
-                infer_emit_bpe_token(bpe, cur_tok, 1, gen_audit, sizeof(gen_audit), &gen_audit_len, &ptr, &tlen);
-                (void)fflush(stdout);
-            } else {
-                printf(" %u", cur_tok);
-                (void)fflush(stdout);
-                if (gen_audit_len < sizeof(gen_audit)) {
-                    gen_audit[gen_audit_len++] = (uint8_t)(cur_tok & 0xFFu);
-                }
-            }
-            if (drafter != NULL) scar_qw4_token_drafter_push(drafter, cur_tok);
-            gen_tokens++;
-            if (gen_tokens < max_tokens) {
-                uint32_t           stepped_toks[SCAR_QW4_SPEC_MAX_BATCH];
-                ScarQw4StepMetrics stepped_m[SCAR_QW4_SPEC_MAX_BATCH];
-                uint32_t           n_stepped = 0u;
-                if (scar_qw4_live_think_router_step_spec(
-                        &infer_think_rt, &te.ops, bpe, drafter, opts.spec_draft,
-                        max_tokens - gen_tokens, cur_tok, ptr, (size_t)tlen, &last_m,
-                        stepped_toks, stepped_m, &n_stepped, &spec_stats) != 0 || n_stepped == 0u) {
-                    scar_qw4_token_drafter_destroy(drafter);
-                    scar_qw4_live_think_router_wipe_ephemeral(&infer_think_rt, &te.ops);
-                    free(prompt_ids);
-                    exit_code = 1;
-                    goto done;
-                }
-                for (uint32_t si = 0u; si < n_stepped; ++si) {
-                    if (stepped_m[si].cap_margin_m8 < m8_min) m8_min = stepped_m[si].cap_margin_m8;
-                    m8_sum += (double)stepped_m[si].cap_margin_m8;
-                    m8_cnt++;
-                    total_uscar_hits += (uint64_t)stepped_m[si].uscar_hits;
-                }
-                /* Emit verified speculative draft tokens [1..n_stepped-1] (guaranteed non-stop, non-vacuum, within max_tokens!) */
-                for (uint32_t si = 1u; si < n_stepped && gen_tokens < max_tokens; ++si) {
-                    uint32_t dtok = stepped_toks[si];
-                    if (bpe != NULL) {
-                        infer_emit_bpe_token(bpe, dtok, 1, gen_audit, sizeof(gen_audit), &gen_audit_len, NULL, NULL);
-                    } else {
-                        printf(" %u", dtok);
-                        if (gen_audit_len < sizeof(gen_audit)) {
-                            gen_audit[gen_audit_len++] = (uint8_t)(dtok & 0xFFu);
-                        }
-                    }
-                    if (drafter != NULL) scar_qw4_token_drafter_push(drafter, dtok);
-                    gen_tokens++;
-                }
-                if (n_stepped > 1u) (void)fflush(stdout);
-                last_m = stepped_m[n_stepped - 1u];
-                uint32_t last_stepped_tok = stepped_toks[n_stepped - 1u];
-                if (bpe != NULL && gen_tokens < max_tokens &&
-                    scar_qw4_live_think_router_check_brake(&infer_think_rt, last_stepped_tok)) {
-                    uint32_t close_toks[SCAR_QW4_THINK_CLOSE_MAX_TOKS];
-                    uint32_t n_close = 0u;
-                    uint32_t rem_budget = max_tokens - gen_tokens;
-                    int brc = scar_qw4_live_think_router_force_close_think(
-                        &infer_think_rt, &te.ops, bpe, rem_budget, close_toks, &n_close, &last_m);
-                    if (brc < 0) {
-                        scar_qw4_token_drafter_destroy(drafter);
-                        scar_qw4_live_think_router_wipe_ephemeral(&infer_think_rt, &te.ops);
-                        free(prompt_ids);
-                        exit_code = 1;
-                        goto done;
-                    }
-                    if (brc > 0) {
-                        if (last_m.cap_margin_m8 < m8_min) m8_min = last_m.cap_margin_m8;
-                        m8_sum += (double)last_m.cap_margin_m8;
-                        m8_cnt++;
-                        total_uscar_hits += last_m.batch_uscar_hits;
-                        for (uint32_t ci = 0u; ci < n_close; ++ci) {
-                            infer_emit_bpe_token(bpe, close_toks[ci], 0, gen_audit, sizeof(gen_audit), &gen_audit_len, NULL, NULL);
-                            if (drafter != NULL) scar_qw4_token_drafter_push(drafter, close_toks[ci]);
-                            gen_tokens++;
-                        }
-                        (void)fflush(stdout);
-                    }
-                }
-                cur_tok = last_m.chosen_token;
-                cur_vac = last_m.is_vacuum;
-            }
-        }
-        double dec_ms  = scar_monotonic_ms() - t_dec0;
-        double dec_tps = (gen_tokens > 0u && dec_ms > 0.0) ? ((double)gen_tokens * 1000.0 / dec_ms) : 0.0;
+        InferEmitCtx emit_ctx;
+        emit_ctx.bpe           = bpe;
+        emit_ctx.gen_audit     = gen_audit;
+        emit_ctx.gen_audit_cap = sizeof(gen_audit);
+        emit_ctx.gen_audit_len = &gen_audit_len;
+
+        ScarQw4ToolGenParams gp;
+        memset(&gp, 0, sizeof(gp));
+        gp.ops          = &te.ops;
+        gp.bpe_opt      = bpe;
+        gp.think_rt     = &infer_think_rt;
+        gp.drafter_opt  = drafter;
+        gp.max_tokens   = max_tokens;
+        gp.spec_draft   = opts.spec_draft;
+        gp.init_metrics = last_m;
+        gp.on_token     = infer_on_gen_token;
+        gp.user_ctx     = &emit_ctx;
+
+        ScarQw4ToolGenStats gst;
+        int gen_rc = scar_qw4_tool_generate_loop(&gp, &gst);
         scar_qw4_token_drafter_destroy(drafter);
-        scar_qw4_live_think_router_wipe_ephemeral(&infer_think_rt, &te.ops);
+        if (gen_rc != 0) {
+            free(prompt_ids);
+            exit_code = 1;
+            goto done;
+        }
+        if (gst.vacuum_hit != 0u) {
+            printf(" <VACUUM:0xFFFFFFFF>");
+            (void)fflush(stdout);
+        }
+        last_m            = gst.last_metrics;
+        total_uscar_hits += gst.total_uscar_hits;
+        uint32_t gen_tokens = gst.gen_tokens;
+        double   dec_ms     = gst.decode_ms;
+        double   dec_tps    = (gen_tokens > 0u && dec_ms > 0.0) ? ((double)gen_tokens * 1000.0 / dec_ms) : 0.0;
+        double   m8_sum     = gst.m8_sum;
+        float    m8_min     = gst.m8_min;
+        uint32_t m8_cnt     = gst.m8_cnt;
+        ScarQw4SpecStats spec_stats = gst.spec_stats;
         uint32_t lcs_prompt = (prompt_audit_len > 0u && gen_audit_len > 0u)
             ? scar_forensic_longest_common_substring_c99(prompt_audit, prompt_audit_len, gen_audit, gen_audit_len)
             : 0u;

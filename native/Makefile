@@ -145,7 +145,8 @@ CORE_OBJS     := $(patsubst %.c,$(OBJ_DIR)/cpu/%.o,$(CORE_SRCS))
 CODEC_OBJS    := $(patsubst %.c,$(OBJ_DIR)/cpu/%.o,$(CODEC_SRCS))
 TITAN_OBJS    := $(patsubst %.c,$(OBJ_DIR)/cpu/%.o,$(TITAN_SRCS))
 QW4_OBJS      := $(patsubst %.c,$(OBJ_DIR)/cpu/%.o,$(QW4_SRCS))
-QW4_AGENT_OBJ := $(OBJ_DIR)/cpu/$(patsubst %.c,%.o,$(QW4_AGENT_SRC))
+QW4_AGENT_OBJ       := $(OBJ_DIR)/cpu/$(patsubst %.c,%.o,$(QW4_AGENT_SRC))
+QW4_AGENT_GATES_OBJ := $(OBJ_DIR)/cpu/tools/poc/scar_qw4_agent_gates.o
 ifeq ($(SCAR_ENABLE_V1),1)
     QW4_METAL_LRU_OBJ := $(OBJ_DIR)/metal/src/ai/poc/v1/scar_qw4_metal_lru_v1.o
 else
@@ -298,8 +299,8 @@ $(BUILD)/test_scar_lean_native: $(OBJ_DIR)/cpu/tests/titan/test_scar_lean_native
 $(BUILD)/scar-physics-bench$(CPU_BIN_SFX): $(OBJ_DIR)/cpu/tools/codec/scar_physics_bench.o $(LINK_CODEC) | $(BUILD)
 	$(CC) $(SAN_LINK_FLAGS) $< $(LINK_CODEC) $(RPATH_FLAG) -o $@ $(HOST_LIBS)
 
-$(BUILD)/scar-qw4-infer$(CPU_BIN_SFX): $(OBJ_DIR)/cpu/tools/poc/scar_qw4_infer.o $(LINK_QW4_APP) | $(BUILD)
-	$(CC) $(SAN_LINK_FLAGS) $< $(LINK_QW4_APP) $(RPATH_FLAG) -o $@ $(HOST_LIBS)
+$(BUILD)/scar-qw4-infer$(CPU_BIN_SFX): $(OBJ_DIR)/cpu/tools/poc/scar_qw4_infer.o $(QW4_AGENT_GATES_OBJ) $(LINK_QW4_APP) | $(BUILD)
+	$(CC) $(SAN_LINK_FLAGS) $< $(QW4_AGENT_GATES_OBJ) $(LINK_QW4_APP) $(RPATH_FLAG) -o $@ $(HOST_LIBS)
 
 $(BUILD)/scar-qw4-serve$(CPU_BIN_SFX): $(OBJ_DIR)/cpu/tools/poc/scar_qw4_serve.o $(LINK_QW4_APP) | $(BUILD)
 	$(CC) $(SAN_LINK_FLAGS) $< $(LINK_QW4_APP) $(RPATH_FLAG) -o $@ $(HOST_LIBS)
@@ -352,8 +353,8 @@ $(BUILD)/scar-physics-bench_metal: $(OBJ_DIR)/metal/tools/codec/scar_physics_ben
 $(BUILD)/test_scar_scientific_adversarial_metal: $(OBJ_DIR)/metal/tests/codec/test_scar_scientific_adversarial.o $(LIB_CODEC_METAL) $(LINK_CODEC) | $(BUILD)
 	$(CC) $(SAN_LINK_FLAGS) $< $(LIB_CODEC_METAL) $(LINK_CODEC) $(RPATH_FLAG) -o $@ $(HOST_LIBS)
 
-$(BUILD)/scar-qw4-infer_metal: $(OBJ_DIR)/metal/tools/poc/scar_qw4_infer.o $(LIB_QW4_METAL) $(LINK_QW4_APP) | $(BUILD)
-	$(CC) $(SAN_LINK_FLAGS) $< $(LIB_QW4_METAL) $(LINK_QW4_APP) $(RPATH_FLAG) -o $@ $(HOST_LIBS)
+$(BUILD)/scar-qw4-infer_metal: $(OBJ_DIR)/metal/tools/poc/scar_qw4_infer.o $(QW4_AGENT_GATES_OBJ) $(LIB_QW4_METAL) $(LINK_QW4_APP) | $(BUILD)
+	$(CC) $(SAN_LINK_FLAGS) $< $(QW4_AGENT_GATES_OBJ) $(LIB_QW4_METAL) $(LINK_QW4_APP) $(RPATH_FLAG) -o $@ $(HOST_LIBS)
 
 $(BUILD)/scar-qw4-serve_metal: $(OBJ_DIR)/metal/tools/poc/scar_qw4_serve.o $(LIB_QW4_METAL) $(LINK_QW4_APP) | $(BUILD)
 	$(CC) $(SAN_LINK_FLAGS) $< $(LIB_QW4_METAL) $(LINK_QW4_APP) $(RPATH_FLAG) -o $@ $(HOST_LIBS)
@@ -426,8 +427,8 @@ $(BUILD)/libscar_scientific_cuda.so: $(CUDA_SCI_SRCS) $(CUDA_SCI_HDRS) $(LINK_CO
 $(BUILD)/libscar_qw4_cuda.so: $(CUDA_QW4_SRCS) $(CUDA_QW4_HDRS) $(LINK_QW4) | $(BUILD)
 	$(NVCC) $(NVCCFLAGS) $(INC_POC) --compiler-options '-fPIC -ffp-contract=off' -shared $(CUDA_QW4_SRCS) -L$(BUILD) -lscar_qw4 -lscar_codec -lscar_core -Xlinker -soname -Xlinker libscar_qw4_cuda.so -Xlinker -rpath -Xlinker '$$ORIGIN' -o $@
 
-$(BUILD)/scar-qw4-infer_cuda: $(OBJ_DIR)/cuda/tools/poc/scar_qw4_infer.o $(BUILD)/libscar_qw4_cuda.so $(LINK_QW4_APP) | $(BUILD)
-	$(CC) $(SAN_LINK_FLAGS) $< $(BUILD)/libscar_qw4_cuda.so $(LINK_QW4_APP) $(RPATH_FLAG) -o $@ $(HOST_LIBS)
+$(BUILD)/scar-qw4-infer_cuda: $(OBJ_DIR)/cuda/tools/poc/scar_qw4_infer.o $(QW4_AGENT_GATES_OBJ) $(BUILD)/libscar_qw4_cuda.so $(LINK_QW4_APP) | $(BUILD)
+	$(CC) $(SAN_LINK_FLAGS) $< $(QW4_AGENT_GATES_OBJ) $(BUILD)/libscar_qw4_cuda.so $(LINK_QW4_APP) $(RPATH_FLAG) -o $@ $(HOST_LIBS)
 
 $(BUILD)/scar-qw4-serve_cuda: $(OBJ_DIR)/cuda/tools/poc/scar_qw4_serve.o $(BUILD)/libscar_qw4_cuda.so $(LINK_QW4_APP) | $(BUILD)
 	$(CC) $(SAN_LINK_FLAGS) $< $(BUILD)/libscar_qw4_cuda.so $(LINK_QW4_APP) $(RPATH_FLAG) -o $@ $(HOST_LIBS)

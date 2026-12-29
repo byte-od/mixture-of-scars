@@ -1113,7 +1113,7 @@ echo "[OK] CUDA host passes verified (${#CU_FILES[@]}/${#CU_FILES[@]} TUs incl. 
 for v1_flag in 0 1; do
   clang -std=c11 -DSCAR_HAS_CUDA=1 -DSCAR_ENABLE_V1="${v1_flag}" "${INC_POC[@]}" -Itools/poc -Wall -Wextra -Wconversion -Wshadow -Werror -x c-header -fsyntax-only tools/poc/scar_qw4_tool_common.h
   clang++ -std=c++20 -DSCAR_HAS_CUDA=1 -DSCAR_ENABLE_V1="${v1_flag}" "${INC_POC[@]}" -Itools/poc -Wall -Wextra -Wconversion -Wshadow -Werror -x c++-header -fsyntax-only tools/poc/scar_qw4_tool_common.h
-  for c_cuda_tu in tools/poc/scar_qw4_infer.c tools/poc/scar_qw4_serve.c tests/poc/test_qw4_cuda.c; do
+  for c_cuda_tu in tools/poc/scar_qw4_infer.c tools/poc/scar_qw4_agent_gates.c tools/poc/scar_qw4_serve.c tests/poc/test_qw4_cuda.c; do
     if [[ ! -f "$c_cuda_tu" || -L "$c_cuda_tu" ]]; then
       echo "[FAIL] Gate 2 missing required regular CUDA C11 TU: ${c_cuda_tu}!" >&2
       exit 1
@@ -1891,6 +1891,10 @@ if [[ "${MODE}" == "--full" ]]; then
     assert_cli_clean_reject "scar-qw4-convert missing args" ./build_san/scar-qw4-convert --model-dir /tmp
     assert_cli_clean_reject "scar-qw4-infer --bad-flag" ./build_san/scar-qw4-infer --bad-flag
     assert_cli_clean_reject "scar-qw4-infer missing model" ./build_san/scar-qw4-infer --model /nonexistent_qw4_san.scar
+    assert_cli_clean_reject "scar-qw4-infer --agent-gates missing bpe" ./build_san/scar-qw4-infer --model /nonexistent_qw4_san.scar --agent-gates core
+    assert_cli_clean_reject "scar-qw4-infer --agent-gates bogus selector" ./build_san/scar-qw4-infer --model /nonexistent_qw4_san.scar --bpe /nonexistent_qw4_san.bpe.scar --agent-gates bogus
+    assert_cli_clean_reject "scar-qw4-infer --long-tokens without agent-gates" ./build_san/scar-qw4-infer --model /nonexistent_qw4_san.scar --long-tokens 4096
+    assert_cli_clean_reject "scar-qw4-infer --self-test with agent-gates" ./build_san/scar-qw4-infer --self-test --agent-gates core
     assert_cli_clean_reject "scar-qw4-serve --bad-flag" ./build_san/scar-qw4-serve --bad-flag
     assert_cli_clean_reject "scar-qw4-serve --port 99999" ./build_san/scar-qw4-serve --port 99999
     assert_cli_clean_reject "scar-qw4-serve missing model" ./build_san/scar-qw4-serve --bpe /nonexistent.bpe.scar

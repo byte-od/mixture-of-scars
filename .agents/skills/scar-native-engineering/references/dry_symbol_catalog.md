@@ -13,7 +13,7 @@
 
 ---
 
-## 1. Índice Rápido por Categoria (`15` Shards · `2111` E1 + `394` E2 = `2505` Símbolos · `0` E3)
+## 1. Índice Rápido por Categoria (`15` Shards · `2122` E1 + `394` E2 = `2516` Símbolos · `0` E3)
 
 | Cat | Shard | E1 | E2 | E3 | Total | Escopo & Palavras-Chave |
 | :--- | :--- | :---: | :---: | :---: | :---: | :--- |
@@ -27,12 +27,12 @@
 | `CORE1` | [`dry_catalog/core_math_ieee754.md`](./dry_catalog/core_math_ieee754.md) | `151` | `18` | `0` | `169` | Core — IEEE-754, `2^E` Sterbenz–Dekker, Normas, `0-ULP`, Cholesky/Jacobi & `Ruiz` |
 | `CORE3` | [`dry_catalog/core_scache_biorth.md`](./dry_catalog/core_scache_biorth.md) | `131` | `30` | `0` | `161` | Core — `SCache` $\mathcal{O}(1)$, `Chunkwise WY`, `Biorthogonal`, `Behrens–Scharf`, `GoldenSlice` & `Ghost-Jump` |
 | `POC2` | [`dry_catalog/poc_qw4_containers_abi.md`](./dry_catalog/poc_qw4_containers_abi.md) | `202` | `7` | `0` | `209` | PoC Qwen4 (Paper 2b) — `scar_qw4_containers.h`, `scar_qw4_gpu_abi.inc` & `scar_qw4_math.inc` (SLAB/SGM/M2) |
-| `POC3` | [`dry_catalog/poc_qw4_engine_agent_tools.md`](./dry_catalog/poc_qw4_engine_agent_tools.md) | `225` | `4` | `0` | `229` | PoC Qwen4 (Paper 2b) — `scar_qw4_engine.h`, `scar_qw4_agent.h` & `scar_qw4_tool_common.h` |
+| `POC3` | [`dry_catalog/poc_qw4_engine_agent_tools.md`](./dry_catalog/poc_qw4_engine_agent_tools.md) | `236` | `4` | `0` | `240` | PoC Qwen4 (Paper 2b) — `scar_qw4_engine.h`, `scar_qw4_agent.h` & `scar_qw4_tool_common.h` |
 | `POC4` | [`dry_catalog/poc_qw4_internal_metal_fix.md`](./dry_catalog/poc_qw4_internal_metal_fix.md) | `190` | `17` | `0` | `207` | PoC Qwen4 (Paper 2b) — `scar_qw4_internal.h`, `scar_qw4_shaders.metal` & `scar_qw4_math.inc` (GPU ABI) |
 | `POC1` | [`dry_catalog/poc_qw4_math_scache.md`](./dry_catalog/poc_qw4_math_scache.md) | `216` | `19` | `0` | `235` | PoC Qwen4 (Paper 2b) — `scar_qw4_math.inc` (`SCache MH`, `ScarRingBank`, `Biorth`, Exp 5 & 2^E Math) |
 | `POC5` | [`dry_catalog/poc_qw4_metal_priv_fix.md`](./dry_catalog/poc_qw4_metal_priv_fix.md) | `66` | `10` | `0` | `76` | PoC Qwen4 (Paper 2b) — `scar_qw4_metal_priv.h` & `scar_qw4_test_fixture.h` |
 | `TITAN` | [`dry_catalog/titan_layout_cli_metal.md`](./dry_catalog/titan_layout_cli_metal.md) | `77` | `19` | `0` | `96` | Titan (Paper 2a) — `scar_model_layout.h` (`SCARFD9/10`, `HEAD_SCALARS`, CLI Treino) & `scar_titan_shaders.metal` |
-| **Total** | **`15` shards em `./dry_catalog/`** | **`2111`** | **`394`** | **`0`** | **`2505`** | Todos `< 44 KiB` (leitura em 1 passo) |
+| **Total** | **`15` shards em `./dry_catalog/`** | **`2122`** | **`394`** | **`0`** | **`2516`** | Todos `< 44 KiB` (leitura em 1 passo) |
 
 ---
 
@@ -42,7 +42,7 @@ Ao editar qualquer arquivo em `native/`, abra diretamente o(s) shard(s) listado(
 
 | Arquivo-Fonte em `native/` | Shards (contagem `E1/E2`) | Total |
 | :--- | :--- | :---: |
-| `native/include/ai/poc/scar_qw4_agent.h` | [`POC3`](./dry_catalog/poc_qw4_engine_agent_tools.md) (`87/3`) | `90` |
+| `native/include/ai/poc/scar_qw4_agent.h` | [`POC3`](./dry_catalog/poc_qw4_engine_agent_tools.md) (`88/2`) | `90` |
 | `native/include/ai/poc/scar_qw4_containers.h` | [`POC2`](./dry_catalog/poc_qw4_containers_abi.md) (`105/1`) | `106` |
 | `native/include/ai/poc/scar_qw4_engine.h` | [`POC3`](./dry_catalog/poc_qw4_engine_agent_tools.md) (`124/1`) | `125` |
 | `native/include/ai/poc/scar_qw4_gpu_abi.inc` | [`POC2`](./dry_catalog/poc_qw4_containers_abi.md) (`10/0`) | `10` |
@@ -68,7 +68,7 @@ Ao editar qualquer arquivo em `native/`, abra diretamente o(s) shard(s) listado(
 | `native/src/core/metal/scar_metal_loader.h` | [`CORE6`](./dry_catalog/core_gpu_abi_metal.md) (`25/1`) | `26` |
 | `native/tests/core/scar_test_common.h` | [`CORE5`](./dry_catalog/core_containers_io_cli.md) (`22/5`) | `27` |
 | `native/tests/poc/scar_qw4_test_fixture.h` | [`POC5`](./dry_catalog/poc_qw4_metal_priv_fix.md) (`20/1`) | `21` |
-| `native/tools/poc/scar_qw4_tool_common.h` | [`POC3`](./dry_catalog/poc_qw4_engine_agent_tools.md) (`14/0`) | `14` |
+| `native/tools/poc/scar_qw4_tool_common.h` | [`POC3`](./dry_catalog/poc_qw4_engine_agent_tools.md) (`24/1`) | `25` |
 
 ---
 

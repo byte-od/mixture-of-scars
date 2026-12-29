@@ -951,84 +951,29 @@ static int serve_handle_chat_completions(int cfd, ServeState* st, const ServeHtt
         return serve_send_error(cfd, 400, "Bad Request", "invalid readout parameters");
     }
 
-    char* prompt = NULL;
-    size_t prompt_len = 0u;
-    size_t sys_prefix_bytes = 0u;
-    size_t turn_prefix_bytes = 0u;
-    ScarQw4PromptSpan* spans = NULL;
-    uint32_t num_spans = 0u;
-    ScarQw4RingBankRoles roles;
-    scar_qw4_ring_bank_roles(st->info.num_ring_banks, st->info.ring_banks, &roles);
-    int use_routed = (st->info.num_ring_banks >= 2u) ? 1 : 0;
-    int want_spans = (use_routed &&
-                      (roles.tool_bank != SCAR_QW4_BANK_NONE ||
-                       roles.diag_bank != SCAR_QW4_BANK_NONE ||
-                       roles.goal_bank != SCAR_QW4_BANK_NONE)) ? 1 : 0;
-    uint32_t span_flags = 0u;
-    if (roles.has_supersede || roles.diag_bank != SCAR_QW4_BANK_NONE) span_flags |= SCAR_QW4_SPAN_OPT_SPECIALIZE;
-    if (roles.goal_bank != SCAR_QW4_BANK_NONE) span_flags |= SCAR_QW4_SPAN_OPT_GOAL;
-
-    if (scar_qw4_format_chat_prompt_spans_ex(
-            &req, span_flags, &prompt, &prompt_len, &sys_prefix_bytes, &turn_prefix_bytes,
-            want_spans ? &spans : NULL, want_spans ? &num_spans : NULL) != 0) {
+    ScarQw4PreparedChatPrompt prep;
+    const int prep_rc = scar_qw4_tool_prepare_chat_prompt(
+        &st->info, st->bpe, &req, (size_t)SCAR_QW4_PREFIX_CACHE_MAX_TOKENS,
+        (st->cache != NULL) ? 1 : 0, 0, &prep);
+    if (prep_rc != 0) {
         (void)st->ops.set_readout_params(st->ops.ctx, st->base_inv_temp, st->base_vacuum_kappa, st->base_anti_loop);
         scar_qw4_chat_request_free(&req);
-        return serve_send_error(cfd, 400, "Bad Request", "failed to format ChatML prompt");
+        if (prep_rc == -1) return serve_send_error(cfd, 400, "Bad Request", "failed to format ChatML prompt");
+        if (prep_rc == -2) return serve_send_error(cfd, 400, "Bad Request", "prompt tokenization empty or exceeds token cap");
+        return serve_send_error(cfd, 500, "Internal Server Error", "failed to prepare prompt tokens/routes");
     }
-
-    /* Single-pass bounded BPE encode of entire prompt (zero duplicate merge-HT build on 16-20 KB prompts!) */
-    uint32_t* ptoks = NULL;
-    size_t n_tok_sz = 0u;
-    int bpe_rc = scar_bpe_encode_alloc_capped(
-        st->bpe, (const uint8_t*)prompt, prompt_len, SCAR_QW4_PREFIX_CACHE_MAX_TOKENS, &ptoks, &n_tok_sz);
-    if (bpe_rc != 0) {
-        free(spans);
-        free(prompt);
-        (void)st->ops.set_readout_params(st->ops.ctx, st->base_inv_temp, st->base_vacuum_kappa, st->base_anti_loop);
-        scar_qw4_chat_request_free(&req);
-        if (bpe_rc == -2 || bpe_rc == -3) {
-            return serve_send_error(cfd, 400, "Bad Request", "prompt tokenization empty or exceeds token cap");
-        }
-        return serve_send_error(cfd, 500, "Internal Server Error", "OOM");
-    }
-
-    /* Wave 2D-1/2D-2: Injection-proof structural span -> per-token ScarRingBank route & tag map (NULL for K=1) */
-    uint8_t*  route_ids  = NULL;
-    uint32_t* route_tags = NULL;
-    if (use_routed) {
-        route_ids = (uint8_t*)malloc(n_tok_sz);
-        if (roles.has_supersede) route_tags = (uint32_t*)malloc(n_tok_sz * sizeof(uint32_t));
-        if (route_ids == NULL || (roles.has_supersede && route_tags == NULL) ||
-            scar_qw4_map_spans_to_token_routes(
-                st->bpe, prompt, prompt_len, ptoks, (uint32_t)n_tok_sz,
-                spans, num_spans, &roles, route_ids, route_tags) != 0) {
-            free(route_tags);
-            free(route_ids);
-            free(spans);
-            free(prompt);
-            free(ptoks);
-            (void)st->ops.set_readout_params(st->ops.ctx, st->base_inv_temp, st->base_vacuum_kappa, st->base_anti_loop);
-            scar_qw4_chat_request_free(&req);
-            return serve_send_error(cfd, 500, "Internal Server Error", "failed to map prompt spans to ring banks");
-        }
-    }
-    free(spans);
-
-    /* Wave B3: O(n) zero-rebuild prefix token resolvers for system+tools root & BPE-invariant turn_prefix (<|im_end|>\n) */
-    uint32_t sys_prefix_toks  = (st->cache != NULL)
-        ? scar_qw4_resolve_prefix_token_len(st->bpe, prompt, prompt_len, ptoks, (uint32_t)n_tok_sz, sys_prefix_bytes)
-        : 0u;
-    uint32_t turn_prefix_toks = (st->cache != NULL)
-        ? scar_qw4_resolve_prefix_token_len(st->bpe, prompt, prompt_len, ptoks, (uint32_t)n_tok_sz, turn_prefix_bytes)
-        : 0u;
-    free(prompt);
+    ScarQw4RingBankRoles roles            = prep.roles;
+    uint32_t*            ptoks            = prep.ptoks;
+    size_t               n_tok_sz         = prep.n_toks;
+    uint8_t*             route_ids        = prep.route_ids;
+    uint32_t*            route_tags       = prep.route_tags;
+    uint32_t             sys_prefix_toks  = prep.sys_prefix_toks;
+    uint32_t             turn_prefix_toks = prep.turn_prefix_toks;
 
     ScarQw4PrefillResult pf;
     if (scar_qw4_cached_prefill_routed(&st->ops, st->cache, ptoks, route_ids, route_tags, (uint32_t)n_tok_sz,
                                        sys_prefix_toks, turn_prefix_toks, &pf) != 0) {
-        free(route_tags);
-        free(route_ids);
-        free(ptoks);
+        scar_qw4_tool_prepared_chat_prompt_free(&prep);
         (void)st->ops.set_readout_params(st->ops.ctx, st->base_inv_temp, st->base_vacuum_kappa, st->base_anti_loop);
         scar_qw4_chat_request_free(&req);
         return serve_send_error(cfd, 500, "Internal Server Error", "engine prefill failed");
@@ -1055,9 +1000,7 @@ static int serve_handle_chat_completions(int cfd, ServeState* st, const ServeHtt
             "Connection: close\r\n"
             "\r\n";
         if (serve_send_all(cfd, sse_hdr, strlen(sse_hdr)) != 0) {
-            free(route_tags);
-            free(route_ids);
-            free(ptoks);
+            scar_qw4_tool_prepared_chat_prompt_free(&prep);
             (void)st->ops.set_readout_params(st->ops.ctx, st->base_inv_temp, st->base_vacuum_kappa, st->base_anti_loop);
             scar_qw4_chat_request_free(&req);
             return -1;
@@ -1072,9 +1015,7 @@ static int serve_handle_chat_completions(int cfd, ServeState* st, const ServeHtt
     size_t raw_len = 0u;
     char*  raw_out = (char*)malloc(raw_cap);
     if (raw_out == NULL) {
-        free(route_tags);
-        free(route_ids);
-        free(ptoks);
+        scar_qw4_tool_prepared_chat_prompt_free(&prep);
         (void)st->ops.set_readout_params(st->ops.ctx, st->base_inv_temp, st->base_vacuum_kappa, st->base_anti_loop);
         scar_qw4_chat_request_free(&req);
         return req.stream ? -1 : serve_send_error(cfd, 500, "Internal Server Error", "OOM");
@@ -1213,9 +1154,7 @@ static int serve_handle_chat_completions(int cfd, ServeState* st, const ServeHtt
         scar_qw4_live_think_router_wipe_ephemeral(&think_rt, &st->ops);
         free(sse.wire_content);
         free(gen_toks);
-        free(route_tags);
-        free(route_ids);
-        free(ptoks);
+        scar_qw4_tool_prepared_chat_prompt_free(&prep);
         free(raw_out);
         scar_qw4_chat_request_free(&req);
         return -1;
@@ -1225,9 +1164,7 @@ static int serve_handle_chat_completions(int cfd, ServeState* st, const ServeHtt
         if (step_err && st->ops.reset_state != NULL) (void)st->ops.reset_state(st->ops.ctx);
         free(sse.wire_content);
         free(gen_toks);
-        free(route_tags);
-        free(route_ids);
-        free(ptoks);
+        scar_qw4_tool_prepared_chat_prompt_free(&prep);
         free(raw_out);
         scar_qw4_chat_request_free(&req);
         return req.stream ? -1 : serve_send_error(
@@ -1250,9 +1187,7 @@ static int serve_handle_chat_completions(int cfd, ServeState* st, const ServeHtt
         scar_qw4_live_think_router_wipe_ephemeral(&think_rt, &st->ops);
         free(sse.wire_content);
         free(gen_toks);
-        free(route_tags);
-        free(route_ids);
-        free(ptoks);
+        scar_qw4_tool_prepared_chat_prompt_free(&prep);
         free(raw_out);
         scar_qw4_chat_request_free(&req);
         return req.stream ? -1 : serve_send_error(cfd, 500, "Internal Server Error", "output parse failed");
@@ -1419,9 +1354,7 @@ static int serve_handle_chat_completions(int cfd, ServeState* st, const ServeHtt
 
     free(sse.wire_content);
     free(gen_toks);
-    free(route_tags);
-    free(route_ids);
-    free(ptoks);
+    scar_qw4_tool_prepared_chat_prompt_free(&prep);
     scar_qw4_parsed_output_free(&parsed);
     scar_qw4_chat_request_free(&req);
     return rc;

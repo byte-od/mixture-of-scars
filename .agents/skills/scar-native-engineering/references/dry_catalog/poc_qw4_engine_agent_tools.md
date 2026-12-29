@@ -1,6 +1,6 @@
 # Catálogo DRY — PoC Qwen4 (Paper 2b) — `scar_qw4_engine.h`, `scar_qw4_agent.h` & `scar_qw4_tool_common.h`
 
-> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `POC3`** · **`225` Estado 1 + `4` Estado 2 = `229` símbolos (`0` Estado 3)**
+> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `POC3`** · **`236` Estado 1 + `4` Estado 2 = `240` símbolos (`0` Estado 3)**
 
 ### Estado 1 — Canônico Compartilhado (`>= 2` usos ativos)
 
@@ -151,6 +151,16 @@
 | `ScarQw4SelfTestEnvGuard` | `native/tools/poc/scar_qw4_tool_common.h` | C/C++ | Guarda RAII-like de isolamento das 6 env vars `SCAR_METAL_*` nos `--self-test` (`scar-qw4-infer` + `scar-qw4-serve`) |
 | `scar_qw4_tool_selftest_env_clear` | `native/tools/poc/scar_qw4_tool_common.h` | C/C++ | Salva e limpa `SCAR_METAL_MOE_*` e `SCAR_METAL_PREFILL_SUPER_BATCH` antes do `--self-test` |
 | `scar_qw4_tool_selftest_env_restore` | `native/tools/poc/scar_qw4_tool_common.h` | C/C++ | Restaura env vars salvas em `ScarQw4SelfTestEnvGuard` após o `--self-test` |
+| `ScarQw4PreparedChatPrompt` | `native/tools/poc/scar_qw4_tool_common.h` | C/C++ | Buffer unificado de prompt ChatML + tokens BPE + rotas/tags `ScarRingBank` (`serve` + `agent_gates`) |
+| `scar_qw4_tool_prepared_chat_prompt_free` | `native/tools/poc/scar_qw4_tool_common.h` | C/C++ | Liberador seguro de `ScarQw4PreparedChatPrompt` |
+| `scar_qw4_tool_prepare_chat_prompt` | `native/tools/poc/scar_qw4_tool_common.h` | C/C++ | Pipeline único ChatML -> BPE -> spans -> rotas/tags `ScarRingBank` (`serve` + `agent_gates`) |
+| `ScarQw4ToolGenParams` | `native/tools/poc/scar_qw4_tool_common.h` | C/C++ | Parâmetros do loop de geração soberano (`infer` + `agent_gates`) |
+| `ScarQw4ToolGenStats` | `native/tools/poc/scar_qw4_tool_common.h` | C/C++ | Telemetria de geração (`m8`, `vacuum_hit`, `max_delta_bytes`, `spec_stats`, `uscar_hits`) |
+| `scar_qw4_tool_generate_loop` | `native/tools/poc/scar_qw4_tool_common.h` | C/C++ | Loop Law-9 vácuo + `ThinkRing` + `spec_verify` + freio `<think>` (`infer` + `agent_gates`; `serve` mantém loop SSE próprio) |
+| `ScarQw4AgentGatesOpts` | `native/tools/poc/scar_qw4_tool_common.h` | C/C++ | Opções da suíte nativa `scar-qw4-infer --agent-gates` |
+| `scar_qw4_agent_gates_selector_valid` | `native/tools/poc/scar_qw4_tool_common.h` | C/C++ | Validador fail-closed pré-abertura do seletor `--agent-gates` (`core\|long\|all\|G01..G10`) |
+| `scar_qw4_run_agent_gates` | `native/tools/poc/scar_qw4_tool_common.h` | C/C++ | Executor backend-agnóstico dos 10 Gates de Inteligência Agêntica (`G01..G10`) |
+| `scar_qw4_agent_gates_selftest` | `native/tools/poc/scar_qw4_tool_common.h` | C/C++ | Self-test determinístico de rubricas + fixture `agent-pro` dos Gates Agênticos |
 | `scar_qw4_tool_open_engine` | `native/tools/poc/scar_qw4_tool_common.h` | C/C++ | Abertura backend-agnóstica |
 | `scar_qw4_tool_close_engine` | `native/tools/poc/scar_qw4_tool_common.h` | C/C++ | Fechamento seguro de `ScarQw4ToolEngine` |
 | `scar_qw4_tool_build_mini_fixture` | `native/tools/poc/scar_qw4_tool_common.h` | C/C++ | Construtor único de fixture sintético `SCARQW41` + `SCARBPE1` + `.uscar v2` |
@@ -187,6 +197,7 @@
 | `scar_qw4_map_spans_to_token_routes` | `native/include/ai/poc/scar_qw4_agent.h` | C/C++ | Mapeador $\mathcal{O}(n)$ fail-closed de `ScarQw4PromptSpan` para `route_ids[]` + `out_route_tags_opt[]` (`CLEAR_BEFORE`/`SUPERSEDE_BEFORE` + teto `GOAL`) |
 | `ScarQw4LiveThinkRouter` | `native/include/ai/poc/scar_qw4_agent.h` | C/C++ | Roteador 2-fases zero-lag one-shot de `ThinkRing` ao vivo (multi-tag safe) |
 | `scar_qw4_live_think_router_init` | `native/include/ai/poc/scar_qw4_agent.h` | C/C++ | Inicializador padrão (`starts_in_think=0`) de `ScarQw4LiveThinkRouter` |
+| `scar_qw4_think_route_probe_cb` | `native/include/ai/poc/scar_qw4_agent.h` | C/C++ | Callback probe de emissão visível (`scar_qw4_live_think_router_advance` + `scar_qw4_agent_gates.c`) |
 | `scar_qw4_live_think_router_advance` | `native/include/ai/poc/scar_qw4_agent.h` | C/C++ | Avanço por token de `ScarQw4LiveThinkRouter` com sinalização `clear_recent_around_step` em `</think>` |
 | `scar_qw4_live_think_router_step_token` | `native/include/ai/poc/scar_qw4_agent.h` | C/C++ | Passo roteado com limpeza pré/pós `recent_tokens` em `</think>` |
 | `scar_qw4_live_think_router_wipe_ephemeral` | `native/include/ai/poc/scar_qw4_agent.h` | C/C++ | Limpeza condicional idempotente de `ThinkRing` efêmero |
@@ -237,9 +248,9 @@
 | Símbolo (`<= 1` / Local) | Local Atual | Alvo de Promoção no 2º Consumidor |
 | :--- | :--- | :--- |
 | `SCAR_QW4_DISK_PREFIX_CACHE_MAX_MB` | `native/include/ai/poc/scar_qw4_agent.h` | Teto CLI `16384u` MiB para `--disk-cache-mb` em `scar_qw4_tool_common.h` |
-| `scar_qw4_think_route_probe_cb` | `native/include/ai/poc/scar_qw4_agent.h` | Callback probe 1× de `scar_qw4_live_think_router_advance` |
 | `SCAR_QW4_PREFIX_CACHE_MAX_MB` | `native/include/ai/poc/scar_qw4_agent.h` | Teto CLI `4096u` MiB para `--cache-mb` em `scar_qw4_serve.c` |
 | `scar_qw4_validate_deltanet_geom` | `native/include/ai/poc/scar_qw4_engine.h` | Validador GQA DeltaNet (`kd == vd`, `nv % nk == 0`), `1×` em `scar_qw4_validate_dn_layer_geom` (unificado C99+Metal+CUDA) |
+| `ScarQw4ToolEmitTokFn` | `native/tools/poc/scar_qw4_tool_common.h` | Callback typedef 1× de `ScarQw4ToolGenParams.on_token` em `scar_qw4_tool_common.h` |
 
 ### Estado 3 — Dívida DRY Aberta
 
