@@ -234,6 +234,7 @@ struct SCAR_MTL_INTERNAL ScarQw4MetalEngine {
     id<MTLComputePipelineState> pso_block_gemv           = nil;
     id<MTLComputePipelineState> pso_block_gemv_i4        = nil;
     id<MTLComputePipelineState> pso_block_gemv_i4_scar   = nil;
+    id<MTLComputePipelineState> pso_block_gemv_i4_scar_b4 = nil;
     id<MTLComputePipelineState> pso_block_gemv_e8h       = nil;
     id<MTLComputePipelineState> pso_block_gemv_jrace4    = nil;
     id<MTLComputePipelineState> pso_block_gemm           = nil;

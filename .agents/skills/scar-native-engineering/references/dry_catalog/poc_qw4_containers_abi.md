@@ -1,6 +1,6 @@
 # Catálogo DRY — PoC Qwen4 (Paper 2b) — `scar_qw4_containers.h`, `scar_qw4_gpu_abi.inc` & `scar_qw4_math.inc` (SLAB/SGM/M2)
 
-> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `POC2`** · **`195` Estado 1 + `7` Estado 2 = `202` símbolos (`0` Estado 3)**
+> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `POC2`** · **`197` Estado 1 + `7` Estado 2 = `204` símbolos (`0` Estado 3)**
 
 ### Estado 1 — Canônico Compartilhado (`>= 2` usos ativos)
 
@@ -185,6 +185,8 @@
 | `SCAR_QW4_SGM_POST_SCAR_CANCEL_RATIO_F32` | `native/include/ai/poc/scar_qw4_math.inc` | All | Razão `0.00390625f` (`2^-8`) de cancelamento pós-`(scar + spike)` em `scar_core_qw4_sgm_post_scar_fail_f32` |
 | `scar_core_qw4_sgm_post_scar_fail_f32` | `native/include/ai/poc/scar_qw4_math.inc` | All | Guarda Law-7 bilinear pós-`(scar + spike)` FTZ-imune combinando Hölder + cancelamento `>= 8` bits contra truncamento FP16 |
 | `SCAR_QW4_GEMV_MAX_ROWS_PER_TG` | `native/include/ai/poc/scar_qw4_math.inc` | All | Teto `16u` linhas/TG (`4` linhas/SIMDgroup em `work_rows >= 512`) de `k_qw4_block_gemv` |
+| `SCAR_QW4_GEMV_B4_ROWS_PER_TG` | `native/include/ai/poc/scar_qw4_math.inc` | All | Largura `32u` linhas/TG (`8` half-warps × `4` linhas) do kernel standalone `k_qw4_block_gemv_i4_scar_b4` |
+| `SCAR_QW4_GEMV_B4_MAX_BPR` | `native/include/ai/poc/scar_qw4_math.inc` | All | Teto `4u` blocos/linha (`cols <= 256`) do kernel half-warp `k_qw4_block_gemv_i4_scar_b4` |
 | `SCAR_QW4_HC_UP_CHANNELS_PER_TG` | `native/include/ai/poc/scar_qw4_math.inc` | All | Largura `4u` canais `d`/TG (`1` canal `d`/SIMDgroup × `4` SGs) no modo fundido `SCAR_QW4_RAW_ACT_HC4_CONTRACT` |
 | `SCAR_QW4_SPEC_EWMA_INIT_Q10` | `native/include/ai/poc/scar_qw4_math.inc` | All | Semente inicial `768u` (`75%` em escala Q10) da EWMA de aceite especulativo em `ScarQw4TokenDrafter` |
 | `SCAR_QW4_ENGRAM_IO_PAGE_BYTES` | `native/include/ai/poc/scar_qw4_math.inc` | All | Página física `16384u` (`16 KiB`) de coalescência LBA `F_NOCACHE` no decodificador em lote `ScarEngramReader` |

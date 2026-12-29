@@ -140,7 +140,8 @@ inline float msl_unscale_bilateral_2e_f32(
     ulong prod = u_eq * u_rm * u_cm;
     uint lz = uint(clz(prod));
     ulong prod_norm = prod << lz; /* leading 1 at bit 63 */
-    int E = e_eq + e_rm + e_cm + re + ce + (18 - int(lz));
+    long E64 = long(e_eq) + long(e_rm) + long(e_cm) + long(re) + long(ce) + long(18 - int(lz));
+    int  E   = int(clamp(E64, -512L, 512L));
     return msl_round_u64_norm_to_f32(sign, prod_norm, E);
 }
 /* Exact FTZ-immune 2^E scale extractor from non-negative IEEE-754 bit-max (immune down to 2^-149) */
@@ -169,8 +170,19 @@ inline void msl_pow2_scales_from_amax_bits_2e(
     out_is_zero = 0;
 }
 #define SCAR_MSL_FTZ_SAFE_EXP_MAX 118
-/* Pure power-of-two FTZ-immune scaling: val * 2^shift_e (exact IEEE-754 RNE down to 2^-149). */
+/* Pure power-of-two FTZ-immune scaling: val * 2^shift_e (0.0-ULP pure-integer fast path for strictly normal
+ * inputs/outputs across shift_e in [-254, +254], exact IEEE-754 frexp/RNE fallback down to 2^-149 & saturation). */
 inline float msl_ldexp_2e_ftz_safe(float v, int shift_e) {
+    uint bits = as_type<uint>(v);
+    uint ax   = bits & 0x7FFFFFFFu;
+    if (ax == 0u) return 0.0f; /* +0.0f bit-exact to msl_unscale_bilateral_2e_f32(-0.0f) */
+    uint be = ax >> 23u;
+    if (be >= 1u && be <= 254u && shift_e >= -254 && shift_e <= 254) {
+        int nbe = int(be) + shift_e;
+        if (nbe >= 1 && nbe <= 254) {
+            return as_type<float>((bits & 0x807FFFFFu) | (uint(nbe) << 23u));
+        }
+    }
     return msl_unscale_bilateral_2e_f32(v, SCAR_FP16_ONE_BITS, shift_e, SCAR_FP16_ONE_BITS, 0);
 }
 /* Exact FTZ-immune 2^E scaling helper for Metal MSL: fast 2-step FP32 multiply ONLY when BOTH input

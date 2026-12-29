@@ -11,7 +11,7 @@
 | `msl_dd_add` | `native/src/core/metal/scar_metal_common.metal.inc` | MSL | Adição *double-float* 48-bit |
 | `msl_add_scaled_2e_f32` | `native/src/core/metal/scar_metal_common.metal.inc` | MSL | Adição escalada `2^E` FTZ-imune em MSL |
 | `msl_pow2_scales_from_amax_bits_2e` | `native/src/core/metal/scar_metal_common.metal.inc` | MSL | Extração de escalas `2^E` por bit-max `uint` 100% FTZ-imune até `2^-149` |
-| `msl_ldexp_2e_ftz_safe` | `native/src/core/metal/scar_metal_common.metal.inc` | MSL | Escalonamento puro `val * 2^shift_e` bit-exato IEEE-754 RNE até `2^-149` |
+| `msl_ldexp_2e_ftz_safe` | `native/src/core/metal/scar_metal_common.metal.inc` | MSL | Escalonamento puro `val * 2^shift_e` com fast-path `0.0-ULP` inteiro puro em faixa normal (`[-254, +254]`, `+0.0f` bit-exato para `-0.0f`) e fallback IEEE-754 RNE FTZ-imune até `2^-149` |
 | `msl_scale_2e_ftz_safe` | `native/src/core/metal/scar_metal_common.metal.inc` | MSL | Escalonamento `2^E` rápido em faixa normal + bit-exato FTZ-imune em `\|shift_e\| > 118` ou entrada/saída subnormal |
 | `msl_round_u64_norm_to_f32` | `native/src/core/metal/scar_metal_common.metal.inc` | MSL | Arredondador único IEEE-754 RNE `uint64` normalizado (`bit 63 == 1`) + expoente `E` -> `float32` |
 | `msl_f16_to_f32` | `native/src/core/metal/scar_metal_common.metal.inc` | MSL | Decodificador IEEE-754 binary16 -> binary32 em MSL |

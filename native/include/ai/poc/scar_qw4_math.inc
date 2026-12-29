@@ -181,6 +181,8 @@ SCAR_M2E_FN float scar_core_qw4_repulsion_pen_f32(
 #define SCAR_QW4_RAW_GEMM_TM             8u
 #define SCAR_QW4_GEMV_ROWS_PER_TG        8u
 #define SCAR_QW4_GEMV_MAX_ROWS_PER_TG   16u
+#define SCAR_QW4_GEMV_B4_ROWS_PER_TG    32u
+#define SCAR_QW4_GEMV_B4_MAX_BPR         4u
 #define SCAR_QW4_RAW_GEMV_ROWS_PER_TG   16u
 #define SCAR_QW4_HC_UP_CHANNELS_PER_TG   4u
 #define SCAR_QW4_GEMM_ROWS_PER_TG        4u
