@@ -240,6 +240,10 @@ struct SCAR_MTL_INTERNAL ScarQw4MetalEngine {
     id<MTLComputePipelineState> pso_block_gemv_e8h       = nil;
     id<MTLComputePipelineState> pso_block_gemv_jrace4    = nil;
     id<MTLComputePipelineState> pso_block_gemm           = nil;
+    id<MTLComputePipelineState> pso_block_gemm_i4_small_b      = nil;
+    id<MTLComputePipelineState> pso_block_gemm_i4_scar_small_b = nil;
+    id<MTLComputePipelineState> pso_block_gemm_e8h_small_b     = nil;
+    id<MTLComputePipelineState> pso_block_gemm_jrace4_small_b  = nil;
     id<MTLComputePipelineState> pso_block_gemm_i4_sgm      = nil;
     id<MTLComputePipelineState> pso_block_gemm_i4_sgm_base = nil;
     id<MTLComputePipelineState> pso_raw_f16_gemv         = nil;
@@ -488,21 +492,15 @@ static inline bool qw4_gp_can_use_i4_sgm(const ScarGpuBlockGemvParams& gp) {
            (gp.blocks_per_row >= SCAR_QW4_SGM_BLOCK_MIN_BPR);
 }
 
-/* Specialized B=1 Block-GEMV bitmask (0 B SRAM for i4/i4_scar/e8h, 2 KiB TG-SRAM for jrace4; standalone & MoE caps). */
-#define SCAR_QW4_FAST_GEMV_I4       ((uint8_t)0x01u)
-#define SCAR_QW4_FAST_GEMV_E8H      ((uint8_t)0x02u)
-#define SCAR_QW4_FAST_GEMV_JRACE4   ((uint8_t)0x04u)
-#define SCAR_QW4_FAST_GEMV_I4_SCAR  ((uint8_t)0x08u)
-#define SCAR_QW4_FAST_GEMV_FALLBACK ((uint8_t)0x80u)
-
+/* Wave M3/U2 DRY: Fast-GEMV / small-B bitmask constants are defined in scar_qw4_math.inc (SCAR_QW4_FAST_GEMV_*). */
 static inline uint8_t qw4_gp_fast_gemv_mask(const ScarGpuBlockGemvParams& gp) {
     if (!scar_core_qw4_is_fast_gemv_slot(gp.codec_mode, gp.subflags2d, gp.scar_rank, gp.num_col_spikes)) {
-        return SCAR_QW4_FAST_GEMV_FALLBACK;
+        return (uint8_t)SCAR_QW4_FAST_GEMV_FALLBACK;
     }
     if (gp.codec_mode == SCAR_SCI2D_CODEC_INT4_BLK64) {
-        return (gp.scar_rank == 0u && gp.num_col_spikes == 0u) ? SCAR_QW4_FAST_GEMV_I4 : SCAR_QW4_FAST_GEMV_I4_SCAR;
+        return (uint8_t)((gp.scar_rank == 0u && gp.num_col_spikes == 0u) ? SCAR_QW4_FAST_GEMV_I4 : SCAR_QW4_FAST_GEMV_I4_SCAR);
     }
-    return (gp.codec_mode == SCAR_SCI2D_CODEC_JOINT_RACE4_E8) ? SCAR_QW4_FAST_GEMV_JRACE4 : SCAR_QW4_FAST_GEMV_E8H;
+    return (uint8_t)((gp.codec_mode == SCAR_SCI2D_CODEC_JOINT_RACE4_E8) ? SCAR_QW4_FAST_GEMV_JRACE4 : SCAR_QW4_FAST_GEMV_E8H);
 }
 
 static inline bool qw4_fast_gemv_mask_eligible(uint8_t fast_mask) {
@@ -812,7 +810,11 @@ SCAR_MTL_INTERNAL void qw4_encode_moe_grouped_gemm(
     id<MTLBuffer> norm_in,
     NSUInteger norm_in_off = 0u,
     bool any_spikes_gu = true,
-    bool any_spikes_dn = true
+    bool any_spikes_dn = true,
+    bool use_small_b_grouped = false,
+    uint8_t fast_mask_gu = 0u,
+    uint8_t fast_mask_dn = 0u,
+    uint32_t norm_in_stride = 0u
 );
 SCAR_MTL_INTERNAL void qw4_encode_moe_accum(
     ScarQw4MetalEngine* eng,

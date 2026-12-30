@@ -1,6 +1,6 @@
 # Catálogo DRY — PoC Qwen4 (Paper 2b) — `scar_qw4_containers.h`, `scar_qw4_gpu_abi.inc` & `scar_qw4_math.inc` (SLAB/SGM/M2)
 
-> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `POC2`** · **`221` Estado 1 + `10` Estado 2 = `231` símbolos (`0` Estado 3)**
+> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `POC2`** · **`231` Estado 1 + `10` Estado 2 = `241` símbolos (`0` Estado 3)**
 
 ### Estado 1 — Canônico Compartilhado (`>= 2` usos ativos)
 
@@ -152,7 +152,7 @@
 | `SCAR_QW4_MOE_GROUP_MAX_ASSIGN` | `native/include/ai/poc/scar_qw4_math.inc` | All | Capacidade `16384u` (`2048 * 8`) de atribuições MoE cross-microbatch |
 | `SCAR_QW4_MOE_COUNT_SORT_MAX_E` | `native/include/ai/poc/scar_qw4_math.inc` | All | Teto `1024u` de especialistas para counting sort SRAM em `k_qw4_moe_group_sort` |
 | `SCAR_QW4_SLAB_STREAM_MIN_S` | `native/include/ai/poc/scar_qw4_math.inc` | All | Limiar `128u` de tokens para streaming assíncrono contíguo `LayerMoESlab` |
-| `SCAR_QW4_SGM_MIN_BATCH` | `native/include/ai/poc/scar_qw4_math.inc` | All | Limiar mínimo `4u` de batch para SGM Apple7+ (`qw4_can_use_i4_sgm_batch` + `qw4_can_use_raw_f16_sgm`) |
+| `SCAR_QW4_SGM_MIN_BATCH` | `native/include/ai/poc/scar_qw4_math.inc` | All | Limiar mínimo `4u` de batch para SGM `INT4` Apple7+ (`qw4_can_use_i4_sgm_batch` + `scar_qw4_agent.c`; `RAW_FP16` usa `SCAR_QW4_SGM_RAW_MIN_BATCH = 10u`) |
 | `SCAR_QW4_SPEC_MAX_DRAFT` | `native/include/ai/poc/scar_qw4_math.inc` | All | Horizonte máximo `8u` de rascunho especulativo |
 | `SCAR_QW4_SPEC_MAX_BATCH` | `native/include/ai/poc/scar_qw4_math.inc` | All | Lote máximo `9u` (`1 + MAX_DRAFT`) de verificação especulativa (`scar_qw4_engine.h` + `scar_qw4_agent.h` + `scar_qw4_metal.mm` + `scar_qw4_infer.c` + `scar_qw4_serve.c`/`27ai`) |
 | `SCAR_QW4_SPEC_RING_CAP` | `native/include/ai/poc/scar_qw4_math.inc` | All | Janela circular `O(1)` `32768u` do rascunhador `ScarQw4TokenDrafter` |
@@ -227,6 +227,16 @@
 | `scar_core_qw4_bank_ctrl_spec_q15_stash` | `native/include/ai/poc/scar_qw4_math.inc` | `C11/C++20/CUDA/MSL` | Extrator bit 26 `SPEC_Q15_STASH` em `k_qw4_scache_mh_recall_chunk` |
 | `scar_core_qw4_spec_q15_head_stride` | `native/include/ai/poc/scar_qw4_math.inc` | `C11/C++20/CUDA/MSL` | Stride 64-bit overflow-safe `rl + bmax + SCAR_QW4_SPEC_MAX_DRAFT` do stash Q15 por cabeça KV |
 | `scar_core_ple_conv_ring_len` | `native/include/ai/poc/scar_qw4_math.inc` | `C11/C++20/CUDA/MSL` | Comprimento canônico do anel causal PLE Conv1D |
+| `SCAR_QW4_FAST_GEMV_I4` | `native/include/ai/poc/scar_qw4_math.inc` | All | Bitmask `0x01u` de especialização `INT4_BLK64` puro (`r==0 && sp==0`) promovido para `scar_qw4_math.inc` |
+| `SCAR_QW4_FAST_GEMV_E8H` | `native/include/ai/poc/scar_qw4_math.inc` | All | Bitmask `0x02u` de especialização `E8H_12B`/`E8H_14B_PURE` promovido para `scar_qw4_math.inc` |
+| `SCAR_QW4_FAST_GEMV_JRACE4` | `native/include/ai/poc/scar_qw4_math.inc` | All | Bitmask `0x04u` de especialização `JOINT_RACE4_E8` promovido para `scar_qw4_math.inc` |
+| `SCAR_QW4_FAST_GEMV_I4_SCAR` | `native/include/ai/poc/scar_qw4_math.inc` | All | Bitmask `0x08u` de especialização `INT4_BLK64 + INT4_SCAR/COL_SPIKE` promovido para `scar_qw4_math.inc` |
+| `SCAR_QW4_FAST_GEMV_FALLBACK` | `native/include/ai/poc/scar_qw4_math.inc` | All | Bitmask `0x80u` de fallback universal (`FP32` scales, `2-bit` scar ou codecs legados) promovido para `scar_qw4_math.inc` |
+| `SCAR_QW4_SGM_RAW_MIN_BATCH` | `native/include/ai/poc/scar_qw4_math.inc` | All | Limiar `10u` (`> SCAR_QW4_SPEC_MAX_BATCH`) de despacho `k_qw4_raw_f16_gemm_sgm` preservando FP32 exato `0-ULP` em todo `B <= 9` especulativo |
+| `SCAR_QW4_SMALL_B_I4_ROWS_PER_TG` | `native/include/ai/poc/scar_qw4_math.inc` | All | Largura canônica `32u` linhas/TG (`4` lanes/linha) de `k_qw4_block_gemm_i4{_scar,}_small_b` (compartilhada por `scar_qw4_metal.mm`, `scar_qw4_shaders.metal` e testes) |
+| `SCAR_QW4_SMALL_B_MOE_ROWS_PER_TG` | `native/include/ai/poc/scar_qw4_math.inc` | All | Largura canônica `16u` linhas/TG (`8` lanes/linha) de `k_qw4_block_gemm_{e8h,jrace4}_small_b` (compartilhada por `scar_qw4_metal.mm`, `scar_qw4_shaders.metal` e testes) |
+| `scar_core_qw4_use_i4_small_b_gemm` | `native/include/ai/poc/scar_qw4_math.inc` | All | Predicado fonte-única de elegibilidade `INT4_BLK64` (+`INT4_SCAR`) small-B (`2 <= B <= 9`) para `k_qw4_block_gemm_i4{_scar,}_small_b` |
+| `scar_core_qw4_use_moe_small_b_grouped` | `native/include/ai/poc/scar_qw4_math.inc` | All | Predicado fonte-única Full-ZC de MoE agrupado deduplicado small-B (`2 <= B <= 32`, `E>=64` em `B>=16`, `E8H`/`JRACE4`, `r=0, sp=0`) |
 
 ### Estado 2 — Uso Único em Header/Shader Compartilhado (`<= 1` consumidor ativo)
 

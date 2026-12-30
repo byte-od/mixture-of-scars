@@ -22862,7 +22862,45 @@ static int test_gate55_wave_u1_ux_bpe_cache_spec_and_2e_i64(void) {
         scar_qw4_token_drafter_destroy(d);
     }
 
-    printf("[PASS] Gate 55: Wave U1 0.0-ULP 64-bit Unscale, 61-bit Persistent BPE Cache, Visible Stop/Budget & Renewal Spec\n");
+    /* 55e: Wave U2 single-source small-B GEMM & grouped-MoE dispatch predicates + SGM_RAW_MIN_BATCH boundary */
+    {
+        const uint32_t sf_f16   = SCAR_SCI2D_SUBFLAG_FP16_SCALES;
+        const uint32_t sf_i4sc  = sf_f16 | SCAR_SCI2D_SUBFLAG_INT4_SCAR;
+        CHECK_TRUE(SCAR_QW4_SGM_RAW_MIN_BATCH == 10u && SCAR_QW4_SGM_RAW_MIN_BATCH > SCAR_QW4_SPEC_MAX_BATCH &&
+                   SCAR_QW4_SMALL_B_I4_ROWS_PER_TG == 32u && SCAR_QW4_SMALL_B_MOE_ROWS_PER_TG == 16u,
+                   "Gate 55e: SCAR_QW4_SGM_RAW_MIN_BATCH & SMALL_B_ROWS_PER_TG canonical constants");
+        CHECK_TRUE(scar_core_qw4_use_i4_small_b_gemm(1u, SCAR_SCI2D_CODEC_INT4_BLK64, sf_f16, 0u) == 0 &&
+                   scar_core_qw4_use_i4_small_b_gemm(2u, SCAR_SCI2D_CODEC_INT4_BLK64, sf_f16, 0u) == 1 &&
+                   scar_core_qw4_use_i4_small_b_gemm(4u, SCAR_SCI2D_CODEC_INT4_BLK64, sf_f16, 0u) == 1 &&
+                   scar_core_qw4_use_i4_small_b_gemm(8u, SCAR_SCI2D_CODEC_INT4_BLK64, sf_i4sc, 8u) == 1 &&
+                   scar_core_qw4_use_i4_small_b_gemm(9u, SCAR_SCI2D_CODEC_INT4_BLK64, sf_i4sc, 64u) == 1 &&
+                   scar_core_qw4_use_i4_small_b_gemm(10u, SCAR_SCI2D_CODEC_INT4_BLK64, sf_f16, 0u) == 0 &&
+                   scar_core_qw4_use_i4_small_b_gemm(4u, SCAR_SCI2D_CODEC_E8H_14B_PURE, sf_f16, 0u) == 0 &&
+                   scar_core_qw4_use_i4_small_b_gemm(4u, SCAR_SCI2D_CODEC_INT4_BLK64, 0u, 0u) == 0 &&
+                   scar_core_qw4_use_i4_small_b_gemm(4u, SCAR_SCI2D_CODEC_INT4_BLK64, sf_f16, 8u) == 0 &&
+                   scar_core_qw4_use_i4_small_b_gemm(4u, SCAR_SCI2D_CODEC_INT4_BLK64, sf_i4sc, 65u) == 0,
+                   "Gate 55e: scar_core_qw4_use_i4_small_b_gemm exact boundary & scar/scale guards");
+        const uint8_t m_e8h = (uint8_t)SCAR_QW4_FAST_GEMV_E8H;
+        const uint8_t m_jr4 = (uint8_t)SCAR_QW4_FAST_GEMV_JRACE4;
+        const uint8_t m_mix = (uint8_t)(SCAR_QW4_FAST_GEMV_E8H | SCAR_QW4_FAST_GEMV_JRACE4);
+        const uint8_t m_i4  = (uint8_t)SCAR_QW4_FAST_GEMV_I4;
+        CHECK_TRUE(scar_core_qw4_use_moe_small_b_grouped(1u, 256u, m_mix, m_mix, 0u, 0u, 0, 0, 0) == 0 &&
+                   scar_core_qw4_use_moe_small_b_grouped(2u, 4u,   m_e8h, m_jr4, 0u, 0u, 0, 0, 0) == 1 &&
+                   scar_core_qw4_use_moe_small_b_grouped(9u, 4u,   m_mix, m_mix, 0u, 0u, 0, 0, 0) == 1 &&
+                   scar_core_qw4_use_moe_small_b_grouped(15u, 4u,  m_mix, m_mix, 0u, 0u, 0, 0, 0) == 1 &&
+                   scar_core_qw4_use_moe_small_b_grouped(16u, 32u, m_mix, m_mix, 0u, 0u, 0, 0, 0) == 0 &&
+                   scar_core_qw4_use_moe_small_b_grouped(16u, 64u, m_mix, m_mix, 0u, 0u, 0, 0, 0) == 1 &&
+                   scar_core_qw4_use_moe_small_b_grouped(32u, 256u, m_mix, m_mix, 0u, 0u, 0, 0, 0) == 1 &&
+                   scar_core_qw4_use_moe_small_b_grouped(33u, 256u, m_mix, m_mix, 0u, 0u, 0, 0, 0) == 0 &&
+                   scar_core_qw4_use_moe_small_b_grouped(4u, 256u, m_mix, m_mix, 0u, 0u, 0, 0, 1) == 0 &&
+                   scar_core_qw4_use_moe_small_b_grouped(4u, 256u, (uint8_t)(m_mix | m_i4), m_mix, 0u, 0u, 0, 0, 0) == 0 &&
+                   scar_core_qw4_use_moe_small_b_grouped(4u, 256u, 0u, m_mix, 0u, 0u, 0, 0, 0) == 0 &&
+                   scar_core_qw4_use_moe_small_b_grouped(4u, 256u, m_mix, m_mix, 1u, 0u, 0, 0, 0) == 0 &&
+                   scar_core_qw4_use_moe_small_b_grouped(4u, 256u, m_mix, m_mix, 0u, 0u, 0, 1, 0) == 0,
+                   "Gate 55e: scar_core_qw4_use_moe_small_b_grouped exact Full-ZC/E>=64/codec/LRU guards");
+    }
+
+    printf("[PASS] Gate 55: Wave U1/U2 0.0-ULP Unscale, 61-bit BPE Cache, Visible Stop/Renewal Spec & Small-B Dispatch Guards\n");
     return 0;
 }
 

@@ -311,6 +311,13 @@ SCAR_M2E_FN int scar_core_qw4_can_fuse_dn_conv_recur(
             conv_kernel >= (SCAR_M2E_U32)1u &&
             conv_kernel <= (SCAR_M2E_U32)SCAR_QW4_DN_B1_MAX_CONV_K) ? 1 : 0;
 }
+/* Wave M3/U2 DRY: Single-source fast-GEMV / small-B specialization bitmask (C11/C++20/CUDA/Metal MSL). */
+#define SCAR_QW4_FAST_GEMV_I4       0x01u
+#define SCAR_QW4_FAST_GEMV_E8H      0x02u
+#define SCAR_QW4_FAST_GEMV_JRACE4   0x04u
+#define SCAR_QW4_FAST_GEMV_I4_SCAR  0x08u
+#define SCAR_QW4_FAST_GEMV_FALLBACK 0x80u
+
 /* Wave M3 DRY: Single-source fast B=1 GEMV slot eligibility shared by host dispatch (scar_qw4_metal_priv.h)
  * and GPU fail-closed mixed-MoE filtering (scar_qw4_shaders.metal). Returns 1 iff one of the 4 fast B=1 PSOs
  * (i4, i4_scar, e8h, jrace4) handles this (codec_mode, subflags2d, scar_rank, num_col_spikes) combination. */
@@ -367,6 +374,7 @@ SCAR_M2E_FN SCAR_M2E_U32 scar_core_qw4_row_tgs_u32(
 #define SCAR_QW4_SGM_BLOCK_MIN_ROWS      16u
 #define SCAR_QW4_SGM_BLOCK_MIN_BPR       4u
 #define SCAR_QW4_SGM_MIN_BATCH           4u
+#define SCAR_QW4_SGM_RAW_MIN_BATCH       10u /* > SCAR_QW4_SPEC_MAX_BATCH (9u): keeps all spec B=2..9 in exact FP32 regime */
 #define SCAR_QW4_SGM_MOE_MIN_BATCH       16u
 #define SCAR_QW4_MOE_FAST_DECODE_MAX_BATCH 32u
 /* Wave M5-D DRY: Single-source sparse-MoE fast decode wave preference (eliminates B=16..31 SGM cliff on E>=64
@@ -386,6 +394,53 @@ SCAR_M2E_FN int scar_core_qw4_moe_prefer_fast_decode(
 /* Wave 2J-3: Sovereign Speculative Decode bounded O(1) constants (C11 / C++20 / CUDA / Metal MSL). */
 #define SCAR_QW4_SPEC_MAX_DRAFT          8u
 #define SCAR_QW4_SPEC_MAX_BATCH          (1u + SCAR_QW4_SPEC_MAX_DRAFT)
+#define SCAR_QW4_SMALL_B_I4_ROWS_PER_TG  32u /* Wave U2-A: 32 rows/TG (4 lanes/row) cooperative 2 KiB s_x INT4 small-B */
+#define SCAR_QW4_SMALL_B_MOE_ROWS_PER_TG 16u /* Wave U2-C: 16 rows/TG (8 lanes/row) cooperative s_x E8H/JRACE4 grouped MoE */
+/* Wave U2 DRY: Single-source small-B (2 <= B <= SCAR_QW4_SPEC_MAX_BATCH=9) cooperative s_x INT4/INT4_SCAR GEMM eligibility.
+ * Keeps all speculative batch sizes B=2..9 in one exact FP32 regime (0-ULP Wave S2 parity B=9==B=5) and avoids
+ * 64x64 SGM padding & 21.6 KiB SRAM occupancy cliff on spec-verify / small-batch dense & lm_head projections. */
+SCAR_M2E_FN int scar_core_qw4_use_i4_small_b_gemm(
+    SCAR_M2E_U32 batch_size,
+    SCAR_M2E_U32 codec_mode,
+    SCAR_M2E_U32 subflags2d,
+    SCAR_M2E_U32 scar_rank
+) {
+    if (batch_size < (SCAR_M2E_U32)2u || batch_size > (SCAR_M2E_U32)SCAR_QW4_SPEC_MAX_BATCH) return 0;
+    if (codec_mode != (SCAR_M2E_U32)SCAR_SCI2D_CODEC_INT4_BLK64) return 0;
+    if ((subflags2d & (SCAR_M2E_U32)SCAR_SCI2D_SUBFLAG_FP16_SCALES) == (SCAR_M2E_U32)0u) return 0;
+    if (scar_rank > (SCAR_M2E_U32)64u) return 0;
+    if (scar_rank != (SCAR_M2E_U32)0u &&
+        (subflags2d & (SCAR_M2E_U32)SCAR_SCI2D_SUBFLAG_INT4_SCAR) == (SCAR_M2E_U32)0u) {
+        return 0;
+    }
+    return 1;
+}
+/* Wave U2 DRY: Single-source deduplicated grouped fast MoE (E8H / JOINT_RACE4_E8, Full-ZC) eligibility (2 <= B <= 32).
+ * Unlocks 40%-80% real-code expert deduplication via GPU counting sort + TM=8 zero-cold-bloat kernels; preserves
+ * SGM at B=16..32 for dense-like small-E (E < 64) models and keeps V1=1 LRU/Slab-Stream (lru_enabled!=0) untouched. */
+SCAR_M2E_FN int scar_core_qw4_use_moe_small_b_grouped(
+    SCAR_M2E_U32 batch_size,
+    SCAR_M2E_U32 num_experts,
+    SCAR_M2E_U32 fast_mask_gu,
+    SCAR_M2E_U32 fast_mask_dn,
+    SCAR_M2E_U32 max_scar_gu,
+    SCAR_M2E_U32 max_scar_dn,
+    int any_spikes_gu,
+    int any_spikes_dn,
+    int lru_enabled
+) {
+    const SCAR_M2E_U32 k_allowed = (SCAR_M2E_U32)(SCAR_QW4_FAST_GEMV_E8H | SCAR_QW4_FAST_GEMV_JRACE4);
+    if (lru_enabled != 0 || num_experts == (SCAR_M2E_U32)0u || batch_size < (SCAR_M2E_U32)2u) return 0;
+    if (batch_size > (SCAR_M2E_U32)SCAR_QW4_MOE_FAST_DECODE_MAX_BATCH) return 0;
+    if (batch_size >= (SCAR_M2E_U32)SCAR_QW4_SGM_MOE_MIN_BATCH && num_experts < (SCAR_M2E_U32)64u) return 0;
+    if (max_scar_gu != (SCAR_M2E_U32)0u || max_scar_dn != (SCAR_M2E_U32)0u ||
+        any_spikes_gu != 0 || any_spikes_dn != 0) {
+        return 0;
+    }
+    if (fast_mask_gu == (SCAR_M2E_U32)0u || fast_mask_dn == (SCAR_M2E_U32)0u) return 0;
+    if (((fast_mask_gu | fast_mask_dn) & (~k_allowed)) != (SCAR_M2E_U32)0u) return 0;
+    return 1;
+}
 #define SCAR_QW4_SPEC_RING_CAP           32768u
 #define SCAR_QW4_SPEC_H2_SIZE            65536u
 #define SCAR_QW4_SPEC_H4_SIZE            65536u

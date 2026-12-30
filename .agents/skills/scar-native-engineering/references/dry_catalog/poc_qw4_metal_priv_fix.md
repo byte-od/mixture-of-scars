@@ -1,6 +1,6 @@
 # Catálogo DRY — PoC Qwen4 (Paper 2b) — `scar_qw4_metal_priv.h` & `scar_qw4_test_fixture.h`
 
-> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `POC5`** · **`67` Estado 1 + `10` Estado 2 = `77` símbolos (`0` Estado 3)**
+> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `POC5`** · **`64` Estado 1 + `9` Estado 2 = `73` símbolos (`0` Estado 3)**
 
 ### Estado 1 — Canônico Compartilhado (`>= 2` usos ativos)
 
@@ -20,11 +20,6 @@
 | `qw4_select_i4_sgm_pso` | `native/src/ai/poc/metal/scar_qw4_metal_priv.h` | ObjC++ | Seletor único de PSO SGM (`pso_block_gemm_i4_sgm_base` quando `r==0 && sp==0`, caso contrário `pso_block_gemm_i4_sgm`) compartilhado por GEMM denso e MoE `gate_up`/`down` |
 | `qw4_layer_apply_routed_caps` | `native/src/ai/poc/metal/scar_qw4_metal_priv.h` | ObjC++ | Aplicação de `Qw4RoutedSlotCaps` em `Qw4MtlLayer` (Full-ZC + `lru_v1.mm`) |
 | `qw4_layer_read_routed_caps` | `native/src/ai/poc/metal/scar_qw4_metal_priv.h` | ObjC++ | Leitor único de `Qw4RoutedSlotCaps` a partir de `Qw4MtlLayer` (Full-ZC + `lru_v1.mm`) |
-| `SCAR_QW4_FAST_GEMV_I4` | `native/src/ai/poc/metal/scar_qw4_metal_priv.h` | ObjC++ | Bitmask `0x01u` de especialização zero-SRAM `B=1` `INT4_BLK64` puro (`r==0 && sp==0`) |
-| `SCAR_QW4_FAST_GEMV_E8H` | `native/src/ai/poc/metal/scar_qw4_metal_priv.h` | ObjC++ | Bitmask `0x02u` de especialização zero-SRAM `B=1` `E8H_12B`/`E8H_14B_PURE` |
-| `SCAR_QW4_FAST_GEMV_JRACE4` | `native/src/ai/poc/metal/scar_qw4_metal_priv.h` | ObjC++ | Bitmask `0x04u` de especialização `B=1` `JOINT_RACE4_E8` (`2 KiB` TG-SRAM `char4 e8_2x`) |
-| `SCAR_QW4_FAST_GEMV_I4_SCAR` | `native/src/ai/poc/metal/scar_qw4_metal_priv.h` | ObjC++ | Bitmask `0x08u` de especialização zero-SRAM `B=1` `INT4_BLK64 + INT4_SCAR/COL_SPIKE` |
-| `SCAR_QW4_FAST_GEMV_FALLBACK` | `native/src/ai/poc/metal/scar_qw4_metal_priv.h` | ObjC++ | Bitmask `0x80u` de fallback universal `k_qw4_block_gemv` (`FP32` scales, `2-bit` scar ou codecs legados) |
 | `qw4_gp_fast_gemv_mask` | `native/src/ai/poc/metal/scar_qw4_metal_priv.h` | ObjC++ | Classificador único de bitmask fast-PSO `B=1` por `ScarGpuBlockGemvParams` (standalone + MoE caps) |
 | `qw4_fast_gemv_mask_eligible` | `native/src/ai/poc/metal/scar_qw4_metal_priv.h` | ObjC++ | Predicado único de elegibilidade fast-PSO `<=2` passes sem `FALLBACK` (`scar_qw4_metal.mm` + `scar_qw4_metal_lru_v1.mm`) |
 | `qw4_cap_moe_win_for_x_col` | `native/src/ai/poc/metal/scar_qw4_metal_priv.h` | ObjC++ | Limite de janela MoE sob reutilização de `d_x_col` em modelos com cicatriz/spike (Full-ZC + `lru_v1.mm`) |
@@ -72,13 +67,14 @@
 | `SCAR_TEST_QW4_FIX_SPLIT_MOE_BLOB` | `native/tests/poc/scar_qw4_test_fixture.h` | `C11/C++20` | Bitmask `16`: empacota `MOESLAB1` não-contíguo `gate_up` antes de `down` para exercitar Split-Blob `pread` |
 | `SCAR_TEST_QW4_FIX_NO_HC_NO_NORM` | `native/tests/poc/scar_qw4_test_fixture.h` | `C11/C++20` | Bitmask `32`: omite `HC` + `INPUT_NORM` + `POST_ATTN_NORM` para exercitar `norm_in == d_batch_h_state @ norm_in_off > 0` |
 | `SCAR_TEST_QW4_FIX_LEGACY_V1_CODECS` | `native/tests/poc/scar_qw4_test_fixture.h` | `C11/C++20` | Bitmask `4096`: emite explicitamente codecs legados v1 (`0/3/4/8`) para testes de fronteira `V1=0` fail-closed e `V1=1` compat |
+| `SCAR_TEST_QW4_FIX_FAST_MOE_SMALL_B` | `native/tests/poc/scar_qw4_test_fixture.h` | `C11/C++20` | Bitmask `8192`: emite todos os especialistas roteados em `{JOINT_RACE4_E8, E8H_12B}` puros (`r=0, sp=0`) exercitando `use_small_b_grouped == true` E2E em `Gate 27bb` |
 | `scar_test_qw4_build_active_pareto_v3_fixture` | `native/tests/poc/scar_qw4_test_fixture.h` | `C11/C++20` | Construtor sintético Active-Pareto v3 (`D=512, INTER=512`, codecs ativos `{1,2,5,6,7,9+SCALE_TILE512}`, `RAW_FP16`, `HC-INT4`, `.uscar v2`) para paridade `0.0-ULP` cross-build `V1=0==V1=1` |
+| `scar_test_qw4_pack_e8h14b_pure_tile512` | `native/tests/poc/scar_qw4_test_fixture.h` | `C11/C++20` | Empacotador sintético `E8H_14B_PURE` + `FWHT_WIDE` + `SCALE_TILE512` compartilhado por `scar_test_qw4_build_active_pareto_v3_fixture` e `Gate 27bb` |
 
 ### Estado 2 — Uso Único em Header/Shader Compartilhado (`<= 1` consumidor ativo)
 
 | Símbolo (`<= 1` / Local) | Local Atual | Alvo de Promoção no 2º Consumidor |
 | :--- | :--- | :--- |
-| `scar_test_qw4_pack_e8h14b_pure_tile512` | `native/tests/poc/scar_qw4_test_fixture.h` | Empacotador sintético `E8H_14B_PURE` + `FWHT_WIDE` + `SCALE_TILE512`, `1×` em `scar_test_qw4_build_active_pareto_v3_fixture` |
 | `Qw4MtlLruState` | `native/src/ai/poc/metal/scar_qw4_metal_priv.h` | Declaração opaca do estado legado v1 LRU (definida exclusivamente em `v1/scar_qw4_metal_lru_v1.mm`) |
 | `Qw4MtlRawSlot` | `native/src/ai/poc/metal/scar_qw4_metal_priv.h` | Descritor Metal de tensor bruto FP16/FP32 em `Qw4MtlLayer` (`1` TU consumidor `scar_qw4_metal.mm`) |
 | `Qw4MtlMatSlot` | `native/src/ai/poc/metal/scar_qw4_metal_priv.h` | Descritor Metal de matriz `SC2D_BLOB`/`RAW_FP16` em `Qw4MtlLayer` (`1` TU consumidor `scar_qw4_metal.mm`) |

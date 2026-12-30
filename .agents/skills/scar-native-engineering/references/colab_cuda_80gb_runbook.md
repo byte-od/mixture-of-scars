@@ -25,7 +25,7 @@
      make -C /content/scar-cache/native -j8 CC=gcc CUDA_ARCH_FLAGS="-gencode arch=compute_120,code=sm_120" cuda
      ```
 3. **Diretório de Trabalho (`cwd = native/`) para Cobertura Completa:**
-   - Execute `test_c99_phase0` (`55/55`), `test_scar_lean_native` (`7/7`, incl. `Gate 7` `M=2` inline + Stiefel `GoldenSlice` + `--auto-grow` dual `best`+`final`), `test_scar_scientific_adversarial` (`25/25`, `188.407` asserções), `test_metal_phase1` (`27/27` no macOS), `test_qw4_cuda` (open-core) e `test_titan_cuda` (`118/118` na Fase 2b `9dc8068` / `121/121` na Fase 5, no overlay `byte-od/scar_b2b`) sempre com **`cwd = /content/scar-cache/native`** e `SCAR_TEST_TMPDIR=/content/scar_tmp` (`Gate 10.8`, `Gate 10.9o` e `Gate 11.4` no overlay B2B verificam `./build/scar_train` e `./build/scar_lean_cuda` por caminho relativo a `native/`).
+   - Execute `test_c99_phase0` (`55/55`), `test_scar_lean_native` (`7/7`, incl. `Gate 7` `M=2` inline + Stiefel `GoldenSlice` + `--auto-grow` dual `best`+`final`), `test_scar_scientific_adversarial` (`25/25`, `188.411` asserções), `test_metal_phase1` (`27/27` no macOS), `test_qw4_cuda` (open-core) e `test_titan_cuda` (`118/118` na Fase 2b `9dc8068` / `121/121` na Fase 5, no overlay `byte-od/scar_b2b`) sempre com **`cwd = /content/scar-cache/native`** e `SCAR_TEST_TMPDIR=/content/scar_tmp` (`Gate 10.8`, `Gate 10.9o` e `Gate 11.4` no overlay B2B verificam `./build/scar_train` e `./build/scar_lean_cuda` por caminho relativo a `native/`).
 
 ---
 

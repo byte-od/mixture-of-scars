@@ -2151,6 +2151,19 @@ inline void msl_qw4_repair_ind_arm(
     atomic_store_explicit(repair_ind + 2u, 1u, memory_order_relaxed);
 }
 
+/* Wave U2 DRY: Zero-TG indirect Law-7 repair armer sized for k_qw4_block_gemm (SCAR_QW4_GEMM_ROWS_PER_TG = 4u). */
+inline void msl_qw4_repair_ind_arm_gemm(
+    device atomic_uint* repair_ind,
+    uint                rows,
+    uint                gy
+) {
+    uint rep_gy = max(gy, 1u);
+    uint rep_gx = scar_core_qw4_row_tgs_u32(rows, SCAR_QW4_GEMM_ROWS_PER_TG);
+    atomic_fetch_max_explicit(repair_ind + 0u, max(rep_gx, 1u), memory_order_relaxed);
+    atomic_fetch_max_explicit(repair_ind + 1u, rep_gy, memory_order_relaxed);
+    atomic_store_explicit(repair_ind + 2u, 1u, memory_order_relaxed);
+}
+
 /* Kernel QW4-2a: Per-tile 2^E prescaling & exact 3-branch orthogonal adjoint input preparation.
  * Writes x_col_m[padded_cols], x_col_e[padded_cols], x_rot[padded_cols], tile_e[n_tiles] to device scratch.
  * Grid = (n_tiles, n_slots, 1), tg_size = 256 (<= 4.2 KiB SRAM!). */
@@ -3037,6 +3050,21 @@ inline float msl_qw4_e8h_u2_octad_dot_f32(
     return (p.x + p.y) + (p.z + p.w);
 }
 
+/* Wave U2 DRY: Single-source 0.0-ULP bit-exact uint2 (char4x2) 8 KiB L1D-resident E8H octad -> float4x2 unpacker
+ * using 3-op RM(1,3) sign XOR (zero half4 round-trip for multi-token small-B grouped MoE!). */
+inline void msl_qw4_e8h_u2_unpack_f4(
+    uint2          o_raw,
+    uint           h4,
+    thread float4& f0,
+    thread float4& f1
+) {
+    uint  hm = scar_core_e8h_hamming84_mask(h4);
+    uint4 s0 = (uint4(hm) << uint4(31u, 30u, 29u, 28u)) & uint4(0x80000000u);
+    uint4 s1 = (uint4(hm) << uint4(27u, 26u, 25u, 24u)) & uint4(0x80000000u);
+    f0 = as_type<float4>(as_type<uint4>(float4(as_type<char4>(o_raw.x))) ^ s0);
+    f1 = as_type<float4>(as_type<uint4>(float4(as_type<char4>(o_raw.y))) ^ s1);
+}
+
 /* Wave M5-B DRY: Single-source 0.0-ULP bit-exact uint2 (char4x2) 8 KiB L1D-resident E8H octad -> half4x2 unpacker
  * using 3-op RM(1,3) sign XOR + half_sc (= 0.5 * sc, exact exp-1 under bexp >= 3 -> zero subnormal/double-rounding). */
 inline void msl_qw4_e8h_u2_unpack_h4(
@@ -3228,7 +3256,7 @@ inline void msl_qw4_fast_store_row_or_repair(
     need_repair = 1u;
 }
 
-/* Wave M3 DRY: Single-source 32-bit addressing + single-shot grid coverage + Law-8 alignment check for fast B=1 GEMV prologues. */
+/* Wave M3/U2 DRY: Single-source 32-bit addressing + optional single-shot grid coverage + Law-8 alignment check. */
 inline bool msl_qw4_fast_gemv_grid_fits_u32(
     uint  rows,
     uint  bpr,
@@ -3242,11 +3270,12 @@ inline bool msl_qw4_fast_gemv_grid_fits_u32(
     ulong shells_addr,
     ulong x_rot_addr,
     bool  dim_must_align4,
-    uint  ep_dim
+    uint  ep_dim,
+    bool  require_single_shot = true
 ) {
     if (ulong(rows) * ulong(bpr) * c_stride >= 0xFFFFFFFFUL ||
         ulong(rows) >= 0x0FFFFFFFUL || ulong(bpr) >= 0x00FFFFFFUL ||
-        ulong(num_tgs_x) * ulong(rptg) < ulong(rows)) {
+        (require_single_shot && ulong(num_tgs_x) * ulong(rptg) < ulong(rows))) {
         return false;
     }
     if ((codes_addr & codes_align_mask) != 0UL ||
@@ -3973,6 +4002,805 @@ kernel void k_qw4_block_gemv_jrace4(
 
     if (need_repair != 0u) {
         msl_qw4_repair_ind_arm(repair_ind, rows, repair_gy);
+    }
+}
+
+/* Wave U2 DRY: TG-uniform per-token tile_e span scan into 32 B TG-SRAM s_tmax[8] (0 GPRs for t_max_e!).
+ * Shared by i4_small_b, e8h_small_b, and jrace4_small_b (all callers pre-verified FP16_SCALES). Strict Law-7
+ * per-token exponent isolation (empty all-zero tokens stay fast via tmax <= SCAR_QW4_EMPTY_EXP_FLOOR). */
+inline bool msl_qw4_small_b_scan_tmax_tg(
+    device const int*   tile_e,
+    ulong               base_t_off,
+    ulong               tile_stride,
+    uint                n_tiles,
+    uint                t_cnt,
+    uint                sg_id,
+    uint                lane,
+    threadgroup int*    s_tmax,
+    threadgroup uint*   s_sg_ok
+) {
+    uint loc_ok = 1u;
+    for (uint t = sg_id; t < t_cnt; t += 4u) {
+        int tmax = SCAR_QW4_EMPTY_EXP_SENTINEL;
+        bool span_ok = msl_qw4_scan_tile_e_span(
+            tile_e, base_t_off + ulong(t) * tile_stride, n_tiles, lane, true, tmax);
+        bool tok_ok = (span_ok || tmax <= SCAR_QW4_EMPTY_EXP_FLOOR);
+        if (lane == 0u) {
+            s_tmax[t] = tmax;
+            if (!tok_ok) loc_ok = 0u;
+        }
+    }
+    if (lane == 0u) s_sg_ok[sg_id] = loc_ok;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    return (s_sg_ok[0] & s_sg_ok[1] & s_sg_ok[2] & s_sg_ok[3]) != 0u;
+}
+
+/* Wave U2 DRY: Cooperative 128-thread TG-uniform pre-scaled 64-col tile loader into s_x[NumPlanes][TCap][64].
+ * Shared by i4_small_b (NumPlanes=1), e8h_small_b (NumPlanes=1), and jrace4_small_b (NumPlanes=5).
+ * Captures te_load once (0 redundant DRAM loads) and skips dead writes for inactive tokens (guarded by active_mask). */
+template <uint TCap, uint NumPlanes = 1u>
+inline uint msl_qw4_small_b_load_sx_tile_tg(
+    device const float4*   x_rot4,
+    device const int*      tile_e,
+    threadgroup const int* s_tmax,
+    threadgroup float4*    s_x4, /* [NumPlanes * TCap * 16] == [NumPlanes][TCap][64] floats */
+    uint                   cb,
+    uint                   ti,
+    uint                   t_cnt,
+    int                    exp_bias,
+    ulong                  scr_stride_f4,
+    ulong                  base_t_off,
+    ulong                  tile_stride,
+    uint                   tid,
+    ulong                  plane_stride_f4 = 0UL
+) {
+    /* 128 threads = 8 groups of 16 float4-lanes (16 float4 == 64 floats == 1 blk64 per token!). */
+    const uint t_load = tid >> 4u; /* 0..7 */
+    const uint f4_idx = tid & 15u; /* 0..15 */
+    uint active_mask  = 0u;
+    int  te_load      = SCAR_QW4_EMPTY_EXP_SENTINEL;
+    #pragma unroll
+    for (uint t = 0u; t < TCap; ++t) {
+        if (t < t_cnt) {
+            int te = tile_e[base_t_off + ulong(t) * tile_stride + ulong(ti)];
+            if (te > SCAR_QW4_EMPTY_EXP_FLOOR) active_mask |= (1u << t);
+            if (t == t_load) te_load = te;
+        }
+    }
+    if (t_load < t_cnt && ((active_mask >> t_load) & 1u) != 0u) {
+        float ts    = msl_pow2_exact_f32(te_load - s_tmax[t_load] + exp_bias);
+        ulong xbase = ulong(t_load) * scr_stride_f4 + ulong(cb) * 16UL + ulong(f4_idx);
+        #pragma unroll
+        for (uint pl = 0u; pl < NumPlanes; ++pl) {
+            s_x4[(pl * TCap + t_load) * 16u + f4_idx] = x_rot4[xbase + ulong(pl) * plane_stride_f4] * ts;
+        }
+    }
+    return active_mask;
+}
+
+/* Wave U2 DRY: 4-lane quad reductions (2 shuffles, 0 SRAM) for 32-row/TG INT4 small-B kernels. */
+inline float msl_qw4_q4_sum_f32(float v) {
+    v += simd_shuffle_xor(v, 1u);
+    v += simd_shuffle_xor(v, 2u);
+    return v;
+}
+inline uint msl_qw4_q4_or_u32(uint v) {
+    v |= simd_shuffle_xor(v, 1u);
+    v |= simd_shuffle_xor(v, 2u);
+    return v;
+}
+
+/* Wave U2 DRY: 8-lane octad reductions (3 shuffles, 0 SRAM) for 16-row/TG E8H & JOINT_RACE4_E8 small-B kernels. */
+inline float msl_qw4_o8_sum_f32(float v) {
+    v += simd_shuffle_xor(v, 1u);
+    v += simd_shuffle_xor(v, 2u);
+    v += simd_shuffle_xor(v, 4u);
+    return v;
+}
+inline uint msl_qw4_o8_or_u32(uint v) {
+    v |= simd_shuffle_xor(v, 1u);
+    v |= simd_shuffle_xor(v, 2u);
+    v |= simd_shuffle_xor(v, 4u);
+    return v;
+}
+
+/* Wave U2 (Pillar U2-A): Cooperative 32-row/TG (4 lanes/row) 2 KiB s_x-broadcast INT4_BLK64 (+INT4_SCAR/COL_SPIKE)
+ * small-B (2 <= B <= 9, ep.mode == 0) GEMM inner driver. Cuts L2 x_rot reads 32x, hoists tile_e & pow2 once per TG
+ * per cb, and unrolls TCap in {4u, 8u} (0 AGX stack spills, 0% dead lanes!). */
+template <bool HasScarOrSp, uint TCap>
+inline void msl_qw4_small_b_i4_tg_tile(
+    constant ScarGpuBlockGemvParams& gp,
+    device const uchar*              blob,
+    device const ushort*             scales_u16,
+    device const uchar*              codes_base,
+    device const float*              x_col_m,
+    device const int*                x_col_e,
+    device const float4*             x_rot4,
+    device const int*                tile_e,
+    device const float*              z_scar,
+    device const int*                z_e_buf,
+    device const ushort*             rm_u16,
+    device const short*              re_i16,
+    device float*                    out_y,
+    uint                             r0_tg,
+    uint                             sc_sh,
+    uint                             tile_shift,
+    uint                             tid,
+    uint                             start_a,
+    uint                             t_cnt,
+    ulong                            base_s_off,
+    ulong                            scr_stride,
+    ulong                            base_t_off,
+    ulong                            tile_stride,
+    ulong                            y_stride,
+    threadgroup const int*           s_tmax,
+    threadgroup float4*              s_x4,
+    thread uint&                     need_repair
+) {
+    const uint  r             = r0_tg + (tid >> 2u); /* 32 rows/TG */
+    const uint  sub4          = tid & 3u;            /* 4 lanes/row = 16 cols/lane */
+    const bool  r_in          = (r < gp.rows);
+    const uint  bpr           = gp.blocks_per_row;
+    const ulong scr_stride_f4 = scr_stride >> 2;
+    const ulong row_blk0      = ulong(r) * ulong(bpr);
+
+    float acc[TCap];
+    #pragma unroll
+    for (uint t = 0u; t < TCap; ++t) acc[t] = 0.0f;
+    uint seen_nz_mask = 0u;
+
+    for (uint cb = 0u; cb < bpr; ++cb) {
+        uint active_mask = msl_qw4_small_b_load_sx_tile_tg<TCap>(
+            x_rot4, tile_e, s_tmax, s_x4, cb, cb >> tile_shift, t_cnt, 0,
+            scr_stride_f4, base_t_off, tile_stride, tid);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (r_in && active_mask != 0u) {
+            ulong blk = row_blk0 + ulong(cb);
+            ushort sh = scales_u16[blk >> sc_sh];
+            if (sh >= ushort(SCAR_FP16_NORM_MIN_BITS) && sh < ushort(SCAR_FP16_EXP_MASK)) {
+                uint2 w2 = *(reinterpret_cast<device const uint2*>(codes_base + blk * 32UL + ulong(sub4) * 8UL));
+                if ((w2.x | w2.y) != 0u) {
+                    float4 f0, f1, f2, f3;
+                    msl_qw4_int4_unpack16_u2(w2, f0, f1, f2, f3);
+                    float sc_f = float(as_type<half>(sh));
+                    uint  sx_o = sub4 * 4u;
+                    #pragma unroll
+                    for (uint t = 0u; t < TCap; ++t) {
+                        if (((active_mask >> t) & 1u) != 0u) {
+                            threadgroup const float4* xt4 = s_x4 + t * 16u + sx_o;
+                            float4 p4 = fma(f3, xt4[3], fma(f2, xt4[2], fma(f1, xt4[1], f0 * xt4[0])));
+                            float pd  = (p4.x + p4.y) + (p4.z + p4.w);
+                            acc[t] = fma(pd, sc_f, acc[t]);
+                            seen_nz_mask |= (1u << t);
+                        }
+                    }
+                }
+            } else if (sh != ushort(0u) && sh < ushort(SCAR_FP16_EXP_MASK)) {
+                need_repair = 1u;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup); /* Law-3 WAR before next cb overwrites s_x4 */
+    }
+
+    if (HasScarOrSp && r_in) {
+        if (gp.scar_rank > 0u) {
+            for (uint k = sub4; k < gp.scar_rank; k += 4u) {
+                float bv = msl_qw4_scar_tb_val_f32(blob, &gp, true, r, k);
+                if (bv != 0.0f) {
+                    #pragma unroll
+                    for (uint t = 0u; t < TCap; ++t) {
+                        if (t < t_cnt && s_tmax[t] > SCAR_QW4_EMPTY_EXP_FLOOR) {
+                            ulong z_idx = ulong(start_a + t) * 64UL + ulong(k);
+                            float zd = z_scar[z_idx];
+                            if (zd != 0.0f) {
+                                int  ze = z_e_buf[z_idx];
+                                long de = long(ze) - long(s_tmax[t]);
+                                if (ze > SCAR_QW4_EMPTY_EXP_FLOOR && de >= -120L && de <= 120L) {
+                                    msl_qw4_fast_term_accum_or_repair((bv * zd) * msl_pow2_exact_f32(int(de)), acc[t], need_repair);
+                                    seen_nz_mask |= (1u << t);
+                                } else {
+                                    need_repair = 1u;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if (gp.num_col_spikes > 0u) {
+            ulong sp_off   = ulong(gp.spikes_offset);
+            ulong vals_off = sp_off + scar_core_col_spike_vals_rel_off(gp.num_col_spikes);
+            for (uint si = sub4; si < gp.num_col_spikes; si += 4u) {
+                uint cid = msl_qw4_ld_u32(blob, sp_off + ulong(si) * 4UL);
+                if (cid >= gp.cols) continue;
+                ushort vh = msl_qw4_ld_u16(blob, vals_off + (ulong(si) * ulong(gp.rows) + ulong(r)) * 2UL);
+                float val = msl_f16_to_f32_finite(vh);
+                if (val != 0.0f) {
+                    #pragma unroll
+                    for (uint t = 0u; t < TCap; ++t) {
+                        if (t < t_cnt && s_tmax[t] > SCAR_QW4_EMPTY_EXP_FLOOR) {
+                            ulong x_idx = base_s_off + ulong(t) * scr_stride + ulong(cid);
+                            float xm = x_col_m[x_idx];
+                            if (xm != 0.0f) {
+                                int  xe = x_col_e[x_idx];
+                                long de = long(xe) - long(s_tmax[t]);
+                                if (xe > SCAR_QW4_EMPTY_EXP_FLOOR && de >= -120L && de <= 120L) {
+                                    msl_qw4_fast_term_accum_or_repair((val * xm) * msl_pow2_exact_f32(int(de)), acc[t], need_repair);
+                                    seen_nz_mask |= (1u << t);
+                                } else {
+                                    need_repair = 1u;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    uint q4_nz = msl_qw4_q4_or_u32(seen_nz_mask);
+    #pragma unroll
+    for (uint t = 0u; t < TCap; ++t) {
+        if (t < t_cnt) { /* TG-uniform guard: skips unused quad shuffles for t >= t_cnt */
+            float row_sum = msl_qw4_q4_sum_f32(acc[t]);
+            if (sub4 == 0u && r_in) {
+                msl_qw4_fast_store_row_or_repair(
+                    row_sum, ((q4_nz >> t) & 1u) != 0u, rm_u16, re_i16, out_y + ulong(start_a + t) * y_stride, r, s_tmax[t], need_repair);
+            }
+        }
+    }
+}
+
+/* Wave U2 (Pillar U2-A): Cooperative 32-row/TG 2 KiB s_x-broadcast INT4_BLK64 (+INT4_SCAR/COL_SPIKE) small-B GEMM. */
+template <bool HasScarOrSp>
+inline void msl_qw4_block_gemm_i4_small_b_impl(
+    constant ScarGpuBlockGemvParams&   gp,
+    device const uchar*                blob,
+    device const float*                x_col_m,
+    device const int*                  x_col_e,
+    device const float*                x_rot,
+    device const int*                  tile_e,
+    device const float*                z_scar,
+    device const int*                  z_e_buf,
+    device float*                      out_y,
+    constant ScarGpuQw4ElemParams&     ep,
+    device atomic_uint*                repair_ind,
+    threadgroup int*                   s_tmax,
+    threadgroup uint*                  s_sg_ok,
+    threadgroup float4*                s_x4,
+    uint2                              tg_pos,
+    uint2                              num_tgs,
+    uint                               tid
+) {
+    static_assert(SCAR_QW4_SMALL_B_I4_ROWS_PER_TG == 32u, "i4_small_b requires 128 threads / 4 lanes == 32 rows/TG");
+    uint sg_id = tid >> 5u;
+    uint lane  = tid & 31u;
+    uint B     = ep.aux0;
+    uint start_a = tg_pos.y * SCAR_QW4_GEMM_TM;
+    if (start_a >= B || gp.rows == 0u) return;
+    uint t_cnt = min(SCAR_QW4_GEMM_TM, B - start_a);
+    uint rep_gy = max(num_tgs.y, 1u);
+
+    bool codec_ok = (ep.mode == 0u) &&
+                    (gp.codec_mode == SCAR_SCI2D_CODEC_INT4_BLK64) &&
+                    ((gp.subflags2d & SCAR_SCI2D_SUBFLAG_FP16_SCALES) != 0u) &&
+                    (gp.blocks_per_row > 0u) &&
+                    (HasScarOrSp
+                        ? (gp.scar_rank <= 64u &&
+                           (gp.scar_rank == 0u || ((gp.subflags2d & SCAR_SCI2D_SUBFLAG_INT4_SCAR) != 0u)))
+                        : (gp.scar_rank == 0u && gp.num_col_spikes == 0u));
+    device const ushort* scales_u16 = reinterpret_cast<device const ushort*>(blob + ulong(gp.scales_offset));
+    device const uchar*  codes_base = blob + ulong(gp.codes_offset);
+    if (!codec_ok || !msl_qw4_fast_gemv_grid_fits_u32(
+            gp.rows, gp.blocks_per_row, 32UL, num_tgs.x, SCAR_QW4_SMALL_B_I4_ROWS_PER_TG,
+            ulong(codes_base), 7UL, ulong(scales_u16), ulong(blob + ulong(gp.deq_offset)),
+            0UL, ulong(x_rot), true, ep.dim, false)) {
+        if (lane == 0u) msl_qw4_repair_ind_arm_gemm(repair_ind, gp.rows, rep_gy);
+        return;
+    }
+
+    const uint r0_init = tg_pos.x * SCAR_QW4_SMALL_B_I4_ROWS_PER_TG;
+    if (r0_init >= gp.rows) return; /* TG-uniform exit before barrier (Law 3) */
+
+    uint tile_w        = scar_core_qw4_gemv_tile_w(gp.subflags2d, gp.fwht_width);
+    uint blks_per_tile = max(tile_w >> 6, 1u);
+    uint tile_shift    = ctz(blks_per_tile);
+    uint n_tiles       = (gp.blocks_per_row + blks_per_tile - 1u) >> tile_shift;
+    ulong scr_stride   = ulong(ep.dim);
+    ulong tile_stride  = ulong(ep.group_dim);
+    ulong base_s_off   = ulong(start_a) * scr_stride;
+    ulong base_t_off   = ulong(start_a) * tile_stride;
+
+    if (!msl_qw4_small_b_scan_tmax_tg(tile_e, base_t_off, tile_stride, n_tiles, t_cnt, sg_id, lane, s_tmax, s_sg_ok)) {
+        if (lane == 0u) msl_qw4_repair_ind_arm_gemm(repair_ind, gp.rows, rep_gy);
+        return;
+    }
+
+    const uint sc_sh    = scar_core_sci2d_scale_shift(gp.subflags2d);
+    const ulong y_stride = ulong((ep.aux1 > 0u) ? ep.aux1 : gp.rows);
+    device const float4* x_rot4 = reinterpret_cast<device const float4*>(x_rot + base_s_off);
+    device const ushort* rm_u16 = reinterpret_cast<device const ushort*>(blob + ulong(gp.deq_offset));
+    device const short*  re_i16 = reinterpret_cast<device const short*>(blob + ulong(gp.deq_offset) + ulong(gp.rows) * 2UL);
+
+    uint need_repair = 0u;
+    for (uint r0_tg = r0_init; r0_tg < gp.rows; r0_tg += num_tgs.x * SCAR_QW4_SMALL_B_I4_ROWS_PER_TG) {
+        if (t_cnt <= 4u) {
+            msl_qw4_small_b_i4_tg_tile<HasScarOrSp, 4u>(
+                gp, blob, scales_u16, codes_base, x_col_m, x_col_e, x_rot4, tile_e, z_scar, z_e_buf,
+                rm_u16, re_i16, out_y, r0_tg, sc_sh, tile_shift, tid,
+                start_a, t_cnt, base_s_off, scr_stride, base_t_off, tile_stride,
+                y_stride, s_tmax, s_x4, need_repair);
+        } else {
+            msl_qw4_small_b_i4_tg_tile<HasScarOrSp, 8u>(
+                gp, blob, scales_u16, codes_base, x_col_m, x_col_e, x_rot4, tile_e, z_scar, z_e_buf,
+                rm_u16, re_i16, out_y, r0_tg, sc_sh, tile_shift, tid,
+                start_a, t_cnt, base_s_off, scr_stride, base_t_off, tile_stride,
+                y_stride, s_tmax, s_x4, need_repair);
+        }
+    }
+    if (simd_or(need_repair) != 0u && lane == 0u) {
+        msl_qw4_repair_ind_arm_gemm(repair_ind, gp.rows, rep_gy);
+    }
+}
+
+/* Kernel QW4-2d1 (Wave U2-A): Small-B (2 <= B <= 9) cooperative 32-row/TG pure INT4_BLK64 (r=0, sp=0) GEMM (2 KiB s_x). */
+kernel void k_qw4_block_gemm_i4_small_b(
+    constant ScarGpuBlockGemvParams&   gp         [[buffer(0)]],
+    device const uchar*                blob       [[buffer(1)]],
+    device const float*                x_rot      [[buffer(6)]],
+    device const int*                  tile_e     [[buffer(7)]],
+    device float*                      out_y      [[buffer(12)]],
+    constant ScarGpuQw4ElemParams&     ep         [[buffer(13)]],
+    device atomic_uint*                repair_ind [[buffer(20)]],
+    uint2 tg_pos  [[threadgroup_position_in_grid]],
+    uint2 num_tgs [[threadgroups_per_grid]],
+    uint  tid     [[thread_index_in_threadgroup]]
+) {
+    threadgroup int    s_tmax[SCAR_QW4_GEMM_TM];
+    threadgroup uint   s_sg_ok[4];
+    threadgroup float4 s_x4[SCAR_QW4_GEMM_TM * 16u]; /* 2,048 B */
+    msl_qw4_block_gemm_i4_small_b_impl<false>(
+        gp, blob, nullptr, nullptr, x_rot, tile_e, nullptr, nullptr,
+        out_y, ep, repair_ind, s_tmax, s_sg_ok, s_x4, tg_pos, num_tgs, tid);
+}
+
+/* Kernel QW4-2d2 (Wave U2-A): Small-B (2 <= B <= 9) cooperative 32-row/TG INT4_BLK64 + INT4_SCAR + COL_SPIKE_FP16 GEMM. */
+kernel void k_qw4_block_gemm_i4_scar_small_b(
+    constant ScarGpuBlockGemvParams&   gp         [[buffer(0)]],
+    device const uchar*                blob       [[buffer(1)]],
+    device const float*                x_col_m    [[buffer(4)]],
+    device const int*                  x_col_e    [[buffer(5)]],
+    device const float*                x_rot      [[buffer(6)]],
+    device const int*                  tile_e     [[buffer(7)]],
+    device const float*                z_scar     [[buffer(8)]],
+    device const int*                  z_e_buf    [[buffer(9)]],
+    device float*                      out_y      [[buffer(12)]],
+    constant ScarGpuQw4ElemParams&     ep         [[buffer(13)]],
+    device atomic_uint*                repair_ind [[buffer(20)]],
+    uint2 tg_pos  [[threadgroup_position_in_grid]],
+    uint2 num_tgs [[threadgroups_per_grid]],
+    uint  tid     [[thread_index_in_threadgroup]]
+) {
+    threadgroup int    s_tmax[SCAR_QW4_GEMM_TM];
+    threadgroup uint   s_sg_ok[4];
+    threadgroup float4 s_x4[SCAR_QW4_GEMM_TM * 16u]; /* 2,048 B */
+    msl_qw4_block_gemm_i4_small_b_impl<true>(
+        gp, blob, x_col_m, x_col_e, x_rot, tile_e, z_scar, z_e_buf,
+        out_y, ep, repair_ind, s_tmax, s_sg_ok, s_x4, tg_pos, num_tgs, tid);
+}
+
+/* Wave U2 (Pillar U2-C): Cooperative 16-row/TG (8 lanes/row = 1 octad/lane) 2 KiB s_x-broadcast E8H_12B/14B_PURE
+ * grouped-MoE inner driver (16x fewer L2 x_rot reads, direct FP32 RM(1,3) unpack, 0% dead lanes on any bpr!). */
+template <uint TCap>
+inline void msl_qw4_small_b_e8h_tg_tile(
+    device const ushort*   scales_u16,
+    device const uchar*    codes_base,
+    device const ushort*   shells_u16,
+    device const uint2*    orb_u2_lut,
+    device const float4*   x_rot4,
+    device const int*      tile_e,
+    device const ushort*   rm_u16,
+    device const short*    re_i16,
+    device float*          out_y,
+    device const uint*     assign_dst,
+    uint                   r0_tg,
+    uint                   rows,
+    uint                   bpr,
+    uint                   sc_sh,
+    uint                   tile_shift,
+    bool                   is_m9,
+    uint                   tid,
+    uint                   start_a,
+    uint                   t_cnt,
+    ulong                  scr_stride_f4,
+    ulong                  base_t_off,
+    ulong                  tile_stride,
+    ulong                  y_stride,
+    uint                   ep_mode,
+    threadgroup const int* s_tmax,
+    threadgroup float4*    s_x4,
+    thread uint&           need_repair
+) {
+    const uint r    = r0_tg + (tid >> 3u); /* 16 rows/TG! */
+    const uint oct  = tid & 7u;            /* 8 lanes/row = 1 octad/lane! */
+    const bool r_in = (r < rows);
+    const ulong row_blk0 = ulong(r) * ulong(bpr);
+
+    float acc[TCap];
+    #pragma unroll
+    for (uint t = 0u; t < TCap; ++t) acc[t] = 0.0f;
+    uint seen_nz_mask = 0u;
+
+    for (uint cb = 0u; cb < bpr; ++cb) {
+        uint active_mask = msl_qw4_small_b_load_sx_tile_tg<TCap>(
+            x_rot4, tile_e, s_tmax, s_x4, cb, cb >> tile_shift, t_cnt, -1,
+            scr_stride_f4, base_t_off, tile_stride, tid);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (r_in && active_mask != 0u) {
+            ulong blk = row_blk0 + ulong(cb);
+            ushort sh = scales_u16[blk >> sc_sh];
+            if (sh >= ushort(SCAR_FP16_NORM_MIN_BITS) && sh < ushort(SCAR_FP16_EXP_MASK)) {
+                device const uchar* cp = codes_base + blk * 12UL;
+                uint oi = is_m9
+                    ? scar_core_e8h10_unpack_oi(uint(cp[oct]), uint(shells_u16[blk]), oct)
+                    : uint(cp[oct]);
+                if (oi != 0u) {
+                    uint h4 = scar_core_e8h_unpack_h4(uint(cp[8u + (oct >> 1u)]), oct);
+                    float4 f0, f1;
+                    msl_qw4_e8h_u2_unpack_f4(orb_u2_lut[oi], h4, f0, f1);
+                    float sc_f = float(as_type<half>(sh));
+                    uint  sx_o = oct * 2u;
+                    #pragma unroll
+                    for (uint t = 0u; t < TCap; ++t) {
+                        if (((active_mask >> t) & 1u) != 0u) {
+                            threadgroup const float4* xt4 = s_x4 + t * 16u + sx_o;
+                            float4 p = fma(f0, xt4[0], f1 * xt4[1]);
+                            float pd = (p.x + p.y) + (p.z + p.w);
+                            acc[t] = fma(pd, sc_f, acc[t]);
+                            seen_nz_mask |= (1u << t);
+                        }
+                    }
+                }
+            } else if (sh != ushort(0u) && sh < ushort(SCAR_FP16_EXP_MASK)) {
+                need_repair = 1u;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup); /* Law-3 WAR before next cb overwrites s_x4 */
+    }
+
+    uint o8_nz = msl_qw4_o8_or_u32(seen_nz_mask);
+    #pragma unroll
+    for (uint t = 0u; t < TCap; ++t) {
+        if (t < t_cnt) { /* TG-uniform guard: skips unused octad shuffles for t >= t_cnt */
+            float row_sum = msl_qw4_o8_sum_f32(acc[t]);
+            if (oct == 0u && r_in) {
+                ulong dst_row = (ep_mode == 2u) ? ulong(assign_dst[start_a + t]) : ulong(start_a + t);
+                msl_qw4_fast_store_row_or_repair(
+                    row_sum, ((o8_nz >> t) & 1u) != 0u, rm_u16, re_i16, out_y + dst_row * y_stride, r, s_tmax[t], need_repair);
+            }
+        }
+    }
+}
+
+/* Kernel QW4-2d3 (Wave U2-C): Deduplicated grouped-MoE small-B (1 <= t_cnt <= 8) cooperative 16-row/TG E8H GEMM
+ * (2 KiB s_x + 8 KiB L1D uint2 LUT, 8 lanes/row = 1 octad/lane, 16x less L2 x_rot traffic, zero-TG repair). */
+kernel void k_qw4_block_gemm_e8h_small_b(
+    constant ScarGpuBlockGemvParams&   standalone_gp  [[buffer(0)]],
+    device const uchar*                blob_base0     [[buffer(1)]],
+    device const ScarGpuMoeExpertSlot* moe_slots      [[buffer(2)]],
+    device const ScarGpuMoeGemmChunk*  chunks         [[buffer(3)]],
+    device const float*                x_rot          [[buffer(6)]],
+    device const int*                  tile_e         [[buffer(7)]],
+    device float*                      out_y          [[buffer(12)]],
+    constant ScarGpuQw4ElemParams&     ep             [[buffer(13)]],
+    device const uchar*                blob_base1     [[buffer(14)]],
+    device const uchar*                blob_base2     [[buffer(15)]],
+    device const uchar*                blob_base3     [[buffer(16)]],
+    device const uint*                 assign_dst     [[buffer(17)]],
+    device const uint*                 moe_meta       [[buffer(18)]],
+    device const uchar*                e8h_packed_raw [[buffer(19)]],
+    device atomic_uint*                repair_ind     [[buffer(20)]],
+    uint2 tg_pos  [[threadgroup_position_in_grid]],
+    uint2 num_tgs [[threadgroups_per_grid]],
+    uint  tid     [[thread_index_in_threadgroup]]
+) {
+    static_assert(SCAR_QW4_SMALL_B_MOE_ROWS_PER_TG == 16u, "e8h_small_b requires 128 threads / 8 lanes == 16 rows/TG");
+    uint start_a = 0u, t_cnt = 0u;
+    ScarGpuBlockGemvParams gp;
+    device const uchar* blob = msl_qw4_resolve_gemm_chunk(
+        standalone_gp, blob_base0, blob_base1, blob_base2, blob_base3,
+        moe_slots, chunks, assign_dst, moe_meta, ep, tg_pos.y, SCAR_QW4_GEMM_TM,
+        start_a, t_cnt, gp);
+    if (t_cnt == 0u || gp.rows == 0u) return;
+
+    uint sg_id  = tid >> 5u;
+    uint lane   = tid & 31u;
+    uint rep_gy = (ep.num_groups != 0u) ? max(moe_meta[1], 1u) : max(num_tgs.y, 1u);
+    bool fp16_scales = ((gp.subflags2d & SCAR_SCI2D_SUBFLAG_FP16_SCALES) != 0u);
+    if (gp.codec_mode != SCAR_SCI2D_CODEC_E8H_12B && gp.codec_mode != SCAR_SCI2D_CODEC_E8H_14B_PURE) {
+        bool peer_jrace4 = (ep.mode == 1u || ep.mode == 2u) &&
+                           (ep.num_groups != 0u) && (ep.beta != 0.0f) &&
+                           (gp.codec_mode == SCAR_SCI2D_CODEC_JOINT_RACE4_E8) &&
+                           fp16_scales && (gp.scar_rank == 0u) && (gp.num_col_spikes == 0u);
+        if (!peer_jrace4 && lane == 0u) {
+            msl_qw4_repair_ind_arm_gemm(repair_ind, gp.rows, rep_gy);
+        }
+        return;
+    }
+
+    const uint r0_init = tg_pos.x * SCAR_QW4_SMALL_B_MOE_ROWS_PER_TG;
+    if (r0_init >= gp.rows) return; /* TG-uniform exit before barrier (Law 3) */
+
+    bool is_m9 = (gp.codec_mode == SCAR_SCI2D_CODEC_E8H_14B_PURE);
+    device const ushort* scales_u16 = reinterpret_cast<device const ushort*>(blob + ulong(gp.scales_offset));
+    device const uchar*  codes_base = blob + ulong(gp.codes_offset);
+    device const ushort* shells_u16 = reinterpret_cast<device const ushort*>(blob + ulong(gp.shells_offset));
+    if (!fp16_scales || gp.scar_rank != 0u || gp.num_col_spikes != 0u || gp.blocks_per_row == 0u ||
+        !msl_qw4_fast_gemv_grid_fits_u32(
+            gp.rows, gp.blocks_per_row, 12UL, num_tgs.x, SCAR_QW4_SMALL_B_MOE_ROWS_PER_TG,
+            ulong(codes_base), 1UL, ulong(scales_u16), ulong(blob + ulong(gp.deq_offset)),
+            is_m9 ? ulong(shells_u16) : 0UL, ulong(x_rot), true, ep.dim, false)) {
+        if (lane == 0u) msl_qw4_repair_ind_arm_gemm(repair_ind, gp.rows, rep_gy);
+        return;
+    }
+
+    uint tile_w        = scar_core_qw4_gemv_tile_w(gp.subflags2d, gp.fwht_width);
+    uint blks_per_tile = max(tile_w >> 6, 1u);
+    uint tile_shift    = ctz(blks_per_tile);
+    uint n_tiles       = (gp.blocks_per_row + blks_per_tile - 1u) >> tile_shift;
+    ulong scr_stride   = ulong(ep.dim);
+    ulong tile_stride  = ulong(ep.group_dim);
+    ulong base_s_off   = ulong(start_a) * scr_stride;
+    ulong base_t_off   = ulong(start_a) * tile_stride;
+
+    threadgroup int    s_tmax[SCAR_QW4_GEMM_TM];
+    threadgroup uint   s_sg_ok[4];
+    threadgroup float4 s_x4[SCAR_QW4_GEMM_TM * 16u]; /* 2,048 B */
+    if (!msl_qw4_small_b_scan_tmax_tg(tile_e, base_t_off, tile_stride, n_tiles, t_cnt, sg_id, lane, s_tmax, s_sg_ok)) {
+        if (lane == 0u) msl_qw4_repair_ind_arm_gemm(repair_ind, gp.rows, rep_gy);
+        return;
+    }
+
+    const uint sc_sh     = scar_core_sci2d_scale_shift(gp.subflags2d);
+    const ulong y_stride = ulong((ep.aux1 > 0u) ? ep.aux1 : gp.rows);
+    device const uint2*  orb_u2_lut = reinterpret_cast<device const uint2*>(e8h_packed_raw + SCAR_E8H_PACKED_C4_BYTE_OFF)
+                                    + (is_m9 ? 0u : SCAR_E8H10_LUT_LEN);
+    device const float4* x_rot4 = reinterpret_cast<device const float4*>(x_rot + base_s_off);
+    device const ushort* rm_u16 = reinterpret_cast<device const ushort*>(blob + ulong(gp.deq_offset));
+    device const short*  re_i16 = reinterpret_cast<device const short*>(blob + ulong(gp.deq_offset) + ulong(gp.rows) * 2UL);
+
+    uint need_repair = 0u;
+    for (uint r0_tg = r0_init; r0_tg < gp.rows; r0_tg += num_tgs.x * SCAR_QW4_SMALL_B_MOE_ROWS_PER_TG) {
+        if (t_cnt <= 4u) {
+            msl_qw4_small_b_e8h_tg_tile<4u>(
+                scales_u16, codes_base, shells_u16, orb_u2_lut, x_rot4, tile_e, rm_u16, re_i16, out_y, assign_dst,
+                r0_tg, gp.rows, gp.blocks_per_row, sc_sh, tile_shift, is_m9, tid, start_a, t_cnt,
+                scr_stride >> 2, base_t_off, tile_stride, y_stride, ep.mode, s_tmax, s_x4, need_repair);
+        } else {
+            msl_qw4_small_b_e8h_tg_tile<8u>(
+                scales_u16, codes_base, shells_u16, orb_u2_lut, x_rot4, tile_e, rm_u16, re_i16, out_y, assign_dst,
+                r0_tg, gp.rows, gp.blocks_per_row, sc_sh, tile_shift, is_m9, tid, start_a, t_cnt,
+                scr_stride >> 2, base_t_off, tile_stride, y_stride, ep.mode, s_tmax, s_x4, need_repair);
+        }
+    }
+    if (simd_or(need_repair) != 0u && lane == 0u) {
+        msl_qw4_repair_ind_arm_gemm(repair_ind, gp.rows, rep_gy);
+    }
+}
+
+/* Wave U2 (Pillar U2-C): Cooperative 16-row/TG (8 lanes/row = 1 octad/lane) 5-plane 10 KiB s_x-broadcast
+ * JOINT_RACE4_E8 grouped-MoE inner driver (reuses msl_qw4_small_b_load_sx_tile_tg<TCap, 5>, zero og loop!). */
+template <uint TCap>
+inline void msl_qw4_small_b_jrace4_tg_tile(
+    device const ushort*             scales_u16,
+    device const uchar*              codes_base,
+    device const ushort*             shells_u16,
+    threadgroup const Qw4LatLutSmem& s_lut,
+    device const float4*             x_rot4,
+    device const int*                tile_e,
+    device const ushort*             rm_u16,
+    device const short*              re_i16,
+    device float*                    out_y,
+    device const uint*               assign_dst,
+    uint                             r0_tg,
+    uint                             rows,
+    uint                             bpr,
+    uint                             sc_sh,
+    uint                             tile_shift,
+    uint                             tid,
+    uint                             start_a,
+    uint                             t_cnt,
+    ulong                            scr_stride_f4,
+    ulong                            twist_pstride_f4,
+    ulong                            base_t_off,
+    ulong                            tile_stride,
+    ulong                            y_stride,
+    uint                             ep_mode,
+    threadgroup const int*           s_tmax,
+    threadgroup float4*              s_x5_4, /* [5 * TCap * 16] = up to 10,240 B */
+    thread uint&                     need_repair
+) {
+    const uint r    = r0_tg + (tid >> 3u); /* 16 rows/TG! */
+    const uint g    = tid & 7u;            /* 8 lanes/row = 1 octad/lane! */
+    const bool r_in = (r < rows);
+    const ulong row_blk0 = ulong(r) * ulong(bpr);
+
+    float acc[TCap];
+    #pragma unroll
+    for (uint t = 0u; t < TCap; ++t) acc[t] = 0.0f;
+    uint seen_nz_mask = 0u;
+
+    for (uint cb = 0u; cb < bpr; ++cb) {
+        uint active_mask = msl_qw4_small_b_load_sx_tile_tg<TCap, SCAR_TWISTED_E8_XROT_TOTAL_PLANES>(
+            x_rot4, tile_e, s_tmax, s_x5_4, cb, cb >> tile_shift, t_cnt, -1,
+            scr_stride_f4, base_t_off, tile_stride, tid, twist_pstride_f4);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (r_in && active_mask != 0u) {
+            ulong blk = row_blk0 + ulong(cb);
+            ushort sh = scales_u16[blk >> sc_sh];
+            if (sh >= ushort(SCAR_FP16_NORM_MIN_BITS) && sh < ushort(SCAR_FP16_EXP_MASK)) {
+                device const uchar* cp = codes_base + blk * 16UL;
+                uchar c1 = cp[g];
+                uchar c2 = cp[8u + g];
+                if ((c1 | c2) != 0u) {
+                    uint  m2   = scar_core_e8_ms_unpack_octad(uint(shells_u16[blk]), g);
+                    float sc_f = float(as_type<half>(sh));
+                    float4 w1a = (c1 != 0u) ? float4(s_lut.e8_2x[uint(c1) * 2u + 0u]) : float4(0.0f);
+                    float4 w1b = (c1 != 0u) ? float4(s_lut.e8_2x[uint(c1) * 2u + 1u]) : float4(0.0f);
+                    float4 w2a = (c2 != 0u) ? (float4(s_lut.e8_2x[uint(c2) * 2u + 0u]) * SCAR_TWISTED_E8_RHO1_F32) : float4(0.0f);
+                    float4 w2b = (c2 != 0u) ? (float4(s_lut.e8_2x[uint(c2) * 2u + 1u]) * SCAR_TWISTED_E8_RHO1_F32) : float4(0.0f);
+                    uint  sx_o = g * 2u;
+                    uint  p1_b = m2 * TCap;
+                    uint  p2_b = (m2 + 1u) * TCap;
+                    #pragma unroll
+                    for (uint t = 0u; t < TCap; ++t) {
+                        if (((active_mask >> t) & 1u) != 0u) {
+                            float pd = 0.0f;
+                            if (c1 != 0u) {
+                                threadgroup const float4* xt1 = s_x5_4 + (p1_b + t) * 16u + sx_o;
+                                float4 p1v = fma(w1a, xt1[0], w1b * xt1[1]);
+                                pd += (p1v.x + p1v.y) + (p1v.z + p1v.w);
+                            }
+                            if (c2 != 0u) {
+                                threadgroup const float4* xt2 = s_x5_4 + (p2_b + t) * 16u + sx_o;
+                                float4 p2v = fma(w2a, xt2[0], w2b * xt2[1]);
+                                pd += (p2v.x + p2v.y) + (p2v.z + p2v.w);
+                            }
+                            acc[t] = fma(pd, sc_f, acc[t]);
+                            seen_nz_mask |= (1u << t);
+                        }
+                    }
+                }
+            } else if (sh != ushort(0u) && sh < ushort(SCAR_FP16_EXP_MASK)) {
+                need_repair = 1u;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup); /* Law-3 WAR before next cb overwrites s_x5_4 */
+    }
+
+    uint o8_nz = msl_qw4_o8_or_u32(seen_nz_mask);
+    #pragma unroll
+    for (uint t = 0u; t < TCap; ++t) {
+        if (t < t_cnt) { /* TG-uniform guard: skips unused octad shuffles for t >= t_cnt */
+            float row_sum = msl_qw4_o8_sum_f32(acc[t]);
+            if (g == 0u && r_in) {
+                ulong dst_row = (ep_mode == 2u) ? ulong(assign_dst[start_a + t]) : ulong(start_a + t);
+                msl_qw4_fast_store_row_or_repair(
+                    row_sum, ((o8_nz >> t) & 1u) != 0u, rm_u16, re_i16, out_y + dst_row * y_stride, r, s_tmax[t], need_repair);
+            }
+        }
+    }
+}
+
+/* Kernel QW4-2d4 (Wave U2-C): Deduplicated grouped-MoE small-B (1 <= t_cnt <= 8) cooperative 16-row/TG JOINT_RACE4_E8 GEMM
+ * (10 KiB 5-plane s_x + 2 KiB Qw4LatLutSmem <= 12.3 KiB, 8 lanes/row = 1 octad/lane, twist_cap = max(moe_meta[0], 1u)). */
+kernel void k_qw4_block_gemm_jrace4_small_b(
+    constant ScarGpuBlockGemvParams&   standalone_gp [[buffer(0)]],
+    device const uchar*                blob_base0    [[buffer(1)]],
+    device const ScarGpuMoeExpertSlot* moe_slots     [[buffer(2)]],
+    device const ScarGpuMoeGemmChunk*  chunks        [[buffer(3)]],
+    device const float*                x_rot         [[buffer(6)]],
+    device const int*                  tile_e        [[buffer(7)]],
+    device const float4*               e8_lut4       [[buffer(10)]],
+    device float*                      out_y         [[buffer(12)]],
+    constant ScarGpuQw4ElemParams&     ep            [[buffer(13)]],
+    device const uchar*                blob_base1    [[buffer(14)]],
+    device const uchar*                blob_base2    [[buffer(15)]],
+    device const uchar*                blob_base3    [[buffer(16)]],
+    device const uint*                 assign_dst    [[buffer(17)]],
+    device const uint*                 moe_meta      [[buffer(18)]],
+    device atomic_uint*                repair_ind    [[buffer(20)]],
+    uint2 tg_pos  [[threadgroup_position_in_grid]],
+    uint2 num_tgs [[threadgroups_per_grid]],
+    uint  tid     [[thread_index_in_threadgroup]]
+) {
+    static_assert(SCAR_QW4_SMALL_B_MOE_ROWS_PER_TG == 16u, "jrace4_small_b requires 128 threads / 8 lanes == 16 rows/TG");
+    uint start_a = 0u, t_cnt = 0u;
+    ScarGpuBlockGemvParams gp;
+    device const uchar* blob = msl_qw4_resolve_gemm_chunk(
+        standalone_gp, blob_base0, blob_base1, blob_base2, blob_base3,
+        moe_slots, chunks, assign_dst, moe_meta, ep, tg_pos.y, SCAR_QW4_GEMM_TM,
+        start_a, t_cnt, gp);
+    if (t_cnt == 0u || gp.rows == 0u) return;
+
+    uint sg_id  = tid >> 5u;
+    uint lane   = tid & 31u;
+    uint rep_gy = (ep.num_groups != 0u) ? max(moe_meta[1], 1u) : max(num_tgs.y, 1u);
+    bool fp16_scales = ((gp.subflags2d & SCAR_SCI2D_SUBFLAG_FP16_SCALES) != 0u);
+    if (gp.codec_mode != SCAR_SCI2D_CODEC_JOINT_RACE4_E8) {
+        bool peer_e8h = (ep.mode == 1u || ep.mode == 2u) &&
+                        (gp.codec_mode == SCAR_SCI2D_CODEC_E8H_12B || gp.codec_mode == SCAR_SCI2D_CODEC_E8H_14B_PURE) &&
+                        fp16_scales && (gp.scar_rank == 0u) && (gp.num_col_spikes == 0u);
+        if (!peer_e8h && lane == 0u) {
+            msl_qw4_repair_ind_arm_gemm(repair_ind, gp.rows, rep_gy);
+        }
+        return;
+    }
+
+    const uint r0_init = tg_pos.x * SCAR_QW4_SMALL_B_MOE_ROWS_PER_TG;
+    if (r0_init >= gp.rows) return; /* TG-uniform exit before barriers (Law 3) */
+
+    device const ushort* scales_u16 = reinterpret_cast<device const ushort*>(blob + ulong(gp.scales_offset));
+    device const uchar*  codes_base = blob + ulong(gp.codes_offset);
+    device const ushort* shells_u16 = reinterpret_cast<device const ushort*>(blob + ulong(gp.shells_offset));
+    bool twist_ok = (ep.beta != 0.0f) &&
+                    ((ep.mode == 1u || ep.mode == 2u) && ep.num_groups != 0u && moe_meta[0] >= start_a + t_cnt);
+    if (!twist_ok || !fp16_scales || gp.scar_rank != 0u || gp.num_col_spikes != 0u || gp.blocks_per_row == 0u ||
+        !msl_qw4_fast_gemv_grid_fits_u32(
+            gp.rows, gp.blocks_per_row, 16UL, num_tgs.x, SCAR_QW4_SMALL_B_MOE_ROWS_PER_TG,
+            ulong(codes_base), 1UL, ulong(scales_u16), ulong(blob + ulong(gp.deq_offset)),
+            ulong(shells_u16), ulong(x_rot), true, ep.dim, false)) {
+        if (lane == 0u) msl_qw4_repair_ind_arm_gemm(repair_ind, gp.rows, rep_gy);
+        return;
+    }
+
+    uint tile_w        = scar_core_qw4_gemv_tile_w(gp.subflags2d, gp.fwht_width);
+    uint blks_per_tile = max(tile_w >> 6, 1u);
+    uint tile_shift    = ctz(blks_per_tile);
+    uint n_tiles       = (gp.blocks_per_row + blks_per_tile - 1u) >> tile_shift;
+    ulong scr_stride   = ulong(ep.dim);
+    ulong tile_stride  = ulong(ep.group_dim);
+    ulong base_s_off   = ulong(start_a) * scr_stride;
+    ulong base_t_off   = ulong(start_a) * tile_stride;
+
+    threadgroup int    s_tmax[SCAR_QW4_GEMM_TM];
+    threadgroup uint   s_sg_ok[4];
+    threadgroup float4 s_x5_4[SCAR_TWISTED_E8_XROT_TOTAL_PLANES * SCAR_QW4_GEMM_TM * 16u]; /* 10,240 B */
+    if (!msl_qw4_small_b_scan_tmax_tg(tile_e, base_t_off, tile_stride, n_tiles, t_cnt, sg_id, lane, s_tmax, s_sg_ok)) {
+        if (lane == 0u) msl_qw4_repair_ind_arm_gemm(repair_ind, gp.rows, rep_gy);
+        return;
+    }
+
+    /* Law-3 TG-uniform 2 KiB SRAM LUT init strictly AFTER all TG-uniform early exits! */
+    threadgroup Qw4LatLutSmem s_lut;
+    msl_qw4_init_lat_lut_smem(SCAR_SCI2D_CODEC_JOINT_RACE4_E8, e8_lut4, nullptr, nullptr, s_lut, tid, 128u);
+
+    const uint sc_sh             = scar_core_sci2d_scale_shift(gp.subflags2d);
+    const ulong y_stride         = ulong((ep.aux1 > 0u) ? ep.aux1 : gp.rows);
+    const ulong twist_pstride_f4 = (ulong(max(moe_meta[0], 1u)) * scr_stride) >> 2;
+    device const float4* x_rot4  = reinterpret_cast<device const float4*>(x_rot + base_s_off);
+    device const ushort* rm_u16  = reinterpret_cast<device const ushort*>(blob + ulong(gp.deq_offset));
+    device const short*  re_i16  = reinterpret_cast<device const short*>(blob + ulong(gp.deq_offset) + ulong(gp.rows) * 2UL);
+
+    uint need_repair = 0u;
+    for (uint r0_tg = r0_init; r0_tg < gp.rows; r0_tg += num_tgs.x * SCAR_QW4_SMALL_B_MOE_ROWS_PER_TG) {
+        if (t_cnt <= 4u) {
+            msl_qw4_small_b_jrace4_tg_tile<4u>(
+                scales_u16, codes_base, shells_u16, s_lut, x_rot4, tile_e, rm_u16, re_i16, out_y, assign_dst,
+                r0_tg, gp.rows, gp.blocks_per_row, sc_sh, tile_shift, tid, start_a, t_cnt,
+                scr_stride >> 2, twist_pstride_f4, base_t_off, tile_stride, y_stride, ep.mode, s_tmax, s_x5_4, need_repair);
+        } else {
+            msl_qw4_small_b_jrace4_tg_tile<8u>(
+                scales_u16, codes_base, shells_u16, s_lut, x_rot4, tile_e, rm_u16, re_i16, out_y, assign_dst,
+                r0_tg, gp.rows, gp.blocks_per_row, sc_sh, tile_shift, tid, start_a, t_cnt,
+                scr_stride >> 2, twist_pstride_f4, base_t_off, tile_stride, y_stride, ep.mode, s_tmax, s_x5_4, need_repair);
+        }
+    }
+    if (simd_or(need_repair) != 0u && lane == 0u) {
+        msl_qw4_repair_ind_arm_gemm(repair_ind, gp.rows, rep_gy);
     }
 }
 
@@ -5366,32 +6194,40 @@ kernel void k_qw4_raw_f16_gemv(
     }
 }
 
-/* Kernel QW4-3a (Wave M1): 1-TG/row (256 threads = 8 SGs/row) Raw FP16 GEMV for wide-col short-row mats
- * (e.g. 80x HC_INJECT [4x8192] & 40x moe_shared_gate [1x2048]); cold/adversarial path delegates to exact 2^E. */
+/* Kernel QW4-3a (Wave M1 / Wave U2-B): 1-TG/(row, token) (256 threads = 8 SGs/row) Raw FP16 GEMV/Small-B GEMM
+ * for L2-resident wide-col short-row mats (80x HC_INJECT [4x8192], 40x moe_shared_gate [1x2048]).
+ * Grid = (rows, B, 1) preserves 100% backward-compatible B=1 ABI (ep.num_groups == 0u) and per-token Law-7 isolation! */
 kernel void k_qw4_raw_f16_gemv_1tg_row(
     device const ushort*           w_f16 [[buffer(0)]],
     device const float*            x_in  [[buffer(1)]],
     device float*                  out_y [[buffer(2)]],
     constant ScarGpuQw4ElemParams& ep    [[buffer(3)]],
-    uint tg_x    [[threadgroup_position_in_grid]],
-    uint num_tgs [[threadgroups_per_grid]],
-    uint tid     [[thread_index_in_threadgroup]],
-    uint tg_size [[threads_per_threadgroup]]
+    uint2 tg_pos   [[threadgroup_position_in_grid]],
+    uint2 num_tgs  [[threadgroups_per_grid]],
+    uint  tid      [[thread_index_in_threadgroup]],
+    uint2 tg_size2 [[threads_per_threadgroup]]
 ) {
     uint rows = ep.dim;
     uint cols = ep.group_dim;
-    if (ep.mode == SCAR_QW4_RAW_ACT_HC4_CONTRACT || tg_x >= rows) return;
-    uint sg_id = tid >> 5;
-    uint lane  = tid & 31u;
-    uint n_sg  = msl_num_simdgroups(tg_size);
-    bool use_vec4 = (ep.aux1 != 0u) && ((cols & 3u) == 0u);
-    device const float4* x_in4 = reinterpret_cast<device const float4*>(x_in);
+    const bool is_b1_legacy = (ep.num_groups == 0u);
+    const uint B            = is_b1_legacy ? 1u : ep.num_groups;
+    if (ep.mode == SCAR_QW4_RAW_ACT_HC4_CONTRACT || tg_pos.x >= rows || tg_pos.y >= B) return;
+    uint tg_size   = tg_size2.x;
+    uint sg_id     = tid >> 5;
+    uint lane      = tid & 31u;
+    uint n_sg      = msl_num_simdgroups(tg_size);
+    uint use_alpha = ep.aux0 & 1u;
+    bool use_vec4  = (is_b1_legacy ? (ep.aux1 != 0u) : ((ep.aux0 & 2u) != 0u)) && ((cols & 3u) == 0u);
+    ulong y_stride = ulong((is_b1_legacy || ep.aux1 == 0u) ? rows : ep.aux1);
+    device const float*  x_tok  = x_in + ulong(tg_pos.y) * ulong(cols);
+    device const float4* x_in4  = reinterpret_cast<device const float4*>(x_tok);
+    device float*        y_tok  = out_y + ulong(tg_pos.y) * y_stride;
 
     threadgroup uint  s_x_ok[32];
     threadgroup float s_sg[32];
     bool x_all_normal = use_vec4 && msl_qw4_raw_f16_x_all_normal_tg(x_in4, cols, s_x_ok, tid, tg_size);
 
-    for (ulong r = ulong(tg_x); r < ulong(rows); r += ulong(num_tgs)) {
+    for (ulong r = ulong(tg_pos.x); r < ulong(rows); r += ulong(num_tgs.x)) {
         if (x_all_normal) {
             device const ushort4* wr4 = reinterpret_cast<device const ushort4*>(w_f16 + r * ulong(cols));
             uint n4 = cols >> 2;
@@ -5409,17 +6245,62 @@ kernel void k_qw4_raw_f16_gemv_1tg_row(
                 int   row_max_e = SCAR_QW4_EMPTY_EXP_SENTINEL;
                 msl_qw4_raw_f16_vec4_finalize(v, 0.0f, 0, lane, sum_s, row_max_e);
                 if (lane == 0u) {
-                    out_y[r] = msl_qw4_raw_f16_epilogue(sum_s, row_max_e, ep.aux0, ep.alpha, ep.mode);
+                    y_tok[r] = msl_qw4_raw_f16_epilogue(sum_s, row_max_e, use_alpha, ep.alpha, ep.mode);
                 }
             }
-            if (r + ulong(num_tgs) < ulong(rows)) {
+            if (r + ulong(num_tgs.x) < ulong(rows)) {
                 threadgroup_barrier(mem_flags::mem_threadgroup);
             }
         } else if (sg_id == 0u) {
             float y_val = msl_qw4_raw_f16_row_exact_2e(
-                w_f16 + r * ulong(cols), x_in, cols, ep.aux0, ep.alpha, ep.mode, lane);
+                w_f16 + r * ulong(cols), x_tok, cols, use_alpha, ep.alpha, ep.mode, lane);
             if (lane == 0u) {
-                out_y[r] = y_val;
+                y_tok[r] = y_val;
+            }
+        }
+    }
+}
+
+/* Wave U2-B DRY: Zero-spill compile-time unrolled float4 fast_acc4 loop for k_qw4_raw_f16_gemm (0.0-ULP == k_qw4_raw_f16_gemv!). */
+template <uint TCap>
+inline void msl_qw4_raw_f16_gemm_vec4_fast(
+    device const ushort4* wr4,
+    device const float*   x_in,
+    device float*         out_y,
+    uint                  r,
+    uint                  cols,
+    uint                  b0,
+    uint                  t_cnt,
+    uint                  lane,
+    ulong                 y_stride,
+    bool                  use_alpha,
+    float                 alpha,
+    uint                  ep_mode
+) {
+    uint n4 = cols >> 2;
+    float4 fast_acc4[TCap];
+    #pragma unroll
+    for (uint t = 0u; t < TCap; ++t) fast_acc4[t] = float4(0.0f);
+    for (uint c4 = lane; c4 < n4; c4 += 32u) {
+        float4 w4 = msl_qw4_f16x4_to_f32x4_finite(wr4[c4]);
+        #pragma unroll
+        for (uint t = 0u; t < TCap; ++t) {
+            if (t < t_cnt) {
+                device const float4* xt4 = reinterpret_cast<device const float4*>(x_in + ulong(b0 + t) * ulong(cols));
+                fast_acc4[t] = fma(w4, xt4[c4], fast_acc4[t]);
+            }
+        }
+    }
+    #pragma unroll
+    for (uint t = 0u; t < TCap; ++t) {
+        if (t < t_cnt) {
+            float fa = (fast_acc4[t].x + fast_acc4[t].y) + (fast_acc4[t].z + fast_acc4[t].w);
+            float sum_s = 0.0f;
+            int   row_max_e = SCAR_QW4_EMPTY_EXP_SENTINEL;
+            msl_qw4_raw_f16_vec4_finalize(fa, 0.0f, 0, lane, sum_s, row_max_e);
+            if (lane == 0u) {
+                out_y[ulong(b0 + t) * y_stride + ulong(r)] =
+                    msl_qw4_raw_f16_epilogue(sum_s, row_max_e, use_alpha, alpha, ep_mode);
             }
         }
     }
@@ -5484,26 +6365,10 @@ kernel void k_qw4_raw_f16_gemm(
         if (use_vec4) {
             device const ushort4* wr4 = reinterpret_cast<device const ushort4*>(w_f16 + base);
             if (x_norm_mask == full_mask) {
-                /* All tokens normal-range: 4-wide vector FMA (0 simd_min, 0 row_m/row_e, 0.0-ULP == k_qw4_raw_f16_gemv!). */
-                uint n4 = cols >> 2;
-                float4 fast_acc4[SCAR_QW4_RAW_GEMM_TM];
-                for (uint t = 0u; t < SCAR_QW4_RAW_GEMM_TM; ++t) fast_acc4[t] = float4(0.0f);
-                for (uint c4 = lane; c4 < n4; c4 += 32u) {
-                    float4 w4 = msl_qw4_f16x4_to_f32x4_finite(wr4[c4]);
-                    for (uint t = 0u; t < t_cnt; ++t) {
-                        device const float4* xt4 = reinterpret_cast<device const float4*>(x_in + ulong(b0 + t) * ulong(cols));
-                        fast_acc4[t] = fma(w4, xt4[c4], fast_acc4[t]);
-                    }
-                }
-                for (uint t = 0u; t < t_cnt; ++t) {
-                    float fa = (fast_acc4[t].x + fast_acc4[t].y) + (fast_acc4[t].z + fast_acc4[t].w);
-                    float sum_s = 0.0f;
-                    int   row_max_e = SCAR_QW4_EMPTY_EXP_SENTINEL;
-                    msl_qw4_raw_f16_vec4_finalize(fa, 0.0f, 0, lane, sum_s, row_max_e);
-                    if (lane == 0u) {
-                        out_y[ulong(b0 + t) * y_stride + ulong(r)] =
-                            msl_qw4_raw_f16_epilogue(sum_s, row_max_e, use_alpha, ep.alpha, ep.mode);
-                    }
+                if (t_cnt <= 4u) {
+                    msl_qw4_raw_f16_gemm_vec4_fast<4u>(wr4, x_in, out_y, r, cols, b0, t_cnt, lane, y_stride, use_alpha, ep.alpha, ep.mode);
+                } else {
+                    msl_qw4_raw_f16_gemm_vec4_fast<SCAR_QW4_RAW_GEMM_TM>(wr4, x_in, out_y, r, cols, b0, t_cnt, lane, y_stride, use_alpha, ep.alpha, ep.mode);
                 }
             } else {
                 float fast_acc[SCAR_QW4_RAW_GEMM_TM];

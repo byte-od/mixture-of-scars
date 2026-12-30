@@ -266,7 +266,7 @@ static inline bool qw4_can_use_raw_f16_sgm(
     uint32_t batch_size
 ) {
     return (eng != nullptr) && eng->supports_sgm && (eng->pso_raw_f16_gemm_sgm != nil) &&
-           (batch_size >= SCAR_QW4_SGM_MIN_BATCH) && (w.rows >= SCAR_QW4_SGM_RAW_MIN_ROWS) && (w.cols > 0u);
+           (batch_size >= SCAR_QW4_SGM_RAW_MIN_BATCH) && (w.rows >= SCAR_QW4_SGM_RAW_MIN_ROWS) && (w.cols > 0u);
 }
 
 static inline bool qw4_prep_blk64_params(
@@ -813,7 +813,59 @@ static void qw4_encode_c1_gate_mul(
         threadsPerThreadgroup:MTLSizeMake(act_tg, 1, 1)];
 }
 
-/* Wave C/B1/M5-C1: Batched weight-reusing Block-GEMM for dense & shared projections (optional fused C^1 gate_mul). */
+/* Wave U2 DRY: Single-source buffer binding [0..19] for k_qw4_block_gemm, i4_sgm, and small-B GEMM kernels. */
+static void qw4_encode_block_gemm_bind_common(
+    ScarQw4MetalEngine* eng,
+    id<MTLComputeCommandEncoder> enc,
+    const ScarGpuBlockGemvParams& gp,
+    id<MTLBuffer> blob_buf0,
+    NSUInteger blob_off0,
+    id<MTLBuffer> slots_buf,
+    id<MTLBuffer> chunks_buf,
+    id<MTLBuffer> y_buf,
+    NSUInteger y_off,
+    const ScarGpuQw4ElemParams& ep,
+    id<MTLBuffer> blob_buf1,
+    id<MTLBuffer> blob_buf2,
+    id<MTLBuffer> blob_buf3,
+    id<MTLBuffer> dst_buf,
+    id<MTLBuffer> meta_buf
+) {
+    [enc setBytes:&gp length:sizeof(gp) atIndex:0];
+    [enc setBuffer:blob_buf0 offset:blob_off0 atIndex:1];
+    [enc setBuffer:slots_buf offset:0 atIndex:2];
+    [enc setBuffer:chunks_buf offset:0 atIndex:3];
+    [enc setBuffer:eng->d_x_col_m offset:0 atIndex:4];
+    [enc setBuffer:eng->d_x_col_e offset:0 atIndex:5];
+    [enc setBuffer:eng->d_x_rot offset:0 atIndex:6];
+    [enc setBuffer:eng->d_tile_e offset:0 atIndex:7];
+    [enc setBuffer:eng->d_z_scar offset:0 atIndex:8];
+    [enc setBuffer:eng->d_z_e offset:0 atIndex:9];
+    [enc setBuffer:eng->d_e8_lut offset:0 atIndex:10];
+    [enc setBuffer:eng->d_d4_lut offset:0 atIndex:11];
+    [enc setBuffer:y_buf offset:y_off atIndex:12];
+    [enc setBytes:&ep length:sizeof(ep) atIndex:13];
+    [enc setBuffer:blob_buf1 offset:0 atIndex:14];
+    [enc setBuffer:blob_buf2 offset:0 atIndex:15];
+    [enc setBuffer:blob_buf3 offset:0 atIndex:16];
+    [enc setBuffer:dst_buf offset:0 atIndex:17];
+    [enc setBuffer:meta_buf offset:0 atIndex:18];
+    [enc setBuffer:eng->d_e8h10_lut offset:0 atIndex:19];
+}
+
+/* Wave U2 DRY: Zero-TG indirect Law-7 2^E repair dispatch via universal k_qw4_block_gemm (buffers 0..19 already bound). */
+static void qw4_encode_block_gemm_repair_indirect(
+    ScarQw4MetalEngine* eng,
+    id<MTLComputeCommandEncoder> enc
+) {
+    qw4_enc_barrier(enc);
+    [enc setComputePipelineState:eng->pso_block_gemm];
+    [enc dispatchThreadgroupsWithIndirectBuffer:eng->d_gemv_repair_ind
+                           indirectBufferOffset:0u
+                          threadsPerThreadgroup:MTLSizeMake(128u, 1, 1)];
+}
+
+/* Wave C/B1/M5-C1/U2: Batched weight-reusing Block-GEMM for dense & shared projections (optional fused C^1 gate_mul). */
 static void qw4_encode_block_gemm(
     ScarQw4MetalEngine* eng,
     id<MTLComputeCommandEncoder> enc,
@@ -871,34 +923,34 @@ static void qw4_encode_block_gemm(
     }
 
     ep.aux1 = (y_stride > 0u) ? y_stride : mat.rows;
+    qw4_encode_block_gemm_bind_common(
+        eng, enc, mat.gp, mat.buf, mat.rel_off, eng->d_dummy, eng->d_dummy, y_buf, y_off, ep,
+        eng->d_dummy, eng->d_dummy, eng->d_dummy, eng->d_dummy, eng->d_dummy);
+
+    /* Wave U2-A: Small-B (2 <= B <= 9) cooperative 32-row/TG 2 KiB s_x-broadcast INT4/INT4_SCAR GEMM. */
+    const bool has_scar_or_sp = (mat.gp.scar_rank > 0u || mat.gp.num_col_spikes > 0u);
+    const bool use_i4_small_b =
+        (scar_core_qw4_use_i4_small_b_gemm(batch_size, mat.gp.codec_mode, mat.gp.subflags2d, mat.gp.scar_rank) != 0) &&
+        (has_scar_or_sp ? (eng->pso_block_gemm_i4_scar_small_b != nil) : (eng->pso_block_gemm_i4_small_b != nil));
+    if (use_i4_small_b) {
+        const uint32_t row_tgs_sb = scar_core_qw4_row_tgs_u32(mat.rows, SCAR_QW4_SMALL_B_I4_ROWS_PER_TG);
+        const uint32_t num_chunks = (batch_size + SCAR_QW4_GEMM_TM - 1u) / SCAR_QW4_GEMM_TM;
+        [enc setComputePipelineState:(has_scar_or_sp ? eng->pso_block_gemm_i4_scar_small_b : eng->pso_block_gemm_i4_small_b)];
+        [enc setBuffer:eng->d_gemv_repair_ind offset:0u atIndex:20];
+        [enc dispatchThreadgroups:MTLSizeMake(row_tgs_sb, num_chunks, 1)
+            threadsPerThreadgroup:MTLSizeMake(128u, 1, 1)];
+        qw4_encode_block_gemm_repair_indirect(eng, enc);
+        return;
+    }
+
     const bool use_sgm = qw4_can_use_i4_sgm_batch(eng, batch_size, qw4_gp_can_use_i4_sgm(mat.gp));
     const uint32_t row_tgs    = scar_core_qw4_row_tgs_u32(mat.rows, use_sgm ? SCAR_QW4_SGM_ROWS_PER_TG : SCAR_QW4_GEMM_ROWS_PER_TG);
     const uint32_t chunk_tm   = use_sgm ? (uint32_t)SCAR_QW4_SGM_TM : (uint32_t)SCAR_QW4_GEMM_TM;
     const uint32_t num_chunks = (batch_size + chunk_tm - 1u) / chunk_tm;
     id<MTLComputePipelineState> gemm_pso = use_sgm
-        ? qw4_select_i4_sgm_pso(eng, (mat.gp.scar_rank > 0u || mat.gp.num_col_spikes > 0u))
+        ? qw4_select_i4_sgm_pso(eng, has_scar_or_sp)
         : eng->pso_block_gemm;
     [enc setComputePipelineState:gemm_pso];
-    [enc setBytes:&mat.gp length:sizeof(mat.gp) atIndex:0];
-    [enc setBuffer:mat.buf offset:mat.rel_off atIndex:1];
-    [enc setBuffer:eng->d_dummy offset:0 atIndex:2];
-    [enc setBuffer:eng->d_dummy offset:0 atIndex:3];
-    [enc setBuffer:eng->d_x_col_m offset:0 atIndex:4];
-    [enc setBuffer:eng->d_x_col_e offset:0 atIndex:5];
-    [enc setBuffer:eng->d_x_rot offset:0 atIndex:6];
-    [enc setBuffer:eng->d_tile_e offset:0 atIndex:7];
-    [enc setBuffer:eng->d_z_scar offset:0 atIndex:8];
-    [enc setBuffer:eng->d_z_e offset:0 atIndex:9];
-    [enc setBuffer:eng->d_e8_lut offset:0 atIndex:10];
-    [enc setBuffer:eng->d_d4_lut offset:0 atIndex:11];
-    [enc setBuffer:y_buf offset:y_off atIndex:12];
-    [enc setBytes:&ep length:sizeof(ep) atIndex:13];
-    [enc setBuffer:eng->d_dummy offset:0 atIndex:14];
-    [enc setBuffer:eng->d_dummy offset:0 atIndex:15];
-    [enc setBuffer:eng->d_dummy offset:0 atIndex:16];
-    [enc setBuffer:eng->d_dummy offset:0 atIndex:17];
-    [enc setBuffer:eng->d_dummy offset:0 atIndex:18];
-    [enc setBuffer:eng->d_e8h10_lut offset:0 atIndex:19];
     [enc dispatchThreadgroups:MTLSizeMake(row_tgs, num_chunks, 1)
         threadsPerThreadgroup:MTLSizeMake(128u, 1, 1)];
 }
@@ -972,7 +1024,7 @@ static void qw4_encode_moe_slot_gemv(
         qw4_scratch_offs_zero(), false, topk_ids_off);
 }
 
-/* Wave C/B1: Grouped MoE batched dispatch (shared by Full ZC indirect & Budgeted MoE LRU direct/overlapped sub-waves!). */
+/* Wave C/B1/U2-C: Grouped MoE batched dispatch (shared by Full ZC indirect, deduplicated small-B fast MoE & V1 LRU). */
 SCAR_MTL_INTERNAL void qw4_encode_moe_grouped_gemm(
     ScarQw4MetalEngine* eng,
     id<MTLComputeCommandEncoder> enc,
@@ -998,7 +1050,11 @@ SCAR_MTL_INTERNAL void qw4_encode_moe_grouped_gemm(
     id<MTLBuffer> norm_in,
     NSUInteger norm_in_off,
     bool any_spikes_gu,
-    bool any_spikes_dn
+    bool any_spikes_dn,
+    bool use_small_b_grouped,
+    uint8_t fast_mask_gu,
+    uint8_t fast_mask_dn,
+    uint32_t norm_in_stride
 ) {
     if ((!use_indirect && (direct_total_assign == 0u || direct_num_chunks == 0u)) || stage_idx >= 2u) return;
     id<MTLBuffer> b1 = (blob_buf1 != nil) ? blob_buf1 : eng->d_dummy;
@@ -1010,11 +1066,46 @@ SCAR_MTL_INTERNAL void qw4_encode_moe_grouped_gemm(
     id<MTLBuffer> dst_buf    = eng->d_moe_assign_dst[stage_idx];
     id<MTLBuffer> meta_buf   = eng->d_moe_meta[stage_idx];
     const uint32_t ind_guard = use_indirect ? 1u : 0u;
+    const bool fast_sb = use_small_b_grouped && use_indirect && !use_sgm_moe;
+
+    auto dispatch_moe_gemm_stage = [&](id<MTLComputePipelineState> gemm_pso, uint32_t row_tgs,
+                                       uint32_t ind_slot, bool has_e8h, bool has_jrace4) {
+        const NSUInteger ind_off = (NSUInteger)(ind_slot * sizeof(ScarGpuIndirectArgs));
+        if (fast_sb) {
+            [enc setBuffer:eng->d_gemv_repair_ind offset:0u atIndex:20];
+            if (has_e8h) {
+                [enc setComputePipelineState:eng->pso_block_gemm_e8h_small_b];
+                [enc dispatchThreadgroupsWithIndirectBuffer:eng->d_moe_indirect
+                                       indirectBufferOffset:ind_off
+                                      threadsPerThreadgroup:MTLSizeMake(128u, 1, 1)];
+            }
+            if (has_jrace4) {
+                [enc setComputePipelineState:eng->pso_block_gemm_jrace4_small_b];
+                [enc dispatchThreadgroupsWithIndirectBuffer:eng->d_moe_indirect
+                                       indirectBufferOffset:ind_off
+                                      threadsPerThreadgroup:MTLSizeMake(128u, 1, 1)];
+            }
+            qw4_encode_block_gemm_repair_indirect(eng, enc);
+        } else {
+            [enc setComputePipelineState:gemm_pso];
+            if (use_indirect) {
+                [enc dispatchThreadgroupsWithIndirectBuffer:eng->d_moe_indirect
+                                       indirectBufferOffset:ind_off
+                                      threadsPerThreadgroup:MTLSizeMake(128u, 1, 1)];
+            } else {
+                [enc dispatchThreadgroups:MTLSizeMake(row_tgs, direct_num_chunks, 1)
+                    threadsPerThreadgroup:MTLSizeMake(128u, 1, 1)];
+            }
+        }
+    };
 
     ScarGpuBlockGemvParams dummy_gp = {};
-    const uint32_t gu_scr  = std::max((uint32_t)SCAR_ALIGN64_U64((uint64_t)d_model), eng->moe_gemm_scratch_stride);
+    /* Wave U2-C: Use tight ALIGN64(cols) scratch stride on fast_sb (4x smaller down 5-plane d_x_rot -> M2 SLC hit!). */
+    const uint32_t gu_scr  = fast_sb ? (uint32_t)SCAR_ALIGN64_U64((uint64_t)d_model)
+                                     : std::max((uint32_t)SCAR_ALIGN64_U64((uint64_t)d_model), eng->moe_gemm_scratch_stride);
     const uint32_t gu_tstr = std::max(max_tiles_gu, 1u);
-    const uint32_t dn_scr  = std::max((uint32_t)SCAR_ALIGN64_U64((uint64_t)moe_inter), eng->moe_gemm_scratch_stride);
+    const uint32_t dn_scr  = fast_sb ? (uint32_t)SCAR_ALIGN64_U64((uint64_t)moe_inter)
+                                     : std::max((uint32_t)SCAR_ALIGN64_U64((uint64_t)moe_inter), eng->moe_gemm_scratch_stride);
     const uint32_t dn_tstr = std::max(max_tiles_dn, 1u);
     const uint32_t rpt        = use_sgm_moe ? (uint32_t)SCAR_QW4_SGM_ROWS_PER_TG : (uint32_t)SCAR_QW4_GEMM_ROWS_PER_TG;
     const uint32_t row_tgs_gu = scar_core_qw4_row_tgs_u32(2u * moe_inter, rpt);
@@ -1025,6 +1116,10 @@ SCAR_MTL_INTERNAL void qw4_encode_moe_grouped_gemm(
     id<MTLComputePipelineState> gemm_pso_dn = use_sgm_moe
         ? qw4_select_i4_sgm_pso(eng, (max_scar_dn > 0u || any_spikes_dn))
         : eng->pso_block_gemm;
+    const bool has_e8h_gu    = fast_sb && ((fast_mask_gu & (uint8_t)SCAR_QW4_FAST_GEMV_E8H) != 0u);
+    const bool has_jrace4_gu = fast_sb && ((fast_mask_gu & (uint8_t)SCAR_QW4_FAST_GEMV_JRACE4) != 0u);
+    const bool has_e8h_dn    = fast_sb && ((fast_mask_dn & (uint8_t)SCAR_QW4_FAST_GEMV_E8H) != 0u);
+    const bool has_jrace4_dn = fast_sb && ((fast_mask_dn & (uint8_t)SCAR_QW4_FAST_GEMV_JRACE4) != 0u);
 
     /* 1. Grouped MoE gate_up */
     {
@@ -1032,8 +1127,9 @@ SCAR_MTL_INTERNAL void qw4_encode_moe_grouped_gemm(
         ep.dim        = gu_scr;
         ep.group_dim  = gu_tstr; /* un-divided tile_e stride! */
         ep.mode       = 5u;
-        ep.aux1       = d_model;
+        ep.aux1       = (norm_in_stride > 0u) ? norm_in_stride : d_model;
         ep.num_groups = ind_guard;
+        ep.beta       = has_jrace4_gu ? 1.0f : 0.0f;
 
         qw4_encode_prep_tiles_dispatch(
             eng, enc, dummy_gp, blob_buf0, blob_off0,
@@ -1054,38 +1150,13 @@ SCAR_MTL_INTERNAL void qw4_encode_moe_grouped_gemm(
 
         ep.mode = 1u;
         ep.aux1 = 2u * moe_inter;
-        [enc setComputePipelineState:gemm_pso_gu];
-        [enc setBytes:&dummy_gp length:sizeof(dummy_gp) atIndex:0];
-        [enc setBuffer:blob_buf0 offset:blob_off0 atIndex:1];
-        [enc setBuffer:slots_buf offset:0 atIndex:2];
-        [enc setBuffer:chunks_buf offset:0 atIndex:3];
-        [enc setBuffer:eng->d_x_col_m offset:0 atIndex:4];
-        [enc setBuffer:eng->d_x_col_e offset:0 atIndex:5];
-        [enc setBuffer:eng->d_x_rot offset:0 atIndex:6];
-        [enc setBuffer:eng->d_tile_e offset:0 atIndex:7];
-        [enc setBuffer:eng->d_z_scar offset:0 atIndex:8];
-        [enc setBuffer:eng->d_z_e offset:0 atIndex:9];
-        [enc setBuffer:eng->d_e8_lut offset:0 atIndex:10];
-        [enc setBuffer:eng->d_d4_lut offset:0 atIndex:11];
-        [enc setBuffer:eng->d_moe_gu offset:0 atIndex:12];
-        [enc setBytes:&ep length:sizeof(ep) atIndex:13];
-        [enc setBuffer:b1 offset:0 atIndex:14];
-        [enc setBuffer:b2 offset:0 atIndex:15];
-        [enc setBuffer:b3 offset:0 atIndex:16];
-        [enc setBuffer:dst_buf offset:0 atIndex:17];
-        [enc setBuffer:meta_buf offset:0 atIndex:18];
-        [enc setBuffer:eng->d_e8h10_lut offset:0 atIndex:19];
-        if (use_indirect) {
-            [enc dispatchThreadgroupsWithIndirectBuffer:eng->d_moe_indirect
-                                   indirectBufferOffset:(NSUInteger)(SCAR_QW4_MOE_IND_GU * sizeof(ScarGpuIndirectArgs))
-                                  threadsPerThreadgroup:MTLSizeMake(128u, 1, 1)];
-        } else {
-            [enc dispatchThreadgroups:MTLSizeMake(row_tgs_gu, direct_num_chunks, 1)
-                threadsPerThreadgroup:MTLSizeMake(128u, 1, 1)];
-        }
+        qw4_encode_block_gemm_bind_common(
+            eng, enc, dummy_gp, blob_buf0, blob_off0, slots_buf, chunks_buf, eng->d_moe_gu, 0u, ep,
+            b1, b2, b3, dst_buf, meta_buf);
+        dispatch_moe_gemm_stage(gemm_pso_gu, row_tgs_gu, SCAR_QW4_MOE_IND_GU, has_e8h_gu, has_jrace4_gu);
     }
 
-    /* 2. Wave M5-C1: Grouped MoE down with fused C^1 gated mul in prep_tiles (0 d_moe_act DRAM traffic, -1 dispatch!) */
+    /* 2. Wave M5-C1/U2-C: Grouped MoE down with fused C^1 gated mul in prep_tiles (0 d_moe_act DRAM traffic!) */
     qw4_enc_barrier(enc);
     {
         ScarGpuQw4ElemParams ep = {};
@@ -1095,6 +1166,7 @@ SCAR_MTL_INTERNAL void qw4_encode_moe_grouped_gemm(
         ep.aux0       = SCAR_QW4_PREP_AUX0_C1_GATE_MUL_BIT;
         ep.aux1       = 2u * moe_inter;
         ep.num_groups = ind_guard;
+        ep.beta       = has_jrace4_dn ? 1.0f : 0.0f;
 
         qw4_encode_prep_tiles_dispatch(
             eng, enc, dummy_gp, blob_buf0, blob_off0,
@@ -1115,35 +1187,10 @@ SCAR_MTL_INTERNAL void qw4_encode_moe_grouped_gemm(
         }
 
         ep.aux1 = d_model;
-        [enc setComputePipelineState:gemm_pso_dn];
-        [enc setBytes:&dummy_gp length:sizeof(dummy_gp) atIndex:0];
-        [enc setBuffer:blob_buf0 offset:blob_off0 atIndex:1];
-        [enc setBuffer:slots_buf offset:0 atIndex:2];
-        [enc setBuffer:chunks_buf offset:0 atIndex:3];
-        [enc setBuffer:eng->d_x_col_m offset:0 atIndex:4];
-        [enc setBuffer:eng->d_x_col_e offset:0 atIndex:5];
-        [enc setBuffer:eng->d_x_rot offset:0 atIndex:6];
-        [enc setBuffer:eng->d_tile_e offset:0 atIndex:7];
-        [enc setBuffer:eng->d_z_scar offset:0 atIndex:8];
-        [enc setBuffer:eng->d_z_e offset:0 atIndex:9];
-        [enc setBuffer:eng->d_e8_lut offset:0 atIndex:10];
-        [enc setBuffer:eng->d_d4_lut offset:0 atIndex:11];
-        [enc setBuffer:eng->d_moe_exp_out offset:0 atIndex:12];
-        [enc setBytes:&ep length:sizeof(ep) atIndex:13];
-        [enc setBuffer:b1 offset:0 atIndex:14];
-        [enc setBuffer:b2 offset:0 atIndex:15];
-        [enc setBuffer:b3 offset:0 atIndex:16];
-        [enc setBuffer:dst_buf offset:0 atIndex:17];
-        [enc setBuffer:meta_buf offset:0 atIndex:18];
-        [enc setBuffer:eng->d_e8h10_lut offset:0 atIndex:19];
-        if (use_indirect) {
-            [enc dispatchThreadgroupsWithIndirectBuffer:eng->d_moe_indirect
-                                   indirectBufferOffset:(NSUInteger)(SCAR_QW4_MOE_IND_DN * sizeof(ScarGpuIndirectArgs))
-                                  threadsPerThreadgroup:MTLSizeMake(128u, 1, 1)];
-        } else {
-            [enc dispatchThreadgroups:MTLSizeMake(row_tgs_dn, direct_num_chunks, 1)
-                threadsPerThreadgroup:MTLSizeMake(128u, 1, 1)];
-        }
+        qw4_encode_block_gemm_bind_common(
+            eng, enc, dummy_gp, blob_buf0, blob_off0, slots_buf, chunks_buf, eng->d_moe_exp_out, 0u, ep,
+            b1, b2, b3, dst_buf, meta_buf);
+        dispatch_moe_gemm_stage(gemm_pso_dn, row_tgs_dn, SCAR_QW4_MOE_IND_DN, has_e8h_dn, has_jrace4_dn);
     }
 }
 
@@ -1192,6 +1239,38 @@ static inline uint32_t qw4_raw_f16_use_vec4(NSUInteger rel_off, NSUInteger x_off
             ((cols & 3u) == 0u)) ? 1u : 0u;
 }
 
+/* Wave U2-B DRY: Single-source L2-resident wide-col short-row 1-TG/(row, token) eligibility (hc_inject, moe_shared_gate). */
+static inline bool qw4_raw_f16_use_1tg_row(
+    const ScarQw4MetalEngine* eng,
+    const Qw4MtlRawSlot& w,
+    uint32_t use_vec4,
+    bool fuse_hc4
+) {
+    return (!fuse_hc4 && w.rows > 0u && w.rows <= 8u && w.cols >= 2048u &&
+            use_vec4 != 0u && eng->pso_raw_f16_gemv_1tg_row != nil);
+}
+
+/* Wave U2-B DRY: Single-source L2-resident wide-col short-row 1-TG/(row, token) encoder (B=1 & B<=9). */
+static inline void qw4_encode_raw_f16_1tg_row_dispatch(
+    ScarQw4MetalEngine* eng,
+    id<MTLComputeCommandEncoder> enc,
+    const Qw4MtlRawSlot& w,
+    id<MTLBuffer> x_buf,
+    NSUInteger x_off,
+    id<MTLBuffer> y_buf,
+    NSUInteger y_off,
+    const ScarGpuQw4ElemParams& ep,
+    uint32_t grid_y
+) {
+    [enc setComputePipelineState:eng->pso_raw_f16_gemv_1tg_row];
+    [enc setBuffer:w.buf offset:w.rel_off atIndex:0];
+    [enc setBuffer:x_buf offset:x_off atIndex:1];
+    [enc setBuffer:y_buf offset:y_off atIndex:2];
+    [enc setBytes:&ep length:sizeof(ep) atIndex:3];
+    [enc dispatchThreadgroups:MTLSizeMake(w.rows, grid_y, 1)
+        threadsPerThreadgroup:MTLSizeMake(scar_metal_clamped_tg_256(eng->pso_raw_f16_gemv_1tg_row), 1, 1)];
+}
+
 static void qw4_encode_raw_f16_gemv(
     ScarQw4MetalEngine* eng,
     id<MTLComputeCommandEncoder> enc,
@@ -1215,16 +1294,8 @@ static void qw4_encode_raw_f16_gemv(
     ep.aux1      = qw4_raw_f16_use_vec4(w.rel_off, x_off, w.cols);
     ep.alpha     = alpha;
     /* Wide-col short-row (e.g. 80x HC_INJECT [4x8192], 40x moe_shared_gate [1x2048]): 1-TG/row x 8 SGs saturates M2 GPU! */
-    const bool use_1tg_row = (!fuse_hc4 && w.rows > 0u && w.rows <= 8u && w.cols >= 2048u &&
-                              ep.aux1 != 0u && eng->pso_raw_f16_gemv_1tg_row != nil);
-    if (use_1tg_row) {
-        [enc setComputePipelineState:eng->pso_raw_f16_gemv_1tg_row];
-        [enc setBuffer:w.buf offset:w.rel_off atIndex:0];
-        [enc setBuffer:x_buf offset:x_off atIndex:1];
-        [enc setBuffer:y_buf offset:y_off atIndex:2];
-        [enc setBytes:&ep length:sizeof(ep) atIndex:3];
-        [enc dispatchThreadgroups:MTLSizeMake(w.rows, 1, 1)
-            threadsPerThreadgroup:MTLSizeMake(256u, 1, 1)];
+    if (qw4_raw_f16_use_1tg_row(eng, w, ep.aux1, fuse_hc4)) {
+        qw4_encode_raw_f16_1tg_row_dispatch(eng, enc, w, x_buf, x_off, y_buf, y_off, ep, 1u);
         return;
     }
     uint32_t row_tgs = fuse_hc4
@@ -1260,7 +1331,6 @@ static void qw4_encode_raw_f16_gemm(
         qw4_encode_raw_f16_gemv(eng, enc, w, x_buf, y_buf, y_off, mode, use_alpha, alpha, x_off);
         return;
     }
-    const bool use_sgm = qw4_can_use_raw_f16_sgm(eng, w, batch_size);
     const uint32_t use_vec4 = qw4_raw_f16_use_vec4(w.rel_off, x_off, w.cols);
     ScarGpuQw4ElemParams ep = {};
     ep.dim        = w.rows;
@@ -1270,6 +1340,13 @@ static void qw4_encode_raw_f16_gemm(
     ep.aux0       = (use_alpha ? 1u : 0u) | (use_vec4 ? 2u : 0u);
     ep.aux1       = (y_stride > 0u) ? y_stride : w.rows;
     ep.alpha      = alpha;
+    /* Wave U2-B: L2-resident wide-col short-row (hc_inject [4x8192], moe_shared_gate [1x2048]) at B <= 9 -> grid=(rows, B, 1)! */
+    const bool fuse_hc4 = (mode == SCAR_QW4_RAW_ACT_HC4_CONTRACT);
+    if (batch_size <= SCAR_QW4_SPEC_MAX_BATCH && qw4_raw_f16_use_1tg_row(eng, w, use_vec4, fuse_hc4)) {
+        qw4_encode_raw_f16_1tg_row_dispatch(eng, enc, w, x_buf, x_off, y_buf, y_off, ep, batch_size);
+        return;
+    }
+    const bool use_sgm = qw4_can_use_raw_f16_sgm(eng, w, batch_size);
     const uint32_t row_tgs    = scar_core_qw4_row_tgs_u32(w.rows, use_sgm ? SCAR_QW4_SGM_RAW_ROWS_PER_TG : SCAR_QW4_GEMM_ROWS_PER_TG);
     const uint32_t chunk_tm   = use_sgm ? (uint32_t)SCAR_QW4_SGM_RAW_TM : (uint32_t)SCAR_QW4_RAW_GEMM_TM;
     const uint32_t num_chunks = (batch_size + chunk_tm - 1u) / chunk_tm;
@@ -1896,9 +1973,13 @@ struct Qw4MetalSharedCtx {
     id<MTLComputePipelineState> pso_block_gemv_i4_wide   = nil;
     id<MTLComputePipelineState> pso_block_gemv_e8h       = nil;
     id<MTLComputePipelineState> pso_block_gemv_jrace4   = nil;
-    id<MTLComputePipelineState> pso_block_gemm            = nil;
-    id<MTLComputePipelineState> pso_block_gemm_i4_sgm      = nil;
-    id<MTLComputePipelineState> pso_block_gemm_i4_sgm_base = nil;
+    id<MTLComputePipelineState> pso_block_gemm                 = nil;
+    id<MTLComputePipelineState> pso_block_gemm_i4_small_b      = nil;
+    id<MTLComputePipelineState> pso_block_gemm_i4_scar_small_b = nil;
+    id<MTLComputePipelineState> pso_block_gemm_e8h_small_b     = nil;
+    id<MTLComputePipelineState> pso_block_gemm_jrace4_small_b  = nil;
+    id<MTLComputePipelineState> pso_block_gemm_i4_sgm          = nil;
+    id<MTLComputePipelineState> pso_block_gemm_i4_sgm_base     = nil;
     id<MTLComputePipelineState> pso_raw_f16_gemv         = nil;
     id<MTLComputePipelineState> pso_raw_f16_gemv_1tg_row = nil;
     id<MTLComputePipelineState> pso_raw_f16_gemm         = nil;
@@ -1951,6 +2032,10 @@ static const Qw4MetalSharedCtx* qw4_get_shared_metal_ctx(void) {
                 @"k_qw4_block_gemv_e8h",
                 @"k_qw4_block_gemv_jrace4",
                 @"k_qw4_block_gemm",
+                @"k_qw4_block_gemm_i4_small_b",
+                @"k_qw4_block_gemm_i4_scar_small_b",
+                @"k_qw4_block_gemm_e8h_small_b",
+                @"k_qw4_block_gemm_jrace4_small_b",
                 @"k_qw4_raw_f16_gemv",
                 @"k_qw4_raw_f16_gemv_1tg_row",
                 @"k_qw4_raw_f16_gemm",
@@ -1994,7 +2079,11 @@ static const Qw4MetalSharedCtx* qw4_get_shared_metal_ctx(void) {
             c->pso_block_gemv_i4_wide    = scar_metal_make_pso_common(c->device, c->lib, "k_qw4_block_gemv_i4_wide", "ScarQw4Metal");
             c->pso_block_gemv_e8h        = scar_metal_make_pso_common(c->device, c->lib, "k_qw4_block_gemv_e8h", "ScarQw4Metal");
             c->pso_block_gemv_jrace4  = scar_metal_make_pso_common(c->device, c->lib, "k_qw4_block_gemv_jrace4", "ScarQw4Metal");
-            c->pso_block_gemm         = scar_metal_make_pso_common(c->device, c->lib, "k_qw4_block_gemm", "ScarQw4Metal");
+            c->pso_block_gemm                = scar_metal_make_pso_common(c->device, c->lib, "k_qw4_block_gemm", "ScarQw4Metal");
+            c->pso_block_gemm_i4_small_b      = scar_metal_make_pso_common(c->device, c->lib, "k_qw4_block_gemm_i4_small_b", "ScarQw4Metal");
+            c->pso_block_gemm_i4_scar_small_b = scar_metal_make_pso_common(c->device, c->lib, "k_qw4_block_gemm_i4_scar_small_b", "ScarQw4Metal");
+            c->pso_block_gemm_e8h_small_b     = scar_metal_make_pso_common(c->device, c->lib, "k_qw4_block_gemm_e8h_small_b", "ScarQw4Metal");
+            c->pso_block_gemm_jrace4_small_b  = scar_metal_make_pso_common(c->device, c->lib, "k_qw4_block_gemm_jrace4_small_b", "ScarQw4Metal");
             c->pso_raw_f16_gemv         = scar_metal_make_pso_common(c->device, c->lib, "k_qw4_raw_f16_gemv", "ScarQw4Metal");
             c->pso_raw_f16_gemv_1tg_row = scar_metal_make_pso_common(c->device, c->lib, "k_qw4_raw_f16_gemv_1tg_row", "ScarQw4Metal");
             c->pso_raw_f16_gemm         = scar_metal_make_pso_common(c->device, c->lib, "k_qw4_raw_f16_gemm", "ScarQw4Metal");
@@ -2046,7 +2135,18 @@ static const Qw4MetalSharedCtx* qw4_get_shared_metal_ctx(void) {
                 c->pso_block_gemv_e8h.threadExecutionWidth != 32u ||
                 c->pso_block_gemv_jrace4.maxTotalThreadsPerThreadgroup < 128u ||
                 c->pso_block_gemv_jrace4.threadExecutionWidth != 32u ||
-                !c->pso_block_gemm || !c->pso_raw_f16_gemv || !c->pso_raw_f16_gemv_1tg_row ||
+                !c->pso_block_gemm ||
+                !c->pso_block_gemm_i4_small_b || !c->pso_block_gemm_i4_scar_small_b ||
+                !c->pso_block_gemm_e8h_small_b || !c->pso_block_gemm_jrace4_small_b ||
+                c->pso_block_gemm_i4_small_b.maxTotalThreadsPerThreadgroup < 128u ||
+                c->pso_block_gemm_i4_small_b.threadExecutionWidth != 32u ||
+                c->pso_block_gemm_i4_scar_small_b.maxTotalThreadsPerThreadgroup < 128u ||
+                c->pso_block_gemm_i4_scar_small_b.threadExecutionWidth != 32u ||
+                c->pso_block_gemm_e8h_small_b.maxTotalThreadsPerThreadgroup < 128u ||
+                c->pso_block_gemm_e8h_small_b.threadExecutionWidth != 32u ||
+                c->pso_block_gemm_jrace4_small_b.maxTotalThreadsPerThreadgroup < 128u ||
+                c->pso_block_gemm_jrace4_small_b.threadExecutionWidth != 32u ||
+                !c->pso_raw_f16_gemv || !c->pso_raw_f16_gemv_1tg_row ||
                 c->pso_raw_f16_gemv_1tg_row.maxTotalThreadsPerThreadgroup < 256u ||
                 c->pso_raw_f16_gemv_1tg_row.threadExecutionWidth != 32u || !c->pso_raw_f16_gemm ||
                 !c->pso_moe_route || c->pso_moe_route.maxTotalThreadsPerThreadgroup < 32u ||
@@ -2089,9 +2189,13 @@ static int qw4_load_psos(ScarQw4MetalEngine* eng) {
     eng->pso_block_gemv_i4_wide    = c->pso_block_gemv_i4_wide;
     eng->pso_block_gemv_e8h        = c->pso_block_gemv_e8h;
     eng->pso_block_gemv_jrace4   = c->pso_block_gemv_jrace4;
-    eng->pso_block_gemm            = c->pso_block_gemm;
-    eng->pso_block_gemm_i4_sgm      = c->pso_block_gemm_i4_sgm;
-    eng->pso_block_gemm_i4_sgm_base = c->pso_block_gemm_i4_sgm_base;
+    eng->pso_block_gemm                 = c->pso_block_gemm;
+    eng->pso_block_gemm_i4_small_b      = c->pso_block_gemm_i4_small_b;
+    eng->pso_block_gemm_i4_scar_small_b = c->pso_block_gemm_i4_scar_small_b;
+    eng->pso_block_gemm_e8h_small_b     = c->pso_block_gemm_e8h_small_b;
+    eng->pso_block_gemm_jrace4_small_b  = c->pso_block_gemm_jrace4_small_b;
+    eng->pso_block_gemm_i4_sgm          = c->pso_block_gemm_i4_sgm;
+    eng->pso_block_gemm_i4_sgm_base     = c->pso_block_gemm_i4_sgm_base;
     eng->pso_raw_f16_gemv         = c->pso_raw_f16_gemv;
     eng->pso_raw_f16_gemv_1tg_row = c->pso_raw_f16_gemv_1tg_row;
     eng->pso_raw_f16_gemm         = c->pso_raw_f16_gemm;
@@ -3693,7 +3797,9 @@ void scar_qw4_metal_close(ScarQw4MetalEngine* eng) {
         eng->d_samp_cand_cnt = nil; eng->d_samp_cand_idx = nil; eng->d_samp_cand_val = nil;
         eng->pso_embed = nil; eng->pso_raw_f16_embed = nil; eng->pso_prep_tiles = nil; eng->pso_prep_tiles_blk64 = nil; eng->pso_prep_scar = nil; eng->pso_hc_raw_act_prep = nil;
         eng->pso_block_gemv = nil; eng->pso_block_gemv_i4 = nil; eng->pso_block_gemv_i4_scar = nil; eng->pso_block_gemv_i4_scar_b4 = nil; eng->pso_block_gemv_i4_wide = nil; eng->pso_block_gemv_e8h = nil; eng->pso_block_gemv_jrace4 = nil;
-        eng->pso_block_gemm = nil; eng->pso_block_gemm_i4_sgm = nil; eng->pso_block_gemm_i4_sgm_base = nil;
+        eng->pso_block_gemm = nil; eng->pso_block_gemm_i4_small_b = nil; eng->pso_block_gemm_i4_scar_small_b = nil;
+        eng->pso_block_gemm_e8h_small_b = nil; eng->pso_block_gemm_jrace4_small_b = nil;
+        eng->pso_block_gemm_i4_sgm = nil; eng->pso_block_gemm_i4_sgm_base = nil;
         eng->pso_raw_f16_gemv = nil; eng->pso_raw_f16_gemv_1tg_row = nil; eng->pso_raw_f16_gemm = nil; eng->pso_raw_f16_gemm_sgm = nil;
         eng->supports_sgm = false;
         eng->pso_moe_route = nil; eng->pso_moe_group_sort = nil;
@@ -5832,18 +5938,41 @@ extern "C++" SCAR_MTL_INTERNAL void qw4_metal_encode_layer_moe_indirect_window(
         qw4_encode_moe_shared_body(eng, enc, ly, win_norm_in, B_tail, win_norm_in_off + t_d_off, t_d_off);
     }
 
-    /* 2. Wave M5-D: For small MoE windows (B_w < 16, or B_w < 32 on sparse E>=64 MoE like Qwen4-35B where average
-     *    tokens/expert <= 1.0) with fast B=1 GEMV eligible slots, loop specialized hw16/jrace4 decode waves (eliminating
-     *    the +337 ms B=16..31 SGM cliff without splitting qw4_next_moe_indirect_win or demoting non-fast/small-E SGM!).
-     *    Keep 1-TG pso_moe_group_sort when eng->moe_lru_enabled so V1=1 Slab-Stream MOE_WARM_COUNT stays exact! */
+    /* 2. Wave M5-D / Wave U2-C:
+     *    - Full-ZC E8H/JOINT_RACE4_E8 (2 <= B_w <= 32, E>=64 for B>=16): deduplicated GPU-sorted grouped small-B MoE
+     *      (unlocks 40%-80% real-code expert DRAM reduction with 0 host sync, 0 B extra RAM, strict 5-plane d_x_rot check!).
+     *    - Otherwise, small MoE windows with fast B=1 GEMV slots use fast decode wave loop; large windows use SGM/GEMM. */
     const Qw4RoutedSlotCaps caps = qw4_layer_read_routed_caps(ly);
     const bool fast_decode_ok =
         qw4_fast_gemv_mask_eligible(caps.fast_mask_gu) &&
         qw4_fast_gemv_mask_eligible(caps.fast_mask_dn);
     const bool sgm_eligible = qw4_can_use_i4_sgm_moe_batch(eng, B_w, ly.moe_all_i4_sgm);
-    const bool use_fast_decode_loop =
+    bool use_small_b_grouped =
+        (scar_core_qw4_use_moe_small_b_grouped(
+             B_w, ly.moe_num_experts, caps.fast_mask_gu, caps.fast_mask_dn,
+             caps.max_scar_gu, caps.max_scar_dn,
+             caps.any_spikes_gu ? 1 : 0, caps.any_spikes_dn ? 1 : 0,
+             eng->moe_lru_enabled ? 1 : 0) != 0) &&
+        (eng->pso_block_gemm_e8h_small_b != nil) &&
+        (eng->pso_block_gemm_jrace4_small_b != nil);
+    if (use_small_b_grouped) {
+        const size_t xrot_cap = (size_t)[eng->d_x_rot length];
+        const size_t gu_scr_sz = (size_t)SCAR_ALIGN64_U64((uint64_t)D);
+        const size_t dn_scr_sz = (size_t)SCAR_ALIGN64_U64((uint64_t)ly.moe_inter);
+        const size_t n_asg = (size_t)B_w * (size_t)K;
+        size_t need_gu = 0u, need_dn = 0u;
+        const size_t pl_gu = ((caps.fast_mask_gu & (uint8_t)SCAR_QW4_FAST_GEMV_JRACE4) != 0u)
+            ? (size_t)SCAR_TWISTED_E8_XROT_TOTAL_PLANES : 1u;
+        const size_t pl_dn = ((caps.fast_mask_dn & (uint8_t)SCAR_QW4_FAST_GEMV_JRACE4) != 0u)
+            ? (size_t)SCAR_TWISTED_E8_XROT_TOTAL_PLANES : 1u;
+        if (scar_checked_mul3_sz(pl_gu * n_asg, gu_scr_sz, sizeof(float), &need_gu) != 0 || need_gu > xrot_cap ||
+            scar_checked_mul3_sz(pl_dn * n_asg, dn_scr_sz, sizeof(float), &need_dn) != 0 || need_dn > xrot_cap) {
+            use_small_b_grouped = false;
+        }
+    }
+    const bool use_fast_decode_loop = !use_small_b_grouped &&
         (scar_core_qw4_moe_prefer_fast_decode(B_w, ly.moe_num_experts, fast_decode_ok ? 1 : 0, sgm_eligible ? 1 : 0) != 0);
-    const bool use_sgm_moe = !use_fast_decode_loop && sgm_eligible;
+    const bool use_sgm_moe = !use_small_b_grouped && !use_fast_decode_loop && sgm_eligible;
 
     uint32_t prep_gx_gu = ly.moe_max_tiles_gu;
     uint32_t prep_gx_dn = ly.moe_max_tiles_dn;
@@ -5851,7 +5980,9 @@ extern "C++" SCAR_MTL_INTERNAL void qw4_metal_encode_layer_moe_indirect_window(
         qw4_prep_blk64_params(eng, ly.moe_max_tiles_gu, nullptr, &prep_gx_gu);
     const bool use_blk64_dn = ly.moe_all_blk64_dn &&
         qw4_prep_blk64_params(eng, ly.moe_max_tiles_dn, nullptr, &prep_gx_dn);
-    const uint32_t rpt_moe = use_sgm_moe ? (uint32_t)SCAR_QW4_SGM_ROWS_PER_TG : (uint32_t)SCAR_QW4_GEMM_ROWS_PER_TG;
+    const uint32_t rpt_moe = use_sgm_moe
+        ? (uint32_t)SCAR_QW4_SGM_ROWS_PER_TG
+        : (use_small_b_grouped ? (uint32_t)SCAR_QW4_SMALL_B_MOE_ROWS_PER_TG : (uint32_t)SCAR_QW4_GEMM_ROWS_PER_TG);
 
     if (!use_fast_decode_loop || eng->moe_lru_enabled) {
         ScarGpuMoeGroupSortParams sp = {};
@@ -5881,8 +6012,8 @@ extern "C++" SCAR_MTL_INTERNAL void qw4_metal_encode_layer_moe_indirect_window(
             threadsPerThreadgroup:MTLSizeMake(scar_metal_clamped_tg_256(eng->pso_moe_group_sort), 1, 1)];
     }
 
+    const uint32_t win_norm_stride = use_direct_h_norm ? (hc * D) : D;
     if (use_fast_decode_loop) {
-        const uint32_t win_norm_stride = use_direct_h_norm ? (hc * D) : D;
         for (uint32_t b = 0u; b < B_w; ++b) {
             const NSUInteger b_norm_off = win_norm_in_off + (NSUInteger)((size_t)b * (size_t)win_norm_stride * sizeof(float));
             const NSUInteger b_topk_off = (NSUInteger)((size_t)b * (size_t)SCAR_MOE_MAX_TOPK * sizeof(uint32_t));
@@ -5901,7 +6032,8 @@ extern "C++" SCAR_MTL_INTERNAL void qw4_metal_encode_layer_moe_indirect_window(
             D, ly.moe_inter, ly.moe_max_tiles_gu, ly.moe_max_tiles_dn,
             ly.moe_max_scar_gu, ly.moe_max_scar_dn, use_blk64_gu, use_blk64_dn,
             use_sgm_moe, true, stage_idx, 0u, 0u, win_norm_in, win_norm_in_off,
-            ly.moe_any_spikes_gu, ly.moe_any_spikes_dn);
+            ly.moe_any_spikes_gu, ly.moe_any_spikes_dn,
+            use_small_b_grouped, caps.fast_mask_gu, caps.fast_mask_dn, win_norm_stride);
     }
 
     /* 3. Batched MoE weighted accumulate + residual add across all B_w tokens */
