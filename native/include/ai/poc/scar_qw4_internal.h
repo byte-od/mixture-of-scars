@@ -20,13 +20,6 @@ extern "C" {
 
 #define SCAR_METAL_MOE_MAX_POOLS         4u
 
-/* Wave 2K-1 R2 DRY: UBSan float-cast-overflow-safe FP64 -> FP32 !ginv_ok Biorth fallback wrapper (C99 == CUDA).
- * Guards qNaN/sNaN/+-Inf via bit-level scar_isfinite_f64 and |g_val| >= 1.0 (incl. |g_val| > FLT_MAX) BEFORE float cast. */
-SCAR_HD float scar_qw4_biorth_fallback_g2_f64(double g_val) {
-    if (!scar_isfinite_f64(g_val) || g_val <= -1.0 || g_val >= 1.0) return 1.0f;
-    return scar_core_biorth_fallback_g2_f32((float)g_val);
-}
-
 /* Wave S1 (B4b + R2) DRY: Single-pass hardware-FP64 Pythagorean W_fast surprise in [0, 1] (C99 CPU == CUDA;
  * every finite FP32 squared norm sits strictly inside normal FP64 [2^-298, 2^+256], zero 2-pass amax/ldexp needed). */
 SCAR_HD float scar_qw4_wfast_surp_f64(double err2, double vn2, double pn2) {
@@ -46,6 +39,77 @@ SCAR_HD float scar_qw4_wfast_surp_f64(double err2, double vn2, double pn2) {
     }
     double s = sqrt(q);
     return (scar_isfinite_f64(s) && s > 0.0) ? scar_core_clamp_unit_f32((float)s) : 0.0f;
+}
+
+/* Wave L1 (L-C) R4 DRY: Single-source raw-finite 2^E-FP16 Biorth element decoder (rejects raw NaN/Inf AND post-decode overflow;
+ * pure register/thread-local args -> 100% CUDA Law-6 safe; shared across C99 & CUDA pair_cos / unit_cos / row_cos / verify!). */
+SCAR_HD int scar_qw4_biorth_try_decode_f16_f32(uint16_t raw16, int ke, float* out_f) {
+    if ((raw16 & SCAR_FP16_EXP_MASK) == SCAR_FP16_EXP_MASK) {
+        *out_f = 0.0f;
+        return 0;
+    }
+    float kf = scar_core_qw4_ring_fp16_decode_elem_f32((uint32_t)raw16, ke);
+    if (!scar_core_isfinite_f32(kf)) {
+        *out_f = 0.0f;
+        return 0;
+    }
+    *out_f = kf;
+    return 1;
+}
+
+/* Wave L1 (L-C) DRY: Single-source Law-7 hardware-FP64 unit cosine between two stored Biorth slots on [gram_c0..hd)
+ * (C99 CPU == NVIDIA CUDA; FP32 & 2^E-FP16; returns 0 fail-closed on ANY raw NaN/Inf, 1 with *out_cos in [-1, 1] otherwise). */
+SCAR_HD int scar_qw4_biorth_pair_cos_f64(
+    const void* bk_h,
+    int is_bfp16,
+    const uint32_t* bke_h,
+    uint32_t ia,
+    uint32_t ib,
+    uint32_t gram_c0,
+    uint32_t hd,
+    float* out_cos
+) {
+    const uint32_t c0 = (gram_c0 < hd) ? gram_c0 : 0u;
+    double dot = 0.0, na = 0.0, nb = 0.0;
+    if (is_bfp16 != 0) {
+        const uint16_t* a16 = ((const uint16_t*)bk_h) + (size_t)ia * (size_t)hd;
+        const uint16_t* b16 = ((const uint16_t*)bk_h) + (size_t)ib * (size_t)hd;
+        const int ea = scar_core_qw4_ring_fp16_unpack_k_exp(bke_h[ia]);
+        const int eb = scar_core_qw4_ring_fp16_unpack_k_exp(bke_h[ib]);
+        for (uint32_t c = c0; c < hd; ++c) {
+            float fa = 0.0f, fb = 0.0f;
+            if (scar_qw4_biorth_try_decode_f16_f32(a16[c], ea, &fa) == 0 ||
+                scar_qw4_biorth_try_decode_f16_f32(b16[c], eb, &fb) == 0) {
+                *out_cos = 0.0f;
+                return 0;
+            }
+            double da = (double)fa, db = (double)fb;
+            dot += da * db; na += da * da; nb += db * db;
+        }
+    } else {
+        const float* af = ((const float*)bk_h) + (size_t)ia * (size_t)hd;
+        const float* bf = ((const float*)bk_h) + (size_t)ib * (size_t)hd;
+        for (uint32_t c = c0; c < hd; ++c) {
+            float fa = af[c], fb = bf[c];
+            if (!scar_core_isfinite_f32(fa) || !scar_core_isfinite_f32(fb)) {
+                *out_cos = 0.0f;
+                return 0;
+            }
+            double da = (double)fa, db = (double)fb;
+            dot += da * db; na += da * da; nb += db * db;
+        }
+    }
+    double inv_a = scar_safe_inv_sqrt_f64(na, 0.0, 1);
+    double inv_b = scar_safe_inv_sqrt_f64(nb, 0.0, 1);
+    double cs = 0.0;
+    if (inv_a > 0.0 && inv_b > 0.0) {
+        cs = dot * (inv_a * inv_b);
+        if (!scar_isfinite_f64(cs)) cs = 0.0;
+        else if (cs >  1.0) cs =  1.0;
+        else if (cs < -1.0) cs = -1.0;
+    }
+    *out_cos = (float)cs;
+    return 1;
 }
 
 /* ============================================================================
@@ -136,7 +200,7 @@ typedef struct {
     uint32_t* sc_biorth_attn_q15;/* [qsa_n_kv * biorth_slots] */
     uint32_t* sc_biorth_count;   /* [qsa_n_kv] (direct on C99; NULL if sc_meta_buf != NULL on Metal) */
     float*    sc_span_ema;       /* [qsa_n_kv] (direct on C99; NULL if sc_meta_buf != NULL on Metal) */
-    uint32_t* sc_meta_buf;       /* Metal unified uint32_t[8 + 4*qsa_n_kv], NULL on C99 */
+    uint32_t* sc_meta_buf;       /* Metal/CUDA unified uint32_t[8 + 2*qsa_n_kv*kb + ...], NULL on C99 */
     uint32_t  sc_meta_u32_len;
 
     uint32_t  ple_conv_ring_len;
@@ -226,7 +290,6 @@ typedef struct {
     size_t   biorth_kv_bytes;
     size_t   biorth_scalar_bytes;
     size_t   biorth_knorm_bytes; /* [n_kv * biorth_slots * (biorth_fp16 ? 2 : 1) * 4]: GPU co-located knorm + bkvexp */
-    size_t   biorth_ginv_bytes;
     size_t   meta_bytes;
     uint64_t total_layer_bytes;
 } ScarQw4ScacheLayerSizes;
@@ -288,7 +351,6 @@ static inline int scar_qw4_calc_scache_layer_sizes(
     const uint32_t nb        = (cfg->num_ring_banks > 0u) ? cfg->num_ring_banks : 1u;
     const uint32_t kb        = (cfg->biorth_buckets > 0u) ? cfg->biorth_buckets : 1u;
     if (!scar_core_qw4_biorth_geom_valid(cfg->biorth_slots, kb, SCAR_QW4_MAX_BIORTH_TOTAL_SLOTS)) return -1;
-    const uint32_t b_sub     = cfg->biorth_slots / kb;
     const int      is_el     = (cfg->ring_elastic != 0) ? 1 : 0;
     const int      has_birth = scar_core_qw4_ring_aux_has_birth(nb, is_el);
     const int      has_tag   = scar_qw4_banks_have_supersede(cfg->ring_banks, nb);
@@ -298,10 +360,7 @@ static inline int scar_qw4_calc_scache_layer_sizes(
     const size_t   biorth_elem_bytes = is_bfp16 ? sizeof(uint16_t) : sizeof(float);
     const uint32_t aux_rows        = scar_core_qw4_ring_aux_rows(n_kv, has_birth, has_tag, is_fp16);
     const uint32_t meta_u32_len    = scar_core_qw4_sc_meta_len_ex(n_kv, nb, kb);
-    size_t bsub_sq = 0u, n_kv_kb = 0u;
     if (meta_u32_len == 0u ||
-        scar_checked_mul_sz((size_t)b_sub, (size_t)b_sub, &bsub_sq) != 0 ||
-        scar_checked_mul_sz((size_t)n_kv, (size_t)kb, &n_kv_kb) != 0 ||
         scar_checked_mul3_sz((size_t)kv_out, (size_t)sub_d, sizeof(float), &out_sz->w_fast_bytes) != 0 ||
         scar_checked_mul3_sz((size_t)cfg->ring_len, (size_t)kv_out, ring_elem_bytes, &out_sz->ring_kv_bytes) != 0 ||
         scar_checked_mul3_sz((size_t)n_kv, (size_t)cfg->ring_len, sizeof(uint32_t), &out_sz->ring_attn_bytes) != 0 ||
@@ -311,7 +370,6 @@ static inline int scar_qw4_calc_scache_layer_sizes(
         scar_checked_mul3_sz((size_t)n_kv, (size_t)cfg->biorth_slots, sizeof(float), &out_sz->biorth_scalar_bytes) != 0 ||
         scar_checked_mul_sz((size_t)scar_core_qw4_biorth_knorm_words(n_kv, cfg->biorth_slots, is_bfp16),
                             sizeof(uint32_t), &out_sz->biorth_knorm_bytes) != 0 ||
-        scar_checked_mul3_sz(n_kv_kb, bsub_sq, sizeof(float), &out_sz->biorth_ginv_bytes) != 0 ||
         scar_checked_mul_sz((size_t)meta_u32_len, sizeof(uint32_t), &out_sz->meta_bytes) != 0) {
         memset(out_sz, 0, sizeof(*out_sz));
         return -1;
@@ -324,7 +382,6 @@ static inline int scar_qw4_calc_scache_layer_sizes(
          out_sz->biorth_kv_bytes > max_single_buf ||
          out_sz->biorth_scalar_bytes > max_single_buf ||
          out_sz->biorth_knorm_bytes > max_single_buf ||
-         out_sz->biorth_ginv_bytes > max_single_buf ||
          out_sz->meta_bytes > max_single_buf)) {
         memset(out_sz, 0, sizeof(*out_sz));
         return -1;
@@ -343,7 +400,6 @@ static inline int scar_qw4_calc_scache_layer_sizes(
         scar_checked_add_u64(&tot, (uint64_t)out_sz->biorth_scalar_bytes) != 0 ||
         scar_checked_add_u64(&tot, (uint64_t)out_sz->biorth_scalar_bytes) != 0 ||
         scar_checked_add_u64(&tot, (uint64_t)out_sz->biorth_scalar_bytes) != 0 ||
-        scar_checked_add_u64(&tot, (uint64_t)out_sz->biorth_ginv_bytes) != 0 ||
         scar_checked_add_u64(&tot, (uint64_t)out_sz->meta_bytes) != 0) {
         memset(out_sz, 0, sizeof(*out_sz));
         return -1;
@@ -1098,33 +1154,22 @@ static inline int scar_qw4_calc_drain_ring_sizes(
     return 0;
 }
 
-/* Wave 2E-2/2H-2 DRY: Single-source GPU d_work_sc layout sizing shared by Apple Metal (include_f32_chol_L=1) & NVIDIA CUDA (0).
+/* Wave 2E-2/2H-2/L1 DRY: Single-source GPU d_work_sc layout sizing shared by Apple Metal & NVIDIA CUDA (zero d_L_h!).
  * Layout: [qu_D(D) | k_phase0(kv_out) | k_old_rot(kv_out) | v_old_stash(kv_out) | s_attn_stash(n_kv) | surp_stash(n_kv) |
- *          (optional d_L_h: n_kv * kb * b_sub^2) | (optional chunk_stash: SCAR_QW4_SC_PRE_BLK * (2*kv_out + 3*n_kv + 1))]. */
+ *          (optional chunk_stash: SCAR_QW4_SC_PRE_BLK * (2*kv_out + 3*n_kv + 1))]. */
 static inline int scar_qw4_calc_work_sc_bytes(
     uint32_t d_model,
     uint32_t max_sc_kv_out,
     uint32_t max_sc_n_kv,
-    uint32_t kb,
-    uint32_t b_sub,
-    int include_f32_chol_L,
     int include_chunk_stash,
     size_t* out_bytes
 ) {
     if (out_bytes != NULL) *out_bytes = 0u;
     if (d_model == 0u || out_bytes == NULL) return -1;
-    const uint32_t kb_eff = (kb > 0u) ? kb : 1u;
-    size_t sc_kv3 = 0u, sc_nkv2 = 0u, sc_dl_elems = 0u, sc_chk_elems = 0u, elems = (size_t)d_model, bytes = 0u;
+    size_t sc_kv3 = 0u, sc_nkv2 = 0u, sc_chk_elems = 0u, elems = (size_t)d_model, bytes = 0u;
     if (scar_checked_mul_sz(3u, (size_t)max_sc_kv_out, &sc_kv3) != 0 ||
         scar_checked_mul_sz(2u, (size_t)max_sc_n_kv, &sc_nkv2) != 0) {
         return -1;
-    }
-    if (include_f32_chol_L != 0) {
-        size_t bsub_sq = 0u;
-        if (scar_checked_mul_sz((size_t)b_sub, (size_t)b_sub, &bsub_sq) != 0 ||
-            scar_checked_mul3_sz((size_t)max_sc_n_kv, (size_t)kb_eff, bsub_sq, &sc_dl_elems) != 0) {
-            return -1;
-        }
     }
     if (include_chunk_stash != 0) {
         size_t kv2 = 0u, nkv3 = 0u, rec = 0u;
@@ -1138,7 +1183,6 @@ static inline int scar_qw4_calc_work_sc_bytes(
     }
     if (scar_checked_add_sz(elems, sc_kv3, &elems) != 0 ||
         scar_checked_add_sz(elems, sc_nkv2, &elems) != 0 ||
-        scar_checked_add_sz(elems, sc_dl_elems, &elems) != 0 ||
         scar_checked_add_sz(elems, sc_chk_elems, &elems) != 0 ||
         scar_checked_mul_sz(elems, sizeof(float), &bytes) != 0) {
         return -1;
@@ -1147,9 +1191,9 @@ static inline int scar_qw4_calc_work_sc_bytes(
     return 0;
 }
 
-/* Wave S1 (B1) DRY: Overflow-safe (32/64-bit) .uscar v2 scratch buffer sizing shared by C99, Metal & CUDA.
- * When has_uscar != 0, reserves (max_sc_n_q + 1u) * d_model floats for BOTH query and output buffers (136 KiB each on Qwen4);
- * when has_uscar == 0, returns sizeof(float) dummy footprint (0 extra RAM/VRAM without --uscar). */
+/* Wave S1 (B1) / Wave L2 (L-A) DRY: Overflow-safe (32/64-bit) .uscar v2 scratch buffer sizing shared by C99, Metal & CUDA.
+ * When has_uscar != 0, reserves (max_sc_n_q + 1u) * d_model + max_sc_n_q floats (trailing max_sc_n_q floats hold per-head
+ * unconditioned dispersion gate g_u(hq), 0 extra GPU bindings in SCACHE_FINISH); when has_uscar == 0, returns sizeof(float). */
 static inline int scar_qw4_calc_uscar_scratch_bytes(
     uint32_t d_model,
     uint32_t max_sc_n_q,
@@ -1163,8 +1207,13 @@ static inline int scar_qw4_calc_uscar_scratch_bytes(
     }
     size_t rows = 2u;
     if (max_sc_n_q > 0u && scar_checked_add_sz((size_t)max_sc_n_q, 1u, &rows) != 0) return -1;
-    size_t bytes = 0u;
-    if (scar_checked_mul3_sz(rows, (size_t)d_model, sizeof(float), &bytes) != 0) return -1;
+    size_t base_floats = 0u, tot_floats = 0u, bytes = 0u;
+    size_t disp_floats = (max_sc_n_q > 0u) ? (size_t)max_sc_n_q : 1u;
+    if (scar_checked_mul_sz(rows, (size_t)d_model, &base_floats) != 0 ||
+        scar_checked_add_sz(base_floats, disp_floats, &tot_floats) != 0 ||
+        scar_checked_mul_sz(tot_floats, sizeof(float), &bytes) != 0) {
+        return -1;
+    }
     *out_bytes = bytes;
     return 0;
 }
@@ -1210,26 +1259,6 @@ static inline void scar_qw4_init_uscar_cap_obs_params(
     out_ep->mode       = SCAR_QW4_ELEM_MODE_USCAR_CAP_OBS;
     out_ep->aux0       = scar_core_qw4_uscar_q_fold(o_in, d_model);
     out_ep->aux1       = obs_idx;
-}
-
-/* Wave S1 (R4) DRY: Single-source ScarGpuUscarQueryParams builder shared by PoC Metal, CUDA & tests. */
-static inline void scar_qw4_init_uscar_query_params(
-    const UScarHeaderV2* hdr,
-    uint32_t n_rows,
-    uint32_t count_hits,
-    ScarGpuUscarQueryParams* out_up
-) {
-    if (out_up == NULL) return;
-    memset(out_up, 0, sizeof(*out_up));
-    if (hdr == NULL) return;
-    out_up->n_rows               = n_rows;
-    out_up->d_world              = hdr->d_world;
-    out_up->d_bus                = hdr->d_bus;
-    out_up->uscar_num_buckets    = hdr->num_buckets;
-    out_up->uscar_max_leaf_cap   = hdr->max_leaf_cap;
-    out_up->uscar_num_cartridges = hdr->num_cartridges;
-    out_up->uscar_top_m          = (hdr->top_m_buckets > 0u) ? hdr->top_m_buckets : 1u;
-    out_up->count_hits           = count_hits;
 }
 
 /* Wave 2E-2 DRY: Single-source ScarQw4StepMetrics population from GPU telemetry buffers (shared by Apple Metal & NVIDIA CUDA). */
@@ -1332,45 +1361,6 @@ static inline uint32_t scar_qw4_unit_row_2e_knorm_f32(const float* src, float* d
     }
     return scar_core_knorm_pack_u32((float)nrm_d, e_max);
 }
-
-/* Wave 2H-1/2H-2 DRY: Single-head FP64 Cholesky G^{-1} + exact ridge Behrens-Scharf u_loo recomputation
- * with strict FP32 range & Woodbury SPD envelope validation (shared by scar_qw4_biorth_rebuild_ginv_all_host
- * and C99 CPU SCache engine; supports both FP32 and 2^E-equilibrated FP16 Biorth keys).
- * Caller supplies scratch gram[m_cnt*m_cnt], rhs[m_cnt], sol[m_cnt].
- * Returns 1 on SPD success, 0 on fail-closed failure (zeroing ginv_h[b_sub*b_sub] and u_loo_h[0..m_cnt-1]). */
-int scar_qw4_biorth_recompute_ginv_head_f64(
-    const void* keys_h,
-    int biorth_fp16,
-    const uint32_t* kv_exp_h_opt,
-    uint32_t m_cnt,
-    uint32_t b_sub,
-    uint32_t hd,
-    uint32_t gram_c0,
-    double* gram,
-    double* rhs,
-    double* sol,
-    float* ginv_h,
-    float* u_loo_h
-);
-
-/* Wave 2H-1/2H-2/S1 DRY: Single-source host FP64 Cholesky rebuild of persistent Biorth G^{-1} and u_loo across all (hkv, bk)
- * after load_state_mem/file (shared by C99 CPU, Apple Metal UMA, and NVIDIA CUDA before H2D upload; supports FP32 & BIORTH_FP16).
- * Sets meta_buf GINV_VALID_OFF=1, GINV_WRITES_OFF=0 (or valid_flags[hkv*kb+bk]=1) on SPD success, 0 on failure. */
-int scar_qw4_biorth_rebuild_ginv_all_host(
-    const void* biorth_k,
-    int biorth_fp16,
-    const uint32_t* biorth_kv_exp_opt,
-    uint32_t n_kv,
-    uint32_t b_tot,
-    uint32_t kb,
-    uint32_t hd,
-    uint32_t gram_c0,
-    const uint32_t* bcnt_direct_opt,
-    uint32_t* sc_meta_buf_opt,
-    float* biorth_ginv,
-    float* biorth_u_loo,
-    uint8_t* ginv_valid_direct_opt
-);
 
 /* Stage B-2 / Wave 2M-3 DRY (H4c): Callback-free single-source de-interleave + causal fact target build +
  * uscar_v2_mint_rrr_cartridge + optional CRC32 hdr refresh + anti-DSE scar_secure_zero_mem (shared by C99, Metal & CUDA).

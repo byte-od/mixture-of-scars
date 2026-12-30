@@ -942,6 +942,72 @@ int uscar_v2_verify_header_crc_bytes(
     UScarHeaderV2* out_hdr
 );
 
+/* Wave L2 (L-A/R2): Fast Law-1 live-coherency CRC32 + integrity validator covering full header invariants,
+ * dir[], metas[], bucket centroids, self_gain/slot_meta_ids, active buckets' poles_block/dual_poles,
+ * and active cartridges' slot_crc32 (catches raw MAP_SHARED poles/duals/A/B tampering in O(active)). */
+int uscar_v2_compute_struct_meta_crc(
+    const uint8_t* base,
+    size_t byte_len,
+    const UScarHeaderV2* hdr,
+    uint32_t* out_meta_crc
+);
+
+/* Wave L2 (L-A): Updates hdr.top_m_buckets in [1, min(SCAR_USCAR_TOP_M_MAX, num_buckets)] + hdr_crc32 + msync. */
+int uscar_v2_set_top_m_buckets(
+    ScarMmapView* store_mmap,
+    uint16_t top_m
+);
+
+/* Wave S1/L2 (R2) DRY: Single-source Core ScarGpuUscarQueryParams builder shared by Titan Metal, PoC Metal, CUDA & tests. */
+static inline void scar_uscar_init_query_params(
+    const UScarHeaderV2* hdr,
+    uint32_t n_rows,
+    uint32_t count_hits,
+    uint64_t uscar_byte_len,
+    ScarGpuUscarQueryParams* out_up
+) {
+    if (out_up == NULL) return;
+    memset(out_up, 0, sizeof(*out_up));
+    if (hdr == NULL) return;
+    out_up->n_rows               = n_rows;
+    out_up->d_world              = hdr->d_world;
+    out_up->d_bus                = hdr->d_bus;
+    out_up->uscar_num_buckets    = hdr->num_buckets;
+    out_up->uscar_max_leaf_cap   = hdr->max_leaf_cap;
+    out_up->uscar_num_cartridges = hdr->num_cartridges;
+    out_up->uscar_top_m          = (hdr->top_m_buckets > 0u) ? hdr->top_m_buckets : 1u;
+    out_up->count_hits           = count_hits;
+    out_up->uscar_byte_len       = uscar_byte_len;
+}
+
+/* Wave L2 (R3) DRY: Single-source overflow-safe 64B-aligned .uscar v2 cartridge slot layout (32/64-bit safe). */
+static inline int uscar_v2_calc_slot_layout(
+    uint32_t dw,
+    uint32_t db,
+    uint16_t max_rank,
+    size_t* out_pole_len,
+    size_t* out_a_len,
+    size_t* out_b_len,
+    size_t* out_slot_len
+) {
+    size_t p_raw = 0u, p_len = 0u, a_raw = 0u, a_len = 0u, b_raw = 0u, b_len = 0u, ab_len = 0u, slot_len = 0u;
+    if (scar_checked_mul_sz((size_t)dw, sizeof(float), &p_raw) != 0 ||
+        scar_checked_align_pow2_sz(p_raw, 64u, &p_len) != 0 ||
+        scar_checked_mul3_sz((size_t)max_rank, (size_t)dw, sizeof(float), &a_raw) != 0 ||
+        scar_checked_align_pow2_sz(a_raw, 64u, &a_len) != 0 ||
+        scar_checked_mul3_sz((size_t)db, (size_t)max_rank, sizeof(float), &b_raw) != 0 ||
+        scar_checked_align_pow2_sz(b_raw, 64u, &b_len) != 0 ||
+        scar_checked_add_sz(p_len, a_len, &ab_len) != 0 ||
+        scar_checked_add_sz(ab_len, b_len, &slot_len) != 0) {
+        return -1;
+    }
+    if (out_pole_len != NULL) *out_pole_len = p_len;
+    if (out_a_len    != NULL) *out_a_len    = a_len;
+    if (out_b_len    != NULL) *out_b_len    = b_len;
+    if (out_slot_len != NULL) *out_slot_len = slot_len;
+    return 0;
+}
+
 /* ============================================================================
  * 4. Reference CPU Engine Image Binding & Helpers (used by scar_lean_cpu.c)
  * ============================================================================ */

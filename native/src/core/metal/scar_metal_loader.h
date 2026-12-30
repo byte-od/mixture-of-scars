@@ -649,6 +649,26 @@ static inline NSUInteger scar_metal_clamped_tg_256(id<MTLComputePipelineState> p
     return scar_metal_clamped_tg(pso, (NSUInteger)SCAR_GPU_1D_BLOCK_256);
 }
 
+/* Single-source SIMD-32-aligned threadgroup clamp (<= want, multiple of 32; returns 0 if pso == nil or < 32 fail-closed). */
+static inline NSUInteger scar_metal_clamped_tg_simd32(id<MTLComputePipelineState> pso, NSUInteger want) {
+    if (pso == nil) return 0u;
+    return scar_metal_clamped_tg(pso, want) & ~(NSUInteger)31u;
+}
+
+static inline NSUInteger scar_metal_clamped_tg_256_simd32(id<MTLComputePipelineState> pso) {
+    return scar_metal_clamped_tg_simd32(pso, (NSUInteger)SCAR_GPU_1D_BLOCK_256);
+}
+
+/* Prefer SIMD-32-aligned threadgroup size (<= want); fall back to scar_metal_clamped_tg when < 32. */
+static inline NSUInteger scar_metal_clamped_tg_prefer_simd32(id<MTLComputePipelineState> pso, NSUInteger want) {
+    const NSUInteger raw = scar_metal_clamped_tg(pso, want);
+    return (raw >= 32u) ? (raw & ~(NSUInteger)31u) : raw;
+}
+
+static inline NSUInteger scar_metal_clamped_tg_256_prefer_simd32(id<MTLComputePipelineState> pso) {
+    return scar_metal_clamped_tg_prefer_simd32(pso, (NSUInteger)SCAR_GPU_1D_BLOCK_256);
+}
+
 /* Single-source Metal compute stage encoder supporting explicit per-buffer offsets (Zero-Sync composable). */
 static inline void scar_metal_encode_stage_common(
     id<MTLComputeCommandEncoder> enc,

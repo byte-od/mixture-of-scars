@@ -333,7 +333,12 @@ SCAR_M2E_FN int scar_core_v1_enabled(void) {
 #define SCAR_PROPER_TIME_CLAMP_F32            1.0e6f
 #define SCAR_PROPER_TIME_BASE_F32             1000.0f
 #define SCAR_PROPER_TIME_BLOCK_DIM            64u
-#define SCAR_USCAR_TOP_M_MAX                  2u
+#define SCAR_USCAR_TOP_M_MAX                  6u
+#define SCAR_USCAR_DEFAULT_TOP_M              2u
+#define SCAR_USCAR_CTRL_HIT_IDX               SCAR_USCAR_TOP_M_MAX
+#define SCAR_USCAR_CTRL_WORDS                 (SCAR_USCAR_TOP_M_MAX + 1u)
+#define SCAR_USCAR_BKT_TSALLIS_BETA_F32       8.0f
+#define SCAR_USCAR_THETA_SPLIT_MIN_F32        0.45f
 #define SCAR_USCAR_DEFAULT_KAPPA_F32          0.15f
 
 #define SCAR_GHOST_MAX_BRANCHES               64u
@@ -3031,47 +3036,15 @@ SCAR_M2E_FN float scar_core_c1_decay_f32(float rate) {
 }
 
 #define SCAR_TSALLIS15_VAC_SUM_CEIL_F32  (1.0f - 1.0e-5f)
-#define SCAR_BIORTH_WOODBURY_ALPHA_MIN_RATIO_F32      0.25f
-#define SCAR_BIORTH_WOODBURY_DIAG_MAX_RATIO_F32       1.25f
 #define SCAR_BIORTH_DD_ABS_MIN_BITS                   0x33800000u /* 2^-24 (Law-7 48-bit DD normal floor: 0 AGX FTZ even on 24b cancel) */
-#define SCAR_BIORTH_DD_ABS_MAX_BITS                   0x49742400u /* 1e6f (Law-7 48-bit DD normal ceiling for unit Biorth keys & G^{-1}) */
+#define SCAR_BIORTH_DD_ABS_MAX_BITS                   0x49742400u /* 1e6f (Law-7 48-bit DD normal ceiling for unit Biorth keys) */
+/* Wave L1 (L-C): Sparse Active-Set Local Biorth (k <= 16) stateless constants & helpers (0 persistent G^{-1}, C11/C++20/CUDA/Metal MSL). */
+#define SCAR_BIORTH_LOCAL_K_MAX                       16u
+#define SCAR_BIORTH_LOCAL_VERIFY_MAX                  2u
 /* Wave 2H-1 (Stage A-1): Bit-exact 32-bit 2^E packed Biorth key norm (9-bit biased exp [1..511] + 23-bit mantissa; 0u = exact zero). */
 #define SCAR_BIORTH_KNORM_EXP_BIAS                    256u
 #define SCAR_BIORTH_KNORM_EB_MIN                      108u /* e = -148 (2^-149 min subnormal -> 0.5 * 2^-148) */
 #define SCAR_BIORTH_KNORM_EB_MAX                      392u /* e = +136 (covers sqrt(1024) * FLT_MAX = 2^134) */
-
-/* Wave B3: Law-7 normal-range predicate ([2^-24, 1e6] U {0}) for 48-bit double-float Biorth Gram/Poles fast path. */
-SCAR_M2E_FN int scar_core_biorth_dd_is_normal_f32(float x) {
-    SCAR_M2E_U32 u = SCAR_M2E_F32_BITS(x) & (SCAR_M2E_U32)0x7FFFFFFFu;
-    return (u == (SCAR_M2E_U32)0u ||
-            (u >= (SCAR_M2E_U32)SCAR_BIORTH_DD_ABS_MIN_BITS &&
-             u <= (SCAR_M2E_U32)SCAR_BIORTH_DD_ABS_MAX_BITS)) ? 1 : 0;
-}
-
-/* Wave B3: Fail-closed Schur-Woodbury pivot health check (exact math guarantees alpha >= lam and alpha <= gamma; Law-7 FTZ/overflow-safe). */
-SCAR_M2E_FN int scar_core_biorth_woodbury_alpha_ok_f32(float alpha, float lam, float gamma) {
-    if (!scar_core_isfinite_f32(alpha) || !scar_core_isfinite_f32(lam) || !scar_core_isfinite_f32(gamma)) return 0;
-    if (!(lam > 0.0f) || !(gamma > 0.0f)) return 0;
-    float min_a = SCAR_BIORTH_WOODBURY_ALPHA_MIN_RATIO_F32 * lam;
-    if (!(min_a > 0.0f) || !(alpha > SCAR_BIORTH_CHOL_DIAG_SQ_MIN_F32) || !(alpha >= min_a)) return 0;
-    return ((alpha <= gamma) || ((alpha - gamma) <= min_a)) ? 1 : 0;
-}
-
-/* Wave B3: Fail-closed Schur-Woodbury G^{-1} diagonal health check (exact math guarantees 0 < (G + lam I)^{-1}_{mm} <= 1/lam; Law-7 safe). */
-SCAR_M2E_FN int scar_core_biorth_woodbury_diag_ok_f32(float d, float lam) {
-    if (!scar_core_isfinite_f32(d) || !scar_core_isfinite_f32(lam) || !(lam > 0.0f)) return 0;
-    float max_d = SCAR_BIORTH_WOODBURY_DIAG_MAX_RATIO_F32 / lam;
-    if (!scar_core_isfinite_f32(max_d)) return 0;
-    return (d > SCAR_BIORTH_CHOL_DIAG_SQ_MIN_F32 && d <= max_d) ? 1 : 0;
-}
-
-/* Wave B3: Fail-closed Schur-Woodbury G^{-1} off-diagonal SPD Cauchy-Schwarz bound (|G^{-1}_{ij}| <= sqrt(d_i * d_j) <= 1/lam; Law-7 safe). */
-SCAR_M2E_FN int scar_core_biorth_woodbury_offdiag_ok_f32(float v, float lam) {
-    if (!scar_core_isfinite_f32(v) || !scar_core_isfinite_f32(lam) || !(lam > 0.0f)) return 0;
-    float max_d = SCAR_BIORTH_WOODBURY_DIAG_MAX_RATIO_F32 / lam;
-    if (!scar_core_isfinite_f32(max_d)) return 0;
-    return (scar_core_abs_f32(v) <= max_d) ? 1 : 0;
-}
 
 /* Wave 2H-1: Fail-closed SPD quadratic-form bounds for g^T (K K^T + lam I)^{-1} g on unit keys (exact math: 0 <= p <= 1). */
 SCAR_M2E_FN int scar_core_biorth_proj_sq_ok_f32(float p) {
@@ -3099,6 +3072,305 @@ SCAR_M2E_FN float scar_core_biorth_slot_score_f32(float u_loo, float bsal, float
 SCAR_M2E_FN float scar_core_loo_uniqueness_f32(float inv_gram_diag) {
     if (!scar_core_isfinite_f32(inv_gram_diag) || !(inv_gram_diag > 1.0e-12f)) return 0.0f;
     return scar_core_clamp_unit_f32(1.0f / SCAR_M2E_SQRTF(inv_gram_diag));
+}
+
+/* Wave L1 (L-C): Deterministic Top-k (k <= 16) active-set insertion ordered by |g| descending, tie-break smaller slot index. */
+SCAR_M2E_FN void scar_core_biorth_local_topk_insert(
+#ifdef __METAL_VERSION__
+    threadgroup SCAR_M2E_U32* idx,
+    threadgroup float*        g_arr,
+#else
+    SCAR_M2E_U32* idx,
+    float*        g_arr,
+#endif
+    SCAR_M2E_THR_PTR(SCAR_M2E_U32) io_k,
+    SCAR_M2E_U32 slot,
+    float g_val
+) {
+    float ag = scar_core_abs_f32(g_val);
+    if (!scar_core_isfinite_f32(ag) || !(ag > 0.0f)) return;
+    SCAR_M2E_U32 k = *io_k;
+    if (k > (SCAR_M2E_U32)SCAR_BIORTH_LOCAL_K_MAX) k = (SCAR_M2E_U32)SCAR_BIORTH_LOCAL_K_MAX;
+    SCAR_M2E_U32 pos = k;
+    while (pos > (SCAR_M2E_U32)0u) {
+        float prev_ag = scar_core_abs_f32(g_arr[pos - (SCAR_M2E_U32)1u]);
+        SCAR_M2E_U32 prev_idx = idx[pos - (SCAR_M2E_U32)1u];
+        if (!(ag > prev_ag || (ag == prev_ag && slot < prev_idx))) break;
+        if (pos < (SCAR_M2E_U32)SCAR_BIORTH_LOCAL_K_MAX) {
+            g_arr[pos] = g_arr[pos - (SCAR_M2E_U32)1u];
+            idx[pos]   = prev_idx;
+        }
+        pos--;
+    }
+    if (pos < (SCAR_M2E_U32)SCAR_BIORTH_LOCAL_K_MAX) {
+        g_arr[pos] = g_val;
+        idx[pos]   = slot;
+        if (k < (SCAR_M2E_U32)SCAR_BIORTH_LOCAL_K_MAX) k++;
+        *io_k = k;
+    }
+}
+
+/* Wave L1 (L-C): In-place local k x k (k <= 16, stride 16) Cholesky factorization of symmetric lower triangle G_S + lam*I. */
+SCAR_M2E_FN int scar_core_biorth_local_chol_factor_f32(
+#ifdef __METAL_VERSION__
+    threadgroup float* L_k16,
+#else
+    float* L_k16,
+#endif
+    SCAR_M2E_U32 ke
+) {
+    if (ke == (SCAR_M2E_U32)0u || ke > (SCAR_M2E_U32)SCAR_BIORTH_LOCAL_K_MAX) return 0;
+    for (SCAR_M2E_U32 i = (SCAR_M2E_U32)0u; i < ke; ++i) {
+        SCAR_M2E_U32 ri = i * (SCAR_M2E_U32)SCAR_BIORTH_LOCAL_K_MAX;
+        for (SCAR_M2E_U32 j = (SCAR_M2E_U32)0u; j <= i; ++j) {
+            SCAR_M2E_U32 rj = j * (SCAR_M2E_U32)SCAR_BIORTH_LOCAL_K_MAX;
+            float s = L_k16[ri + j];
+            if (!scar_core_isfinite_f32(s)) return 0;
+            for (SCAR_M2E_U32 m = (SCAR_M2E_U32)0u; m < j; ++m) {
+                s -= L_k16[ri + m] * L_k16[rj + m];
+            }
+            if (i == j) {
+                if (!scar_core_isfinite_f32(s) || !(s > SCAR_BIORTH_CHOL_DIAG_SQ_MIN_F32)) return 0;
+                L_k16[ri + i] = SCAR_M2E_SQRTF(s);
+            } else {
+                float lv = s / L_k16[rj + j];
+                if (!scar_core_isfinite_f32(lv)) return 0;
+                L_k16[ri + j] = lv;
+            }
+        }
+    }
+    return 1;
+}
+
+/* Wave L1 (L-C): In-place local k x k (k <= 16) upper-triangular back-solve L^T w = y into yw_io
+ * (descending i = ke-1..0 reads y[i] once; shared by local_chol_solve and Step 5/7 adm_L_valid fast path; fail-closed on ke > 16). */
+SCAR_M2E_FN int scar_core_biorth_local_chol_backsolve_f32(
+#ifdef __METAL_VERSION__
+    threadgroup const float* L_k16,
+    threadgroup float*       yw_io,
+#else
+    const float* L_k16,
+    float*       yw_io,
+#endif
+    SCAR_M2E_U32 ke
+) {
+    if (ke == (SCAR_M2E_U32)0u) return 1;
+    if (ke > (SCAR_M2E_U32)SCAR_BIORTH_LOCAL_K_MAX) return 0;
+    for (SCAR_M2E_U32 ii = ke; ii > (SCAR_M2E_U32)0u; --ii) {
+        SCAR_M2E_U32 i = ii - (SCAR_M2E_U32)1u;
+        float s = yw_io[i];
+        if (!scar_core_isfinite_f32(s)) return 0;
+        for (SCAR_M2E_U32 m = i + (SCAR_M2E_U32)1u; m < ke; ++m) {
+            s -= L_k16[m * (SCAR_M2E_U32)SCAR_BIORTH_LOCAL_K_MAX + i] * yw_io[m];
+        }
+        float d = L_k16[i * (SCAR_M2E_U32)SCAR_BIORTH_LOCAL_K_MAX + i];
+        if (!scar_core_isfinite_f32(d) || !(d > SCAR_BIORTH_CHOL_DIAG_MIN_F32)) return 0;
+        float wi = s / d;
+        if (!scar_core_isfinite_f32(wi)) return 0;
+        yw_io[i] = wi;
+    }
+    return 1;
+}
+
+/* Wave L1 (L-C): In-place local k x k (k <= 16) Cholesky triangular solve: L y = g_rhs -> proj_sq = ||y||_2^2,
+ * optional in-place backward solve L^T w = y into yw_io (fail-closed on ke > 16; initializes *out_proj_sq = 0.0f). */
+SCAR_M2E_FN int scar_core_biorth_local_chol_solve_f32(
+#ifdef __METAL_VERSION__
+    threadgroup const float* L_k16,
+    threadgroup const float* g_rhs,
+    threadgroup float*       yw_io,
+#else
+    const float* L_k16,
+    const float* g_rhs,
+    float*       yw_io,
+#endif
+    SCAR_M2E_U32 ke,
+    int compute_w,
+    SCAR_M2E_THR_PTR(float) out_proj_sq
+) {
+    *out_proj_sq = 0.0f;
+    if (ke == (SCAR_M2E_U32)0u) return 1;
+    if (ke > (SCAR_M2E_U32)SCAR_BIORTH_LOCAL_K_MAX) return 0;
+    float proj = 0.0f;
+    for (SCAR_M2E_U32 i = (SCAR_M2E_U32)0u; i < ke; ++i) {
+        SCAR_M2E_U32 ri = i * (SCAR_M2E_U32)SCAR_BIORTH_LOCAL_K_MAX;
+        float s = g_rhs[i];
+        if (!scar_core_isfinite_f32(s)) return 0;
+        for (SCAR_M2E_U32 m = (SCAR_M2E_U32)0u; m < i; ++m) {
+            s -= L_k16[ri + m] * yw_io[m];
+        }
+        float d = L_k16[ri + i];
+        if (!scar_core_isfinite_f32(d) || !(d > SCAR_BIORTH_CHOL_DIAG_MIN_F32)) return 0;
+        float yi = s / d;
+        if (!scar_core_isfinite_f32(yi)) return 0;
+        yw_io[i] = yi;
+        proj += yi * yi;
+    }
+    if (scar_core_biorth_proj_sq_ok_f32(proj) == 0) return 0;
+    if (compute_w != 0 && scar_core_biorth_local_chol_backsolve_f32(L_k16, yw_io, ke) == 0) return 0;
+    *out_proj_sq = scar_core_clamp_unit_f32(proj);
+    return 1;
+}
+
+/* Wave L1 (L-C): In-place exact diagonal of (G_S + lam*I)^{-1} = ||L^{-1} e_j||_2^2 for j in [0..ke-1]
+ * (0 scratch arrays: iteration j only touches d_out[j..ke-1] disjoint from finalized d_out[0..j-1]; fail-closed on ke > 16). */
+SCAR_M2E_FN int scar_core_biorth_local_chol_inv_diag_f32(
+#ifdef __METAL_VERSION__
+    threadgroup const float* L_k16,
+    threadgroup float*       d_out,
+#else
+    const float* L_k16,
+    float*       d_out,
+#endif
+    SCAR_M2E_U32 ke
+) {
+    if (ke == (SCAR_M2E_U32)0u) return 1;
+    if (ke > (SCAR_M2E_U32)SCAR_BIORTH_LOCAL_K_MAX) return 0;
+    for (SCAR_M2E_U32 j = (SCAR_M2E_U32)0u; j < ke; ++j) {
+        float djj = 0.0f;
+        for (SCAR_M2E_U32 i = j; i < ke; ++i) {
+            SCAR_M2E_U32 ri = i * (SCAR_M2E_U32)SCAR_BIORTH_LOCAL_K_MAX;
+            float s = (i == j) ? 1.0f : 0.0f;
+            for (SCAR_M2E_U32 m = j; m < i; ++m) {
+                s -= L_k16[ri + m] * d_out[m];
+            }
+            float d = L_k16[ri + i];
+            if (!scar_core_isfinite_f32(d) || !(d > SCAR_BIORTH_CHOL_DIAG_MIN_F32)) return 0;
+            float ci = s / d;
+            if (!scar_core_isfinite_f32(ci)) return 0;
+            d_out[i] = ci;
+            djj += ci * ci;
+        }
+        if (!scar_core_isfinite_f32(djj) || !(djj > SCAR_BIORTH_CHOL_DIAG_SQ_MIN_F32)) return 0;
+        d_out[j] = djj;
+    }
+    return 1;
+}
+
+/* Wave L1 (L-C) R4: New-slot LOO uniqueness u_loo = clamp(sqrt(lam + r_perp_sq), 0, 1) (direct sqrt: monotonic across FLT_MAX, 0 div!). */
+SCAR_M2E_FN float scar_core_biorth_local_new_uloo_f32(float r_perp_sq, float lam) {
+    if (!scar_core_isfinite_f32(r_perp_sq) || !scar_core_isfinite_f32(lam) || !(lam > 0.0f)) return 0.0f;
+    float alpha = scar_core_clamp_unit_f32(r_perp_sq) + lam;
+    if (!scar_core_isfinite_f32(alpha) || !(alpha > SCAR_BIORTH_CHOL_DIAG_SQ_MIN_F32)) return 0.0f;
+    if (alpha >= 1.0f) return 1.0f;
+    return scar_core_clamp_unit_f32(SCAR_M2E_SQRTF(alpha));
+}
+
+/* Wave L1 (L-C): Strictly monotonic rank-1 bordered neighbor u_loo tightening (never inflates duplicates; fail-closed on extreme/NaN). */
+SCAR_M2E_FN float scar_core_biorth_local_tighten_uloo_f32(
+    float u_old,
+    float d_old,
+    float w_i,
+    float alpha
+) {
+    float uo = scar_core_clamp_unit_f32(u_old);
+    if (!scar_core_isfinite_f32(d_old) || !scar_core_isfinite_f32(w_i) || !scar_core_isfinite_f32(alpha) ||
+        !(d_old > SCAR_BIORTH_CHOL_DIAG_SQ_MIN_F32) || !(alpha > SCAR_BIORTH_CHOL_DIAG_SQ_MIN_F32)) {
+        return 0.0f;
+    }
+    float d_new = d_old + (w_i * w_i) / alpha;
+    if (!scar_core_isfinite_f32(d_new) || !(d_new > SCAR_BIORTH_CHOL_DIAG_SQ_MIN_F32)) return 0.0f;
+    float ut = scar_core_loo_uniqueness_f32(d_new);
+    return (ut < uo) ? ut : uo;
+}
+
+/* Wave L1 (L-C) R3: Exact zero-false-negative branch-and-bound predicate for Lazy Eviction Verification
+ * covering BOTH strict minima (cur_sc < sec_score -> max_sc >= min(sec_score, cand_score)) AND exact tied
+ * minima (cur_sc == sec_score < cand_score -> max_sc > cur_sc, defeating equal-salience & post-poison deadlocks). */
+SCAR_M2E_FN int scar_core_biorth_local_verify_worth_it_f32(
+    float u_loo,
+    float bsal,
+    float age_f,
+    float cand_score,
+    float sec_score
+) {
+    if (!scar_core_isfinite_f32(cand_score) || !scar_core_isfinite_f32(sec_score)) return 0;
+    float u = scar_core_clamp_unit_f32(u_loo);
+    if (!(u < 1.0f)) return 0;
+    float cur_sc = scar_core_biorth_slot_score_f32(u, bsal, age_f);
+    if (!(cur_sc < cand_score) || sec_score < cur_sc) return 0;
+    float max_sc = scar_core_biorth_slot_score_f32(1.0f, bsal, age_f);
+    if (sec_score == cur_sc) return (max_sc > cur_sc) ? 1 : 0;
+    float eff_t = (sec_score < cand_score) ? sec_score : cand_score;
+    return (max_sc >= eff_t) ? 1 : 0;
+}
+
+/* Wave L2 (L-A) DRY: Single-source .uscar v2 GPU/CPU bounds guard, exact E8 centroid cosine,
+ * top-m (<= 6) bucket insertion, and Tsallis-1.5 multi-probe bitmask (C11 / C++20 / CUDA / Metal MSL). */
+SCAR_M2E_FN int scar_core_uscar_range_ok_u64(
+    SCAR_M2E_U64 off,
+    SCAR_M2E_U64 len,
+    SCAR_M2E_U64 byte_len,
+    SCAR_M2E_U64 align_mask
+) {
+    if (off < (SCAR_M2E_U64)64ULL || (off & align_mask) != (SCAR_M2E_U64)0ULL) return 0;
+    if (off > byte_len || len > (byte_len - off)) return 0;
+    return 1;
+}
+
+SCAR_M2E_FN SCAR_M2E_U32 scar_core_uscar_e8_code_n2_u32(SCAR_M2E_U32 cd) {
+    if (cd == (SCAR_M2E_U32)0u) return (SCAR_M2E_U32)0u;
+    return (cd <= (SCAR_M2E_U32)240u) ? (SCAR_M2E_U32)8u : (SCAR_M2E_U32)18u;
+}
+
+SCAR_M2E_FN float scar_core_uscar_e8_cos_from_dot_f32(float dot_c, SCAR_M2E_U32 n2_int) {
+    if (n2_int == (SCAR_M2E_U32)0u || !scar_core_isfinite_f32(dot_c)) return -SCAR_M2E_FLT_MAX;
+    float c = dot_c / SCAR_M2E_SQRTF((float)n2_int);
+    return scar_core_isfinite_f32(c) ? c : -SCAR_M2E_FLT_MAX;
+}
+
+SCAR_M2E_FN void scar_core_uscar_bkt_topk_insert(
+    SCAR_M2E_THR_PTR(SCAR_M2E_U32) top_b,
+    SCAR_M2E_THR_PTR(float)        top_s,
+    SCAR_M2E_THR_PTR(SCAR_M2E_U32) io_k,
+    SCAR_M2E_U32                   cap,
+    SCAR_M2E_U32                   bkt_id,
+    float                          score
+) {
+    if (bkt_id == (SCAR_M2E_U32)0xFFFFFFFFu || !scar_core_isfinite_f32(score) || cap == (SCAR_M2E_U32)0u) return;
+    if (cap > (SCAR_M2E_U32)SCAR_USCAR_TOP_M_MAX) cap = (SCAR_M2E_U32)SCAR_USCAR_TOP_M_MAX;
+    SCAR_M2E_U32 k = *io_k;
+    if (k > cap) k = cap;
+    SCAR_M2E_U32 pos = k;
+    while (pos > (SCAR_M2E_U32)0u) {
+        float prev_s = top_s[pos - (SCAR_M2E_U32)1u];
+        SCAR_M2E_U32 prev_b = top_b[pos - (SCAR_M2E_U32)1u];
+        if (score > prev_s || (score == prev_s && bkt_id < prev_b)) {
+            if (pos < cap) {
+                top_s[pos] = prev_s;
+                top_b[pos] = prev_b;
+            }
+            pos--;
+        } else {
+            break;
+        }
+    }
+    if (pos < cap) {
+        top_s[pos] = score;
+        top_b[pos] = bkt_id;
+        if (k < cap) *io_k = k + (SCAR_M2E_U32)1u;
+    }
+}
+
+SCAR_M2E_FN SCAR_M2E_U32 scar_core_uscar_bkt_tsallis_mask_u32(
+    SCAR_M2E_THR_PTR(const float) top_s,
+    SCAR_M2E_U32                  k
+) {
+    if (k == (SCAR_M2E_U32)0u) return (SCAR_M2E_U32)0u;
+    if (k > (SCAR_M2E_U32)SCAR_USCAR_TOP_M_MAX) k = (SCAR_M2E_U32)SCAR_USCAR_TOP_M_MAX;
+    if (k == (SCAR_M2E_U32)1u) return (SCAR_M2E_U32)1u;
+    float z[SCAR_USCAR_TOP_M_MAX];
+    float p[SCAR_USCAR_TOP_M_MAX];
+    for (SCAR_M2E_U32 i = (SCAR_M2E_U32)0u; i < k; ++i) {
+        z[i] = SCAR_USCAR_BKT_TSALLIS_BETA_F32 * scar_core_sanitize_f32(top_s[i]);
+        p[i] = 0.0f;
+    }
+    scar_core_tsallis15_probs_small_f32(z, p, (int)k);
+    SCAR_M2E_U32 mask = (SCAR_M2E_U32)1u; /* Top-1 always probed */
+    for (SCAR_M2E_U32 i = (SCAR_M2E_U32)1u; i < k; ++i) {
+        if (p[i] > 0.0f) mask |= ((SCAR_M2E_U32)1u << i);
+    }
+    return mask;
 }
 
 /* Wave 2J-1b DRY: Exact 1-pass closed-form Tsallis-1.5 pre-cap_gain epistemic vacuum helpers (28x cheaper than a 2nd bisection!).
@@ -3224,15 +3496,6 @@ SCAR_M2E_FN float scar_core_walsh_sign5_f32(SCAR_M2E_U32 c) {
 
 SCAR_M2E_FN float scar_core_walsh_sign6_f32(SCAR_M2E_U32 c) {
     return scar_core_walsh_mask8_f32(c, (SCAR_M2E_U32)0x44u);
-}
-
-/* Wave 2K-1 DRY: Fail-closed single-key squared projection bound for !ginv_ok Biorth admission fallback.
- * Poisons NaN/+-Inf or |g| >= 1.0f to 1.0f (r_perp_sq == 0.0f fail-closed); otherwise returns g^2 in [+0.0f, 1.0f). */
-SCAR_M2E_FN float scar_core_biorth_fallback_g2_f32(float g_val) {
-    if (!scar_core_isfinite_f32(g_val) || g_val <= -1.0f || g_val >= 1.0f) return 1.0f;
-    float g2 = g_val * g_val;
-    if (!scar_core_isfinite_f32(g2) || g2 >= 1.0f) return 1.0f;
-    return (g2 > 0.0f) ? g2 : 0.0f;
 }
 
 /* Wave 2D-3 DRY: Overflow-free Component-7 exact top-8 cap margin m_8 = top1 - mean(top1..top_k) (k <= 8)

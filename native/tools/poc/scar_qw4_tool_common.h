@@ -81,12 +81,14 @@ static inline uint32_t scar_qw4_tool_effective_ring_len(const ScarQw4ToolOpts* o
 static inline void scar_qw4_tool_opts_init(ScarQw4ToolOpts* o) {
     memset(o, 0, sizeof(*o));
     scar_qw4_default_engine_config(&o->cfg);
-    /* Single-source CLI defaults (Wave S2 B6.1): fast header/Law-1 open (full multi-GB payload CRC opt-in via
-     * --verify-crc), high-horizon 2^E FP16 + Elastic SCache (proven live to rescue 2.6K NIAH & save -15.7 MB state),
-     * and decoupled <think> MDL cycle brake ON by default (library scar_qw4_default_engine_config remains untouched!). */
+    /* Single-source CLI defaults (Wave S2 B6.1 + Wave L3): fast header/Law-1 open (full multi-GB payload CRC opt-in
+     * via --verify-crc), high-horizon 2^E FP16 + Elastic SCache + 1024-slot (kb=2x512) / 0.99995 decay (proven 4/4
+     * 100% PASS on 8K/16K/32K+ at 115 MiB O(1) state, 0 swaps) and decoupled <think> MDL cycle brake ON by default
+     * (library scar_qw4_default_engine_config remains untouched!). */
     o->cfg.verify_crc         = 0;
     o->cfg.ring_len           = SCAR_QW4_DEFAULT_CLI_RING_LEN;
     o->cfg.biorth_slots       = SCAR_QW4_DEFAULT_CLI_BIORTH_SLOTS;
+    o->cfg.sal_decay          = SCAR_QW4_DEFAULT_CLI_SAL_DECAY_F32;
     o->cfg.ring_fp16          = 1;
     o->cfg.biorth_fp16        = 1;
     o->cfg.ring_elastic       = 1;
@@ -364,6 +366,35 @@ static inline void scar_qw4_tool_close_engine(ScarQw4ToolEngine* te) {
     memset(te, 0, sizeof(*te));
 }
 
+/* Wave L2 (R2) DRY: Single-source SCARQW41 regular-file header verifier returning d_model (shared by --uscar-create & ephemeral .uscar). */
+static inline int scar_qw4_tool_read_model_d_model(
+    const char* prog_tag,
+    const char* model_path,
+    uint32_t* out_d_model
+) {
+    const char* tag = (prog_tag != NULL) ? prog_tag : "scar-qw4";
+    if (out_d_model != NULL) *out_d_model = 0u;
+    if (model_path == NULL || model_path[0] == '\0' || out_d_model == NULL) return -1;
+    uint64_t msz64 = 0ULL;
+    int mfd = scar_open_regular_fd(model_path, 0, &msz64);
+    if (mfd < 0 || msz64 < (uint64_t)sizeof(ScarQw4HeaderV1)) {
+        if (mfd >= 0) close(mfd);
+        fprintf(stderr, "%s failed to read SCARQW41 header from '%s'\n", tag, model_path);
+        return -1;
+    }
+    ScarQw4HeaderV1 mhdr;
+    int hrc = scar_read_exact_fd(mfd, &mhdr, sizeof(mhdr));
+    close(mfd);
+    if (hrc != 0 || memcmp(mhdr.magic, SCAR_QW4_MAGIC, 8u) != 0 || mhdr.version != SCAR_QW4_VERSION ||
+        mhdr.d_model < 64u || (mhdr.d_model & 63u) != 0u || mhdr.d_model > SCAR_QW4_MAX_DIM ||
+        scar_crc32_compute(&mhdr, offsetof(ScarQw4HeaderV1, hdr_crc32), 0u) != mhdr.hdr_crc32) {
+        fprintf(stderr, "%s invalid SCARQW41 header in '%s'\n", tag, model_path);
+        return -1;
+    }
+    *out_d_model = mhdr.d_model;
+    return 0;
+}
+
 static inline int scar_qw4_tool_open_engine(
     const char* prog_tag,
     const ScarQw4ToolOpts* o,
@@ -442,7 +473,7 @@ static inline int scar_qw4_tool_open_engine(
         return -1;
     }
 
-    /* Wave D1: Law-10 fail-closed --uscar-create (reads model d_model, rejects symlinks, O_EXCL create on ENOENT) */
+    /* Wave D1 / Wave L2 (L-A/R2): Law-10 fail-closed --uscar-create (reads model d_model, rejects symlinks, O_EXCL create on ENOENT) */
     if (o->uscar_create) {
         if (o->uscar_path == NULL || o->uscar_path[0] == '\0') {
             fprintf(stderr, "%s --uscar-create requires --uscar <path>\n", prog_tag);
@@ -452,33 +483,21 @@ static inline int scar_qw4_tool_open_engine(
             fprintf(stderr, "%s --uscar-create requires --model <path>\n", prog_tag);
             return -1;
         }
-        uint64_t msz64 = 0ULL;
-        int mfd = scar_open_regular_fd(o->model_path, 0, &msz64);
-        if (mfd < 0 || msz64 < (uint64_t)sizeof(ScarQw4HeaderV1)) {
-            if (mfd >= 0) close(mfd);
-            fprintf(stderr, "%s --uscar-create failed to read SCARQW41 header from '%s'\n", prog_tag, o->model_path);
-            return -1;
-        }
-        ScarQw4HeaderV1 mhdr;
-        int hrc = scar_read_exact_fd(mfd, &mhdr, sizeof(mhdr));
-        close(mfd);
-        if (hrc != 0 || memcmp(mhdr.magic, SCAR_QW4_MAGIC, 8u) != 0 || mhdr.version != SCAR_QW4_VERSION ||
-            mhdr.d_model < 64u || (mhdr.d_model & 63u) != 0u || mhdr.d_model > SCAR_QW4_MAX_DIM ||
-            scar_crc32_compute(&mhdr, offsetof(ScarQw4HeaderV1, hdr_crc32), 0u) != mhdr.hdr_crc32) {
-            fprintf(stderr, "%s --uscar-create: invalid SCARQW41 header in '%s'\n", prog_tag, o->model_path);
+        uint32_t model_d = 0u;
+        if (scar_qw4_tool_read_model_d_model(prog_tag, o->model_path, &model_d) != 0) {
             return -1;
         }
         int vrc = uscar_v2_verify_or_create_for_dim(
-            o->uscar_path, mhdr.d_model, mhdr.d_model,
+            o->uscar_path, model_d, model_d,
             16u, 16u, SCAR_QW4_USCAR_DEFAULT_RANK, 1, 1);
         if (vrc == -4) {
             fprintf(stderr, "%s --uscar-create: existing '%s' has mismatched d_world/d_bus (expected %u)\n",
-                    prog_tag, o->uscar_path, mhdr.d_model);
+                    prog_tag, o->uscar_path, model_d);
             return -1;
         }
         if (vrc != 0) {
             fprintf(stderr, "%s --uscar-create failed to verify/create regular .uscar v2 '%s' (d=%u)\n",
-                    prog_tag, o->uscar_path, mhdr.d_model);
+                    prog_tag, o->uscar_path, model_d);
             return -1;
         }
     }
@@ -986,7 +1005,7 @@ static inline void scar_qw4_tool_print_common_opts(FILE* fp) {
         "  --disk-cache-entries <N>  Max persisted disk prefix entries in [0..64] (default: 16)\n"
         "  --disk-cache-mb <N>       Max persisted disk prefix bytes in MiB [0..16384] (default: 4096)\n"
         "  --prefix-stride <N>       Disk-only intermediate prefix checkpoint stride (0=off, default: 4096)\n"
-        "  --ring-len <4..2048>      SCache SlidingRing capacity (default: 512 single, 1280 multi-bank)\n"
+        "  --ring-len <4..2048>      SCache SlidingRing capacity (default: %u single, %u multi-bank)\n"
         "  --ring-profile <mode>     ScarRingBank profile: single|think|agent|agent-pro (default: single in infer, think in serve)\n"
         "  --ring-fp16               Store SCache Ring K/V in 2^E-equilibrated FP16 (-50%% ring RAM/BW, default)\n"
         "  --no-ring-fp16            Store SCache Ring K/V in FP32\n"
@@ -994,10 +1013,10 @@ static inline void scar_qw4_tool_print_common_opts(FILE* fp) {
         "  --no-biorth-fp16          Store SCache Biorth K/V in FP32\n"
         "  --ring-elastic            Enable 2-Zone Elastic Bank-0 + EPHEMERAL ThinkRing (cap>=16) retention (default)\n"
         "  --no-ring-elastic         Use strict FIFO SlidingRing eviction\n"
-        "  --biorth-slots <4..8192>  Per-KV-head BiorthogonalDualWheel total slots (default: 256)\n"
-        "  --biorth-buckets <1..128> Power-of-2 Walsh-Rademacher Biorth buckets (auto-derived when >64 slots)\n"
+        "  --biorth-slots <4..8192>  Per-KV-head BiorthogonalDualWheel total slots (default: %u)\n"
+        "  --biorth-buckets <1..128> Power-of-2 Walsh-Rademacher Biorth buckets (auto-derived when >%u slots)\n"
         "  --sink-len <0..8>         Pinned attention sink slots (default: 4)\n"
-        "  --sal-decay <f32>         Biorth/Ring salience decay in [0.9,0.99999] (default: 0.9995)\n"
+        "  --sal-decay <f32>         Biorth/Ring salience decay in [0.9,0.99999] (default: %.5g)\n"
         "  --surp-thresh <f32>       Biorth admission surprise threshold in [0,1] (default: 0.05)\n"
         "  --temp <f32>              Non-negative Tsallis-1.5 temperature (0 => inv_temp=16, default: 1.0)\n"
         "  --auto-cap-gain <0..4>    Zero-Sync m_8 adaptive cap gain (default: 0.0)\n"
@@ -1016,6 +1035,11 @@ static inline void scar_qw4_tool_print_common_opts(FILE* fp) {
         "  --verify-crc              Verify full multi-GB payload CRC32 at open (opt-in; Law-1 always on)\n"
         "  --no-verify-crc           Skip full payload CRC32 at open (default; Law-1 checks remain)\n"
         "  --self-test               Run deterministic synthetic end-to-end verification\n",
+        (unsigned)SCAR_QW4_DEFAULT_CLI_RING_LEN,
+        (unsigned)SCAR_QW4_DEFAULT_CLI_MULTI_BANK_RING_LEN,
+        (unsigned)SCAR_QW4_DEFAULT_CLI_BIORTH_SLOTS,
+        (unsigned)SCAR_QW4_MAX_BIORTH_BUCKET_SLOTS,
+        (double)SCAR_QW4_DEFAULT_CLI_SAL_DECAY_F32,
         (unsigned)SCAR_QW4_DEFAULT_SERVE_THINK_BUDGET
     );
 }
@@ -1357,6 +1381,67 @@ static inline int scar_qw4_tool_generate_loop(
     return rc;
 }
 
+/* Wave L2 (L-A/R2) DRY: Shared mid-prefill Biorth -> .uscar v2 stride hook context & callback
+ * used by scar_qw4_infer.c (cached + uncached prefill --auto-rrr) and scar_qw4_agent_gates.c (--auto-rrr). */
+typedef struct {
+    ScarQw4PrefixCache* cache_opt;
+    const char*         log_tag_opt;
+} ScarQw4ToolPrefillRrrCtx;
+
+static inline int scar_qw4_tool_prefill_rrr_hook(
+    const ScarQw4BackendOps* ops,
+    uint32_t tokens_prefilled,
+    void* user_ctx
+) {
+    ScarQw4ToolPrefillRrrCtx* rctx = (ScarQw4ToolPrefillRrrCtx*)user_ctx;
+    uint32_t obs = 0u;
+    uint64_t h   = 0ULL;
+    int drc = scar_qw4_tool_run_auto_rrr_drain(
+        ops, (rctx != NULL) ? rctx->cache_opt : NULL, NULL, 0, &obs, &h, NULL);
+    if (drc < 0) return -1;
+    if (drc > 0 && rctx != NULL && rctx->log_tag_opt != NULL) {
+        printf("%s auto_rrr_prefill_drain tok=%u hash=0x%016llx obs=%u\n",
+               rctx->log_tag_opt, tokens_prefilled, (unsigned long long)h, obs);
+        (void)fflush(stdout);
+    }
+    return 0;
+}
+
+/* Wave L2 (L-A/R2) DRY: Creates an isolated O_EXCL ephemeral 32x8 .uscar v2 store matching model_path's d_model.
+ * Law-10 anti-clobber: NEVER unlinks a pre-existing path; retries unique suffixes with ENOENT + O_EXCL.
+ * (top_m_buckets is upgraded to SCAR_USCAR_TOP_M_MAX=6 on the first drain mint inside scar_qw4_drain_biorth_ring_to_uscar.) */
+static inline int scar_qw4_tool_create_ephemeral_uscar_for_model(
+    const char* prog_tag,
+    const char* model_path,
+    const char* tag_prefix,
+    uint32_t nonce,
+    char* out_path,
+    size_t out_cap
+) {
+    const char* tag = (prog_tag != NULL) ? prog_tag : "scar-qw4";
+    if (model_path == NULL || tag_prefix == NULL || out_path == NULL || out_cap < 32u) return -1;
+    out_path[0] = '\0';
+    uint32_t model_d = 0u;
+    if (scar_qw4_tool_read_model_d_model(tag, model_path, &model_d) != 0) {
+        return -1;
+    }
+    for (uint32_t attempt = 0u; attempt < 32u; ++attempt) {
+        if (scar_fmt_tmp_path(out_path, out_cap, "%s_%lu_%u_%u.uscar",
+                              tag_prefix, (unsigned long)getpid(), nonce, attempt) != 0) {
+            out_path[0] = '\0';
+            return -1;
+        }
+        if (!scar_file_is_absent_enoent(out_path)) continue;
+        if (uscar_v2_create_file_excl(out_path, model_d, model_d,
+                                      32u, 8u, (uint16_t)SCAR_QW4_USCAR_DEFAULT_RANK, NULL, NULL) == 0) {
+            return 0;
+        }
+    }
+    fprintf(stderr, "%s failed creating ephemeral O_EXCL .uscar v2 for '%s'\n", tag, model_path);
+    out_path[0] = '\0';
+    return -1;
+}
+
 /* Backend-agnostic Daily Agentic Intelligence Gate Suite (implemented in tools/poc/scar_qw4_agent_gates.c). */
 typedef struct {
     const char* selector;       /* "core", "long", "all", or "G01".."G10" / full gate ID */
@@ -1367,6 +1452,7 @@ typedef struct {
     uint32_t    seed;           /* 0 = deterministic regression baseline; >0 = permutation seed */
     int         think_cycle_brake;
     int         verbose;
+    int         auto_rrr_drain; /* Wave L2 (L-A): mid-prefill RRR drain + per-gate GDPR wipe isolation */
     float       base_inv_temp;
     float       base_vacuum_kappa;
     float       base_anti_loop;

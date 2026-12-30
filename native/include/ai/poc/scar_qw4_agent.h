@@ -364,9 +364,31 @@ uint32_t scar_qw4_prefix_cache_find_longest(
     size_t* out_snap_len
 );
 
+/* Wave L2 (L-A): Optional chunked mid-prefill hook invoked every hook_stride tokens (and at pre_end when
+ * pre_end >= hook_stride) BEFORE PrefixCache snapshot capture (e.g., Biorth -> .uscar v2 RRR drain). */
+typedef int (*ScarQw4PrefillStrideHookFn)(
+    const ScarQw4BackendOps* ops,
+    uint32_t tokens_prefilled,
+    void* user_ctx
+);
+
+int scar_qw4_cached_prefill_routed_ex(
+    const ScarQw4BackendOps* ops,
+    ScarQw4PrefixCache* cache_opt,
+    const uint32_t* tokens,
+    const uint8_t* route_ids_opt,
+    const uint32_t* route_tags_opt,
+    uint32_t n_tokens,
+    uint32_t sys_prefix_len_opt,
+    uint32_t save_prefix_len_opt,
+    uint32_t hook_stride_opt,
+    ScarQw4PrefillStrideHookFn hook_fn_opt,
+    void* hook_ctx_opt,
+    ScarQw4PrefillResult* out_res
+);
+
 /* Wave 2D-1/2D-2: Single-source cached prefill pipeline with optional per-token ScarRingBank routing & artifact tags.
- * Splits contiguous same-(bank, tag) runs into ops->prefill_tokens and applies CLEAR_BEFORE / SUPERSEDE_BEFORE /
- * write_tag boundaries uniformly for both intermediate runs and the final token (n_tokens - 1). */
+ * Delegates to scar_qw4_cached_prefill_routed_ex(..., 0u, NULL, NULL, out_res). */
 int scar_qw4_cached_prefill_routed(
     const ScarQw4BackendOps* ops,
     ScarQw4PrefixCache* cache_opt,

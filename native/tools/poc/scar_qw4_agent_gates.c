@@ -1373,8 +1373,16 @@ static int ag_execute_chat_turn(
 
     ScarQw4PrefillResult pf;
     memset(&pf, 0, sizeof(pf));
-    if (scar_qw4_cached_prefill_routed(
-            ops, NULL, prep.ptoks, prep.route_ids, prep.route_tags, (uint32_t)prep.n_toks, 0u, 0u, &pf) != 0) {
+    ScarQw4ToolPrefillRrrCtx rrr_ctx;
+    memset(&rrr_ctx, 0, sizeof(rrr_ctx));
+    rrr_ctx.log_tag_opt = (opts->verbose != 0) ? "         [auto-rrr]" : NULL;
+    const int use_mid_rrr = (opts->auto_rrr_drain != 0 && info->has_uscar != 0u && ops->uscar_drain_biorth != NULL) ? 1 : 0;
+    if (scar_qw4_cached_prefill_routed_ex(
+            ops, NULL, prep.ptoks, prep.route_ids, prep.route_tags, (uint32_t)prep.n_toks, 0u, 0u,
+            use_mid_rrr ? SCAR_QW4_AUTO_RRR_PREFILL_STRIDE : 0u,
+            use_mid_rrr ? scar_qw4_tool_prefill_rrr_hook : NULL,
+            use_mid_rrr ? &rrr_ctx : NULL,
+            &pf) != 0) {
         scar_qw4_tool_prepared_chat_prompt_free(&prep);
         return -1;
     }
@@ -1556,6 +1564,22 @@ cleanup:
     (void)ops->reset_state(ops->ctx);
     (void)ops->clear_recent_tokens(ops->ctx);
     return rc;
+}
+
+/* Wave L2 (L-A): Wipes all 64 auto-RRR drain hashes on ephemeral .uscar v2 so every gate & epistemic probe
+ * executes in strict isolation with zero cross-gate cartridge leakage (fail-closed: asserts active_cartridges==0). */
+static int ag_wipe_ephemeral_auto_rrr_uscar(const ScarQw4BackendOps* ops, const ScarQw4ModelInfo* info) {
+    if (ops == NULL || info == NULL || info->has_uscar == 0u) return 0;
+    if (ops->gdpr_wipe_0x00 == NULL || ops->uscar_get_stats == NULL) return -1;
+    UScarStatsV2 us;
+    if (ops->uscar_get_stats(ops->ctx, &us) != 0) return -1;
+    for (uint32_t h = 0u; h < SCAR_QW4_RRR_DRAIN_RING_HASHES && us.active_cartridges > 0u; ++h) {
+        if (ops->gdpr_wipe_0x00(ops->ctx, SCAR_QW4_RRR_DRAIN_HASH_BASE + (uint64_t)h) == 0 &&
+            ops->uscar_get_stats(ops->ctx, &us) != 0) {
+            return -1;
+        }
+    }
+    return (us.active_cartridges == 0u) ? 0 : -1;
 }
 
 /* ============================================================================
@@ -1881,11 +1905,11 @@ int scar_qw4_run_agent_gates(
         if (ops->uscar_get_stats(ops->ctx, &us) == 0) uscar_active_slots = us.active_cartridges;
     }
     printf("[agent-gates] selector=%s backend=%s profile=%s ring=%u banks=%u kb=%u rf16=%u bf16=%u el=%u "
-           "engram=%u/%u uscar=%u(active=%u) inv_temp=%.2f vac_kappa=%.3f think_budget=%u spec=%u long_toks=%u seed=%u\n",
+           "engram=%u/%u uscar=%u(active=%u) auto_rrr=%d inv_temp=%.2f vac_kappa=%.3f think_budget=%u spec=%u long_toks=%u seed=%u\n",
            opts->selector, ops->backend_name ? ops->backend_name : "unknown", prof_name,
            total_ring_len, info->num_ring_banks, info->biorth_buckets, info->ring_fp16, info->biorth_fp16,
            info->ring_elastic, info->has_engram, info->expects_engram, info->has_uscar, uscar_active_slots,
-           (double)opts->base_inv_temp, (double)opts->base_vacuum_kappa,
+           opts->auto_rrr_drain, (double)opts->base_inv_temp, (double)opts->base_vacuum_kappa,
            opts->think_budget, opts->spec_draft, long_toks, opts->seed);
     if (info->expects_engram != 0u && info->has_engram == 0u) {
         printf("[agent-gates] WARNING: Layer-1 PLE/Engram missing (--engram not supplied); observer fidelity degraded!\n");
@@ -1903,6 +1927,11 @@ int scar_qw4_run_agent_gates(
     for (uint32_t gi = 0u; gi < (uint32_t)AG_ID_COUNT; ++gi) {
         const AgGateMeta* meta = &k_ag_gates[gi];
         if (!ag_match_selector(opts->selector, meta)) continue;
+
+        if (opts->auto_rrr_drain != 0 && ag_wipe_ephemeral_auto_rrr_uscar(ops, info) != 0) {
+            fprintf(stderr, "[agent-gates] ERROR: failed isolating ephemeral .uscar v2 before %s\n", meta->full_id);
+            return 1;
+        }
 
         const uint32_t gate_max_toks = (opts->max_tokens_ovr > 0u) ? opts->max_tokens_ovr : meta->default_max_tokens;
         ScarQw4ChatRequest req;
@@ -2081,6 +2110,13 @@ int scar_qw4_run_agent_gates(
         (void)fflush(stdout);
 
         if (meta->id == AG_ID_G08) {
+            if (opts->auto_rrr_drain != 0 && ag_wipe_ephemeral_auto_rrr_uscar(ops, info) != 0) {
+                scar_qw4_parsed_output_free(&parsed_t2);
+                scar_qw4_parsed_output_free(&parsed);
+                scar_qw4_chat_request_free(&req);
+                fprintf(stderr, "[agent-gates] ERROR: failed isolating ephemeral .uscar v2 before G08 probe\n");
+                return 1;
+            }
             ScarQw4StepMetrics mg, mu;
             int ax_g = 0, ax_u = 0;
             const int rc_g = ag_epistemic_forced_stem_probe(ops, info, opts, k_ag_g08_docs_neutral,
@@ -2484,8 +2520,49 @@ int scar_qw4_agent_gates_selftest(void) {
         if (!s_ok) goto cleanup;
     }
 
+    /* Smoke test 3 (Wave L2 L-A): Ephemeral O_EXCL .uscar v2 + --auto-rrr mid-prefill drain + cross-gate GDPR wipe isolation */
+    {
+        char p_ephem[512];
+        if (scar_qw4_tool_create_ephemeral_uscar_for_model(
+                "[agent-gates --self-test]", p_model, "scar_qw4_ag_st_rrr", 7u, p_ephem, sizeof(p_ephem)) != 0) {
+            goto cleanup;
+        }
+        ScarQw4EngineConfig rcfg;
+        scar_qw4_default_engine_config(&rcfg);
+        rcfg.ring_len = 64u; rcfg.biorth_slots = 16u; rcfg.biorth_buckets = 1u; rcfg.sink_len = 2u;
+        rcfg.ring_fp16 = 1; rcfg.biorth_fp16 = 1; rcfg.ring_elastic = 1;
+        rcfg.inv_temp = scar_qw4_map_temp_to_tsallis_inv_temp(0.0f);
+        int r_ok = 0;
+        if (scar_qw4_apply_ring_profile(&rcfg, SCAR_QW4_RING_PROFILE_AGENT_PRO) == 0) {
+            ScarQw4CpuEngine* rcpu = NULL;
+            if (scar_qw4_cpu_open(p_model, NULL, p_bpe, p_ephem, &rcfg, &rcpu) == 0) {
+                ScarQw4BackendOps rops;
+                ScarQw4ModelInfo  rinfo;
+                memset(&rinfo, 0, sizeof(rinfo));
+                if (scar_qw4_backend_init_cpu(rcpu, &rops) == 0 && rops.get_info(rops.ctx, &rinfo) == 0 &&
+                    rinfo.has_uscar != 0u) {
+                    ScarQw4AgentGatesOpts ropts;
+                    memset(&ropts, 0, sizeof(ropts));
+                    ropts.selector = "G10"; ropts.long_tokens = 2560u; ropts.max_tokens_ovr = 6u;
+                    ropts.think_budget = 2u; ropts.think_cycle_brake = 1; ropts.auto_rrr_drain = 1;
+                    ropts.base_inv_temp = rcfg.inv_temp;
+                    if (scar_qw4_run_agent_gates(&rops, &rinfo, &ropts) == 0 &&
+                        ag_wipe_ephemeral_auto_rrr_uscar(&rops, &rinfo) == 0) {
+                        r_ok = 1;
+                    }
+                }
+                scar_qw4_cpu_close(rcpu);
+            }
+        }
+        (void)unlink(p_ephem);
+        if (!r_ok) {
+            fprintf(stderr, "[agent-gates --self-test] FAIL: Wave L2 --auto-rrr ephemeral .uscar v2 smoke test failed\n");
+            goto cleanup;
+        }
+    }
+
     ok = 1;
-    printf("[scar-qw4-agent-gates --self-test] PASS (10/10 rubrics + agent-pro SUPERSEDE/DIAG/GOAL + single + determinism + 0xFFFFFFFF vacuum + delta_bytes=0)\n");
+    printf("[scar-qw4-agent-gates --self-test] PASS (10/10 rubrics + agent-pro SUPERSEDE/DIAG/GOAL + single + auto-RRR ephemeral .uscar + determinism + 0xFFFFFFFF vacuum + delta_bytes=0)\n");
 
 cleanup:
     (void)unlink(p_model);

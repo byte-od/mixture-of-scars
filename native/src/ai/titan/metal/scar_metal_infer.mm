@@ -156,6 +156,7 @@ struct ScarMetalEngine {
     UScarHeaderV2       uscar_hdr;
     UScarHeaderV2       uscar_verified_hdr;
     int                 uscar_verified_valid      = 0;
+    uint32_t            uscar_verified_meta_crc32 = 0u;
     uint64_t            uscar_verified_ino        = 0;
     size_t              uscar_verified_size       = 0;
     int64_t             uscar_verified_mtime_sec  = 0;
@@ -770,8 +771,12 @@ static inline void capture_uscar_verified_state(
 ) {
     eng->uscar_hdr = hdr;
     eng->uscar_verified_hdr = hdr;
-    if (have_stat && ust != nullptr && ust->st_size >= 0) {
+    const uint8_t* ubase = static_cast<const uint8_t*>(eng->uscar_zc.mmap_ptr);
+    uint32_t mcrc = 0u;
+    if (have_stat && ust != nullptr && ust->st_size >= 0 && ubase != nullptr &&
+        uscar_v2_compute_struct_meta_crc(ubase, eng->uscar_zc.file_len, &hdr, &mcrc) == 0) {
         eng->uscar_verified_valid      = 1;
+        eng->uscar_verified_meta_crc32 = mcrc;
         eng->uscar_verified_ino        = (uint64_t)ust->st_ino;
         eng->uscar_verified_size       = (size_t)ust->st_size;
         eng->uscar_verified_mtime_sec  = (int64_t)ust->st_mtimespec.tv_sec;
@@ -779,7 +784,8 @@ static inline void capture_uscar_verified_state(
         eng->uscar_verified_ctime_sec  = (int64_t)ust->st_ctimespec.tv_sec;
         eng->uscar_verified_ctime_nsec = (int64_t)ust->st_ctimespec.tv_nsec;
     } else {
-        eng->uscar_verified_valid = 0;
+        eng->uscar_verified_valid      = 0;
+        eng->uscar_verified_meta_crc32 = 0u;
     }
 }
 
@@ -801,13 +807,13 @@ static bool refresh_live_uscar_header(ScarMetalEngine* eng) {
     }
     const uint8_t* ubase = static_cast<const uint8_t*>(eng->uscar_zc.mmap_ptr);
     UScarHeaderV2 live_hdr;
-    /* Law-1 zero-trust verification:
+    /* Law-1 zero-trust verification (unified O(active) meta+active-slot CRC32 with PoC Metal):
      * 1. Always verify 64B header magic/version/hdr_crc32 & dims (< 0.5 us).
      * 2. If num_cartridges == 0u, Metal never binds/reads payload bytes.
      * 3. If num_cartridges > 0u and fstat (ino, size, mtime, ctime) + 64B header match our last
-     *    full-bytes structural verification, verify the FULL payload CRC32 via ARMv8 hardware
-     *    __crc32d (~25 GB/s -> ~1 ms for 29 MB!) to catch even raw un-msynced MAP_SHARED
-     *    payload-only byte tampering fail-closed while skipping redundant qsort/slot-scan/isfinite!
+     *    full-bytes verification, verify O(active) uscar_v2_compute_struct_meta_crc (covering
+     *    dir[], metas[], centroid_e8, self_gain/slot_meta_ids, active poles/duals & active slot_crc32)
+     *    so live un-msynced MAP_SHARED tampering is caught fail-closed without scanning idle payload bytes.
      * 4. On ANY live RRR mint, GDPR 0x00 wipe, or header/stat change, run full uscar_v2_verify_full_bytes. */
     if (uscar_v2_verify_header_crc_bytes(ubase, eng->uscar_zc.file_len, &live_hdr) != 0 ||
         live_hdr.d_world != eng->cfg.d_world ||
@@ -828,8 +834,9 @@ static bool refresh_live_uscar_header(ScarMetalEngine* eng) {
         (int64_t)ust.st_mtimespec.tv_nsec == eng->uscar_verified_mtime_nsec &&
         (int64_t)ust.st_ctimespec.tv_sec == eng->uscar_verified_ctime_sec &&
         (int64_t)ust.st_ctimespec.tv_nsec == eng->uscar_verified_ctime_nsec) {
-        uint32_t live_pcrc = scar_crc32_compute(ubase + 64u, eng->uscar_zc.file_len - 64u, 0u);
-        if (live_pcrc == live_hdr.payload_crc32) {
+        uint32_t live_mcrc = 0u;
+        if (uscar_v2_compute_struct_meta_crc(ubase, eng->uscar_zc.file_len, &live_hdr, &live_mcrc) == 0 &&
+            live_mcrc == eng->uscar_verified_meta_crc32) {
             eng->uscar_hdr = live_hdr;
             return true;
         }
@@ -1523,12 +1530,14 @@ static void encode_sequence_window(
     uint32_t raw_bb = state->biorth_buckets;
     bp.biorth_slots             = state->biorth_slots;
     bp.biorth_buckets           = (raw_bb > 0u && state->biorth_slots >= raw_bb) ? raw_bb : 1u;
-    const bool uscar_active     = live_uscar_valid && (eng->uscar_hdr.num_cartridges > 0u);
+    const NSUInteger bus_tg = scar_metal_clamped_tg_256_prefer_simd32(eng->pso_scache_bus_scan);
+    const bool uscar_active = live_uscar_valid && (eng->uscar_hdr.num_cartridges > 0u) && (bus_tg >= 32u);
     bp.has_uscar                = uscar_active ? 1u : 0u;
     bp.uscar_num_buckets        = uscar_active ? eng->uscar_hdr.num_buckets : 0u;
     bp.uscar_max_leaf_cap       = uscar_active ? eng->uscar_hdr.max_leaf_cap : 0u;
     bp.uscar_num_cartridges     = uscar_active ? eng->uscar_hdr.num_cartridges : 0u;
     bp.uscar_top_m              = uscar_active ? eng->uscar_hdr.top_m_buckets : 0u;
+    bp.uscar_byte_len           = uscar_active ? (uint64_t)eng->uscar_zc.file_len : 0ULL;
     bp.s1_g0_theta              = c.s1_g0_theta;
     bp.s2_surprise_theta        = c.s2_surprise_theta;
     bp.lean_mode                = c.lean_mode ? 1u : 0u;
@@ -1639,7 +1648,7 @@ static void encode_sequence_window(
     [enc setBuffer:eng->ws_buf offset:(NSUInteger)eng->off_bio_chol atIndex:24];
     [enc setBuffer:eng->ws_buf offset:(NSUInteger)(eng->off_tier_counts + 4ULL * sizeof(uint32_t)) atIndex:25];
     [enc dispatchThreadgroups:MTLSizeMake(B, 1, 1)
-        threadsPerThreadgroup:MTLSizeMake(scar_metal_clamped_tg_256(eng->pso_scache_bus_scan), 1, 1)];
+        threadsPerThreadgroup:MTLSizeMake(bus_tg, 1, 1)];
 
     /* 4. Symplectic Macro-Cycles via Hardware GPU Indirect Dispatch */
     auto encode_flow_halfstep = [&](
@@ -2341,12 +2350,14 @@ int scar_metal_speculative_ghost_jump(
     }
 
     const bool live_uscar_valid = refresh_live_uscar_header(eng);
+    const NSUInteger uscar_uq_tg = scar_metal_clamped_tg_256_simd32(eng->pso_uscar_query);
     const bool has_uscar_live   = live_uscar_valid &&
                                   (eng->uscar_hdr.num_cartridges > 0u) &&
                                   (eng->uscar_hdr.num_buckets > 0u) &&
                                   (eng->uscar_hdr.d_world == dw) &&
                                   (eng->uscar_hdr.d_bus == db) &&
-                                  eng->uscar_zc.has_single_buffer();
+                                  eng->uscar_zc.has_single_buffer() &&
+                                  (uscar_uq_tg >= 32u);
 
     const bool has_golden_u = (eng->desc_by_lid.count((uint16_t)SCAR_LID_GOLDEN_U_LANG) > 0u);
     const bool has_bs       = (c.lean_mode == 0u) && (eng->desc_by_lid.count((uint16_t)SCAR_LID_BEHRENS_SCHARF) > 0u);
@@ -2556,23 +2567,17 @@ int scar_metal_speculative_ghost_jump(
 
             /* Stage 2c: Optional Zero-Copy .uscar v2 O(1) Cartridge Lookup (count_hits = 0 for speculative probe) */
             if (has_uscar_live) {
-                HostUscarQueryParams up = {};
-                up.n_rows               = n_rows;
-                up.d_world              = dw;
-                up.d_bus                = db;
-                up.uscar_num_buckets    = eng->uscar_hdr.num_buckets;
-                up.uscar_max_leaf_cap   = eng->uscar_hdr.max_leaf_cap;
-                up.uscar_num_cartridges = eng->uscar_hdr.num_cartridges;
-                up.uscar_top_m          = eng->uscar_hdr.top_m_buckets;
-                up.count_hits           = 0u;
+                HostUscarQueryParams up;
+                scar_uscar_init_query_params(
+                    &eng->uscar_hdr, n_rows, 0u, (uint64_t)eng->uscar_zc.file_len, &up);
                 [enc setComputePipelineState:eng->pso_uscar_query];
                 [enc setBytes:&up length:sizeof(up) atIndex:0];
                 [enc setBuffer:gj_buf offset:(NSUInteger)o_hw_flow atIndex:1];
                 [enc setBuffer:eng->lut_e8_buf offset:0            atIndex:2];
-                [enc setBuffer:uscar_gj_buf offset:0      atIndex:3];
+                [enc setBuffer:uscar_gj_buf offset:0               atIndex:3];
                 [enc setBuffer:gj_buf offset:(NSUInteger)o_uscar_y atIndex:4];
                 [enc setBuffer:eng->zero_pad_buf offset:0          atIndex:5];
-                [enc dispatchThreadgroups:MTLSizeMake(n_rows, 1, 1) threadsPerThreadgroup:MTLSizeMake(scar_metal_clamped_tg_256(eng->pso_uscar_query), 1, 1)];
+                [enc dispatchThreadgroups:MTLSizeMake(n_rows, 1, 1) threadsPerThreadgroup:MTLSizeMake(uscar_uq_tg, 1, 1)];
             }
 
             /* Stage 3: True d_key Read-Only SCache (Behrens-Scharf + 1-Hop + W_fast/WY + Ring + Biorth + Sat + SO2) */

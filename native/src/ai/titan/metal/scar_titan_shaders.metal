@@ -2278,13 +2278,13 @@ kernel void k_scache_bus_o1_scan(
     float tier_w1 = msl_sanitize_f32(head_scalars[SCAR_HS_TIER_RING]);
     float tier_w2 = msl_sanitize_f32(head_scalars[SCAR_HS_TIER_BIORTH]);
 
-    /* ~25.16 KiB SRAM total (well within 32 KiB Apple Silicon limit) */
+    /* ~25.54 KiB SRAM total (well within 32 KiB Apple Silicon limit) */
     threadgroup float s_wy[SCAR_METAL_MAX_MODEL_DIM];
     threadgroup float s_scratch[SCAR_USCAR_SROT_CAP];
     threadgroup float s_alpha[256];
     threadgroup float s_red[32];
-    threadgroup uint  s_ctrl_u[4];
-    threadgroup float s_ctrl_f[4];
+    threadgroup uint  s_ctrl_u[SCAR_USCAR_CTRL_WORDS];
+    threadgroup uint  s_bkt_u[SCAR_MSL_USCAR_BKT_WORDS];
 
     device float* r_keys = ring_keys  + ulong(b) * ulong(rl) * ulong(Dk);
     device float* r_vals = ring_vals  + ulong(b) * ulong(rl) * ulong(Db);
@@ -2455,7 +2455,8 @@ kernel void k_scache_bus_o1_scan(
             uint uscar_hit = msl_uscar_v2_query_row_o1(
                 hwp, uscar_mmap_base, lut_e8_global, Dw, Db,
                 bp.uscar_num_buckets, bp.uscar_max_leaf_cap, bp.uscar_num_cartridges, bp.uscar_top_m,
-                s_wy, s_scratch, s_alpha, s_ctrl_u, s_ctrl_f, s_red, tid, tg_size
+                bp.uscar_byte_len,
+                s_wy, s_scratch, s_alpha, s_ctrl_u, s_bkt_u, s_red, tid, tg_size
             );
             if (tid == 0u && uscar_hit != 0u) {
                 atomic_fetch_add_explicit(d_uscar_hits, 1u, memory_order_relaxed);

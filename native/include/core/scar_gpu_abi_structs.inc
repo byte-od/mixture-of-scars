@@ -96,8 +96,11 @@ typedef struct ScarGpuBusParams {
     SCAR_ABI_U32 qkv_rows;
     SCAR_ABI_U32 enable_scache_mh;
     SCAR_ABI_U32 pad2;
+    SCAR_ABI_U64 uscar_byte_len;
+    SCAR_ABI_U32 pad3;
+    SCAR_ABI_U32 pad4;
 } ScarGpuBusParams;
-SCAR_ABI_STATIC_ASSERT(sizeof(ScarGpuBusParams) == 96, "ScarGpuBusParams must be 96 bytes");
+SCAR_ABI_STATIC_ASSERT(sizeof(ScarGpuBusParams) == 112, "ScarGpuBusParams must be 112 bytes");
 
 typedef struct ScarGpuFlowPrepParams {
     SCAR_ABI_U32 d_cond;
@@ -168,8 +171,11 @@ typedef struct ScarGpuUscarQueryParams {
     SCAR_ABI_U32 uscar_num_cartridges;
     SCAR_ABI_U32 uscar_top_m;
     SCAR_ABI_U32 count_hits;
+    SCAR_ABI_U64 uscar_byte_len;
+    SCAR_ABI_U32 pad0;
+    SCAR_ABI_U32 pad1;
 } ScarGpuUscarQueryParams;
-SCAR_ABI_STATIC_ASSERT(sizeof(ScarGpuUscarQueryParams) == 32, "ScarGpuUscarQueryParams must be 32 bytes");
+SCAR_ABI_STATIC_ASSERT(sizeof(ScarGpuUscarQueryParams) == 48, "ScarGpuUscarQueryParams must be 48 bytes");
 
 typedef struct ScarGpuGjCayleyParams {
     SCAR_ABI_U32 n_rows;

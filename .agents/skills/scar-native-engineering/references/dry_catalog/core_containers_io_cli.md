@@ -1,6 +1,6 @@
 # Catálogo DRY — Core — Containers `mmap`/Lei 1, `.uscar v2`, `.stel`, I/O Atômico `O_EXCL`, `scar_cli_args.h` & `scar_test_common.h`
 
-> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `CORE5`** · **`233` Estado 1 + `16` Estado 2 = `249` símbolos (`0` Estado 3)**
+> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `CORE5`** · **`237` Estado 1 + `16` Estado 2 = `253` símbolos (`0` Estado 3)**
 
 ### Estado 1 — Canônico Compartilhado (`>= 2` usos ativos)
 
@@ -89,6 +89,10 @@
 | `scar_stel_verify_bytes` | `native/include/core/scar_codec_internal.h` | C/C++ | Verificador fail-closed Lei 1 de cabeçalho e payload `.stel` |
 | `uscar_v2_verify_full_bytes` | `native/include/core/scar_api.h` | C/C++/CUDA | Verificador completo Lei 1 de cartuchos `.uscar v2` |
 | `uscar_v2_verify_header_crc_bytes` | `native/include/core/scar_codec_internal.h` | C/C++ | Verificador único de cabeçalho 64B + `hdr_crc32` `.uscar v2` |
+| `uscar_v2_compute_struct_meta_crc` | `native/include/core/scar_codec_internal.h` | C/C++ | CRC32 estrutural + validador de integridade Law-1 em $\mathcal{O}(\text{active})$ sobre invariantes de header, `dir[]`, `metas[]`, centroides E8, `self_gain`/`slot_meta_ids`, `poles_block`/`dual_poles` ativos e `slot_crc32` |
+| `uscar_v2_set_top_m_buckets` | `native/include/core/scar_codec_internal.h` | C/C++ | Atualizador fail-closed Lei 1 de `hdr.top_m_buckets` em `[1, min(6, num_buckets)]` + `hdr_crc32` + `msync` |
+| `scar_uscar_init_query_params` | `native/include/core/scar_codec_internal.h` | C/C++/CUDA | Construtor Core único de `ScarGpuUscarQueryParams` para consulta $\mathcal{O}(1)$ `.uscar v2` (Titan Metal + PoC Metal + PoC CUDA + testes) |
+| `uscar_v2_calc_slot_layout` | `native/include/core/scar_codec_internal.h` | C/C++/CUDA | Calculador overflow-safe 32/64-bit único de `(pole_len, a_len, b_len, slot_len)` 64B-alinhados em `.uscar v2` (`scar_uscar_v2.c` + `scar_qw4_cuda.cu`) |
 | `uscar_v2_refresh_bucket_duals` | `native/include/core/scar_codec_internal.h` | C/C++/CUDA | Atualização de polos duais `2^E` por bucket em `.uscar v2` |
 | `uscar_v2_build_bucket_centroids_e8` | `native/include/core/scar_codec_internal.h` | C/C++/CUDA | Construtor de centroides `Gosset E8` dos buckets `.uscar v2` |
 | `uscar_v2_compute_slot_crc` | `native/include/core/scar_codec_internal.h` | C/C++/CUDA | Computador único de `slot_crc32` (`pole` + `A` + `B`) em `.uscar v2` |

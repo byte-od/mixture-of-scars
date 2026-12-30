@@ -1772,7 +1772,7 @@ static int qw4_prefill_routed_span(
     return 0;
 }
 
-int scar_qw4_cached_prefill_routed(
+int scar_qw4_cached_prefill_routed_ex(
     const ScarQw4BackendOps* ops,
     ScarQw4PrefixCache* cache_opt,
     const uint32_t* tokens,
@@ -1781,6 +1781,9 @@ int scar_qw4_cached_prefill_routed(
     uint32_t n_tokens,
     uint32_t sys_prefix_len_opt,
     uint32_t save_prefix_len_opt,
+    uint32_t hook_stride_opt,
+    ScarQw4PrefillStrideHookFn hook_fn_opt,
+    void* hook_ctx_opt,
     ScarQw4PrefillResult* out_res
 ) {
     if (ops == NULL || ops->ctx == NULL || tokens == NULL || n_tokens == 0u || out_res == NULL) return -1;
@@ -1828,9 +1831,11 @@ int scar_qw4_cached_prefill_routed(
     }
 
     /* Unified stop-loop covering sys_root, optional disk-only stride checkpoints (Wave 2F-1),
-     * BPE-invariant turn_prefix (save_at), and ephemeral generation header tail [save_at .. pre_end). */
+     * optional mid-prefill stride hook (Wave L2 L-A auto-RRR drain), BPE-invariant turn_prefix (save_at),
+     * and ephemeral generation header tail [save_at .. pre_end). */
     const uint32_t stride = (cache_opt != NULL && cache_opt->disk_dir_fd >= 0 &&
                              cache_opt->disk_max_entries > 0u) ? cache_opt->checkpoint_stride : 0u;
+    const uint32_t h_stride = (hook_fn_opt != NULL && hook_stride_opt > 0u) ? hook_stride_opt : 0u;
     while (start_pos < pre_end) {
         uint32_t next_stop = pre_end;
         if (save_at > start_pos && save_at < next_stop) next_stop = save_at;
@@ -1849,6 +1854,12 @@ int scar_qw4_cached_prefill_routed(
                 next_stop = (uint32_t)next_s64;
             }
         }
+        if (h_stride > 0u) {
+            uint64_t next_h64 = ((uint64_t)(start_pos / h_stride) + 1ULL) * (uint64_t)h_stride;
+            if (next_h64 < (uint64_t)next_stop) {
+                next_stop = (uint32_t)next_h64;
+            }
+        }
         if (qw4_prefill_routed_span(ops, &info, tokens + start_pos,
                                     route_ids_opt != NULL ? (route_ids_opt + start_pos) : NULL,
                                     route_tags_opt != NULL ? (route_tags_opt + start_pos) : NULL,
@@ -1858,11 +1869,22 @@ int scar_qw4_cached_prefill_routed(
             return -1;
         }
         start_pos = next_stop;
+        /* Invoke stride hook BEFORE snapshot capture so PrefixCache tracks any .uscar fingerprint update cleanly. */
+        if (h_stride > 0u &&
+            ((start_pos % h_stride) == 0u || (start_pos == pre_end && pre_end >= h_stride))) {
+            if (hook_fn_opt(ops, start_pos, hook_ctx_opt) != 0) {
+                qw4_clear_dirty_bank_tags(ops, &dirty_tag_mask);
+                return -1;
+            }
+        }
         if (cache_opt != NULL && start_pos <= save_at && start_pos > res.cached_prefix_tokens) {
             int is_sys_root = (sys_prefix_len_opt > 0u && start_pos == sys_prefix_len_opt) ? 1 : 0;
             int is_stride   = (!is_sys_root && start_pos != save_at) ? 1 : 0;
-            (void)qw4_cache_capture_snapshot(ops, cache_opt, tokens, route_ids_opt, route_tags_opt,
-                                             start_pos, is_sys_root, is_stride);
+            if (is_sys_root || start_pos == save_at ||
+                (stride > 0u && (start_pos % stride) == 0u)) {
+                (void)qw4_cache_capture_snapshot(ops, cache_opt, tokens, route_ids_opt, route_tags_opt,
+                                                 start_pos, is_sys_root, is_stride);
+            }
         }
     }
 
@@ -1893,6 +1915,22 @@ int scar_qw4_cached_prefill_routed(
     res.prefill_ms = scar_monotonic_ms() - tp0;
     *out_res = res;
     return 0;
+}
+
+int scar_qw4_cached_prefill_routed(
+    const ScarQw4BackendOps* ops,
+    ScarQw4PrefixCache* cache_opt,
+    const uint32_t* tokens,
+    const uint8_t* route_ids_opt,
+    const uint32_t* route_tags_opt,
+    uint32_t n_tokens,
+    uint32_t sys_prefix_len_opt,
+    uint32_t save_prefix_len_opt,
+    ScarQw4PrefillResult* out_res
+) {
+    return scar_qw4_cached_prefill_routed_ex(
+        ops, cache_opt, tokens, route_ids_opt, route_tags_opt, n_tokens,
+        sys_prefix_len_opt, save_prefix_len_opt, 0u, NULL, NULL, out_res);
 }
 
 int scar_qw4_cached_prefill_ex(

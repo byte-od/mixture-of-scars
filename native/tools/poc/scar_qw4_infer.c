@@ -265,14 +265,16 @@ static int qw4_run_self_test(void) {
 
     scar_qw4_cpu_close(cpu);
 
-    /* Wave S2 (B6): Single-source CLI sane-defaults, opt-out flags, --self-test exclusion & auto-elastic guard */
+    /* Wave S2 (B6) + Wave L3: Single-source CLI sane-defaults (1024 slots / 0.99995 decay), opt-out flags & auto-elastic */
     {
         ScarQw4ToolOpts o_def;
         scar_qw4_tool_opts_init(&o_def);
         if (o_def.cfg.ring_fp16 != 1 || o_def.cfg.biorth_fp16 != 1 ||
             o_def.cfg.ring_elastic != 1 || o_def.think_cycle_brake != 1 ||
-            o_def.cfg.reactive_anti_loop != 0 || o_def.ring_elastic_set != 0) {
-            fprintf(stderr, "scar-qw4-infer --self-test: Wave S2 sane CLI defaults mismatch\n");
+            o_def.cfg.reactive_anti_loop != 0 || o_def.ring_elastic_set != 0 ||
+            o_def.cfg.biorth_slots != SCAR_QW4_DEFAULT_CLI_BIORTH_SLOTS ||
+            fabsf(o_def.cfg.sal_decay - SCAR_QW4_DEFAULT_CLI_SAL_DECAY_F32) > 1.0e-7f) {
+            fprintf(stderr, "scar-qw4-infer --self-test: Wave S2/L3 sane CLI defaults mismatch\n");
             goto cleanup;
         }
         const char* neg_flags[7] = {
@@ -551,8 +553,12 @@ int main(int argc, char** argv) {
         if (prompt_str != NULL || opts.prompt_file_path != NULL || prompt_csv != NULL ||
             bench_steps > 0u || bench_prefill > 0u || collect_calib_path != NULL ||
             do_gdpr_wipe || opts.load_state_path != NULL || opts.save_state_path != NULL ||
-            opts.state_dir != NULL || opts.auto_rrr_drain != 0 || opts.uscar_create != 0) {
-            fprintf(stderr, "scar-qw4-infer: --agent-gates cannot be combined with prompt/bench/calib/gdpr/state/auto-rrr options\n");
+            opts.state_dir != NULL || opts.uscar_create != 0) {
+            fprintf(stderr, "scar-qw4-infer: --agent-gates cannot be combined with prompt/bench/calib/gdpr/state/uscar-create options\n");
+            return 1;
+        }
+        if (opts.auto_rrr_drain != 0 && opts.uscar_path != NULL) {
+            fprintf(stderr, "scar-qw4-infer: --agent-gates --auto-rrr uses an isolated ephemeral .uscar v2 and cannot be combined with --uscar <path>\n");
             return 1;
         }
         if (opts.bpe_path == NULL || opts.bpe_path[0] == '\0') {
@@ -642,9 +648,24 @@ int main(int argc, char** argv) {
         }
     }
 
+    char ephemeral_uscar_path[512];
+    ephemeral_uscar_path[0] = '\0';
+    int ephemeral_uscar_active = 0;
+    if (agent_gates_sel != NULL && opts.auto_rrr_drain != 0) {
+        if (scar_qw4_tool_create_ephemeral_uscar_for_model(
+                "scar-qw4-infer:", opts.model_path, "scar_qw4_ag_rrr", agent_seed,
+                ephemeral_uscar_path, sizeof(ephemeral_uscar_path)) != 0) {
+            free(prompt_file_buf);
+            return 1;
+        }
+        opts.uscar_path = ephemeral_uscar_path;
+        ephemeral_uscar_active = 1;
+    }
+
     ScarQw4ToolEngine te;
     if (scar_qw4_tool_open_engine("scar-qw4-infer:", &opts, &te) != 0) {
         free(prompt_file_buf);
+        if (ephemeral_uscar_active) (void)unlink(ephemeral_uscar_path);
         return 1;
     }
 
@@ -731,6 +752,7 @@ int main(int argc, char** argv) {
         aopts.seed              = agent_seed;
         aopts.think_cycle_brake = opts.think_cycle_brake;
         aopts.verbose           = verbose_flag;
+        aopts.auto_rrr_drain    = opts.auto_rrr_drain;
         aopts.base_inv_temp     = scar_qw4_map_temp_to_tsallis_inv_temp(opts.temp);
         aopts.base_vacuum_kappa = opts.cfg.vacuum_kappa;
         aopts.base_anti_loop    = opts.cfg.anti_loop_pen;
@@ -956,9 +978,18 @@ int main(int argc, char** argv) {
                 goto done;
             }
             ScarQw4PrefillResult pf_res;
-            int pf_rc = scar_qw4_cached_prefill_routed(
+            ScarQw4ToolPrefillRrrCtx rrr_ctx;
+            memset(&rrr_ctx, 0, sizeof(rrr_ctx));
+            rrr_ctx.cache_opt   = prefix_cache;
+            rrr_ctx.log_tag_opt = "[scar-qw4-infer]";
+            const int mid_cached_rrr = (opts.auto_rrr_drain && info.has_uscar && te.ops.uscar_drain_biorth != NULL) ? 1 : 0;
+            int pf_rc = scar_qw4_cached_prefill_routed_ex(
                 &te.ops, prefix_cache, prompt_ids, p_routes, p_tags,
-                (uint32_t)prompt_len, 0u, 0u, &pf_res);
+                (uint32_t)prompt_len, 0u, 0u,
+                mid_cached_rrr ? SCAR_QW4_AUTO_RRR_PREFILL_STRIDE : 0u,
+                mid_cached_rrr ? scar_qw4_tool_prefill_rrr_hook : NULL,
+                mid_cached_rrr ? &rrr_ctx : NULL,
+                &pf_res);
             free(p_routes);
             free(p_tags);
             if (pf_rc != 0) {
@@ -997,21 +1028,13 @@ int main(int argc, char** argv) {
                     prefix_done += (size_t)chunk_len;
                     if (mid_prefill_rrr &&
                         (prefix_done < prefix_total || prefix_total >= (size_t)SCAR_QW4_AUTO_RRR_PREFILL_STRIDE)) {
-                        uint32_t mid_obs = 0u;
-                        uint64_t mid_hash = 0ULL;
-                        int mdrc = scar_qw4_tool_run_auto_rrr_drain(
-                            &te.ops, NULL, NULL, 0,
-                            &mid_obs, &mid_hash, NULL);
-                        if (mdrc < 0) {
+                        ScarQw4ToolPrefillRrrCtx uncached_rrr = { NULL, "[scar-qw4-infer]" };
+                        if (scar_qw4_tool_prefill_rrr_hook(&te.ops, (uint32_t)prefix_done, &uncached_rrr) != 0) {
                             fprintf(stderr, "scar-qw4-infer: mid-prefill --auto-rrr Biorth -> .uscar v2 drain failed at tok %zu\n",
                                     prefix_done);
                             free(prompt_ids);
                             exit_code = 1;
                             goto done;
-                        } else if (mdrc > 0) {
-                            printf("[scar-qw4-infer] auto_rrr_prefill_drain tok=%zu hash=0x%016llx obs=%u\n",
-                                   prefix_done, (unsigned long long)mid_hash, mid_obs);
-                            (void)fflush(stdout);
                         }
                     }
                 }
@@ -1161,7 +1184,7 @@ int main(int argc, char** argv) {
 
 done:
     free(prompt_file_buf);
-    if (exit_code == 0 && opts.auto_rrr_drain) {
+    if (exit_code == 0 && opts.auto_rrr_drain && agent_gates_sel == NULL) {
         if (!info.has_uscar || te.ops.uscar_drain_biorth == NULL) {
             fprintf(stderr, "scar-qw4-infer: --auto-rrr requires an attached --uscar <path>\n");
             exit_code = 1;
@@ -1191,5 +1214,8 @@ done:
         }
     }
     scar_qw4_tool_close_engine(&te);
+    if (ephemeral_uscar_active && ephemeral_uscar_path[0] != '\0') {
+        (void)unlink(ephemeral_uscar_path);
+    }
     return exit_code;
 }

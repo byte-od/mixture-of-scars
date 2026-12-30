@@ -15,7 +15,7 @@
  *      sets USCAR_FLAG_WIPED_0X00, refreshes each affected bucket's Cholesky & dual poles exactly once, and updates CRC32.
  *   4. uscar_v2_query_o1_cpu:
  *      2-level O(1)-in-T lookup: verifies layout once per call, scores h_world against Gosset E8 bucket centroids,
- *      inspects ONLY top_m_buckets (<= 2), authenticates each candidate slot (bounds + slot_crc32 + finiteness)
+ *      inspects ONLY Tsallis-1.5 active top_m_buckets (<= 6), authenticates each candidate slot (bounds + slot_crc32 + finiteness)
  *      BEFORE it may contribute resonance, reads cached dual_poles (0 Gram/Halley recomputation), and accumulates
  *      A & B ONLY when gate > 0.0f.
  */
@@ -42,7 +42,7 @@
 #include <unistd.h>
 
 static inline int uscar_check_range(uint64_t off, size_t len, size_t file_len) {
-    return (off >= 64ULL && scar_range_in_bounds_u64(off, (uint64_t)len, (uint64_t)file_len)) ? 1 : 0;
+    return scar_core_uscar_range_ok_u64(off, (uint64_t)len, (uint64_t)file_len, 0ULL);
 }
 
 /* Verify USCARv2 header magic, version, structural bounds, and hdr_crc32 (single-source) */
@@ -67,10 +67,8 @@ int uscar_v2_verify_header_crc_bytes(const uint8_t* base, size_t byte_len, UScar
     if (max_carts > (uint64_t)UINT32_MAX || (uint64_t)hdr.num_cartridges > max_carts) {
         return -1;
     }
-    if (hdr.dir_offset < 64ULL || (hdr.dir_offset & 7ULL) != 0ULL ||
-        !scar_range_in_bounds_u64(hdr.dir_offset, (uint64_t)hdr.num_buckets * (uint64_t)sizeof(UScarBucketDirEntry), (uint64_t)byte_len) ||
-        hdr.meta_offset < 64ULL || (hdr.meta_offset & 7ULL) != 0ULL ||
-        !scar_range_in_bounds_u64(hdr.meta_offset, max_carts * (uint64_t)sizeof(UScarCartridgeMeta), (uint64_t)byte_len)) {
+    if (!scar_core_uscar_range_ok_u64(hdr.dir_offset, (uint64_t)hdr.num_buckets * (uint64_t)sizeof(UScarBucketDirEntry), (uint64_t)byte_len, 7ULL) ||
+        !scar_core_uscar_range_ok_u64(hdr.meta_offset, max_carts * (uint64_t)sizeof(UScarCartridgeMeta), (uint64_t)byte_len, 7ULL)) {
         return -1;
     }
     if (out_hdr != NULL) {
@@ -200,10 +198,13 @@ static int uscar_v2_verify_layout_disjoint(
         return -1;
     }
 
-    size_t pole_len = SCAR_ALIGN64((size_t)dw * sizeof(float));
-    size_t a_len    = SCAR_ALIGN64((size_t)hdr->max_rank * (size_t)dw * sizeof(float));
-    size_t b_len    = SCAR_ALIGN64((size_t)db * (size_t)hdr->max_rank * sizeof(float));
-    size_t full_slot_len = pole_len + a_len + b_len;
+    size_t pole_len = 0u, a_len = 0u, full_slot_len = 0u;
+    if (uscar_v2_calc_slot_layout(dw, db, hdr->max_rank, &pole_len, &a_len, NULL, &full_slot_len) != 0) {
+        free(spans);
+        free(slot_used);
+        free(mid_seen);
+        return -1;
+    }
     uint32_t n_scan = check_all_slots ? max_carts : hdr->num_cartridges;
 
     for (uint32_t cid = 0u; cid < max_carts; ++cid) {
@@ -291,9 +292,10 @@ int uscar_v2_verify_full_bytes(const uint8_t* base, size_t byte_len) {
     }
     uint32_t dw = (uint32_t)hdr.d_world;
     uint32_t db = (uint32_t)hdr.d_bus;
-    size_t full_slot_len = SCAR_ALIGN64((size_t)dw * sizeof(float)) +
-                           SCAR_ALIGN64((size_t)hdr.max_rank * (size_t)dw * sizeof(float)) +
-                           SCAR_ALIGN64((size_t)db * (size_t)hdr.max_rank * sizeof(float));
+    size_t full_slot_len = 0u;
+    if (uscar_v2_calc_slot_layout(dw, db, hdr.max_rank, NULL, NULL, NULL, &full_slot_len) != 0) {
+        return -1;
+    }
     for (uint32_t b = 0u; b < hdr.num_buckets; ++b) {
         UScarBucketDirEntry bkt;
         memcpy(&bkt, base + (size_t)hdr.dir_offset + (size_t)b * sizeof(UScarBucketDirEntry), sizeof(bkt));
@@ -397,12 +399,13 @@ static void uscar_rotate_world_vec(const float* src_unit, float* dst_rot, uint32
     }
 }
 
-/* Dot product between rotated query [d_world] and E8-coded centroid [d_world / 8] */
+/* Exact cosine between unit rotated query [d_world] and E8-coded centroid [d_world / 8] using exact lattice n2_int. */
 static float uscar_score_e8_centroid(const float* q_rot, const uint8_t* c_e8, uint32_t d_world) {
     const float (*lut_e8)[8] = scar_get_canonical_e8_lut();
     uint32_t ng8 = d_world >> 3;
     float acc = 0.0f;
-    for (uint32_t g = 0; g < ng8; ++g) {
+    uint32_t n2_int = 0u;
+    for (uint32_t g = 0u; g < ng8; ++g) {
         uint8_t c = c_e8[g];
         if (c != 0u) {
             const float* u = lut_e8[c];
@@ -410,9 +413,180 @@ static float uscar_score_e8_centroid(const float* q_rot, const uint8_t* c_e8, ui
             for (int d = 0; d < 8; ++d) {
                 acc = fmaf(qr[d], u[d], acc);
             }
+            n2_int += scar_core_uscar_e8_code_n2_u32((uint32_t)c);
         }
     }
-    return acc / sqrtf((float)d_world);
+    return scar_core_uscar_e8_cos_from_dot_f32(acc, n2_int);
+}
+
+/* Wave L2 (L-A): Subspace-aware Data-Adaptive E8 pole encoder (s_enc = sqrt(8 * G_act)).
+ * Bit-identical to sqrt(d_world) for full-D Titan poles (G_act == d_world/8) while eliminating the
+ * 2.83x H_8 saturation bias on orthogonal Slice(hkv) poles (G_act == hd/8 << d_world/8). */
+static void uscar_encode_pole_rot_e8(const float* pole_rot, uint32_t dw, uint8_t* out_e8) {
+    uint32_t ng8 = dw >> 3;
+    uint32_t g_act = 0u;
+    for (uint32_t g = 0u; g < ng8; ++g) {
+        const float* pg = pole_rot + (g << 3);
+        float n2 = 0.0f;
+        for (int d = 0; d < 8; ++d) n2 += pg[d] * pg[d];
+        if (n2 > 1.0e-12f) g_act++;
+    }
+    float s_enc = (g_act > 0u) ? sqrtf(8.0f * (float)g_act) : sqrtf((float)dw);
+    for (uint32_t g = 0u; g < ng8; ++g) {
+        const float* pg = pole_rot + (g << 3);
+        float v8[8];
+        float n2 = 0.0f;
+        for (int d = 0; d < 8; ++d) {
+            v8[d] = pg[d] * s_enc;
+            n2 += v8[d] * v8[d];
+        }
+        out_e8[g] = (n2 > 1.0e-8f) ? scar_conway_sloane_encode_vec8_fast(v8) : 0u;
+    }
+}
+
+/* Wave L2 (R3): Single-source memoryless Data-Adaptive centroid_e8 updater:
+ * centroid_e8 = f({p_s : s in active(bkt)}) with zero residual history from wiped or overwritten poles.
+ *   - active_count == 0 -> physical 0x00 overwrite (0 bits Holevo leakage);
+ *   - active_count >  0 -> unit-normalized sum of surviving active poles (checking !(pnorm >= 1e-4f) because
+ *     scar_unit_row_2e_f32 rescales amax -> [1, 2) before checking eps!), falling back to the first surviving
+ *     active pole with norm >= 1e-4f, or 0x00 if every surviving pole is degenerate zero. */
+static void uscar_refresh_bucket_centroid_e8(
+    uint8_t* base,
+    const UScarHeaderV2* hdr,
+    const UScarBucketDirEntry* bkt,
+    float* pole_sum, /* [dw] scratch */
+    float* pole_rot  /* [dw] scratch */
+) {
+    uint32_t dw = (uint32_t)hdr->d_world;
+    size_t ng8 = (size_t)(dw >> 3);
+    size_t cent_off = (size_t)bkt->centroid_e8_off;
+    if (bkt->active_count == 0u) {
+        memset(base + cent_off, 0, ng8);
+        return;
+    }
+    const UScarCartridgeMeta* metas = (const UScarCartridgeMeta*)(const void*)(base + hdr->meta_offset);
+    const float* bkt_poles = (const float*)(const void*)(base + bkt->poles_block_off);
+    const float* gains = (const float*)(const void*)(base + bkt->self_gain_off);
+    const uint32_t* slot_meta_ids = (const uint32_t*)(const void*)(gains + hdr->max_leaf_cap);
+    memset(pole_sum, 0, (size_t)dw * sizeof(float));
+    int has_surv = 0;
+    for (uint32_t s = 0u; s < bkt->leaf_count; ++s) {
+        uint32_t mid = slot_meta_ids[s];
+        if (mid < hdr->num_cartridges && (metas[mid].flags & USCAR_FLAG_WIPED_0X00) == 0u) {
+            has_surv = 1;
+            const float* ps = bkt_poles + (size_t)s * (size_t)dw;
+            for (uint32_t d = 0u; d < dw; ++d) pole_sum[d] += ps[d];
+        }
+    }
+    if (!has_surv) {
+        memset(base + cent_off, 0, ng8);
+        return;
+    }
+    float pnorm = scar_unit_row_2e_f32(pole_sum, pole_sum, (int)dw, SCAR_UNIT_NORM_EPS_F32);
+    if (!(pnorm >= 1.0e-4f)) {
+        int found_nz = 0;
+        for (uint32_t s = 0u; s < bkt->leaf_count; ++s) {
+            uint32_t mid = slot_meta_ids[s];
+            if (mid < hdr->num_cartridges && (metas[mid].flags & USCAR_FLAG_WIPED_0X00) == 0u) {
+                float sn = scar_unit_row_2e_f32(bkt_poles + (size_t)s * (size_t)dw, pole_sum, (int)dw, SCAR_UNIT_NORM_EPS_F32);
+                if (sn >= 1.0e-4f) {
+                    found_nz = 1;
+                    break;
+                }
+            }
+        }
+        if (!found_nz) {
+            memset(base + cent_off, 0, ng8);
+            return;
+        }
+    }
+    uscar_rotate_world_vec(pole_sum, pole_rot, dw);
+    uscar_encode_pole_rot_e8(pole_rot, dw, base + cent_off);
+}
+
+int uscar_v2_compute_struct_meta_crc(
+    const uint8_t* base,
+    size_t byte_len,
+    const UScarHeaderV2* hdr,
+    uint32_t* out_meta_crc
+) {
+    if (out_meta_crc != NULL) *out_meta_crc = 0u;
+    if (base == NULL || hdr == NULL || out_meta_crc == NULL || byte_len < sizeof(UScarHeaderV2)) {
+        return -1;
+    }
+    if (hdr->d_world < 8u || (hdr->d_world & 7u) != 0u || hdr->d_bus == 0u ||
+        hdr->num_buckets == 0u || hdr->max_leaf_cap == 0u || hdr->max_leaf_cap > 64u ||
+        hdr->max_rank == 0u) {
+        return -1;
+    }
+    uint64_t max_carts64 = (uint64_t)hdr->num_buckets * (uint64_t)hdr->max_leaf_cap;
+    if (max_carts64 > 16777216ULL || (uint64_t)hdr->num_cartridges > max_carts64) {
+        return -1;
+    }
+    size_t dir_bytes = 0u, meta_bytes = 0u, gain_ids_len = 0u;
+    if (scar_checked_mul_sz((size_t)hdr->num_buckets, sizeof(UScarBucketDirEntry), &dir_bytes) != 0 ||
+        scar_checked_mul_sz((size_t)max_carts64, sizeof(UScarCartridgeMeta), &meta_bytes) != 0 ||
+        scar_checked_mul_sz((size_t)hdr->max_leaf_cap, sizeof(float) + sizeof(uint32_t), &gain_ids_len) != 0) {
+        return -1;
+    }
+    if (!scar_core_uscar_range_ok_u64(hdr->dir_offset, (uint64_t)dir_bytes, (uint64_t)byte_len, 7ULL) ||
+        !scar_core_uscar_range_ok_u64(hdr->meta_offset, (uint64_t)meta_bytes, (uint64_t)byte_len, 7ULL)) {
+        return -1;
+    }
+    uint32_t crc = scar_crc32_compute(base + (size_t)hdr->dir_offset, dir_bytes, 0u);
+    crc = scar_crc32_compute(base + (size_t)hdr->meta_offset, meta_bytes, crc);
+    size_t cent_len = (size_t)(hdr->d_world >> 3);
+    for (uint32_t b = 0u; b < hdr->num_buckets; ++b) {
+        UScarBucketDirEntry bkt;
+        memcpy(&bkt, base + (size_t)hdr->dir_offset + (size_t)b * sizeof(UScarBucketDirEntry), sizeof(bkt));
+        if (uscar_validate_bucket_bounds(hdr, &bkt, byte_len, NULL, NULL) != 0) {
+            return -1;
+        }
+        crc = scar_crc32_compute(base + (size_t)bkt.centroid_e8_off, cent_len, crc);
+        crc = scar_crc32_compute(base + (size_t)bkt.self_gain_off, gain_ids_len, crc);
+        /* Cover live MAP_SHARED poles_block & dual_poles for active buckets (O(active), catches silent float tampering). */
+        if (bkt.active_count > 0u) {
+            size_t active_poles_len = (size_t)bkt.leaf_count * (size_t)hdr->d_world * sizeof(float);
+            crc = scar_crc32_compute(base + (size_t)bkt.poles_block_off, active_poles_len, crc);
+            crc = scar_crc32_compute(base + (size_t)bkt.dual_poles_off,  active_poles_len, crc);
+        }
+    }
+    /* Authenticate every active cartridge payload (pole, A, B) via slot_crc32 (O(active), fail-closed Law-1). */
+    for (uint32_t c = 0u; c < hdr->num_cartridges; ++c) {
+        UScarCartridgeMeta mc;
+        memcpy(&mc, base + (size_t)hdr->meta_offset + (size_t)c * sizeof(UScarCartridgeMeta), sizeof(mc));
+        if ((mc.flags & USCAR_FLAG_WIPED_0X00) != 0u) continue;
+        if (uscar_v2_validate_cartridge_slot(base, byte_len, hdr, &mc, 1, NULL, NULL) != 0) {
+            return -1;
+        }
+    }
+    *out_meta_crc = crc;
+    return 0;
+}
+
+int uscar_v2_set_top_m_buckets(ScarMmapView* store_mmap, uint16_t top_m) {
+    if (store_mmap == NULL || store_mmap->base_ptr == NULL || !store_mmap->writable ||
+        ((uintptr_t)store_mmap->base_ptr & 7u) != 0u ||
+        store_mmap->byte_len < sizeof(UScarHeaderV2) || top_m == 0u ||
+        top_m > (uint16_t)SCAR_USCAR_TOP_M_MAX) {
+        return -1;
+    }
+    uint8_t* base = (uint8_t*)store_mmap->base_ptr;
+    size_t file_len = store_mmap->byte_len;
+    UScarHeaderV2 hdr;
+    if (uscar_v2_verify_header_crc(base, file_len, &hdr) != 0 ||
+        uscar_v2_verify_layout_disjoint(base, file_len, &hdr, 1) != 0) {
+        return -1;
+    }
+    uint16_t eff_m = ((uint32_t)top_m <= hdr.num_buckets) ? top_m : (uint16_t)hdr.num_buckets;
+    if (hdr.top_m_buckets == eff_m) return 0;
+    hdr.top_m_buckets = eff_m;
+    hdr.hdr_crc32 = scar_crc32_compute(&hdr, offsetof(UScarHeaderV2, hdr_crc32), 0u);
+    memcpy(base, &hdr, sizeof(hdr));
+    if (store_mmap->fd >= 0 && msync(base, sizeof(hdr), MS_SYNC) != 0) {
+        return -1;
+    }
+    return 0;
 }
 
 static int uscar_validate_bucket_bounds(
@@ -473,10 +647,10 @@ int uscar_v2_validate_cartridge_slot(
         mc->r_eff == 0u || mc->r_eff > hdr->max_rank) {
         return -1;
     }
-    size_t pole_len = SCAR_ALIGN64((size_t)dw * sizeof(float));
-    size_t a_len    = SCAR_ALIGN64((size_t)hdr->max_rank * (size_t)dw * sizeof(float));
-    size_t b_len    = SCAR_ALIGN64((size_t)db * (size_t)hdr->max_rank * sizeof(float));
-    size_t slot_len = pole_len + a_len + b_len;
+    size_t pole_len = 0u, a_len = 0u, slot_len = 0u;
+    if (uscar_v2_calc_slot_layout(dw, db, hdr->max_rank, &pole_len, &a_len, NULL, &slot_len) != 0) {
+        return -1;
+    }
     if ((mc->pole_off & 3ULL) != 0ULL ||
         (mc->a_off & 3ULL) != 0ULL ||
         (mc->b_off & 3ULL) != 0ULL ||
@@ -726,21 +900,24 @@ static int uscar_v2_create_file_impl(
     size_t chol_stride  = SCAR_ALIGN64((size_t)max_leaf_cap * (size_t)max_leaf_cap * sizeof(float));
     size_t gain_stride  = SCAR_ALIGN64((size_t)max_leaf_cap * (sizeof(float) + sizeof(uint32_t)));
 
-    size_t pole_slot_stride = SCAR_ALIGN64((size_t)d_world * sizeof(float));
-    size_t a_slot_stride    = SCAR_ALIGN64((size_t)max_rank * (size_t)d_world * sizeof(float));
-    size_t b_slot_stride    = SCAR_ALIGN64((size_t)d_bus * (size_t)max_rank * sizeof(float));
+    size_t pole_slot_stride = 0u, a_slot_stride = 0u, b_slot_stride = 0u, per_cart_bytes = 0u;
+    if (uscar_v2_calc_slot_layout(d_world, d_bus, max_rank,
+                                  &pole_slot_stride, &a_slot_stride, &b_slot_stride,
+                                  &per_cart_bytes) != 0 ||
+        per_cart_bytes == 0u) {
+        return -1;
+    }
 
-    size_t per_bkt_bytes  = cent_stride + poles_stride + duals_stride + chol_stride + gain_stride;
-    size_t per_cart_bytes = pole_slot_stride + a_slot_stride + b_slot_stride;
-    if ((uint64_t)num_buckets > (uint64_t)(SIZE_MAX - (size_t)cur) / per_bkt_bytes) {
+    size_t per_bkt_bytes = cent_stride + poles_stride + duals_stride + chol_stride + gain_stride;
+    size_t dual_slab_bytes = 0u, cart_slab_bytes = 0u, hdr_dual_bytes = 0u, raw_total = 0u, total_bytes = 0u;
+    if (!scar_u64_fits_size_t(cur) || per_bkt_bytes == 0u ||
+        scar_checked_mul_sz((size_t)num_buckets, per_bkt_bytes, &dual_slab_bytes) != 0 ||
+        scar_checked_mul_sz((size_t)max_carts, per_cart_bytes, &cart_slab_bytes) != 0 ||
+        scar_checked_add_sz((size_t)cur, dual_slab_bytes, &hdr_dual_bytes) != 0 ||
+        scar_checked_add_sz(hdr_dual_bytes, cart_slab_bytes, &raw_total) != 0 ||
+        scar_checked_align_pow2_sz(raw_total, 64u, &total_bytes) != 0) {
         return -1;
     }
-    size_t dual_slab_bytes = (size_t)num_buckets * per_bkt_bytes;
-    if ((uint64_t)max_carts > (uint64_t)(SIZE_MAX - (size_t)cur - dual_slab_bytes - 63u) / per_cart_bytes) {
-        return -1;
-    }
-    size_t cart_slab_bytes = (size_t)max_carts * per_cart_bytes;
-    size_t total_bytes = (size_t)SCAR_ALIGN64((size_t)cur + dual_slab_bytes + cart_slab_bytes);
 
     uint8_t* img = (uint8_t*)calloc(1u, total_bytes);
     if (img == NULL) {
@@ -790,7 +967,7 @@ static int uscar_v2_create_file_impl(
     hdr.max_leaf_cap = max_leaf_cap;
     hdr.num_cartridges = 0u;
     hdr.max_rank = max_rank;
-    hdr.top_m_buckets = (uint16_t)((num_buckets >= SCAR_USCAR_TOP_M_MAX) ? SCAR_USCAR_TOP_M_MAX : 1u);
+    hdr.top_m_buckets = (uint16_t)((num_buckets >= SCAR_USCAR_DEFAULT_TOP_M) ? SCAR_USCAR_DEFAULT_TOP_M : 1u);
     hdr.biorth_lambda = SCAR_BIORTH_LAMBDA_DEFAULT_F32;
     hdr.dir_offset = dir_off;
     hdr.meta_offset = meta_off;
@@ -855,13 +1032,14 @@ static int uscar_wipe_matching_except(
     uint32_t n_matches = 0u;
 
     /* Pass 1: Read-only validation of all matching active slots & dirty bucket collection */
+    size_t slot_len = 0u;
     for (uint32_t c = 0u; c < io_hdr->num_cartridges; ++c) {
         if (c == exclude_mid) continue;
         const UScarCartridgeMeta* mc = &metas[c];
         if (mc->cartridge_hash != cartridge_hash || (mc->flags & USCAR_FLAG_WIPED_0X00) != 0u) {
             continue;
         }
-        size_t slot_off = 0u, slot_len = 0u;
+        size_t slot_off = 0u;
         if (uscar_v2_validate_cartridge_slot(base, file_len, io_hdr, mc, 1, &slot_off, &slot_len) != 0) {
             if (dirty != dirty_stack) free(dirty);
             return -1;
@@ -906,8 +1084,19 @@ static int uscar_wipe_matching_except(
         return 0;
     }
 
-    /* Pass 2: Physical 0x00 GDPR erasure across all matching slots & metas */
+    /* Pre-allocate Pass 3 centroid-refresh scratch BEFORE Pass 2 mutations (fail-closed on OOM). */
     uint32_t dw = (uint32_t)io_hdr->d_world;
+    size_t ng8 = (size_t)(dw >> 3);
+    size_t scratch_bytes = 2u * (size_t)dw * sizeof(float);
+    float* cent_scratch = (float*)malloc(scratch_bytes);
+    if (cent_scratch == NULL) {
+        if (dirty != dirty_stack) free(dirty);
+        return -1;
+    }
+    float* pole_sum = cent_scratch;
+    float* pole_rot = cent_scratch + (size_t)dw;
+
+    /* Pass 2: Physical 0x00 GDPR erasure across all matching slots & metas */
     uint32_t crc_diff = 0u;
     for (uint32_t c = 0u; c < io_hdr->num_cartridges; ++c) {
         if (c == exclude_mid) continue;
@@ -915,10 +1104,6 @@ static int uscar_wipe_matching_except(
         if (mc->cartridge_hash != cartridge_hash || (mc->flags & USCAR_FLAG_WIPED_0X00) != 0u) {
             continue;
         }
-        size_t pole_len = SCAR_ALIGN64((size_t)dw * sizeof(float));
-        size_t a_len    = SCAR_ALIGN64((size_t)io_hdr->max_rank * (size_t)dw * sizeof(float));
-        size_t b_len    = SCAR_ALIGN64((size_t)io_hdr->d_bus * (size_t)io_hdr->max_rank * sizeof(float));
-        size_t slot_len = pole_len + a_len + b_len;
         size_t slot_off = (size_t)mc->pole_off;
 
         uint32_t h_slot_old = ~scar_crc32_compute(base + slot_off, slot_len, 0xFFFFFFFFu);
@@ -945,12 +1130,19 @@ static int uscar_wipe_matching_except(
         }
     }
 
-    /* Pass 3: Refresh each dirty bucket once and fold bkt_slab + dir CRC deltas */
+    /* Pass 3: Refresh each dirty bucket once (duals + memoryless GDPR 0x00 / surviving-pole centroid_e8) and fold CRC deltas */
     for (uint32_t k = 0u; k < n_dirty; ++k) {
         UScarBucketDirEntry* bkt = &dir[dirty[k].b_id];
         uscar_v2_refresh_bucket_duals(base, io_hdr, bkt);
         uint32_t h_bslab_new = ~scar_crc32_compute(base + dirty[k].slab_off, dirty[k].slab_len, 0xFFFFFFFFu);
         crc_diff ^= scar_crc32_shift_zeros(dirty[k].h_bslab_old ^ h_bslab_new, file_len - (dirty[k].slab_off + dirty[k].slab_len));
+
+        size_t cent_off = (size_t)bkt->centroid_e8_off;
+        uint32_t h_cent_old = ~scar_crc32_compute(base + cent_off, ng8, 0xFFFFFFFFu);
+        uscar_refresh_bucket_centroid_e8(base, io_hdr, bkt, pole_sum, pole_rot);
+        uint32_t h_cent_new = ~scar_crc32_compute(base + cent_off, ng8, 0xFFFFFFFFu);
+        crc_diff ^= scar_crc32_shift_zeros(h_cent_old ^ h_cent_new, file_len - (cent_off + ng8));
+
         size_t bkt_dir_off = (size_t)((const uint8_t*)bkt - base);
         crc_diff ^= scar_crc32_delta_region(
             (const uint8_t*)&dirty[k].old_bkt, (const uint8_t*)bkt,
@@ -958,6 +1150,8 @@ static int uscar_wipe_matching_except(
         );
     }
 
+    scar_secure_zero_mem(cent_scratch, scratch_bytes);
+    free(cent_scratch);
     if (dirty != dirty_stack) free(dirty);
 
     io_hdr->payload_crc32 ^= crc_diff;
@@ -1417,27 +1611,41 @@ int uscar_v2_mint_rrr_cartridge(
         scar_unit_row_2e_f32(a_mat, pole_w, (int)dw, SCAR_UNIT_NORM_EPS_F32);
     }
 
-    /* Route pole_w to nearest Gosset E8 bucket (allowing buckets with room or active match) */
+    /* Route pole_w via Data-Adaptive E8 bucket centroids (theta_split = max(horizon_kappa, 0.45f)):
+     * claim an empty bucket when no active bucket aligns >= theta_split, eliminating fixed-seed collapse! */
     UScarBucketDirEntry* dir = (UScarBucketDirEntry*)(void*)(base + hdr.dir_offset);
     UScarCartridgeMeta* metas = (UScarCartridgeMeta*)(void*)(base + hdr.meta_offset);
 
-    float* pole_rot = (float*)malloc((size_t)dw * sizeof(float));
+    size_t ng8 = (size_t)(dw >> 3);
+    size_t dw_bytes = (size_t)dw * sizeof(float);
+    float* pole_rot = (float*)malloc(dw_bytes);
     if (pole_rot == NULL) {
-        free(pole_w); free(a_mat); free(b_mat);
-        return -1;
+        goto mint_fail;
     }
     uscar_rotate_world_vec(pole_w, pole_rot, dw);
 
-    int best_bkt = -1;
-    float best_sc = -FLT_MAX;
-    for (uint32_t b = 0; b < hdr.num_buckets; ++b) {
-        if (!uscar_check_range(dir[b].centroid_e8_off, (size_t)(dw >> 3), file_len)) {
-            free(pole_rot); free(pole_w); free(a_mat); free(b_mat);
-            return -1;
+    float theta_split = (horizon_kappa > SCAR_USCAR_THETA_SPLIT_MIN_F32)
+        ? horizon_kappa : SCAR_USCAR_THETA_SPLIT_MIN_F32;
+    int first_pristine    = -1;
+    int first_wiped_empty = -1;
+    int best_active_bkt   = -1;
+    float best_active_sc  = -FLT_MAX;
+
+    for (uint32_t b = 0u; b < hdr.num_buckets; ++b) {
+        if (!uscar_check_range(dir[b].centroid_e8_off, ng8, file_len)) {
+            goto mint_fail;
+        }
+        if (dir[b].active_count == 0u) {
+            if (dir[b].leaf_count == 0u) {
+                if (first_pristine < 0) first_pristine = (int)b;
+            } else {
+                if (first_wiped_empty < 0) first_wiped_empty = (int)b;
+            }
+            continue;
         }
         int has_room = (dir[b].leaf_count < hdr.max_leaf_cap) || (dir[b].active_count < dir[b].leaf_count);
         if (!has_room) {
-            for (uint32_t c = 0; c < hdr.num_cartridges; ++c) {
+            for (uint32_t c = 0u; c < hdr.num_cartridges; ++c) {
                 if (metas[c].bucket_id == b && metas[c].cartridge_hash == cartridge_hash &&
                     (metas[c].flags & USCAR_FLAG_WIPED_0X00) == 0u) {
                     has_room = 1;
@@ -1447,22 +1655,27 @@ int uscar_v2_mint_rrr_cartridge(
         }
         if (!has_room) continue;
         float sc = uscar_score_e8_centroid(pole_rot, base + dir[b].centroid_e8_off, dw);
-        if (sc > best_sc) {
-            best_sc = sc;
-            best_bkt = (int)b;
+        if (best_active_bkt < 0 || sc > best_active_sc) {
+            best_active_sc = sc;
+            best_active_bkt = (int)b;
         }
     }
-    free(pole_rot);
+
+    int first_empty = (first_pristine >= 0) ? first_pristine : first_wiped_empty;
+    int best_bkt = -1;
+    if (first_empty >= 0 && (best_active_bkt < 0 || best_active_sc < theta_split)) {
+        best_bkt = first_empty;
+    } else if (best_active_bkt >= 0) {
+        best_bkt = best_active_bkt;
+    }
     if (best_bkt < 0) {
-        free(pole_w); free(a_mat); free(b_mat);
-        return -1;
+        goto mint_fail;
     }
 
     UScarBucketDirEntry* bkt = &dir[best_bkt];
     size_t bkt_slab_off = 0u, bkt_slab_len = 0u;
     if (uscar_validate_bucket_bounds(&hdr, bkt, file_len, &bkt_slab_off, &bkt_slab_len) != 0) {
-        free(pole_w); free(a_mat); free(b_mat);
-        return -1;
+        goto mint_fail;
     }
     float* gains = (float*)(void*)(base + bkt->self_gain_off);
     uint32_t* slot_meta_ids = (uint32_t*)(void*)(gains + hdr.max_leaf_cap);
@@ -1486,8 +1699,7 @@ int uscar_v2_mint_rrr_cartridge(
     if (!reuse_active) {
         if (bkt->leaf_count < hdr.max_leaf_cap) {
             if (hdr.num_cartridges >= max_carts) {
-                free(pole_w); free(a_mat); free(b_mat);
-                return -1;
+                goto mint_fail;
             }
             local_slot = bkt->leaf_count;
             meta_idx = hdr.num_cartridges;
@@ -1504,53 +1716,50 @@ int uscar_v2_mint_rrr_cartridge(
                 }
             }
             if (!found_wiped) {
-                free(pole_w); free(a_mat); free(b_mat);
-                return -1;
+                goto mint_fail;
             }
         }
     }
 
     UScarCartridgeMeta* mc = &metas[meta_idx];
     /* Validate target slot geometry before mutating anything */
-    size_t pole_len = SCAR_ALIGN64((size_t)dw * sizeof(float));
-    size_t a_len    = SCAR_ALIGN64((size_t)hdr.max_rank * (size_t)dw * sizeof(float));
-    size_t b_len    = SCAR_ALIGN64((size_t)db * (size_t)hdr.max_rank * sizeof(float));
-    size_t slot_len = pole_len + a_len + b_len;
+    size_t pole_len = 0u, a_len = 0u, b_len = 0u, slot_len = 0u;
+    if (uscar_v2_calc_slot_layout(dw, db, hdr.max_rank, &pole_len, &a_len, &b_len, &slot_len) != 0) {
+        goto mint_fail;
+    }
     size_t slot_off = (size_t)mc->pole_off;
     if ((mc->pole_off & 3ULL) != 0ULL ||
         !uscar_check_range(mc->pole_off, slot_len, file_len) ||
         mc->a_off != mc->pole_off + (uint64_t)pole_len ||
         mc->b_off != mc->pole_off + (uint64_t)pole_len + (uint64_t)a_len) {
-        free(pole_w); free(a_mat); free(b_mat);
-        return -1;
+        goto mint_fail;
     }
     if (reuse_active) {
         if (mc->bucket_id != (uint32_t)best_bkt ||
             mc->local_slot != (uint16_t)local_slot ||
             mc->r_eff == 0u || mc->r_eff > hdr.max_rank) {
-            free(pole_w); free(a_mat); free(b_mat);
-            return -1;
+            goto mint_fail;
         }
         if (uscar_v2_compute_slot_crc(base, mc, dw, db) != mc->slot_crc32) {
-            free(pole_w); free(a_mat); free(b_mat);
-            return -1;
+            goto mint_fail;
         }
     }
 
     /* Wipe any other active duplicates of cartridge_hash atomically before updating/inserting */
     if (uscar_wipe_matching_except(base, file_len, &hdr, cartridge_hash,
                                    reuse_active ? meta_idx : UINT32_MAX) < 0) {
-        free(pole_w); free(a_mat); free(b_mat);
-        return -1;
+        goto mint_fail;
     }
 
-    /* Snapshot old O(1) regions BEFORE mutating target slot & bucket */
-    uint32_t h_slot_old = ~scar_crc32_compute(base + slot_off, slot_len, 0xFFFFFFFFu);
+    /* Snapshot old O(1) regions BEFORE mutating target slot, centroid & bucket */
+    uint32_t h_slot_old  = ~scar_crc32_compute(base + slot_off, slot_len, 0xFFFFFFFFu);
     uint32_t h_bslab_old = ~scar_crc32_compute(base + bkt_slab_off, bkt_slab_len, 0xFFFFFFFFu);
     UScarBucketDirEntry old_bkt = *bkt;
     UScarCartridgeMeta  old_mc  = *mc;
     size_t bkt_dir_off = (size_t)((const uint8_t*)bkt - base);
     size_t meta_el_off = (size_t)((const uint8_t*)mc - base);
+    size_t cent_off    = (size_t)bkt->centroid_e8_off;
+    uint32_t h_cent_old = ~scar_crc32_compute(base + cent_off, ng8, 0xFFFFFFFFu);
 
     if (alloc_new) {
         bkt->leaf_count += 1u;
@@ -1576,28 +1785,34 @@ int uscar_v2_mint_rrr_cartridge(
     memset(dst_a,    0, a_len);
     memset(dst_b,    0, b_len);
 
-    memcpy(dst_pole, pole_w, (size_t)dw * sizeof(float));
-    memcpy(dst_a,    a_mat,  (size_t)r_use * dw * sizeof(float));
+    memcpy(dst_pole, pole_w, dw_bytes);
+    memcpy(dst_a,    a_mat,  (size_t)r_use * dw_bytes);
     memcpy(dst_b,    b_mat,  (size_t)db * r_use * sizeof(float));
 
     mc->slot_crc32 = uscar_v2_compute_slot_crc(base, mc, dw, db);
 
     float* bkt_poles = (float*)(void*)(base + bkt->poles_block_off);
-    memcpy(bkt_poles + (size_t)local_slot * dw, pole_w, (size_t)dw * sizeof(float));
+    memcpy(bkt_poles + (size_t)local_slot * dw, pole_w, dw_bytes);
 
+    /* Refresh ONLY best_bkt's Cholesky L_b, cached dual poles P_tilde_b & memoryless Data-Adaptive centroid_e8! */
+    uscar_v2_refresh_bucket_duals(base, &hdr, bkt);
+    uscar_refresh_bucket_centroid_e8(base, &hdr, bkt, pole_w, pole_rot);
+
+    scar_secure_zero_mem(pole_rot, dw_bytes);
+    scar_secure_zero_mem(pole_w,   dw_bytes);
+    free(pole_rot);
     free(pole_w);
     free(a_mat);
     free(b_mat);
 
-    /* Refresh ONLY best_bkt's Cholesky L_b & cached dual poles P_tilde_b! */
-    uscar_v2_refresh_bucket_duals(base, &hdr, bkt);
-
-    /* O(1) GF(2) delta CRC32 update over the 4 modified regions */
+    /* O(1) GF(2) delta CRC32 update over the 5 modified disjoint regions */
     uint32_t h_slot_new  = ~scar_crc32_compute(base + slot_off, slot_len, 0xFFFFFFFFu);
     uint32_t h_bslab_new = ~scar_crc32_compute(base + bkt_slab_off, bkt_slab_len, 0xFFFFFFFFu);
+    uint32_t h_cent_new  = ~scar_crc32_compute(base + cent_off, ng8, 0xFFFFFFFFu);
     uint32_t crc_diff = 0u;
     crc_diff ^= scar_crc32_shift_zeros(h_slot_old ^ h_slot_new, file_len - (slot_off + slot_len));
     crc_diff ^= scar_crc32_shift_zeros(h_bslab_old ^ h_bslab_new, file_len - (bkt_slab_off + bkt_slab_len));
+    crc_diff ^= scar_crc32_shift_zeros(h_cent_old ^ h_cent_new, file_len - (cent_off + ng8));
     crc_diff ^= scar_crc32_delta_region((const uint8_t*)&old_bkt, (const uint8_t*)bkt, sizeof(UScarBucketDirEntry), file_len - (bkt_dir_off + sizeof(UScarBucketDirEntry)));
     crc_diff ^= scar_crc32_delta_region((const uint8_t*)&old_mc,  (const uint8_t*)mc,  sizeof(UScarCartridgeMeta),  file_len - (meta_el_off + sizeof(UScarCartridgeMeta)));
 
@@ -1609,6 +1824,15 @@ int uscar_v2_mint_rrr_cartridge(
         return -1;
     }
     return 0;
+
+mint_fail:
+    scar_secure_zero_mem(pole_rot, dw_bytes);
+    scar_secure_zero_mem(pole_w,   dw_bytes);
+    free(pole_rot);
+    free(pole_w);
+    free(a_mat);
+    free(b_mat);
+    return -1;
 }
 
 int uscar_v2_get_stats(const ScarMmapView* store_mmap, UScarStatsV2* out_stats) {
@@ -1770,29 +1994,32 @@ void uscar_v2_query_o1_cpu(
         }
         uscar_rotate_world_vec(hw_u, hw_r, dw);
 
-        /* Level 1: Gosset E8 bucket centroid routing -> top_m (<= SCAR_USCAR_TOP_M_MAX) buckets */
-        int top_b[SCAR_USCAR_TOP_M_MAX] = {-1, -1};
-        float top_s[SCAR_USCAR_TOP_M_MAX] = {-FLT_MAX, -FLT_MAX};
-        for (uint32_t b = 0; b < hdr.num_buckets; ++b) {
+        /* Level 1: Gosset E8 active-bucket centroid routing -> top_m (<= SCAR_USCAR_TOP_M_MAX) + Tsallis-1.5 multi-probe */
+        uint32_t top_b[SCAR_USCAR_TOP_M_MAX];
+        float    top_s[SCAR_USCAR_TOP_M_MAX];
+        uint32_t top_k = 0u;
+        for (uint32_t i = 0u; i < SCAR_USCAR_TOP_M_MAX; ++i) {
+            top_b[i] = 0xFFFFFFFFu;
+            top_s[i] = -FLT_MAX;
+        }
+        for (uint32_t b = 0u; b < hdr.num_buckets; ++b) {
+            if (dir[b].active_count == 0u || dir[b].leaf_count == 0u) continue;
             if (!uscar_check_range(dir[b].centroid_e8_off, (size_t)(dw >> 3), store_mmap->byte_len)) {
                 continue;
             }
             float sc = uscar_score_e8_centroid(hw_r, base + dir[b].centroid_e8_off, dw);
-            if (sc > top_s[0]) {
-                top_s[1] = top_s[0]; top_b[1] = top_b[0];
-                top_s[0] = sc;       top_b[0] = (int)b;
-            } else if (sc > top_s[1]) {
-                top_s[1] = sc;       top_b[1] = (int)b;
-            }
+            scar_core_uscar_bkt_topk_insert(top_b, top_s, &top_k, top_m, b, sc);
         }
+        uint32_t probe_mask = scar_core_uscar_bkt_tsallis_mask_u32(top_s, top_k);
 
         float max_res = 0.0f;
         float* out_row = out_bus_delta + (size_t)n * db;
 
-        /* Level 2: Evaluate leaf poles & CACHED dual poles ONLY inside top_m buckets */
-        for (uint32_t m_idx = 0; m_idx < top_m; ++m_idx) {
-            int b_id = top_b[m_idx];
-            if (b_id < 0) continue;
+        /* Level 2: Evaluate leaf poles & CACHED dual poles ONLY inside Tsallis-1.5 selected buckets */
+        for (uint32_t m_idx = 0u; m_idx < top_k; ++m_idx) {
+            if ((probe_mask & (1u << m_idx)) == 0u) continue;
+            uint32_t b_id = top_b[m_idx];
+            if (b_id >= hdr.num_buckets) continue;
             const UScarBucketDirEntry* bkt = &dir[b_id];
             if (bkt->active_count == 0u || bkt->leaf_count == 0u ||
                 uscar_validate_bucket_bounds(&hdr, bkt, store_mmap->byte_len, NULL, NULL) != 0) {

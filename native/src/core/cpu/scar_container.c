@@ -392,8 +392,12 @@ int scar_mmap_adopt_fd(int fd, uint64_t sz64, int writable, ScarMmapView* out_vi
 
     size_t sz = (size_t)sz64;
     int prot = writable ? (PROT_READ | PROT_WRITE) : PROT_READ;
-    int mflags = writable ? MAP_SHARED : MAP_PRIVATE;
-    void* ptr = mmap(NULL, sz, prot, mflags, fd, 0);
+    /* Use MAP_SHARED (fallback MAP_PRIVATE on RO) so live <1ms GDPR 0x00 wipes and RRR mints
+     * remain immediately coherent across all open ScarMmapView handles (matching Metal bytesNoCopy). */
+    void* ptr = mmap(NULL, sz, prot, MAP_SHARED, fd, 0);
+    if (ptr == MAP_FAILED && !writable) {
+        ptr = mmap(NULL, sz, prot, MAP_PRIVATE, fd, 0);
+    }
     if (ptr == MAP_FAILED) {
         close(fd);
         return -1;

@@ -1,6 +1,6 @@
 # Catálogo DRY — Core — `scar_gpu_abi_structs.inc`, `scar_metal_loader.h` & `scar_metal_common.metal.inc`
 
-> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `CORE6`** · **`85` Estado 1 + `4` Estado 2 = `89` símbolos (`0` Estado 3)**
+> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `CORE6`** · **`91` Estado 1 + `4` Estado 2 = `95` símbolos (`0` Estado 3)**
 
 ### Estado 1 — Canônico Compartilhado (`>= 2` usos ativos)
 
@@ -21,13 +21,13 @@
 | `ScarGpuFrontendParams` | `native/include/core/scar_gpu_abi_structs.inc` | All | ABI Frontend + `F2 CSR` (`48B`) |
 | `ScarGpuGemmParams` | `native/include/core/scar_gpu_abi_structs.inc` | All | ABI GEMM `E8+Ternário` (`32B`) |
 | `ScarGpuGemmPreMeta` | `native/include/core/scar_gpu_abi_structs.inc` | All | ABI metadados por linha do pré-estágio 1-TG GEMM `2^E` (`16B`, `static_assert`) |
-| `ScarGpuBusParams` | `native/include/core/scar_gpu_abi_structs.inc` | All | ABI `SCache` + `WY` + `Biorth` (`96B`) |
+| `ScarGpuBusParams` | `native/include/core/scar_gpu_abi_structs.inc` | All | ABI `SCache` + `WY` + `Biorth` + `uscar_byte_len` (`112B`) |
 | `ScarGpuFlowPrepParams` | `native/include/core/scar_gpu_abi_structs.inc` | All | ABI preparação de condicionamento de fluxo (`32B`) |
 | `ScarGpuCayleyMosParams` | `native/include/core/scar_gpu_abi_structs.inc` | All | ABI `Cayley–Woodbury + MoS` (`48B`) |
 | `ScarGpuMixerParams` | `native/include/core/scar_gpu_abi_structs.inc` | All | ABI `BlockCayley` harmonic mixer (`16B`) |
 | `ScarGpuHeadParams` | `native/include/core/scar_gpu_abi_structs.inc` | All | ABI `SphericalCapSimplexHead` (`32B`) |
 | `ScarGpuPoint3DParams` | `native/include/core/scar_gpu_abi_structs.inc` | All | ABI `PointScarFlow 3D` (`32B`) |
-| `ScarGpuUscarQueryParams` | `native/include/core/scar_gpu_abi_structs.inc` | All | ABI consulta $\mathcal{O}(1)$ `.uscar v2` (`32B`) |
+| `ScarGpuUscarQueryParams` | `native/include/core/scar_gpu_abi_structs.inc` | All | ABI consulta $\mathcal{O}(1)$ `.uscar v2` + guarda `uscar_byte_len` (`48B`) |
 | `ScarGpuGjCayleyParams` | `native/include/core/scar_gpu_abi_structs.inc` | All | ABI `Cayley` no `Ghost-Jump` (`32B`) |
 | `ScarGpuGhostJumpParams` | `native/include/core/scar_gpu_abi_structs.inc` | All | ABI `VirtualGhostJumpDelta` (`128B`, inclui `enable_scache_mh`) |
 | `ScarGpuUScarBucketDir` | `native/include/core/scar_gpu_abi_structs.inc` | All | Diretório único de bucket `.uscar v2` (`64B`, typedef `UScarBucketDirEntry`) |
@@ -86,6 +86,12 @@
 | `scar_metal_zc_attach_windows_ex` | `native/src/core/metal/scar_metal_loader.h` | ObjC++ | Empacotador multi-janela Zero-Copy `16 KiB`-alinhado com `max_gap_bytes` (esparso seletivo sem cruzar lacunas de slabs MoE ou legado `SIZE_MAX`) |
 | `scar_metal_zc_attach_windows` | `native/src/core/metal/scar_metal_loader.h` | ObjC++ | Empacotador guloso `16 KiB`-alinhado de janelas `MTLBuffer` sem partir descritores (`4×`, delega a `scar_metal_zc_attach_windows_ex(..., SIZE_MAX)`) |
 | `scar_metal_zc_resolve` | `native/src/core/metal/scar_metal_loader.h` | ObjC++ | Resolvedor $\mathcal{O}(\log W)$ `lower_bound` overflow-safe `(byte_off, byte_len) -> (MTLBuffer, rel_off)` |
+| `scar_metal_clamped_tg_simd32` | `native/src/core/metal/scar_metal_loader.h` | ObjC++ | Clamp portável `<= want` múltiplo de `32` (`0` fail-closed se `pso == nil` ou `< 32`) compartilhado por kernels SIMD-32 em Metal |
+| `scar_metal_clamped_tg_256_simd32` | `native/src/core/metal/scar_metal_loader.h` | ObjC++ | Wrapper `want = 256` sobre `scar_metal_clamped_tg_simd32` compartilhado por `pso_uscar_query` (Titan/PoC) e testes Metal |
+| `scar_metal_clamped_tg_prefer_simd32` | `native/src/core/metal/scar_metal_loader.h` | ObjC++ | Clamp `<= want` preferindo múltiplo de `32` com fallback automático para `scar_metal_clamped_tg` (`6p`, `6b` chunked) |
+| `scar_metal_clamped_tg_256_prefer_simd32` | `native/src/core/metal/scar_metal_loader.h` | ObjC++ | Wrapper `want = 256` sobre `scar_metal_clamped_tg_prefer_simd32` (`k_scache_bus_o1_scan`, `6a`, `6b`, `6c`, `6c_chunk` e testes Metal) |
+| `SCAR_MSL_USCAR_MAX_SG` | `native/src/core/metal/scar_metal_common.metal.inc` | MSL | Teto `16u` de SIMD-groups cooperativos em `msl_uscar_v2_query_row_o1` |
+| `SCAR_MSL_USCAR_BKT_WORDS` | `native/src/core/metal/scar_metal_common.metal.inc` | MSL | Capacidade `SCAR_MSL_USCAR_MAX_SG * SCAR_USCAR_TOP_M_MAX` (`96u`) de `s_bkt_u` em `scar_metal_common.metal.inc` e `scar_titan_shaders.metal` |
 | `msl_tg_tsallis15_select_qmc_generic` | `native/src/core/metal/scar_metal_common.metal.inc` | MSL | Template único `<ProbsPtr>` seletor cooperativo `Tsallis-1.5 + Noble-8 QMC` (`device` full-vocab + `threadgroup` SRAM em `k_qw4_tsallis15_stage3`) |
 | `msl_tg_tsallis15_select_qmc_u32` | `native/src/core/metal/scar_metal_common.metal.inc` | MSL | Wrapper `device const float*` sobre `msl_tg_tsallis15_select_qmc_generic` (`k_head_tsallis15_readout` + fallback `k_qw4_tsallis15_stage3`) |
 | `msl_top8_insert_f32` | `native/src/core/metal/scar_metal_common.metal.inc` | MSL | Inserção ordenada Top-8 em registradores por thread (`msl_apply_cap_gain_and_zmax_dev`, `msl_top8_margin_tg_top8`, `k_qw4_tsallis15_stage1`) |

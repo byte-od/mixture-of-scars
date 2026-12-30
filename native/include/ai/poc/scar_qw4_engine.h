@@ -23,7 +23,7 @@ extern "C" {
 #endif
 
 /* Single-source capacities SCAR_QW4_RECENT_RING_CAP (64u), SCAR_QW4_MIN_RING_LEN (4u),
- * SCAR_QW4_MAX_RING_LEN (2048u), SCAR_QW4_MIN_BIORTH_SLOTS (4u), SCAR_QW4_MAX_BIORTH_SLOTS (256u),
+ * SCAR_QW4_MAX_RING_LEN (2048u), SCAR_QW4_MIN_BIORTH_SLOTS (4u), SCAR_QW4_MAX_BIORTH_SLOTS (512u),
  * SCAR_QW4_MAX_BIORTH_TOTAL_SLOTS (8192u), SCAR_QW4_MAX_BIORTH_BUCKETS (128u),
  * SCAR_QW4_MAX_SINK_LEN (8u), SCAR_QW4_MAX_RING_BANKS (8u), SCAR_QW4_MAX_JOINT_SLOTS (10248u)
  * are defined in scar_qw4_math.inc (shared across C11 / C++20 / CUDA / Metal MSL). */
@@ -36,7 +36,7 @@ extern "C" {
 typedef struct {
     int      verify_crc;     /* 1 = full payload CRC32 at open (default fail-closed), 0 = hdr + Law-1 layout only */
     uint32_t ring_len;       /* SlidingRing capacity in [SCAR_QW4_MIN_RING_LEN..SCAR_QW4_MAX_RING_LEN], default 32 */
-    uint32_t biorth_slots;   /* Per-KV-head total BiorthogonalDualWheel capacity in [4..SCAR_QW4_MAX_BIORTH_TOTAL_SLOTS] (per-bucket <= 256), default 32 */
+    uint32_t biorth_slots;   /* Per-KV-head total BiorthogonalDualWheel capacity in [4..SCAR_QW4_MAX_BIORTH_TOTAL_SLOTS] (per-bucket <= 512), default 32 */
     uint32_t sink_len;       /* Pinned attention sink capacity in [0..min(SCAR_QW4_MAX_SINK_LEN, ring_len)], default 4 */
     float    sal_decay;      /* Non-rotting C1 rational age decay in [0.9f, 0.99999f], default 0.9995f */
     float    surp_thresh;    /* Salience/novelty threshold for Biorth admission in [0.0f, 1.0f], default 0.05f */
@@ -49,7 +49,7 @@ typedef struct {
     uint32_t num_ring_banks; /* Wave 2D-0: 0 or 1 = legacy K=1 single bank (0.0-ULP); 2..8 = ScarRingBank */
     ScarQw4RingBankSpec ring_banks[SCAR_QW4_MAX_RING_BANKS];
     int      ring_fp16;      /* Wave 2D-2: 0 = FP32 Ring K/V (default 0.0-ULP); 1 = 2^E-equilibrated FP16 Ring K/V (-50% RAM/BW) */
-    uint32_t biorth_buckets; /* Wave 2D-3..2H-2: Multi-Bucket Biorth count in {1,2,4,8,16,32,64,128} (0->1; biorth_slots<=8192, b_sub<=256) */
+    uint32_t biorth_buckets; /* Wave 2D-3..L1: Multi-Bucket Biorth count in {1,2,4,8,16,32,64,128} (0->1; biorth_slots<=8192, b_sub<=512) */
     int      ring_elastic;   /* Wave 2D-3/2M-2: 0 = FIFO (default 0.0-ULP); 1 = 2-Zone Elastic Bank 0 + EPHEMERAL ThinkRing (cap >= 16) */
     float    auto_cap_gain;  /* Wave 2D-3: Component-7 m_8 adaptive inv_temp gain in [0.0f, 4.0f] (0 = off, 0.0-ULP) */
     int      reactive_anti_loop; /* Wave 2D-3: 0 = off; 1 = reactive exact suffix-cycle repulsion on recent_tokens */

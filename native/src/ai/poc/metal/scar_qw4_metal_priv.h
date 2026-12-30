@@ -169,8 +169,7 @@ struct SCAR_MTL_INTERNAL Qw4MtlLayer {
     id<MTLBuffer> sc_biorth_birth    = nil; /* uint32_t[n_kv * biorth_slots] */
     id<MTLBuffer> sc_biorth_u_loo    = nil; /* float[n_kv * biorth_slots] */
     id<MTLBuffer> sc_biorth_attn_q15 = nil; /* uint32_t[n_kv * biorth_slots] */
-    id<MTLBuffer> sc_biorth_ginv     = nil; /* float[n_kv * kb * b_sub * b_sub] persistent G^{-1} (Woodbury) */
-    id<MTLBuffer> sc_meta_buf        = nil; /* uint32_t[8 + 4*n_kv*kb + ...] */
+    id<MTLBuffer> sc_meta_buf        = nil; /* uint32_t[8 + 2*n_kv*kb + ...] */
     id<MTLBuffer> sc_drain_buf       = nil; /* anchor-only float[n_kv * CAP * (2*hd + 2)] Zero-Sync Biorth drain ring */
     id<MTLBuffer> sc_drain_meta      = nil; /* anchor-only uint32_t[n_kv] saturating drain counts */
 
@@ -198,7 +197,6 @@ struct SCAR_MTL_INTERNAL Qw4MtlLayer {
         sc_sink_k = nil; sc_sink_v = nil;
         sc_biorth_k = nil; sc_biorth_v = nil; sc_biorth_knorm = nil;
         sc_biorth_sal = nil; sc_biorth_birth = nil; sc_biorth_u_loo = nil; sc_biorth_attn_q15 = nil;
-        sc_biorth_ginv = nil;
         sc_meta_buf = nil;
         sc_drain_buf = nil;
         sc_drain_meta = nil;
@@ -284,6 +282,7 @@ struct SCAR_MTL_INTERNAL ScarQw4MetalEngine {
     size_t                uscar_aligned_len       = 0u;
     UScarHeaderV2         uscar_hdr               = {};
     uint32_t              uscar_active_cartridges = 0u;
+    uint32_t              uscar_meta_crc32        = 0u;
     id<MTLBuffer>         uscar_buf               = nil;
     uint32_t              uscar_anchor_layer      = UINT32_MAX;
     uint32_t              uscar_drain_rr_idx      = 0u;

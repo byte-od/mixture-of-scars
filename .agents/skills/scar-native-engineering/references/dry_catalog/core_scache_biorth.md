@@ -1,6 +1,6 @@
 # Catálogo DRY — Core — `SCache` $\mathcal{O}(1)$, `Chunkwise WY`, `Biorthogonal`, `Behrens–Scharf`, `GoldenSlice` & `Ghost-Jump`
 
-> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `CORE3`** · **`131` Estado 1 + `30` Estado 2 = `161` símbolos (`0` Estado 3)**
+> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `CORE3`** · **`143` Estado 1 + `31` Estado 2 = `174` símbolos (`0` Estado 3)**
 
 ### Estado 1 — Canônico Compartilhado (`>= 2` usos ativos)
 
@@ -28,7 +28,14 @@
 | `SCAR_CTRL_PROMPT_START_U8` | `native/include/core/scar_math_2e_core.inc` | All | Byte de controle `0x02u` de início de prompt (`Tri-Compass`) |
 | `SCAR_CTRL_PROMPT_END_U8` | `native/include/core/scar_math_2e_core.inc` | All | Byte de controle `0x03u` de fim de prompt (`Tri-Compass`) |
 | `SCAR_CTRL_DOC_END_U8` | `native/include/core/scar_math_2e_core.inc` | All | Byte de controle `0x04u` (`EOT`) de fronteira de documento em `.scarshard` (reset de lane `SCache` em `scar_corpus_ppmi.c`) |
-| `SCAR_USCAR_TOP_M_MAX` | `native/include/core/scar_math_2e_core.inc` | All | Teto `2u` de buckets roteados por consulta `.uscar v2` |
+| `SCAR_USCAR_TOP_M_MAX` | `native/include/core/scar_math_2e_core.inc` | All | Teto `6u` de buckets roteados por consulta `.uscar v2` (multi-probe `Tsallis-1.5`) |
+| `SCAR_USCAR_CTRL_HIT_IDX` | `native/include/core/scar_math_2e_core.inc` | All | Índice `SCAR_USCAR_TOP_M_MAX` (`6u`) do acumulador `row_hit` em `s_ctrl_u`/`s_ctrl` |
+| `SCAR_USCAR_CTRL_WORDS` | `native/include/core/scar_math_2e_core.inc` | All | Tamanho `7u` words (`SCAR_USCAR_TOP_M_MAX + 1u`) de `s_ctrl_u`/`s_ctrl` em `msl_uscar_v2_query_row_o1`, Titan e CUDA `.uscar v2` |
+| `scar_core_uscar_range_ok_u64` | `native/include/core/scar_math_2e_core.inc` | All | Guarda GPU/CPU de limites e alinhamento `[off, off+len) <= byte_len` (`off >= 64`) para `.uscar v2` |
+| `scar_core_uscar_e8_code_n2_u32` | `native/include/core/scar_math_2e_core.inc` | All | Norma quadrada inteira exata do código E8 (`0 -> 0`, `1..240 -> 8`, `241..255 -> 18`) |
+| `scar_core_uscar_e8_cos_from_dot_f32` | `native/include/core/scar_math_2e_core.inc` | All | Cosseno exato `dot / sqrt(n2_int)` fail-closed (`-FLT_MAX` se `n2_int == 0` ou NaN) |
+| `scar_core_uscar_bkt_topk_insert` | `native/include/core/scar_math_2e_core.inc` | All | Inserção ordenada top-m (`<= 6`) de buckets `.uscar v2` com desempate determinístico por menor ID |
+| `scar_core_uscar_bkt_tsallis_mask_u32` | `native/include/core/scar_math_2e_core.inc` | All | Máscara esparsa `Tsallis-1.5` (`beta = 8.0f`, top-1 sempre ativo) para multi-probe de buckets `.uscar v2` |
 | `SCAR_GOLDEN_SLICE_ROWS` | `native/include/core/scar_math_2e_core.inc` | All | Posto `8u` do subespaço `GoldenSlice` `U_lang` |
 | `SCAR_BEHRENS_RANK` | `native/include/core/scar_math_2e_core.inc` | All | Posto `8u` do projetor oblíquo `Behrens–Scharf` |
 | `SCAR_BEHRENS_TOTAL_ROWS` | `native/include/core/scar_math_2e_core.inc` | All | Total `16u` linhas (`[U_tilde_J ; U_J]`) de `BEHRENS_SCHARF` |
@@ -63,7 +70,8 @@
 | `scar_core_proper_time_inv_freq_f32` | `native/include/core/scar_math_2e_core.inc` | All | Frequência inversa planar `SO(2)` por bloco (delega a `scar_core_so2_inv_freq_base_f32`) |
 | `scar_core_so2_angle_u32_f32` | `native/include/core/scar_math_2e_core.inc` | All | Redução exata Cody-Waite $2\pi$ em FP32 para ângulo `SO(2)` de `uint32_t step` (`0..UINT32_MAX`) |
 | `scar_core_so2_rotate_pair_f32` | `native/include/core/scar_math_2e_core.inc` | All | Rotação planar `SO(2)` overflow-safe (`amax > 1e37f`) de par `(x0, x1)` |
-| `SCAR_BIORTH_CHOL_DIAG_SQ_MIN_F32` | `native/include/core/scar_math_2e_core.inc` | All | Piso `1e-12f` de diagonal quadrática Cholesky/Woodbury em FP32 |
+| `SCAR_BIORTH_CHOL_DIAG_SQ_MIN_F32` | `native/include/core/scar_math_2e_core.inc` | All | Piso `1e-12f` de diagonal quadrática Cholesky/Local-16 Biorth em FP32 |
+| `SCAR_BIORTH_CHOL_DIAG_MIN_F32` | `native/include/core/scar_math_2e_core.inc` | All | Piso `1e-6f` de pivô diagonal Cholesky em FP32 (`scar_codec_simd.c` + `local_chol_{backsolve,solve,inv_diag}`) |
 | `SCAR_PROPER_TIME_BASE_F32` | `native/include/core/scar_math_2e_core.inc` | All | Base de frequência `1000.0f` do tempo próprio planar `SO(2)` |
 | `scar_core_ghost_clamp_penalty_f32` | `native/include/core/scar_math_2e_core.inc` | All | Clamp de penalidade anti-loop do `Ghost-Jump` |
 | `scar_core_ghost_temp_denom_f32` | `native/include/core/scar_math_2e_core.inc` | All | Denominador seguro de temperatura no `Ghost-Jump` |
@@ -103,12 +111,17 @@
 | `scar_core_tsallis15_vac_sqrt_k_f32` | `native/include/core/scar_math_2e_core.inc` | All | $\sqrt{\kappa}$ sanitizado para teste exato de vácuo epistêmico pré-`cap_gain` em 1 passo |
 | `scar_core_tsallis15_vac_term_f32` | `native/include/core/scar_math_2e_core.inc` | All | Termo exato $\max(\frac{1}{2}z - \frac{1}{2}z_{\max} + \sqrt{\kappa}, 0)^2$ imune a `±FLT_MAX` para vácuo pré-`cap_gain` |
 | `scar_core_tsallis15_vac_allows_cap_gain_f32` | `native/include/core/scar_math_2e_core.inc` | All | Predicado canônico fail-closed `isfinite(s_vac) && s_vac <= 1 - 1e-5` de permissão de `cap_gain` pré-vácuo |
-| `scar_core_biorth_woodbury_alpha_ok_f32` | `native/include/core/scar_math_2e_core.inc` | All | Predicado canônico fail-closed do denominador de Schur `alpha >= 0.25 * lam` |
-| `scar_core_biorth_woodbury_diag_ok_f32` | `native/include/core/scar_math_2e_core.inc` | All | Predicado canônico fail-closed da diagonal `(G_inv)_{ii} in (0, 1.25 / lam]` (`Metal MSL` + `CUDA` + `test_metal_phase1.mm`) |
-| `scar_core_biorth_woodbury_offdiag_ok_f32` | `native/include/core/scar_math_2e_core.inc` | All | Predicado canônico fail-closed Cauchy–Schwarz SPD `\|(G_inv)_{ij}\| <= 1.25 / lam` |
 | `scar_core_biorth_proj_sq_ok_f32` | `native/include/core/scar_math_2e_core.inc` | All | Predicado canônico fail-closed `g^T G^{-1} g ∈ [-1e-4, 1.01]` em chaves unitárias |
-| `SCAR_BIORTH_WOODBURY_DIAG_MAX_RATIO_F32` | `native/include/core/scar_math_2e_core.inc` | All | Fator de margem `1.25f` sobre `1/lam` nos predicados SPD de Woodbury |
-| `scar_core_biorth_dd_is_normal_f32` | `native/include/core/scar_math_2e_core.inc` | All | Predicado canônico Law-7 `[2^-24, 1e6] U {0}` para caminho rápido 48-bit DD |
+| `SCAR_BIORTH_LOCAL_K_MAX` | `native/include/core/scar_math_2e_core.inc` | All | Teto canônico `16u` do subespaço ativo Local-16 Biorth (`0` VRAM $G^{-1}$, C99/Metal/CUDA) |
+| `SCAR_BIORTH_LOCAL_VERIFY_MAX` | `native/include/core/scar_math_2e_core.inc` | All | Limite canônico `2u` de verificações preguiçosas exatas de evicção Local-16 (`0` regressão em agulhas stale-low) |
+| `scar_core_biorth_local_topk_insert` | `native/include/core/scar_math_2e_core.inc` | All | Inserção determinística Top-16 ordenada por `\|g\|` decrescente com desempate por menor índice (C99/Metal/CUDA) |
+| `scar_core_biorth_local_chol_factor_f32` | `native/include/core/scar_math_2e_core.inc` | All | Fatoração Cholesky local `k x k` (`k <= 16`) in-place fail-closed sobre triângulo inferior `G_S + lam*I` |
+| `scar_core_biorth_local_chol_backsolve_f32` | `native/include/core/scar_math_2e_core.inc` | All | Retrosubstituição triangular superior in-place `L^T w = y` (`k <= 16`) para reuso `adm_L_valid` sem recomputar Gram/Cholesky (C99/Metal/CUDA) |
+| `scar_core_biorth_local_chol_solve_f32` | `native/include/core/scar_math_2e_core.inc` | All | Solucionador triangular in-place local `L y = g` (`proj_sq = \|\|y\|\|^2`) e `L^T w = y` opcional via `backsolve` (`k <= 16`, `*out_proj_sq=0`) |
+| `scar_core_biorth_local_chol_inv_diag_f32` | `native/include/core/scar_math_2e_core.inc` | All | Diagonal in-place exata de `(G_S + lam*I)^{-1}` para aperto monotônico de vizinhos (`k <= 16`, 0 arrays auxiliares) |
+| `scar_core_biorth_local_new_uloo_f32` | `native/include/core/scar_math_2e_core.inc` | All | Unicidade LOO local `u_loo = clamp(sqrt(lam + r_perp^2), 0, 1)` (zero div, monotônica até `FLT_MAX`) para novo slot ou verificação |
+| `scar_core_biorth_local_tighten_uloo_f32` | `native/include/core/scar_math_2e_core.inc` | All | Aperto estritamente monotônico rank-1 de `u_loo` dos vizinhos em `S \ {slot}` (`min(u_old, u_tight)`) |
+| `scar_core_biorth_local_verify_worth_it_f32` | `native/include/core/scar_math_2e_core.inc` | All | Predicado exato 5-args branch-and-bound da verificação preguiçosa cobrindo mínimo estrito e empates (`cur_sc == sec_score < cand_score`) |
 | `SCAR_BIORTH_KNORM_EXP_BIAS` | `native/include/core/scar_math_2e_core.inc` | All | Bias `256u` do expoente 9-bit empacotado em `sc_biorth_knorm` (`pack`/`unpack`) |
 | `scar_core_knorm_pack_u32` | `native/include/core/scar_math_2e_core.inc` | All | Empacotador 0.0-ULP 32-bit `(nm, ne) -> uint32_t` de `||k_rot||_2` em `sc_biorth_knorm` |
 | `scar_core_knorm_unpack_f32` | `native/include/core/scar_math_2e_core.inc` | All | Desempacotador branchless 32-bit `uint32_t -> (km, ke)` Law-7 exato |
@@ -121,7 +134,6 @@
 | `scar_core_walsh_sign4_f32` | `native/include/core/scar_math_2e_core.inc` | All | 5º caráter Walsh–Rademacher `H_8` (`0x66`) ortogonal para `kb >= 32` |
 | `scar_core_walsh_sign5_f32` | `native/include/core/scar_math_2e_core.inc` | All | 6º caráter Walsh–Rademacher `H_8` (`0x11`) ortogonal para `kb >= 64` |
 | `scar_core_walsh_sign6_f32` | `native/include/core/scar_math_2e_core.inc` | All | 7º caráter Walsh–Rademacher `H_8` (`0x44`) ortogonal completando todos os `128` baldes `H_8` |
-| `scar_core_biorth_fallback_g2_f32` | `native/include/core/scar_math_2e_core.inc` | All | Projeção quadrática fail-closed `g^2 ∈ [0, 1]` (`scar_core_isfinite_f32` `sNaN`-safe + `\|g\|>=1 -> 1.0f`) no fallback `!ginv_ok` Biorth |
 | `scar_core_sanitize_inv_temp_f32` | `native/include/core/scar_math_2e_core.inc` | All | Sanitizador Law-7 bit-a-bit de `inv_temp` (positivo finito ou `1.0f`, compartilhado por C99/Metal/CUDA Stage-1/Stage-3) |
 | `scar_core_vec_cos_2e_f32_f16` | `native/include/core/scar_math_2e_core.inc` | All | Cosseno `2^E` Law-7 FTZ/overflow-imune entre vetor FP32 e `BIORTH_FP16` |
 | `scar_core_f32_amax_exp_from_bits` | `native/include/core/scar_math_2e_core.inc` | All | Extrator de expoente `2^E` de `amax` por bits IEEE-754 subnormal-safe (`ring_fp16_exp` + `vec_cos_2e`) |
@@ -135,8 +147,8 @@
 | `SCAR_CS_SAT_CEIL_F32` | `native/include/core/scar_math_2e_core.inc` | All | Teto finito anti-saturação `1.0e37f` em selagem e cota Cauchy-Schwarz |
 | `scar_core_cs_ball_upper_bound_f32` | `native/include/core/scar_math_2e_core.inc` | All | Cota superior fail-closed Cauchy-Schwarz com guarda `c_norm` anti-cancelamento (`ScarPhysicalSCacheO1`) |
 | `scar_core_tsallis15_can_prune_f32` | `native/include/core/scar_math_2e_core.inc` | All | Predicado exato fail-closed de poda `Tsallis-1.5` `0.0-ULP` (`ScarPhysicalSCacheO1`) |
-| `SCAR_BIORTH_DD_ABS_MIN_BITS` | `native/include/core/scar_math_2e_core.inc` | All | Piso normal `0x33800000u` (`2^-24`) 48-bit DD FTZ-imune (`scar_core_biorth_dd_is_normal_f32` + fast-paths Metal Biorth `chol_trsm`/`adm_dots`/`biorth_update`) |
-| `SCAR_BIORTH_DD_ABS_MAX_BITS` | `native/include/core/scar_math_2e_core.inc` | All | Teto normal `0x49742400u` (`1e6f`) 48-bit DD anti-overflow (`scar_core_biorth_dd_is_normal_f32` + fast-paths Metal Biorth `chol_trsm`/`adm_dots`/`biorth_update`) |
+| `SCAR_BIORTH_DD_ABS_MIN_BITS` | `native/include/core/scar_math_2e_core.inc` | All | Piso normal `0x33800000u` (`2^-24`) 48-bit DD FTZ-imune (fast-paths Metal Local-16 Biorth `pair_cos_thread`/`row_cos_dd`/`verify_scan`/`biorth_update`) |
+| `SCAR_BIORTH_DD_ABS_MAX_BITS` | `native/include/core/scar_math_2e_core.inc` | All | Teto normal `0x49742400u` (`1e6f`) 48-bit DD anti-overflow (fast-paths Metal Local-16 Biorth `pair_cos_thread`/`row_cos_dd`/`verify_scan`/`biorth_update`) |
 
 ### Estado 2 — Uso Único em Header/Shader Compartilhado (`<= 1` consumidor ativo)
 
@@ -144,7 +156,6 @@
 | :--- | :--- | :--- |
 | `SCAR_BEHRENS_CALIB_GRAM_RIDGE_F64` | `native/include/core/scar_math_2e.h` | Núcleo aberto + overlay `scar_b2b`; promover no 2º calibrador |
 | `SCAR_WY_BETA_BASE_F32` | `native/include/core/scar_math_2e_core.inc` | `0.15f`, `1×` em `scar_core_wy_beta_f32` |
-| `SCAR_BIORTH_CHOL_DIAG_MIN_F32` | `native/include/core/scar_math_2e_core.inc` | `1e-6f`, `1×` em `scar_codec_simd.c` |
 | `SCAR_BEHRENS_INIT_DAMP_F32` | `native/include/core/scar_math_2e_core.inc` | `1×` em `scar_sfield_v9.c` |
 | `SCAR_GHOST_TRANS_LOGIT_W_F32` | `native/include/core/scar_math_2e_core.inc` | `1×` em `scar_core_ghost_trans_conf_f32` |
 | `SCAR_PROJ_CALIB_BETA_SCALE_F32` | `native/include/core/scar_math_2e.h` | Núcleo aberto + overlay `scar_b2b` |
@@ -168,10 +179,12 @@
 | `SCAR_BIORTH_CHOL_DIAG_MIN_F64` | `native/include/core/scar_math_2e.h` | Núcleo aberto (`<=1` uso externo pós-separação Titan B2B) |
 | `scar_core_wy_decay_slope_ex_f32` | `native/include/core/scar_math_2e_core.inc` | Núcleo aberto (`<=1` uso externo pós-separação Titan B2B) |
 | `SCAR_TSALLIS15_VAC_SUM_CEIL_F32` | `native/include/core/scar_math_2e_core.inc` | `1.0f - 1.0e-5f`, `1×` em `scar_core_tsallis15_vac_allows_cap_gain_f32` |
-| `SCAR_BIORTH_WOODBURY_ALPHA_MIN_RATIO_F32` | `native/include/core/scar_math_2e_core.inc` | `0.25f`, `1×` em `scar_core_biorth_woodbury_alpha_ok_f32` |
 | `SCAR_BIORTH_KNORM_EB_MIN` | `native/include/core/scar_math_2e_core.inc` | `108u` = `e=-148`, `1×` em `scar_core_knorm_valid_u32` |
 | `SCAR_BIORTH_KNORM_EB_MAX` | `native/include/core/scar_math_2e_core.inc` | `392u` = `e=+136`, `1×` em `scar_core_knorm_valid_u32` |
 | `SCAR_CS_PRUNE_MARGIN_F32` | `native/include/core/scar_math_2e_core.inc` | Margem absoluta `1e-3f` em `scar_core_tsallis15_can_prune_f32` |
+| `SCAR_USCAR_DEFAULT_TOP_M` | `native/include/core/scar_math_2e_core.inc` | Padrão `2u` em `uscar_v2_create_file_impl` (preserva compatibilidade Titan B2B `<= 2`) |
+| `SCAR_USCAR_BKT_TSALLIS_BETA_F32` | `native/include/core/scar_math_2e_core.inc` | Temperatura inversa `8.0f`, `1×` em `scar_core_uscar_bkt_tsallis_mask_u32` |
+| `SCAR_USCAR_THETA_SPLIT_MIN_F32` | `native/include/core/scar_math_2e_core.inc` | Piso `0.45f` de split de centroide Data-Adaptive E8, `1×` em `uscar_v2_mint_rrr_cartridge` |
 
 ### Estado 3 — Dívida DRY Aberta
 
