@@ -24,6 +24,7 @@
 
 #include <errno.h>
 #include <math.h>
+#include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -31,8 +32,9 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-/* Wave S2 (B6.1): Single-source default <think> token budget for scar-qw4-serve (overridable via --think-budget 0|<N>). */
-#define SCAR_QW4_DEFAULT_SERVE_THINK_BUDGET 2048u
+/* Wave S2 (B6.1) / Wave U1: Single-source default <think> token budget for scar-qw4-serve (512-tok visible reserve
+ * under default max_tokens=2048; overridable via --think-budget 0|<N>). */
+#define SCAR_QW4_DEFAULT_SERVE_THINK_BUDGET 1536u
 
 typedef struct {
     const char*         model_path;
@@ -1232,20 +1234,23 @@ typedef int (*ScarQw4ToolEmitTokFn)(
 );
 
 typedef struct {
-    const ScarQw4BackendOps* ops;
-    const ScarBpeView*       bpe_opt;
-    ScarQw4LiveThinkRouter*  think_rt;
-    ScarQw4TokenDrafter*     drafter_opt;
-    uint32_t                 max_tokens;
-    uint32_t                 spec_draft;
-    ScarQw4StepMetrics       init_metrics;
-    ScarQw4ToolEmitTokFn     on_token;
-    void*                    user_ctx;
+    const ScarQw4BackendOps*     ops;
+    const ScarBpeView*           bpe_opt;
+    ScarQw4LiveThinkRouter*      think_rt;
+    ScarQw4TokenDrafter*         drafter_opt;
+    uint32_t                     max_tokens;
+    uint32_t                     spec_draft;
+    ScarQw4StepMetrics           init_metrics;
+    const volatile sig_atomic_t* stop_flag_opt;
+    ScarQw4ToolEmitTokFn         on_token;
+    void*                        user_ctx;
 } ScarQw4ToolGenParams;
 
 typedef struct {
     uint32_t           gen_tokens;
+    uint32_t           stepped_gen;
     uint32_t           vacuum_hit;
+    uint32_t           stop_token_hit;
     uint32_t           think_brake_fired;
     int64_t            max_delta_bytes;
     uint64_t           total_uscar_hits;
@@ -1258,7 +1263,9 @@ typedef struct {
 } ScarQw4ToolGenStats;
 
 /* Single-source Law-9 vacuum-first + ThinkRing + speculative verify + MDL/budget brake decode loop.
- * Always calls scar_qw4_live_think_router_wipe_ephemeral() before returning. */
+ * Always calls scar_qw4_live_think_router_wipe_ephemeral() before returning.
+ * Return codes: 0 = clean end (stop token / vacuum / stop string / max_tokens),
+ *              -1 = engine step error, -2 = on_token callback error (< 0), -3 = stop_flag_opt abort. */
 static inline int scar_qw4_tool_generate_loop(
     const ScarQw4ToolGenParams* p,
     ScarQw4ToolGenStats* out_st
@@ -1278,6 +1285,10 @@ static inline int scar_qw4_tool_generate_loop(
     const double t_dec0 = scar_monotonic_ms();
     int rc = 0;
     while (out_st->gen_tokens < p->max_tokens) {
+        if (p->stop_flag_opt != NULL && *p->stop_flag_opt != 0) {
+            rc = -3;
+            break;
+        }
         /* Law-9 strict precedence: check 0xFFFFFFFFu epistemic vacuum BEFORE stop-token or BPE lookup. */
         if (cur_vac != 0u || cur_tok == SCAR_QW4_VACUUM_TOKEN_SENTINEL) {
             out_st->vacuum_hit = 1u;
@@ -1287,19 +1298,26 @@ static inline int scar_qw4_tool_generate_loop(
         uint32_t       tlen = 0u;
         if (p->bpe_opt != NULL) {
             if (scar_qw4_is_stop_token(p->bpe_opt, cur_tok)) {
+                out_st->stop_token_hit = 1u;
                 break;
             }
             (void)scar_bpe_token_bytes(p->bpe_opt, cur_tok, &ptr, &tlen);
         }
+        int cb_stop = 0;
         if (p->on_token != NULL) {
             int cb_rc = p->on_token(cur_tok, ptr, tlen, 0, &cur_pred_m, p->user_ctx);
-            if (cb_rc < 0) { rc = -1; break; }
-            if (cb_rc > 0) { break; }
+            if (cb_rc < 0) { rc = -2; break; }
+            if (cb_rc > 0) cb_stop = 1;
         }
         if (p->drafter_opt != NULL) scar_qw4_token_drafter_push(p->drafter_opt, cur_tok);
         out_st->gen_tokens++;
+        if (cb_stop != 0) break;
 
         if (out_st->gen_tokens < p->max_tokens) {
+            if (p->stop_flag_opt != NULL && *p->stop_flag_opt != 0) {
+                rc = -3;
+                break;
+            }
             uint32_t           stepped_toks[SCAR_QW4_SPEC_MAX_BATCH];
             ScarQw4StepMetrics stepped_m[SCAR_QW4_SPEC_MAX_BATCH];
             uint32_t           n_stepped = 0u;
@@ -1310,6 +1328,7 @@ static inline int scar_qw4_tool_generate_loop(
                 rc = -1;
                 break;
             }
+            out_st->stepped_gen += n_stepped;
             for (uint32_t si = 0u; si < n_stepped; ++si) {
                 if (stepped_m[si].delta_bytes != 0) out_st->max_delta_bytes = stepped_m[si].delta_bytes;
                 if (stepped_m[si].cap_margin_m8 < out_st->m8_min) out_st->m8_min = stepped_m[si].cap_margin_m8;
@@ -1323,13 +1342,15 @@ static inline int scar_qw4_tool_generate_loop(
                 const uint8_t* dptr = NULL;
                 uint32_t       dtlen = 0u;
                 if (p->bpe_opt != NULL) (void)scar_bpe_token_bytes(p->bpe_opt, dtok, &dptr, &dtlen);
+                int d_cb_stop = 0;
                 if (p->on_token != NULL) {
                     int cb_rc = p->on_token(dtok, dptr, dtlen, 0, &stepped_m[si - 1u], p->user_ctx);
-                    if (cb_rc < 0) { rc = -1; early_stop = 1; break; }
-                    if (cb_rc > 0) { early_stop = 1; break; }
+                    if (cb_rc < 0) { rc = -2; early_stop = 1; break; }
+                    if (cb_rc > 0) d_cb_stop = 1;
                 }
                 if (p->drafter_opt != NULL) scar_qw4_token_drafter_push(p->drafter_opt, dtok);
                 out_st->gen_tokens++;
+                if (d_cb_stop != 0) { early_stop = 1; break; }
             }
             if (early_stop != 0) {
                 last_m = stepped_m[n_stepped - 1u];
@@ -1342,6 +1363,10 @@ static inline int scar_qw4_tool_generate_loop(
                 last_m.is_vacuum == 0u && last_m.chosen_token != SCAR_QW4_VACUUM_TOKEN_SENTINEL &&
                 !scar_qw4_is_stop_token(p->bpe_opt, last_m.chosen_token) &&
                 scar_qw4_live_think_router_check_brake(p->think_rt, last_stepped_tok)) {
+                if (p->stop_flag_opt != NULL && *p->stop_flag_opt != 0) {
+                    rc = -3;
+                    break;
+                }
                 uint32_t close_toks[SCAR_QW4_THINK_CLOSE_MAX_TOKS];
                 uint32_t n_close = 0u;
                 const uint32_t rem_budget = p->max_tokens - out_st->gen_tokens;
@@ -1350,6 +1375,7 @@ static inline int scar_qw4_tool_generate_loop(
                 if (brc < 0) { rc = -1; break; }
                 if (brc > 0) {
                     out_st->think_brake_fired = 1u;
+                    out_st->stepped_gen += n_close;
                     if (last_m.delta_bytes != 0) out_st->max_delta_bytes = last_m.delta_bytes;
                     if (last_m.cap_margin_m8 < out_st->m8_min) out_st->m8_min = last_m.cap_margin_m8;
                     out_st->m8_sum += (double)last_m.cap_margin_m8;
@@ -1359,13 +1385,15 @@ static inline int scar_qw4_tool_generate_loop(
                         const uint8_t* cptr = NULL;
                         uint32_t       ctlen = 0u;
                         (void)scar_bpe_token_bytes(p->bpe_opt, close_toks[ci], &cptr, &ctlen);
+                        int c_cb_stop = 0;
                         if (p->on_token != NULL) {
                             int cb_rc = p->on_token(close_toks[ci], cptr, ctlen, 1, &last_m, p->user_ctx);
-                            if (cb_rc < 0) { rc = -1; early_stop = 1; break; }
-                            if (cb_rc > 0) { early_stop = 1; break; }
+                            if (cb_rc < 0) { rc = -2; early_stop = 1; break; }
+                            if (cb_rc > 0) c_cb_stop = 1;
                         }
                         if (p->drafter_opt != NULL) scar_qw4_token_drafter_push(p->drafter_opt, close_toks[ci]);
                         out_st->gen_tokens++;
+                        if (c_cb_stop != 0) { early_stop = 1; break; }
                     }
                     if (rc != 0 || early_stop != 0) break;
                 }
@@ -1381,11 +1409,17 @@ static inline int scar_qw4_tool_generate_loop(
     return rc;
 }
 
-/* Wave L2 (L-A/R2) DRY: Shared mid-prefill Biorth -> .uscar v2 stride hook context & callback
- * used by scar_qw4_infer.c (cached + uncached prefill --auto-rrr) and scar_qw4_agent_gates.c (--auto-rrr). */
+/* Wave L2 (L-A/R2) / Wave U1 DRY: Shared mid-prefill & pre-capture Biorth -> .uscar v2 stride hook context & callback
+ * used by scar_qw4_infer.c, scar_qw4_serve.c, and scar_qw4_agent_gates.c (--auto-rrr). */
 typedef struct {
     ScarQw4PrefixCache* cache_opt;
     const char*         log_tag_opt;
+    uint64_t*           io_uscar_epoch_opt;
+    uint64_t*           io_drain_mints_opt;
+    uint64_t*           out_last_hash_opt;
+    uint32_t*           out_last_obs_opt;
+    int                 ran;
+    int                 minted;
 } ScarQw4ToolPrefillRrrCtx;
 
 static inline int scar_qw4_tool_prefill_rrr_hook(
@@ -1394,17 +1428,27 @@ static inline int scar_qw4_tool_prefill_rrr_hook(
     void* user_ctx
 ) {
     ScarQw4ToolPrefillRrrCtx* rctx = (ScarQw4ToolPrefillRrrCtx*)user_ctx;
+    if (rctx != NULL) rctx->ran = 1;
     uint32_t obs = 0u;
     uint64_t h   = 0ULL;
+    int mutated  = 0;
     int drc = scar_qw4_tool_run_auto_rrr_drain(
-        ops, (rctx != NULL) ? rctx->cache_opt : NULL, NULL, 0, &obs, &h, NULL);
-    if (drc < 0) return -1;
-    if (drc > 0 && rctx != NULL && rctx->log_tag_opt != NULL) {
-        printf("%s auto_rrr_prefill_drain tok=%u hash=0x%016llx obs=%u\n",
-               rctx->log_tag_opt, tokens_prefilled, (unsigned long long)h, obs);
-        (void)fflush(stdout);
+        ops,
+        (rctx != NULL) ? rctx->cache_opt : NULL,
+        (rctx != NULL) ? rctx->io_uscar_epoch_opt : NULL,
+        0, &obs, &h, &mutated);
+    if (mutated && rctx != NULL) rctx->minted = 1;
+    if ((drc > 0 || drc == -2) && rctx != NULL) {
+        if (rctx->io_drain_mints_opt != NULL) (*rctx->io_drain_mints_opt)++;
+        if (rctx->out_last_hash_opt != NULL)  *rctx->out_last_hash_opt = h;
+        if (rctx->out_last_obs_opt != NULL)   *rctx->out_last_obs_opt = obs;
+        if (rctx->log_tag_opt != NULL) {
+            printf("%s auto_rrr_prefill_drain tok=%u hash=0x%016llx obs=%u\n",
+                   rctx->log_tag_opt, tokens_prefilled, (unsigned long long)h, obs);
+            (void)fflush(stdout);
+        }
     }
-    return 0;
+    return (drc < 0) ? -1 : 0;
 }
 
 /* Wave L2 (L-A/R2) DRY: Creates an isolated O_EXCL ephemeral 32x8 .uscar v2 store matching model_path's d_model.

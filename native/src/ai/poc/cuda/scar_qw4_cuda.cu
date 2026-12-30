@@ -115,25 +115,8 @@ SCAR_DEV float qw4_cu_ring_load_f32(
     return scar_core_qw4_ring_fp16_decode_elem_f32((uint32_t)h16, e_store);
 }
 
-SCAR_DEV float qw4_cu_unscale_bilateral_2e_f32(
-    float eq_m, uint16_t rm_h, int total_e_rm, uint16_t cm_h, int ce2
-) {
-    float rm = qw4_cu_f16_to_f32_finite(rm_h);
-    float cm = qw4_cu_f16_to_f32_finite(cm_h);
-    if (eq_m == 0.0f || !(rm > 0.0f) || !(cm > 0.0f)) return 0.0f;
-    int rme = 0, cme = 0;
-    float rmm = qw4_cu_frexp_ieee_bits(__float_as_uint(rm), &rme);
-    float cmm = qw4_cu_frexp_ieee_bits(__float_as_uint(cm), &cme);
-    float prod = (eq_m * rmm) * cmm;
-    return qw4_cu_ldexp_2e_safe(prod, total_e_rm + ce2 + rme + cme);
-}
-
-SCAR_DEV float qw4_cu_unscale_row_2e_f32(float val_m, int val_e, uint16_t rm_h, int re2) {
-    float rm = qw4_cu_f16_to_f32_finite(rm_h);
-    if (val_m == 0.0f || !(rm > 0.0f)) return 0.0f;
-    int rme = 0;
-    float rmm = qw4_cu_frexp_ieee_bits(__float_as_uint(rm), &rme);
-    return qw4_cu_ldexp_2e_safe(val_m * rmm, val_e + re2 + rme);
+SCAR_DEV float qw4_cu_unscale_row_2e_f32(float val_m, int64_t val_e, uint16_t rm_h, int re2) {
+    return scar_core_unscale_bilateral_2e_f32(val_m, (uint32_t)rm_h, SCAR_FP16_ONE_BITS, val_e + (int64_t)re2);
 }
 
 SCAR_DEV uint32_t qw4_cu_block_scale_bits(const uint8_t* blob, ScarGpuBlockGemvParams gp, uint32_t blk) {
@@ -382,7 +365,7 @@ SCAR_DEV int qw4_cu_scan_tile_e_span(
     }
     *out_max_e = t_max;
     if (!fp16_scales || t_max <= SCAR_QW4_EMPTY_EXP_FLOOR || t_min > t_max) return 0;
-    return ((t_max - t_min) <= SCAR_QW4_FAST_TILE_E_SPAN) ? 1 : 0;
+    return (((int64_t)t_max - (int64_t)t_min) <= (int64_t)SCAR_QW4_FAST_TILE_E_SPAN) ? 1 : 0;
 }
 
 SCAR_DEV void qw4_cu_block_accum_hybrid(
@@ -412,7 +395,9 @@ SCAR_DEV void qw4_cu_block_accum_hybrid(
     int pe = 0, bse = 0;
     float pm = qw4_cu_frexp_ieee_bits(__float_as_uint(psum), &pe);
     float bsm = qw4_cu_frexp_ieee_bits(bs_u, &bse);
-    qw4_cu_add_scaled_2e_f32(*lane_m, *lane_e, pm * bsm, pe + bse + te, lane_m, lane_e);
+    qw4_cu_add_scaled_2e_f32(
+        *lane_m, *lane_e, pm * bsm,
+        scar_core_sat_i64_to_i32((int64_t)pe + (int64_t)bse + (int64_t)te), lane_m, lane_e);
 }
 
 SCAR_DEV void qw4_cu_merge_fast_acc_2e(
@@ -422,7 +407,7 @@ SCAR_DEV void qw4_cu_merge_fast_acc_2e(
     if (lane == 0u && fsum != 0.0f && scar_core_isfinite_f32(fsum) && t_max_e > SCAR_QW4_EMPTY_EXP_FLOOR) {
         int fe = 0;
         float fm = qw4_cu_frexp_ieee_bits(__float_as_uint(fsum), &fe);
-        qw4_cu_add_scaled_2e_f32(*lane_m, *lane_e, fm, fe + t_max_e, lane_m, lane_e);
+        qw4_cu_add_scaled_2e_f32(*lane_m, *lane_e, fm, scar_core_sat_add_i32(fe, t_max_e), lane_m, lane_e);
     }
 }
 
@@ -432,12 +417,12 @@ SCAR_DEV float qw4_cu_warp_finalize_row_2e(
     int l_key = (lane_m != 0.0f) ? lane_e : SCAR_QW4_EMPTY_EXP_SENTINEL;
     int row_max_e = scar_warp_reduce_max_i32(l_key);
     float scaled = (lane_m != 0.0f && row_max_e > SCAR_QW4_EMPTY_EXP_FLOOR)
-        ? qw4_cu_ldexp_2e_safe(lane_m, lane_e - row_max_e) : 0.0f;
+        ? qw4_cu_ldexp_2e_safe(lane_m, scar_core_sat_i64_to_i32((int64_t)lane_e - (int64_t)row_max_e)) : 0.0f;
     float rsum = scar_warp_reduce_sum(scaled);
     if (lane == 0u && row_max_e > SCAR_QW4_EMPTY_EXP_FLOOR && rsum != 0.0f && scar_core_isfinite_f32(rsum)) {
         int se = 0;
         float sm = qw4_cu_frexp_ieee_bits(__float_as_uint(rsum), &se);
-        return qw4_cu_unscale_row_2e_f32(sm, row_max_e + se, rm_h, re2);
+        return qw4_cu_unscale_row_2e_f32(sm, (int64_t)row_max_e + (int64_t)se, rm_h, re2);
     }
     return 0.0f;
 }
@@ -809,7 +794,8 @@ __global__ void k_qw4_embed_lookup(
         uint16_t cm_h = qw4_cu_ld_u16(blob, cm_off + (size_t)c * 2u);
         int ce2       = (int)qw4_cu_ld_i16(blob, ce_off + (size_t)c * 2u);
         float out_v = (eq_m != 0.0f)
-            ? scar_dev_sanitize(qw4_cu_unscale_bilateral_2e_f32(eq_m, rm_h, re2 + eq_e, cm_h, ce2))
+            ? scar_core_unscale_bilateral_2e_f32(
+                eq_m, (uint32_t)rm_h, (uint32_t)cm_h, (int64_t)re2 + (int64_t)eq_e + (int64_t)ce2)
             : 0.0f;
         size_t h_base = (size_t)batch_b * (size_t)hc_cnt * (size_t)gp.cols;
         for (uint32_t s = 0u; s < hc_cnt; ++s) {
@@ -1069,7 +1055,7 @@ __global__ void k_qw4_gemv_prep_scar(
             int ae = 0;
             float am = qw4_cu_frexp_ieee_bits(__float_as_uint(av), &ae);
             if (am != 0.0f) {
-                qw4_cu_add_scaled_2e_f32(lane_m, lane_e, xm * am, xe + ae, &lane_m, &lane_e);
+                qw4_cu_add_scaled_2e_f32(lane_m, lane_e, xm * am, scar_core_sat_add_i32(xe, ae), &lane_m, &lane_e);
             }
         }
     }
@@ -1077,7 +1063,7 @@ __global__ void k_qw4_gemv_prep_scar(
     int l_key = (lane_m != 0.0f) ? lane_e : SCAR_QW4_EMPTY_EXP_SENTINEL;
     int rk_e  = scar_dev_coop128_reduce_max_i32(l_key, warp, lane);
     float lval = (lane_m != 0.0f && rk_e > SCAR_QW4_EMPTY_EXP_FLOOR)
-        ? qw4_cu_ldexp_2e_safe(lane_m, lane_e - rk_e) : 0.0f;
+        ? qw4_cu_ldexp_2e_safe(lane_m, scar_core_sat_i64_to_i32((int64_t)lane_e - (int64_t)rk_e)) : 0.0f;
     float sum = scar_dev_coop128_reduce_sum_f32(lval, warp, lane);
     if (tid == 0u) {
         size_t z_idx = (size_t)slot_y * 64u + (size_t)k;
@@ -1091,7 +1077,7 @@ __global__ void k_qw4_gemv_prep_scar(
                 float gm = qw4_cu_frexp_ieee_bits(gk_u, &ge);
                 int pe = 0;
                 zm = qw4_cu_frexp_ieee_bits(__float_as_uint(sm * gm), &pe);
-                ze = rk_e + se + ge + pe;
+                ze = scar_core_sat_i64_to_i32((int64_t)rk_e + (int64_t)se + (int64_t)ge + (int64_t)pe);
             }
         }
         out_z_scar[z_idx] = zm;
@@ -1367,14 +1353,14 @@ __global__ void k_qw4_block_gemv(
                         if (q0 != 0) {
                             int ae = 0;
                             float am = qw4_cu_frexp_ieee_bits(__float_as_uint((float)q0 * sc), &ae);
-                            if (am != 0.0f) qw4_cu_add_scaled_2e_f32(lane_m[0], lane_e[0], zm * am, ze + ae, &lane_m[0], &lane_e[0]);
+                            if (am != 0.0f) qw4_cu_add_scaled_2e_f32(lane_m[0], lane_e[0], zm * am, scar_core_sat_add_i32(ze, ae), &lane_m[0], &lane_e[0]);
                         }
                         if (has_r1) {
                             int32_t q1 = scar_core_int4_unpack_nibble_i32((uint32_t)(pk0 >> 4));
                             if (q1 != 0) {
                                 int ae = 0;
                                 float am = qw4_cu_frexp_ieee_bits(__float_as_uint((float)q1 * sc), &ae);
-                                if (am != 0.0f) qw4_cu_add_scaled_2e_f32(lane_m[1], lane_e[1], zm * am, ze + ae, &lane_m[1], &lane_e[1]);
+                                if (am != 0.0f) qw4_cu_add_scaled_2e_f32(lane_m[1], lane_e[1], zm * am, scar_core_sat_add_i32(ze, ae), &lane_m[1], &lane_e[1]);
                             }
                         }
                         if (has_r2) {
@@ -1383,14 +1369,14 @@ __global__ void k_qw4_block_gemv(
                             if (q2 != 0) {
                                 int ae = 0;
                                 float am = qw4_cu_frexp_ieee_bits(__float_as_uint((float)q2 * sc), &ae);
-                                if (am != 0.0f) qw4_cu_add_scaled_2e_f32(lane_m[2], lane_e[2], zm * am, ze + ae, &lane_m[2], &lane_e[2]);
+                                if (am != 0.0f) qw4_cu_add_scaled_2e_f32(lane_m[2], lane_e[2], zm * am, scar_core_sat_add_i32(ze, ae), &lane_m[2], &lane_e[2]);
                             }
                             if (has_r3) {
                                 int32_t q3 = scar_core_int4_unpack_nibble_i32((uint32_t)(pk2 >> 4));
                                 if (q3 != 0) {
                                     int ae = 0;
                                     float am = qw4_cu_frexp_ieee_bits(__float_as_uint((float)q3 * sc), &ae);
-                                    if (am != 0.0f) qw4_cu_add_scaled_2e_f32(lane_m[3], lane_e[3], zm * am, ze + ae, &lane_m[3], &lane_e[3]);
+                                    if (am != 0.0f) qw4_cu_add_scaled_2e_f32(lane_m[3], lane_e[3], zm * am, scar_core_sat_add_i32(ze, ae), &lane_m[3], &lane_e[3]);
                                 }
                             }
                         }
@@ -1415,7 +1401,7 @@ __global__ void k_qw4_block_gemv(
                             if (sv != 0.0f) {
                                 int se = 0;
                                 float sm = qw4_cu_frexp_ieee_bits(__float_as_uint(sv), &se);
-                                qw4_cu_add_scaled_2e_f32(lane_m[sub], lane_e[sub], xm * sm, xe + se, &lane_m[sub], &lane_e[sub]);
+                                qw4_cu_add_scaled_2e_f32(lane_m[sub], lane_e[sub], xm * sm, scar_core_sat_add_i32(xe, se), &lane_m[sub], &lane_e[sub]);
                             }
                         }
                     }
@@ -1433,7 +1419,7 @@ __global__ void k_qw4_block_gemv(
                         if (lane == 0u) {
                             int fe = 0;
                             float fm = (fsum != 0.0f && scar_core_isfinite_f32(fsum)) ? qw4_cu_frexp_ieee_bits(__float_as_uint(fsum), &fe) : 0.0f;
-                            yr[r] = (fm != 0.0f) ? qw4_cu_unscale_row_2e_f32(fm, t_max_e + fe, rm_h, re2) : 0.0f;
+                            yr[r] = (fm != 0.0f) ? qw4_cu_unscale_row_2e_f32(fm, (int64_t)t_max_e + (int64_t)fe, rm_h, re2) : 0.0f;
                         }
                     } else {
                         float yv = qw4_cu_warp_finalize_row_2e(lane_m[sub], lane_e[sub], rm_h, re2, lane);
@@ -1716,7 +1702,7 @@ __global__ void k_qw4_block_gemm(
                         size_t z_idx = (size_t)(start_a + t) * 64u + (size_t)k;
                         float zm = z_scar[z_idx];
                         if (zm != 0.0f) {
-                            qw4_cu_add_scaled_2e_f32(lane_m[t], lane_e[t], zm * am, z_e_buf[z_idx] + ae, &lane_m[t], &lane_e[t]);
+                            qw4_cu_add_scaled_2e_f32(lane_m[t], lane_e[t], zm * am, scar_core_sat_add_i32(z_e_buf[z_idx], ae), &lane_m[t], &lane_e[t]);
                         }
                     }
                 }
@@ -1739,7 +1725,7 @@ __global__ void k_qw4_block_gemm(
                     float xm = x_col_m[c_idx];
                     int   xe = x_col_e[c_idx];
                     if (xm != 0.0f && xe > SCAR_QW4_EMPTY_EXP_FLOOR) {
-                        qw4_cu_add_scaled_2e_f32(lane_m[t], lane_e[t], xm * sm, xe + se, &lane_m[t], &lane_e[t]);
+                        qw4_cu_add_scaled_2e_f32(lane_m[t], lane_e[t], xm * sm, scar_core_sat_add_i32(xe, se), &lane_m[t], &lane_e[t]);
                     }
                 }
             }
@@ -1753,7 +1739,7 @@ __global__ void k_qw4_block_gemm(
                 if (lane == 0u && fsum != 0.0f && scar_core_isfinite_f32(fsum)) {
                     int fe = 0;
                     float fm = qw4_cu_frexp_ieee_bits(__float_as_uint(fsum), &fe);
-                    yv = qw4_cu_unscale_row_2e_f32(fm, t_max_e[t] + fe, rm_h, re2);
+                    yv = qw4_cu_unscale_row_2e_f32(fm, (int64_t)t_max_e[t] + (int64_t)fe, rm_h, re2);
                 }
             } else {
                 yv = qw4_cu_warp_finalize_row_2e(lane_m[t], lane_e[t], rm_h, re2, lane);
@@ -3621,7 +3607,7 @@ SCAR_DEV float qw4_cu_ring_slot_score_warp(
         float dm = (max_ep > SCAR_QW4_EMPTY_EXP_FLOOR && dot_s != 0.0f)
             ? qw4_cu_frexp_ieee_bits(__float_as_uint(scar_dev_sanitize(dot_s)), &de) : 0.0f;
         return (max_ep > SCAR_QW4_EMPTY_EXP_FLOOR && dm != 0.0f)
-            ? qw4_cu_ldexp_2e_safe(dm * isd_m, max_ep + k_exp + de + isd_e) : 0.0f;
+            ? qw4_cu_ldexp_2e_safe(dm * isd_m, scar_core_sat_i64_to_i32((int64_t)max_ep + (int64_t)k_exp + (int64_t)de + (int64_t)isd_e)) : 0.0f;
     }
     return 0.0f;
 }
@@ -3778,7 +3764,7 @@ __global__ void k_qw4_scache_mh_recall(
                 scar_core_knorm_unpack_f32(bkn_h[m_phys], &km, &ke);
                 if (km > 0.0f) {
                     if (is_bfp16 != 0) {
-                        ke += scar_core_qw4_ring_fp16_unpack_k_exp(bke_h[m_phys]);
+                        ke = scar_core_sat_add_i32(ke, scar_core_qw4_ring_fp16_unpack_k_exp(bke_h[m_phys]));
                         const uint16_t* kptr16 = ((const uint16_t*)biorth_k) + b_vbase + (size_t)m_phys * (size_t)hd;
                         for (uint32_t c = (uint32_t)lane; c < hd; c += 32u) {
                             qw4_cu_fma_2e_bits(__float_as_uint(s_qtmp[c]),
@@ -3801,7 +3787,7 @@ __global__ void k_qw4_scache_mh_recall(
                 float dm = (max_ep > SCAR_QW4_EMPTY_EXP_FLOOR && dot_s != 0.0f && km > 0.0f)
                     ? qw4_cu_frexp_ieee_bits(__float_as_uint(scar_dev_sanitize(dot_s)), &de) : 0.0f;
                 g_rscores[idx] = (max_ep > SCAR_QW4_EMPTY_EXP_FLOOR && dm != 0.0f)
-                    ? qw4_cu_ldexp_2e_safe((dm * isd_m) * km, max_ep + de + isd_e + ke) : 0.0f;
+                    ? qw4_cu_ldexp_2e_safe((dm * isd_m) * km, scar_core_sat_i64_to_i32((int64_t)max_ep + (int64_t)de + (int64_t)isd_e + (int64_t)ke)) : 0.0f;
             }
         }
     }
@@ -3960,7 +3946,7 @@ __global__ void k_qw4_scache_mh_recall(
                 float ym = 0.0f;
                 int   ye = 0;
                 qw4_cu_fma_2e_bits(wsp_u, __float_as_uint(yh[c]), &ym, &ye);
-                if (dm != 0.0f) qw4_cu_add_scaled_2e_f32(ym, ye, dm * wf_m, de + wf_e, &ym, &ye);
+                if (dm != 0.0f) qw4_cu_add_scaled_2e_f32(ym, ye, dm * wf_m, scar_core_sat_add_i32(de, wf_e), &ym, &ye);
                 yh[c] = (ym != 0.0f) ? qw4_cu_ldexp_2e_safe(ym, ye) : 0.0f;
             }
         }
@@ -6717,6 +6703,7 @@ int scar_qw4_cuda_open(
                 goto fail;
             }
             if (eng->bpe_view.hdr.vocab_size != h->vocab_size) goto fail;
+            if (scar_bpe_view_build_cache(&eng->bpe_view) != 0) goto fail;
             eng->has_bpe = true;
         }
 
@@ -7571,6 +7558,7 @@ void scar_qw4_cuda_close(ScarQw4CudaEngine* eng) {
     if (eng->stream)              (void)cudaStreamDestroy(eng->stream);
 
     scar_mmap_close(&eng->uscar_rw_mm);
+    scar_bpe_view_free_cache(&eng->bpe_view);
     scar_mmap_close(&eng->bpe_mm);
     scar_engram_reader_close(&eng->eng_reader);
     delete eng;

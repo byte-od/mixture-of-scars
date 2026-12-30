@@ -1391,12 +1391,8 @@ static int ag_execute_chat_turn(
     out_tel->prefill_innov_mean = (double)pf.last_metrics.scache_innovation;
     if (pf.last_metrics.delta_bytes != 0) out_tel->max_delta_bytes = pf.last_metrics.delta_bytes;
 
-    /* Clamp effective think_budget to <= 75% of max_tokens (>= 64 visible tokens when max_tokens >= 256, >= 128 when >= 512) */
-    uint32_t eff_tb = opts->think_budget;
-    if (eff_tb > 0u && max_tokens >= 64u) {
-        const uint32_t cap_tb = (max_tokens * 3u) / 4u;
-        if (eff_tb > cap_tb) eff_tb = cap_tb;
-    }
+    /* Clamp effective think_budget to <= 75% of max_tokens (>= 25% visible output reserve) */
+    const uint32_t eff_tb = scar_qw4_effective_think_budget(opts->think_budget, max_tokens);
 
     ScarQw4LiveThinkRouter think_rt;
     scar_qw4_live_think_router_init(&think_rt, &prep.roles, req->enable_thinking);

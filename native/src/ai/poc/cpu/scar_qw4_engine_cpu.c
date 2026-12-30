@@ -1023,6 +1023,7 @@ void scar_qw4_cpu_close(ScarQw4CpuEngine* eng) {
     free(eng->dn_q_scratch); free(eng->dn_k_scratch);
     qw4_cpu_gemv_scratch_free(&eng->gemv_scratch);
     scar_mmap_close(&eng->uscar_mm);
+    scar_bpe_view_free_cache(&eng->bpe_view);
     scar_mmap_close(&eng->bpe_mm);
     scar_engram_reader_close(&eng->eng_reader);
     scar_mmap_close(&eng->qw4_mm);
@@ -1079,6 +1080,7 @@ int scar_qw4_cpu_open(
             goto fail;
         }
         if (eng->bpe_view.hdr.vocab_size != h->vocab_size) goto fail;
+        if (scar_bpe_view_build_cache(&eng->bpe_view) != 0) goto fail;
         eng->has_bpe = 1;
     }
 

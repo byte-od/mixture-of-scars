@@ -1,6 +1,6 @@
 # Catálogo DRY — PoC Qwen4 (Paper 2b) — `scar_qw4_containers.h`, `scar_qw4_gpu_abi.inc` & `scar_qw4_math.inc` (SLAB/SGM/M2)
 
-> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `POC2`** · **`219` Estado 1 + `10` Estado 2 = `229` símbolos (`0` Estado 3)**
+> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `POC2`** · **`221` Estado 1 + `10` Estado 2 = `231` símbolos (`0` Estado 3)**
 
 ### Estado 1 — Canônico Compartilhado (`>= 2` usos ativos)
 
@@ -81,6 +81,8 @@
 | `scar_engram_pack_to_buf` | `native/include/ai/poc/scar_qw4_containers.h` | C/C++ | Empacotador fail-closed com dual CRC32 e auto-validação do container `SCARENG1` |
 | `scar_bpe_pack_to_buf` | `native/include/ai/poc/scar_qw4_containers.h` | C/C++ | Empacotador 64B-alinhado `uint32_t` com dual CRC32 do container `SCARBPE1` |
 | `scar_bpe_view_bind` | `native/include/ai/poc/scar_qw4_containers.h` | C/C++ | Binder Law-1 de `SCARBPE1` (offsets não-decrescentes com suporte a lacunas finais, rejeita tokens vazios em merges, self-loop e pares duplicados) |
+| `scar_bpe_view_build_cache` | `native/include/ai/poc/scar_qw4_containers.h` | C/C++/CUDA | Construtor transacional do cache BPE persistente 61-bit (`4 MiB`, tabela hash de merges + especiais) em `ScarBpeView` |
+| `scar_bpe_view_free_cache` | `native/include/ai/poc/scar_qw4_containers.h` | C/C++/CUDA | Liberador idempotente do cache BPE persistente em `ScarBpeView` (chamar antes de `scar_mmap_close`) |
 | `scar_bpe_decode_tokens` | `native/include/ai/poc/scar_qw4_containers.h` | C/C++ | Decodificador overflow-safe `uint32_t[] -> bytes` sobre `ScarBpeView` |
 | `scar_bpe_encode_bytes` | `native/include/ai/poc/scar_qw4_containers.h` | C/C++ | Codificador determinístico `bytes -> uint32_t[]` com tabela hash de merges sobre `ScarBpeView` |
 | `scar_safetensors_bind` | `native/include/ai/poc/scar_qw4_containers.h` | C/C++ | Parser puro C11 RFC-8259 (profundidade `<= 32`, `<= 64 MiB`) + Law-1 disjunção de `safetensors` |
@@ -209,7 +211,7 @@
 | `SCAR_QW4_REPAIR_IND_SLOTS` | `native/include/ai/poc/scar_qw4_math.inc` | All | Capacidade fixa `16u` slots disjuntos de `repair_ind` para ondas concorrentes `B=1` |
 | `scar_core_qw4_is_fast_gemv_slot` | `native/include/ai/poc/scar_qw4_math.inc` | All | Predicado fonte-única host+GPU de elegibilidade de slot rápido `B=1` (`FP16_SCALES`, `INT4` sem 2-bit, `E8H`/`JRACE4` sem scar/spike) compartilhado por `scar_qw4_metal_priv.h` e `scar_qw4_shaders.metal` |
 | `SCAR_QW4_HC_UP_CHANNELS_PER_TG` | `native/include/ai/poc/scar_qw4_math.inc` | All | Largura `4u` canais `d`/TG (`1` canal `d`/SIMDgroup × `4` SGs) no modo fundido `SCAR_QW4_RAW_ACT_HC4_CONTRACT` |
-| `SCAR_QW4_SPEC_EWMA_INIT_Q10` | `native/include/ai/poc/scar_qw4_math.inc` | All | Semente inicial `768u` (`75%` em escala Q10) da EWMA de aceite especulativo em `ScarQw4TokenDrafter` |
+| `SCAR_QW4_SPEC_EWMA_INIT_Q10` | `native/include/ai/poc/scar_qw4_math.inc` | All | Semente inicial neutra `512u` (`50%` em escala Q10) da EWMA de aceite especulativo em `ScarQw4TokenDrafter` |
 | `SCAR_QW4_ENGRAM_IO_PAGE_BYTES` | `native/include/ai/poc/scar_qw4_math.inc` | All | Página física `16384u` (`16 KiB`) de coalescência LBA `F_NOCACHE` no decodificador em lote `ScarEngramReader` |
 | `SCAR_QW4_ENGRAM_BATCH_MAX_LOOKUPS` | `native/include/ai/poc/scar_qw4_math.inc` | All | Janela fixa `O(1)` `32768u` (`2048` passos × `16` cabeças) de buscas LBA ordenadas em `ScarEngramRowCache` |
 | `scar_core_qw4_block_gemv_rows_per_sg` | `native/include/ai/poc/scar_qw4_math.inc` | All | Seletor adaptativo `{1, 2, 4}` linhas/SG (`work_rows < 64`, `64..511`, `>= 512`) de `k_qw4_block_gemv` (Metal & CUDA) |

@@ -1,6 +1,6 @@
 # Catálogo DRY — PoC Qwen4 (Paper 2b) — `scar_qw4_engine.h`, `scar_qw4_agent.h` & `scar_qw4_tool_common.h`
 
-> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `POC3`** · **`242` Estado 1 + `4` Estado 2 = `246` símbolos (`0` Estado 3)**
+> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `POC3`** · **`244` Estado 1 + `4` Estado 2 = `248` símbolos (`0` Estado 3)**
 
 ### Estado 1 — Canônico Compartilhado (`>= 2` usos ativos)
 
@@ -154,10 +154,10 @@
 | `ScarQw4PreparedChatPrompt` | `native/tools/poc/scar_qw4_tool_common.h` | C/C++ | Buffer unificado de prompt ChatML + tokens BPE + rotas/tags `ScarRingBank` (`serve` + `agent_gates`) |
 | `scar_qw4_tool_prepared_chat_prompt_free` | `native/tools/poc/scar_qw4_tool_common.h` | C/C++ | Liberador seguro de `ScarQw4PreparedChatPrompt` |
 | `scar_qw4_tool_prepare_chat_prompt` | `native/tools/poc/scar_qw4_tool_common.h` | C/C++ | Pipeline único ChatML -> BPE -> spans -> rotas/tags `ScarRingBank` (`serve` + `agent_gates`) |
-| `ScarQw4ToolGenParams` | `native/tools/poc/scar_qw4_tool_common.h` | C/C++ | Parâmetros do loop de geração soberano (`infer` + `agent_gates`) |
-| `ScarQw4ToolGenStats` | `native/tools/poc/scar_qw4_tool_common.h` | C/C++ | Telemetria de geração (`m8`, `vacuum_hit`, `max_delta_bytes`, `spec_stats`, `uscar_hits`) |
-| `scar_qw4_tool_generate_loop` | `native/tools/poc/scar_qw4_tool_common.h` | C/C++ | Loop Law-9 vácuo + `ThinkRing` + `spec_verify` + freio `<think>` (`infer` + `agent_gates`; `serve` mantém loop SSE próprio) |
-| `ScarQw4ToolPrefillRrrCtx` | `native/tools/poc/scar_qw4_tool_common.h` | C/C++ | Contexto compartilhado de hook mid-prefill `--auto-rrr` (`scar-qw4-infer` + `scar_qw4_agent_gates.c`) |
+| `ScarQw4ToolGenParams` | `native/tools/poc/scar_qw4_tool_common.h` | C/C++ | Parâmetros do loop de geração soberano (`infer`, `agent_gates` e `serve`) |
+| `ScarQw4ToolGenStats` | `native/tools/poc/scar_qw4_tool_common.h` | C/C++ | Telemetria de geração (`gen_tokens`, `stepped_gen`, `stop_token_hit`, `m8`, `vacuum_hit`, `max_delta_bytes`, `spec_stats`, `uscar_hits`) |
+| `scar_qw4_tool_generate_loop` | `native/tools/poc/scar_qw4_tool_common.h` | C/C++ | Loop soberano único Law-9 vácuo + `ThinkRing` + `spec_verify` + freio `<think>` + `stop_flag_opt` compartilhado por `infer`, `agent_gates` e `serve` |
+| `ScarQw4ToolPrefillRrrCtx` | `native/tools/poc/scar_qw4_tool_common.h` | C/C++ | Contexto compartilhado de hook mid-prefill `--auto-rrr` (`scar-qw4-infer`, `scar_qw4_agent_gates.c` e `scar-qw4-serve`) |
 | `scar_qw4_tool_prefill_rrr_hook` | `native/tools/poc/scar_qw4_tool_common.h` | C/C++ | Callback de drenagem Biorth -> `.uscar v2` em passos de `2048` tokens durante prefill roteado |
 | `scar_qw4_tool_create_ephemeral_uscar_for_model` | `native/tools/poc/scar_qw4_tool_common.h` | C/C++ | Criador isolado `O_EXCL` de `.uscar v2` efêmero `32x8` (`top_m` promovido para `6` no 1º dreno) para `--agent-gates --auto-rrr` |
 | `ScarQw4AgentGatesOpts` | `native/tools/poc/scar_qw4_tool_common.h` | C/C++ | Opções da suíte nativa `scar-qw4-infer --agent-gates` (incl. `auto_rrr_drain`) |
@@ -198,7 +198,7 @@
 | `ScarQw4PrefillStrideHookFn` | `native/include/ai/poc/scar_qw4_agent.h` | C/C++ | Tipo de callback opcional invocado a cada `hook_stride` tokens dentro de `scar_qw4_cached_prefill_routed_ex` |
 | `scar_qw4_cached_prefill_routed_ex` | `native/include/ai/poc/scar_qw4_agent.h` | C/C++ | Pipeline único de prefill roteado + `SCARQW4P v1/v2/v3` + hook opcional por stride (`--auto-rrr` mid-prefill antes do snapshot) |
 | `scar_qw4_cached_prefill_routed` | `native/include/ai/poc/scar_qw4_agent.h` | C/C++ | Wrapper delegando a `scar_qw4_cached_prefill_routed_ex(..., 0u, NULL, NULL, out_res)` |
-| `scar_qw4_cache_capture_post_turn_routed` | `native/include/ai/poc/scar_qw4_agent.h` | C/C++ | Captura pós-turno `0.0-ULP` com `(route_ids_opt, route_tags_opt)` e desvio obrigatório a Regime B quando `live_think_touched != 0` |
+| `scar_qw4_cache_capture_post_turn_routed` | `native/include/ai/poc/scar_qw4_agent.h` | C/C++ | Captura pós-turno `0.0-ULP` com `(route_ids_opt, route_tags_opt)`, `pre_capture_hook_opt` (`--auto-rrr` pré-snapshot) e desvio obrigatório a Regime B quando `live_think_touched != 0` |
 | `scar_qw4_map_spans_to_token_routes` | `native/include/ai/poc/scar_qw4_agent.h` | C/C++ | Mapeador $\mathcal{O}(n)$ fail-closed de `ScarQw4PromptSpan` para `route_ids[]` + `out_route_tags_opt[]` (`CLEAR_BEFORE`/`SUPERSEDE_BEFORE` + teto `GOAL`) |
 | `ScarQw4LiveThinkRouter` | `native/include/ai/poc/scar_qw4_agent.h` | C/C++ | Roteador 2-fases zero-lag one-shot de `ThinkRing` ao vivo (multi-tag safe) |
 | `scar_qw4_live_think_router_init` | `native/include/ai/poc/scar_qw4_agent.h` | C/C++ | Inicializador padrão (`starts_in_think=0`) de `ScarQw4LiveThinkRouter` |
@@ -232,7 +232,9 @@
 | `scar_qw4_tool_effective_ring_len` | `native/tools/poc/scar_qw4_tool_common.h` | C/C++ | Resolvedor único de `ring_len` efetivo CLI (`512u` single / `1280u` multi-banco aditivo / preservação de override explícito) |
 | `scar_qw4_tool_sync_prefix_after_uscar` | `native/tools/poc/scar_qw4_tool_common.h` | C/C++ | Sincronização única pós-mutação `.uscar v2` (`purge` + `uscar_epoch` + `reset_engine_state` opcional) |
 | `scar_qw4_tool_run_auto_rrr_drain` | `native/tools/poc/scar_qw4_tool_common.h` | C/C++ | Orquestrador fail-closed único de dreno `--auto-rrr` (`Biorth -> .uscar v2`) + sincronização de `ScarQw4PrefixCache` (compartilhado por `scar_qw4_infer.c` e `scar_qw4_serve.c`) |
-| `SCAR_QW4_DEFAULT_SERVE_THINK_BUDGET` | `native/tools/poc/scar_qw4_tool_common.h` | C/C++ | Orçamento padrão `2048u` tokens de `<think>` em `scar-qw4-serve` (compartilhado por `scar_qw4_tool_print_common_opts` e `scar_qw4_serve.c`) |
+| `SCAR_QW4_DEFAULT_SERVE_THINK_BUDGET` | `native/tools/poc/scar_qw4_tool_common.h` | C/C++ | Orçamento padrão `1536u` tokens de `<think>` em `scar-qw4-serve` (compartilhado por `scar_qw4_tool_print_common_opts` e `scar_qw4_serve.c`) |
+| `scar_qw4_effective_think_budget` | `native/include/ai/poc/scar_qw4_agent.h` | C/C++ | Resolvedor único de orçamento efetivo `<think>` `min(configured, max(3*max_tokens/4, 1))` reservando `>= 25%` para saída visível |
+| `scar_qw4_visible_stop_scan_floor` | `native/include/ai/poc/scar_qw4_agent.h` | C/C++ | Piso de varredura de `stop_strings` adiando prefixos `[ws]*<think>` e pulando `<think>...</think>` quando `enable_thinking != 0` |
 | `scar_qw4_prefix_cache_put` | `native/include/ai/poc/scar_qw4_agent.h` | C/C++ | Inserção LRU RAM+disco `is_root=0` em `ScarQw4PrefixCache` |
 | `ScarQw4TokenDrafter` | `native/include/ai/poc/scar_qw4_agent.h` | C/C++ | Índice rolling dual-hash `O(1)` (`896 KiB`, `prev2` + cadeia 4-hop `prev4`) sem modelo draft |
 | `ScarQw4SpecStats` | `native/include/ai/poc/scar_qw4_agent.h` | C/C++ | Telemetria especulativa |

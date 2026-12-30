@@ -10,6 +10,7 @@
  *   SCAR_M2E_FN          : function qualifier (SCAR_HD or inline)
  *   SCAR_M2E_U32         : 32-bit unsigned integer type (uint32_t or uint)
  *   SCAR_M2E_U64         : 64-bit unsigned integer type (uint64_t or ulong)
+ *   SCAR_M2E_I64         : 64-bit signed integer type (int64_t or long)
  *   SCAR_M2E_U8          : 8-bit unsigned integer type (uint8_t or uchar)
  *   SCAR_M2E_THR_PTR(T)  : pointer to thread-local scalar (T* or thread T*)
  *   SCAR_M2E_F32_BITS(x) : bit-exact float -> u32 reinterpretation
@@ -451,6 +452,13 @@ SCAR_M2E_FN SCAR_M2E_U32 scar_core_clz32(SCAR_M2E_U32 x) {
     if ((x & (SCAR_M2E_U32)0xC0000000u) == (SCAR_M2E_U32)0u) { n += (SCAR_M2E_U32)2u;  x <<= 2;  }
     if ((x & (SCAR_M2E_U32)0x80000000u) == (SCAR_M2E_U32)0u) { n += (SCAR_M2E_U32)1u; }
     return n;
+}
+
+SCAR_M2E_FN SCAR_M2E_U32 scar_core_clz64(SCAR_M2E_U64 x) {
+    SCAR_M2E_U32 hi = (SCAR_M2E_U32)(x >> (SCAR_M2E_U32)32u);
+    return (hi != (SCAR_M2E_U32)0u)
+        ? scar_core_clz32(hi)
+        : ((SCAR_M2E_U32)32u + scar_core_clz32((SCAR_M2E_U32)(x & (SCAR_M2E_U64)0xFFFFFFFFULL)));
 }
 
 SCAR_M2E_FN void scar_core_pow2_scales_from_amax_2e(
@@ -2410,7 +2418,7 @@ SCAR_M2E_FN SCAR_M2E_U64 scar_core_ceil_div_256_u64(SCAR_M2E_U64 n) {
     return (n + (SCAR_M2E_U64)(SCAR_GPU_1D_BLOCK_256 - 1u)) >> (SCAR_M2E_U64)SCAR_GPU_1D_BLOCK_256_SHIFT;
 }
 
-/* Exact 64-bit unsigned right shift with IEEE-754 round-to-nearest-even (1 <= shift <= 53) */
+/* Exact 64-bit unsigned right shift with IEEE-754 round-to-nearest-even (1 <= shift <= 63) */
 SCAR_M2E_FN SCAR_M2E_U64 scar_core_shr_rne_u64(SCAR_M2E_U64 sig, SCAR_M2E_U32 shift) {
     SCAR_M2E_U64 q        = sig >> shift;
     SCAR_M2E_U64 half_ulp = (SCAR_M2E_U64)1ULL << (shift - (SCAR_M2E_U32)1u);
@@ -3762,6 +3770,78 @@ SCAR_M2E_FN int scar_core_sat_add_i32(int a, int b) {
     if (b > 0 && a > k_max - b) return k_max;
     if (b < 0 && a < k_min - b) return k_min;
     return a + b;
+}
+
+/* Single-source saturating signed 64-bit -> 32-bit clamp (preserves full int32 range without premature [-512,512] truncation). */
+SCAR_M2E_FN int scar_core_sat_i64_to_i32(SCAR_M2E_I64 v) {
+    const SCAR_M2E_I64 k_max = (SCAR_M2E_I64)2147483647;
+    const SCAR_M2E_I64 k_min = (SCAR_M2E_I64)(-2147483647 - 1);
+    if (v > k_max) return 2147483647;
+    if (v < k_min) return (-2147483647 - 1);
+    return (int)v;
+}
+
+/* Single-source IEEE-754 RNE rounder from normalized 64-bit mantissa (bit 63 == 1) + binary exponent E (0.0-ULP vs FP64). */
+SCAR_M2E_FN float scar_core_round_u64_norm_to_f32(
+    SCAR_M2E_U32 sign,
+    SCAR_M2E_U64 prod_norm,
+    int E
+) {
+    if (E > 128) return SCAR_M2E_BITS_F32(sign | (SCAR_M2E_U32)0x7F7FFFFFu);
+    if (E >= -125) {
+        SCAR_M2E_U64 q = scar_core_shr_rne_u64(prod_norm, (SCAR_M2E_U32)40u);
+        if (q >= (SCAR_M2E_U64)0x01000000ULL) {
+            q >>= (SCAR_M2E_U32)1u;
+            ++E;
+        }
+        if (E > 128) return SCAR_M2E_BITS_F32(sign | (SCAR_M2E_U32)0x7F7FFFFFu);
+        SCAR_M2E_U32 exp_u = (SCAR_M2E_U32)(E + 126);
+        return SCAR_M2E_BITS_F32(sign | (exp_u << (SCAR_M2E_U32)23u) | ((SCAR_M2E_U32)q & (SCAR_M2E_U32)0x007FFFFFu));
+    }
+    if (E >= -148) {
+        SCAR_M2E_U32 shift = (SCAR_M2E_U32)40u + (SCAR_M2E_U32)(-125 - E); /* strictly in [41, 63] */
+        SCAR_M2E_U32 q = (SCAR_M2E_U32)scar_core_shr_rne_u64(prod_norm, shift);
+        return SCAR_M2E_BITS_F32(sign | q);
+    }
+    if (E == -149) {
+        SCAR_M2E_U32 q = (prod_norm > ((SCAR_M2E_U64)1ULL << (SCAR_M2E_U32)63u)) ? (SCAR_M2E_U32)1u : (SCAR_M2E_U32)0u;
+        return SCAR_M2E_BITS_F32(sign | q);
+    }
+    return SCAR_M2E_BITS_F32(sign);
+}
+
+/* Single-source 0.0-ULP 46-bit integer-product & FTZ-immune bilateral Ruiz 2^E + FP16 unscaling
+ * (shared verbatim across C11, C++20, CUDA & Apple Metal MSL; accepts full int64 total_e without overflow). */
+SCAR_M2E_FN float scar_core_unscale_bilateral_2e_f32(
+    float eq_v,
+    SCAR_M2E_U32 rm_f16,
+    SCAR_M2E_U32 cm_f16,
+    SCAR_M2E_I64 total_e
+) {
+    int e_eq = 0, e_rm = 0, e_cm = 0;
+    eq_v = scar_core_sanitize_f32(eq_v);
+    float m_eq = scar_core_frexp_ieee_bits(SCAR_M2E_F32_BITS(eq_v), &e_eq);
+    if (m_eq == 0.0f) return 0.0f;
+    float rmq = scar_core_f16_bits_to_f32_finite(rm_f16 & (SCAR_M2E_U32)0xFFFFu);
+    float cmq = scar_core_f16_bits_to_f32_finite(cm_f16 & (SCAR_M2E_U32)0xFFFFu);
+    float m_rm = scar_core_frexp_ieee_bits(SCAR_M2E_F32_BITS(rmq), &e_rm);
+    float m_cm = scar_core_frexp_ieee_bits(SCAR_M2E_F32_BITS(cmq), &e_cm);
+    if (m_rm == 0.0f || m_cm == 0.0f) return 0.0f;
+    SCAR_M2E_U32 beq = SCAR_M2E_F32_BITS(m_eq);
+    SCAR_M2E_U32 brm = SCAR_M2E_F32_BITS(m_rm);
+    SCAR_M2E_U32 bcm = SCAR_M2E_F32_BITS(m_cm);
+    SCAR_M2E_U32 sign = (beq ^ brm ^ bcm) & (SCAR_M2E_U32)0x80000000u;
+    if (total_e > (SCAR_M2E_I64)1024)  return SCAR_M2E_BITS_F32(sign | (SCAR_M2E_U32)0x7F7FFFFFu);
+    if (total_e < (SCAR_M2E_I64)(-1024)) return SCAR_M2E_BITS_F32(sign);
+    /* Exact 24b * 11b * 11b = 46b product in uint64 (zero intermediate rounding, 0.0-ULP == FP64) */
+    SCAR_M2E_U64 u_eq = (SCAR_M2E_U64)((SCAR_M2E_U32)0x00800000u | (beq & (SCAR_M2E_U32)0x007FFFFFu));
+    SCAR_M2E_U64 u_rm = (SCAR_M2E_U64)((SCAR_M2E_U32)0x00800000u | (brm & (SCAR_M2E_U32)0x007FFFFFu)) >> (SCAR_M2E_U32)13u;
+    SCAR_M2E_U64 u_cm = (SCAR_M2E_U64)((SCAR_M2E_U32)0x00800000u | (bcm & (SCAR_M2E_U32)0x007FFFFFu)) >> (SCAR_M2E_U32)13u;
+    SCAR_M2E_U64 prod = u_eq * u_rm * u_cm;
+    SCAR_M2E_U32 lz   = scar_core_clz64(prod);
+    SCAR_M2E_U64 prod_norm = prod << lz; /* leading 1 at bit 63 */
+    int E = e_eq + e_rm + e_cm + (int)total_e + (18 - (int)lz);
+    return scar_core_round_u64_norm_to_f32(sign, prod_norm, E);
 }
 
 /* Stage B-2 DRY (H1): Exponent-frame addition (a_m * 2^a_e) + (b_m * 2^b_e) with exact cutoff diff > 27,

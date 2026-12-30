@@ -467,6 +467,8 @@ void scar_engram_writer_abort(ScarEngramStreamWriter* w);
 #define SCAR_BPE_MAX_VOCAB           1000000u
 #define SCAR_BPE_MAX_MERGES          2000000u
 #define SCAR_BPE_MAX_TOK_LEN         4096u
+typedef char scar_assert_bpe_vocab_20b[(SCAR_BPE_MAX_VOCAB <= (1u << 20)) ? 1 : -1];
+typedef char scar_assert_bpe_merges_21b[(SCAR_BPE_MAX_MERGES < (1u << 21)) ? 1 : -1];
 
 typedef struct {
     char     magic[8];          /* "SCARBPE1" */
@@ -493,13 +495,16 @@ typedef struct {
 } ScarBpeMergeEntry;
 typedef char scar_assert_bpe_merge_12b[(sizeof(ScarBpeMergeEntry) == 12) ? 1 : -1];
 
+struct ScarBpeEncodeCache;
+
 typedef struct {
-    const uint8_t*  base_ptr;
-    size_t          byte_len;
-    ScarBpeHeaderV1 hdr;
-    const uint8_t*  offsets_ptr; /* uint32_t[vocab_size + 1] */
-    const uint8_t*  strings_ptr; /* uint8_t[strings_len] */
-    const uint8_t*  merges_ptr;  /* ScarBpeMergeEntry[num_merges] */
+    const uint8_t*                   base_ptr;
+    size_t                           byte_len;
+    ScarBpeHeaderV1                  hdr;
+    const uint8_t*                   offsets_ptr; /* uint32_t[vocab_size + 1] */
+    const uint8_t*                   strings_ptr; /* uint8_t[strings_len] */
+    const uint8_t*                   merges_ptr;  /* ScarBpeMergeEntry[num_merges] */
+    const struct ScarBpeEncodeCache* encode_cache; /* Optional persistent immutable encode cache (build_cache/free_cache) */
 } ScarBpeView;
 
 size_t scar_bpe_pack_to_buf(
@@ -515,6 +520,11 @@ size_t scar_bpe_pack_to_buf(
     size_t dst_cap
 );
 int scar_bpe_view_bind(const uint8_t* base, size_t byte_len, int verify_crc, ScarBpeView* out_view);
+/* Wave U1: Builds/frees an immutable 61-bit packed merge hash + byte_to_tok + special-token encode cache on
+ * an already-bound ScarBpeView (eliminates per-call ~15 ms / 8 MiB rebuild in scar_bpe_encode_*; 4 MiB RAM).
+ * Call scar_bpe_view_free_cache() BEFORE closing the backing mmap! Safe to call free_cache on NULL/uncached views. */
+int  scar_bpe_view_build_cache(ScarBpeView* view);
+void scar_bpe_view_free_cache(ScarBpeView* view);
 int scar_bpe_token_bytes(const ScarBpeView* view, uint32_t token_id, const uint8_t** out_ptr, uint32_t* out_len);
 size_t scar_bpe_decode_tokens(
     const ScarBpeView* view,

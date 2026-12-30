@@ -1836,6 +1836,9 @@ int scar_qw4_cached_prefill_routed_ex(
     const uint32_t stride = (cache_opt != NULL && cache_opt->disk_dir_fd >= 0 &&
                              cache_opt->disk_max_entries > 0u) ? cache_opt->checkpoint_stride : 0u;
     const uint32_t h_stride = (hook_fn_opt != NULL && hook_stride_opt > 0u) ? hook_stride_opt : 0u;
+    /* Wave U1: Never fire prefill hooks after save_at when cache_opt saves turn_prefix_toks < pre_end
+     * (prevents purging turn_prefix_toks before Regime B), and flush once at save_at BEFORE snapshot capture! */
+    const uint32_t hook_end = (cache_opt != NULL && save_at < pre_end) ? save_at : pre_end;
     while (start_pos < pre_end) {
         uint32_t next_stop = pre_end;
         if (save_at > start_pos && save_at < next_stop) next_stop = save_at;
@@ -1854,9 +1857,9 @@ int scar_qw4_cached_prefill_routed_ex(
                 next_stop = (uint32_t)next_s64;
             }
         }
-        if (h_stride > 0u) {
+        if (h_stride > 0u && start_pos < hook_end) {
             uint64_t next_h64 = ((uint64_t)(start_pos / h_stride) + 1ULL) * (uint64_t)h_stride;
-            if (next_h64 < (uint64_t)next_stop) {
+            if (next_h64 < (uint64_t)next_stop && next_h64 <= (uint64_t)hook_end) {
                 next_stop = (uint32_t)next_h64;
             }
         }
@@ -1870,11 +1873,15 @@ int scar_qw4_cached_prefill_routed_ex(
         }
         start_pos = next_stop;
         /* Invoke stride hook BEFORE snapshot capture so PrefixCache tracks any .uscar fingerprint update cleanly. */
-        if (h_stride > 0u &&
-            ((start_pos % h_stride) == 0u || (start_pos == pre_end && pre_end >= h_stride))) {
-            if (hook_fn_opt(ops, start_pos, hook_ctx_opt) != 0) {
-                qw4_clear_dirty_bank_tags(ops, &dirty_tag_mask);
-                return -1;
+        if (h_stride > 0u && start_pos <= hook_end) {
+            const int fire_hook = (cache_opt != NULL && save_at < pre_end)
+                ? ((start_pos % h_stride) == 0u || start_pos == save_at)
+                : ((start_pos % h_stride) == 0u || (start_pos == pre_end && pre_end >= h_stride));
+            if (fire_hook) {
+                if (hook_fn_opt(ops, start_pos, hook_ctx_opt) != 0) {
+                    qw4_clear_dirty_bank_tags(ops, &dirty_tag_mask);
+                    return -1;
+                }
             }
         }
         if (cache_opt != NULL && start_pos <= save_at && start_pos > res.cached_prefix_tokens) {
@@ -3000,6 +3007,41 @@ static int qw4_is_ascii_ws(uint8_t c) {
     return (c == ' ' || c == '\t' || c == '\r' || c == '\n') ? 1 : 0;
 }
 
+size_t scar_qw4_visible_stop_scan_floor(
+    const char* raw,
+    size_t raw_len,
+    int enable_thinking
+) {
+    if (enable_thinking == 0 || raw == NULL || raw_len == 0u) {
+        return 0u;
+    }
+    size_t p = 0u;
+    while (p < raw_len && qw4_is_ascii_ws((uint8_t)raw[p])) p++;
+    const size_t rem = raw_len - p;
+    if (rem == 0u) {
+        /* Pure leading ASCII whitespace is still a valid prefix of ws* "<think>" -> defer non-think stops. */
+        return raw_len;
+    }
+    if (rem < (size_t)SCAR_QW4_THINK_OPEN_TAG_LEN) {
+        return (memcmp(raw + p, SCAR_QW4_THINK_OPEN_TAG, rem) == 0) ? raw_len : 0u;
+    }
+    if (memcmp(raw + p, SCAR_QW4_THINK_OPEN_TAG, (size_t)SCAR_QW4_THINK_OPEN_TAG_LEN) != 0) {
+        return 0u;
+    }
+    const size_t body = p + (size_t)SCAR_QW4_THINK_OPEN_TAG_LEN;
+    const uint8_t* close_ptr = scar_find_bytes(
+        (const uint8_t*)(raw + body), raw_len - body,
+        (const uint8_t*)SCAR_QW4_THINK_CLOSE_TAG, (size_t)SCAR_QW4_THINK_CLOSE_TAG_LEN);
+    if (close_ptr == NULL) {
+        return raw_len;
+    }
+    size_t floor_pos = (size_t)(close_ptr - (const uint8_t*)raw) + (size_t)SCAR_QW4_THINK_CLOSE_TAG_LEN;
+    while (floor_pos < raw_len && qw4_is_ascii_ws((uint8_t)raw[floor_pos])) {
+        floor_pos++;
+    }
+    return floor_pos;
+}
+
 static int qw4_xml_ident_valid(const char* p, size_t n) {
     if (p == NULL || n == 0u || n > (size_t)QW4_XML_MAX_IDENT_LEN) return 0;
     for (size_t i = 0u; i < n; ++i) {
@@ -3288,7 +3330,9 @@ int scar_qw4_cache_capture_post_turn_routed(
     const char* wire_content_opt,
     size_t wire_content_len,
     const ScarQw4ToolCall* tool_calls_opt,
-    uint32_t num_tool_calls
+    uint32_t num_tool_calls,
+    ScarQw4PrefillStrideHookFn pre_capture_hook_opt,
+    void* hook_ctx_opt
 ) {
     if (ops == NULL || ops->ctx == NULL || cache == NULL || bpe == NULL ||
         prompt_toks == NULL || n_prompt == 0u ||
@@ -3423,6 +3467,7 @@ int scar_qw4_cache_capture_post_turn_routed(
 
     /* Regime A: Live-State Fast Path (strictly forbidden if ephemeral ThinkRing was written, speculative overstepped, or routes diverged!) */
     int live_dirty = 0;
+    int ready_to_capture = 0;
     if (!live_think_touched && stepped_gen <= n_gen && prompt_tail_all_ctx && !non_think_raw_tag &&
         (uint64_t)lcp == actual_stepped64 && actual_stepped64 < (uint64_t)canon_n) {
         uint32_t rem = canon_n - lcp;
@@ -3439,61 +3484,71 @@ int scar_qw4_cache_capture_post_turn_routed(
                 return -1;
             }
             if (tm.step_idx + 1ULL == total_u64) {
-                int cached = qw4_cache_capture_snapshot(
-                    ops, cache, full_canon_toks, full_canon_routes, full_canon_tags, total, 0, 0);
-                free(full_canon_toks);
-                free(full_canon_routes);
-                free(full_canon_tags);
-                return cached;
+                ready_to_capture = 1;
+            } else {
+                live_dirty = 1;
             }
-            live_dirty = 1;
         }
     }
 
-    /* Regime B: Bounded 1-Turn Canonical Reconcile from cached prefix >= turn_prefix_toks (no stat pollution!) */
-    const uint8_t* base_snap = NULL;
-    size_t base_len = 0u;
-    uint32_t base_m = qw4_prefix_cache_find_longest_internal(
-        cache, full_canon_toks, full_canon_routes, full_canon_tags, total, /*count_stats=*/0, &base_snap, &base_len);
-    if (base_m < turn_prefix_toks || base_m >= total || base_snap == NULL || base_len == 0u ||
-        (total - base_m) > SCAR_QW4_POST_TURN_RECONCILE_MAX_TOKENS) {
+    if (!ready_to_capture) {
+        /* Regime B: Bounded 1-Turn Canonical Reconcile from cached prefix >= turn_prefix_toks (no stat pollution!) */
+        const uint8_t* base_snap = NULL;
+        size_t base_len = 0u;
+        uint32_t base_m = qw4_prefix_cache_find_longest_internal(
+            cache, full_canon_toks, full_canon_routes, full_canon_tags, total, /*count_stats=*/0, &base_snap, &base_len);
+        if (base_m < turn_prefix_toks || base_m >= total || base_snap == NULL || base_len == 0u ||
+            (total - base_m) > SCAR_QW4_POST_TURN_RECONCILE_MAX_TOKENS) {
+            qw4_prefix_clear_borrow(cache);
+            if (live_dirty) (void)ops->reset_state(ops->ctx);
+            free(full_canon_toks);
+            free(full_canon_routes);
+            free(full_canon_tags);
+            return 0;
+        }
+
+        int lrc = ops->load_state_mem(ops->ctx, base_snap, base_len, 1);
         qw4_prefix_clear_borrow(cache);
-        if (live_dirty) (void)ops->reset_state(ops->ctx);
-        free(full_canon_toks);
-        free(full_canon_routes);
-        free(full_canon_tags);
-        return 0;
-    }
+        if (lrc != 0) {
+            (void)ops->reset_state(ops->ctx);
+            free(full_canon_toks);
+            free(full_canon_routes);
+            free(full_canon_tags);
+            return -1;
+        }
 
-    int lrc = ops->load_state_mem(ops->ctx, base_snap, base_len, 1);
-    qw4_prefix_clear_borrow(cache);
-    if (lrc != 0) {
-        (void)ops->reset_state(ops->ctx);
-        free(full_canon_toks);
-        free(full_canon_routes);
-        free(full_canon_tags);
-        return -1;
-    }
-
-    ScarQw4StepMetrics tm;
-    memset(&tm, 0, sizeof(tm));
-    uint32_t dirty_tag_mask = 0u;
-    if (qw4_prefill_routed_span(ops, &info, full_canon_toks + base_m,
-                                full_canon_routes != NULL ? (full_canon_routes + base_m) : NULL,
-                                full_canon_tags != NULL ? (full_canon_tags + base_m) : NULL,
-                                total - base_m, SCAR_QW4_STEP_SKIP_READOUT, &dirty_tag_mask, &tm, NULL) != 0 ||
-        ops->clear_recent_tokens(ops->ctx) != 0) {
+        ScarQw4StepMetrics tm;
+        memset(&tm, 0, sizeof(tm));
+        uint32_t dirty_tag_mask = 0u;
+        if (qw4_prefill_routed_span(ops, &info, full_canon_toks + base_m,
+                                    full_canon_routes != NULL ? (full_canon_routes + base_m) : NULL,
+                                    full_canon_tags != NULL ? (full_canon_tags + base_m) : NULL,
+                                    total - base_m, SCAR_QW4_STEP_SKIP_READOUT, &dirty_tag_mask, &tm, NULL) != 0 ||
+            ops->clear_recent_tokens(ops->ctx) != 0) {
+            qw4_clear_dirty_bank_tags(ops, &dirty_tag_mask);
+            (void)ops->reset_state(ops->ctx);
+            free(full_canon_toks);
+            free(full_canon_routes);
+            free(full_canon_tags);
+            return -1;
+        }
         qw4_clear_dirty_bank_tags(ops, &dirty_tag_mask);
-        (void)ops->reset_state(ops->ctx);
-        free(full_canon_toks);
-        free(full_canon_routes);
-        free(full_canon_tags);
-        return -1;
+        if (tm.step_idx + 1ULL == total_u64) {
+            ready_to_capture = 1;
+        }
     }
-    qw4_clear_dirty_bank_tags(ops, &dirty_tag_mask);
-    int cached = (tm.step_idx + 1ULL == total_u64)
-        ? qw4_cache_capture_snapshot(ops, cache, full_canon_toks, full_canon_routes, full_canon_tags, total, 0, 0)
-        : 0;
+
+    int cached = 0;
+    if (ready_to_capture) {
+        if (pre_capture_hook_opt != NULL && pre_capture_hook_opt(ops, total, hook_ctx_opt) != 0) {
+            (void)ops->reset_state(ops->ctx);
+            free(full_canon_toks);
+            free(full_canon_routes);
+            free(full_canon_tags);
+            return -1;
+        }
+        cached = qw4_cache_capture_snapshot(ops, cache, full_canon_toks, full_canon_routes, full_canon_tags, total, 0, 0);
+    }
     free(full_canon_toks);
     free(full_canon_routes);
     free(full_canon_tags);
@@ -3519,7 +3574,7 @@ int scar_qw4_cache_capture_post_turn_ex(
     return scar_qw4_cache_capture_post_turn_routed(
         ops, cache, bpe, prompt_toks, NULL, NULL, n_prompt, turn_prefix_toks,
         gen_toks, n_gen, stepped_gen, 0, enable_thinking,
-        wire_content_opt, wire_content_len, tool_calls_opt, num_tool_calls);
+        wire_content_opt, wire_content_len, tool_calls_opt, num_tool_calls, NULL, NULL);
 }
 
 /* Wave 2D-2: Injection-proof structural tool-call correlation & classification helpers (zero content regexes). */
@@ -5606,6 +5661,12 @@ int scar_qw4_live_think_router_step_spec(
                 batch_toks[1u + k_safe] = dt;
                 k_safe++;
             }
+            /* Wave U1: Avoid the non-SGM B in {2, 3} cliff on Full-ZC when dry-run truncates an SGM-capable budget. */
+            if (drafter_opt->ssd_stream_mode == 0u &&
+                max_draft >= (SCAR_QW4_SGM_MIN_BATCH - 1u) &&
+                k_safe > 0u && k_safe < (SCAR_QW4_SGM_MIN_BATCH - 1u)) {
+                k_safe = 0u;
+            }
         }
     }
 
@@ -5648,9 +5709,11 @@ int scar_qw4_live_think_router_step_spec(
     }
 
     *out_n_stepped = n_acc;
-    if (drafter_opt != NULL && k_safe > 0u) {
+    if (drafter_opt != NULL && k_safe > 0u && out_step_metrics[0].spec_batched != 0u) {
+        /* Wave U1: Exact censored-renewal per-token acceptance estimator a / min(a + 1, K) (batched GPU rounds only). */
         const uint32_t round_acc = n_acc - 1u;
-        const uint32_t round_q10 = (round_acc * 1024u) / k_safe;
+        const uint32_t denom     = (round_acc + 1u < k_safe) ? (round_acc + 1u) : k_safe;
+        const uint32_t round_q10 = (round_acc * 1024u) / denom;
         const uint32_t next_q10  = (3u * (uint32_t)drafter_opt->ewma_acc_q10 + round_q10 + 2u) >> 2;
         drafter_opt->ewma_acc_q10 = (uint16_t)((next_q10 > 1024u) ? 1024u : next_q10);
     }

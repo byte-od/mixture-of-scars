@@ -506,9 +506,11 @@ void scar_qw4_parsed_output_free(ScarQw4ParsedOutput* out);
  *     or enable_thinking=true diverge from the raw live stream, restores the longest cached prefix >= turn_prefix_toks
  *     (without polluting /health hit/miss counters), batch-prefills the canonical turn (<= 2048 tok), and captures.
  * Returns 1 if cached, 0 if skipped (ineligible/empty/over cap), -1 on engine error (state reset for poison safety). */
-/* Wave 2D-1: Routed post-turn PrefixCache capture (exact 0.0-ULP across K>=2 ScarRingBank + 30x DeltaNet).
+/* Wave 2D-1 / Wave U1: Routed post-turn PrefixCache capture (exact 0.0-ULP across K>=2 ScarRingBank + 30x DeltaNet).
  * When live_think_touched != 0 (ephemeral ThinkRing was written during live decode), Regime A is strictly
- * bypassed and Regime B reconciles canonical turn tokens into Bank 0 (CtxRing) from turn_prefix_toks. */
+ * bypassed and Regime B reconciles canonical turn tokens into Bank 0 (CtxRing) from turn_prefix_toks.
+ * Optional pre_capture_hook_opt runs right BEFORE qw4_cache_capture_snapshot (both Regime A & Regime B) so
+ * auto-RRR drains execute before snapshot capture without wiping turn_prefix_toks prior to Regime B restore. */
 int scar_qw4_cache_capture_post_turn_routed(
     const ScarQw4BackendOps* ops,
     ScarQw4PrefixCache* cache,
@@ -526,7 +528,9 @@ int scar_qw4_cache_capture_post_turn_routed(
     const char* wire_content_opt,
     size_t wire_content_len,
     const ScarQw4ToolCall* tool_calls_opt,
-    uint32_t num_tool_calls
+    uint32_t num_tool_calls,
+    ScarQw4PrefillStrideHookFn pre_capture_hook_opt,
+    void* hook_ctx_opt
 );
 
 /* Wave 1A wrapper delegating to scar_qw4_cache_capture_post_turn_routed(..., NULL, ..., 0, ...). */
@@ -752,6 +756,29 @@ static inline void scar_qw4_live_think_router_init(
         rt->think_closed = 1u;
     }
 }
+
+/* Wave U1 DRY: Effective <think> token budget guaranteeing at least 25% visible output reserve whenever
+ * configured_budget > 0 (overflow-safe uint64 arithmetic; never collapses a positive budget to 0=unlimited). */
+static inline uint32_t scar_qw4_effective_think_budget(
+    uint32_t configured_budget,
+    uint32_t max_tokens
+) {
+    if (configured_budget == 0u || max_tokens == 0u) return 0u;
+    uint32_t cap = (uint32_t)(((uint64_t)max_tokens * 3ULL) / 4ULL);
+    if (cap == 0u) cap = 1u;
+    return (configured_budget < cap) ? configured_budget : cap;
+}
+
+/* Wave U1 DRY: Byte floor for visible non-think stop-string scanning.
+ * When enable_thinking != 0:
+ *   - While raw is a prefix of [ASCII ws]* "<think>" or inside an unclosed "<think>...", returns raw_len (defers stop);
+ *   - Once "</think>" closes, returns the offset past the first "</think>" + immediate ASCII whitespace (monotonic);
+ *   - When raw rules out leading "<think>" (or enable_thinking == 0), returns 0u (callers re-scan from 0 on drop). */
+size_t scar_qw4_visible_stop_scan_floor(
+    const char* raw,
+    size_t raw_len,
+    int enable_thinking
+);
 
 /* Stage 2D-3: Enables <think> budget & circular-loop brake on ALL profiles (including single where think_bank == NONE). */
 static inline void scar_qw4_live_think_router_configure_brake(

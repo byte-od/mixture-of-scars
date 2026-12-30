@@ -23,6 +23,7 @@ inline float msl_bits_to_f32(uint u) { return as_type<float>(u); }
 #define SCAR_M2E_FN          inline
 #define SCAR_M2E_U32         uint
 #define SCAR_M2E_U64         ulong
+#define SCAR_M2E_I64         long
 #define SCAR_M2E_U8          uchar
 #define SCAR_M2E_THR_PTR(T)  thread T*
 #define SCAR_M2E_F32_BITS    msl_f32_to_bits
@@ -50,6 +51,7 @@ inline float msl_bits_to_f32(uint u) { return as_type<float>(u); }
 #undef SCAR_M2E_F32_BITS
 #undef SCAR_M2E_THR_PTR
 #undef SCAR_M2E_U8
+#undef SCAR_M2E_I64
 #undef SCAR_M2E_U64
 #undef SCAR_M2E_U32
 #undef SCAR_M2E_FN
@@ -86,29 +88,6 @@ inline void msl_add_scaled_2e_f32(
 ) {
     scar_core_add_scaled_2e_f32(a_m, a_e, b_m, b_e, &out_m, &out_e);
 }
-/* Single-source IEEE-754 RNE rounder from normalized 64-bit mantissa (bit 63 = 1) + binary exponent E */
-inline float msl_round_u64_norm_to_f32(uint sign, ulong prod_norm, int E) {
-    if (E >= -125) {
-        ulong q = scar_core_shr_rne_u64(prod_norm, 40u);
-        if (q >= 0x01000000UL) {
-            q >>= 1u;
-            ++E;
-        }
-        if (E > 128) return as_type<float>(sign | 0x7F7FFFFFu);
-        uint exp_u = uint(E + 126);
-        return as_type<float>(sign | (exp_u << 23) | (uint(q) & 0x007FFFFFu));
-    }
-    if (E >= -148) {
-        uint shift = 40u + uint(-125 - E); /* strictly in [41, 63] */
-        uint q = uint(scar_core_shr_rne_u64(prod_norm, shift));
-        return as_type<float>(sign | q);
-    }
-    if (E == -149) {
-        uint q = (prod_norm > (1UL << 63)) ? 1u : 0u;
-        return as_type<float>(sign | q);
-    }
-    return as_type<float>(sign);
-}
 /* Exact 46-bit integer-product single-rounding (0-ULP vs FP64) & FTZ-immune bilateral Ruiz 2^E + FP16 unscaling */
 inline float msl_unscale_bilateral_2e_f32(
     float eq_v,
@@ -117,28 +96,7 @@ inline float msl_unscale_bilateral_2e_f32(
     ushort cm_f16,
     int ce
 ) {
-    int e_eq = 0, e_rm = 0, e_cm = 0;
-    float m_eq = msl_frexp_ieee_bits(as_type<uint>(eq_v), e_eq);
-    if (m_eq == 0.0f) return 0.0f;
-    float rmq = msl_sanitize_f32(msl_f16_to_f32(rm_f16));
-    float cmq = msl_sanitize_f32(msl_f16_to_f32(cm_f16));
-    float m_rm = msl_frexp_ieee_bits(as_type<uint>(rmq), e_rm);
-    float m_cm = msl_frexp_ieee_bits(as_type<uint>(cmq), e_cm);
-    if (m_rm == 0.0f || m_cm == 0.0f) return 0.0f;
-    uint beq = as_type<uint>(m_eq);
-    uint brm = as_type<uint>(m_rm);
-    uint bcm = as_type<uint>(m_cm);
-    uint sign = (beq ^ brm ^ bcm) & 0x80000000u;
-    /* Exact 24b * 11b * 11b = 46b product in uint64 (zero intermediate rounding, 0-ULP == FP64!) */
-    ulong u_eq = ulong(0x00800000u | (beq & 0x007FFFFFu));
-    ulong u_rm = ulong(0x00800000u | (brm & 0x007FFFFFu)) >> 13u;
-    ulong u_cm = ulong(0x00800000u | (bcm & 0x007FFFFFu)) >> 13u;
-    ulong prod = u_eq * u_rm * u_cm;
-    uint lz = uint(clz(prod));
-    ulong prod_norm = prod << lz; /* leading 1 at bit 63 */
-    long E64 = long(e_eq) + long(e_rm) + long(e_cm) + long(re) + long(ce) + long(18 - int(lz));
-    int  E   = int(clamp(E64, -512L, 512L));
-    return msl_round_u64_norm_to_f32(sign, prod_norm, E);
+    return scar_core_unscale_bilateral_2e_f32(eq_v, uint(rm_f16), uint(cm_f16), long(re) + long(ce));
 }
 /* Exact FTZ-immune 2^E scale extractor from non-negative IEEE-754 bit-max (immune down to 2^-149) */
 inline void msl_pow2_scales_from_amax_bits_2e(

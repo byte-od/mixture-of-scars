@@ -1,6 +1,6 @@
 # Catálogo DRY — Core — IEEE-754, `2^E` Sterbenz–Dekker, Normas, `0-ULP`, Cholesky/Jacobi & `Ruiz`
 
-> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `CORE1`** · **`151` Estado 1 + `18` Estado 2 = `169` símbolos (`0` Estado 3)**
+> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `CORE1`** · **`154` Estado 1 + `19` Estado 2 = `173` símbolos (`0` Estado 3)**
 
 ### Estado 1 — Canônico Compartilhado (`>= 2` usos ativos)
 
@@ -143,6 +143,9 @@
 | `scar_core_ldexp_bits_f32` | `native/include/core/scar_math_2e_core.inc` | All | Escalonador puro-inteiro IEEE-754 `x * 2^e` com 0 multiplicações FP e imunidade DAZ/FTZ |
 | `scar_core_frexp_ieee_bits` | `native/include/core/scar_math_2e_core.inc` | All | `frexp` puro-inteiro sNaN-safe e imune a AGX FTZ via `scar_core_clz32` |
 | `scar_core_sat_add_i32` | `native/include/core/scar_math_2e_core.inc` | All | Soma saturante `int32` UB-free em `[INT32_MIN, INT32_MAX]` para expoentes `2^E` |
+| `scar_core_sat_i64_to_i32` | `native/include/core/scar_math_2e_core.inc` | All | Clamp saturante `int64 -> int32` preservando faixa inteira completa `[INT32_MIN, INT32_MAX]` sem overflow em somas de expoentes `2^E` |
+| `scar_core_round_u64_norm_to_f32` | `native/include/core/scar_math_2e_core.inc` | All | Arredondador único IEEE-754 RNE `0.0-ULP` de mantissa 64-bit normalizada (`bit 63 == 1`) + expoente `E` -> `float32` (C11/CUDA/MSL) |
+| `scar_core_unscale_bilateral_2e_f32` | `native/include/core/scar_math_2e_core.inc` | All | Unscale bilateral Ruiz `2^E + FP16` exato 46-bit `uint64` + `int64 total_e` (`0.0-ULP` vs FP64, FTZ/subnormal-imune em C11/CUDA/MSL) |
 | `scar_core_add_scaled_2e_f32` | `native/include/core/scar_math_2e_core.inc` | All | Adição normalizada em quadro de expoente `2^E` (`diff > 27`, sem overflow `int32` e sem `ldexpf`) |
 | `scar_core_fma_2e_bits_exp` | `native/include/core/scar_math_2e_core.inc` | All | FMA em quadro de expoente `2^E` com `extra_e` a partir de bits IEEE-754 |
 | `scar_core_fma_2e_bits` | `native/include/core/scar_math_2e_core.inc` | All | Wrapper `extra_e=0` de `scar_core_fma_2e_bits_exp` |
@@ -180,6 +183,7 @@
 | `SCAR_EXP2_HORNER_C4_F32` | `native/include/core/scar_math_2e_core.inc` | Coeficiente Horner $c_4$ de $2^f$ em `scar_core_c1_exp_rate_f32` |
 | `SCAR_EXP2_HORNER_C5_F32` | `native/include/core/scar_math_2e_core.inc` | Coeficiente Horner $c_5$ de $2^f$ em `scar_core_c1_exp_rate_f32` |
 | `SCAR_EXP2_HORNER_C6_F32` | `native/include/core/scar_math_2e_core.inc` | Coeficiente Horner $c_6$ de $2^f$ em `scar_core_c1_exp_rate_f32` |
+| `scar_core_clz64` | `native/include/core/scar_math_2e_core.inc` | Contagem pura inteira 64-bit UB-free de zeros à esquerda (`1×` em `scar_core_unscale_bilateral_2e_f32`) |
 
 ### Estado 3 — Dívida DRY Aberta
 

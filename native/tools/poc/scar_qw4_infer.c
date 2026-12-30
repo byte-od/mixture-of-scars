@@ -575,8 +575,7 @@ int main(int argc, char** argv) {
         if (!opts.think_budget_set) {
             uint32_t def_tb = 384u;
             if (max_tokens_set) {
-                if (max_tokens < 64u) def_tb = 0u;
-                else if (def_tb > (max_tokens * 3u) / 4u) def_tb = (max_tokens * 3u) / 4u;
+                def_tb = (max_tokens < 64u) ? 0u : scar_qw4_effective_think_budget(def_tb, max_tokens);
             }
             opts.think_budget = def_tb;
         } else if (max_tokens_set && opts.think_budget > 0u && max_tokens < opts.think_budget + 64u) {
@@ -1028,7 +1027,9 @@ int main(int argc, char** argv) {
                     prefix_done += (size_t)chunk_len;
                     if (mid_prefill_rrr &&
                         (prefix_done < prefix_total || prefix_total >= (size_t)SCAR_QW4_AUTO_RRR_PREFILL_STRIDE)) {
-                        ScarQw4ToolPrefillRrrCtx uncached_rrr = { NULL, "[scar-qw4-infer]" };
+                        ScarQw4ToolPrefillRrrCtx uncached_rrr;
+                        memset(&uncached_rrr, 0, sizeof(uncached_rrr));
+                        uncached_rrr.log_tag_opt = "[scar-qw4-infer]";
                         if (scar_qw4_tool_prefill_rrr_hook(&te.ops, (uint32_t)prefix_done, &uncached_rrr) != 0) {
                             fprintf(stderr, "scar-qw4-infer: mid-prefill --auto-rrr Biorth -> .uscar v2 drain failed at tok %zu\n",
                                     prefix_done);
@@ -1076,7 +1077,8 @@ int main(int argc, char** argv) {
         scar_qw4_ring_bank_roles(info.num_ring_banks, info.ring_banks, &infer_roles);
         ScarQw4LiveThinkRouter infer_think_rt;
         scar_qw4_live_think_router_init(&infer_think_rt, &infer_roles, (bpe != NULL) ? 1 : 0);
-        scar_qw4_live_think_router_configure_brake(&infer_think_rt, opts.think_budget, opts.think_cycle_brake, (bpe != NULL) ? 1 : 0);
+        const uint32_t eff_infer_tb = scar_qw4_effective_think_budget(opts.think_budget, max_tokens);
+        scar_qw4_live_think_router_configure_brake(&infer_think_rt, eff_infer_tb, opts.think_cycle_brake, (bpe != NULL) ? 1 : 0);
         if (bpe != NULL && !infer_think_rt.think_closed && raw_prompt_bytes != NULL && raw_prompt_len > 0u) {
             /* Length-bounded sync over an unclosed assistant header tail (works identically for --prompt & --prompt-file) */
             const char* marker = "<|im_start|>assistant\n";

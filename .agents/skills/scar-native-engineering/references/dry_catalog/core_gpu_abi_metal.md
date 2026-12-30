@@ -1,6 +1,6 @@
 # Catálogo DRY — Core — `scar_gpu_abi_structs.inc`, `scar_metal_loader.h` & `scar_metal_common.metal.inc`
 
-> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `CORE6`** · **`91` Estado 1 + `4` Estado 2 = `95` símbolos (`0` Estado 3)**
+> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `CORE6`** · **`90` Estado 1 + `4` Estado 2 = `94` símbolos (`0` Estado 3)**
 
 ### Estado 1 — Canônico Compartilhado (`>= 2` usos ativos)
 
@@ -13,7 +13,6 @@
 | `msl_pow2_scales_from_amax_bits_2e` | `native/src/core/metal/scar_metal_common.metal.inc` | MSL | Extração de escalas `2^E` por bit-max `uint` 100% FTZ-imune até `2^-149` |
 | `msl_ldexp_2e_ftz_safe` | `native/src/core/metal/scar_metal_common.metal.inc` | MSL | Escalonamento puro `val * 2^shift_e` com fast-path `0.0-ULP` inteiro puro em faixa normal (`[-254, +254]`, `+0.0f` bit-exato para `-0.0f`) e fallback IEEE-754 RNE FTZ-imune até `2^-149` |
 | `msl_scale_2e_ftz_safe` | `native/src/core/metal/scar_metal_common.metal.inc` | MSL | Escalonamento `2^E` rápido em faixa normal + bit-exato FTZ-imune em `\|shift_e\| > 118` ou entrada/saída subnormal |
-| `msl_round_u64_norm_to_f32` | `native/src/core/metal/scar_metal_common.metal.inc` | MSL | Arredondador único IEEE-754 RNE `uint64` normalizado (`bit 63 == 1`) + expoente `E` -> `float32` |
 | `msl_f16_to_f32` | `native/src/core/metal/scar_metal_common.metal.inc` | MSL | Decodificador IEEE-754 binary16 -> binary32 em MSL |
 | `msl_f16_to_f32_finite` | `native/src/core/metal/scar_metal_common.metal.inc` | MSL | Conversão escalar `0.0-ULP` `ushort` FP16 -> `float` finito (zera `±0`/NaN/Inf; `scar_codec_shaders.metal` + `scar_qw4_shaders.metal`) |
 | `msl_fma_dot4` | `native/src/core/metal/scar_metal_common.metal.inc` | MSL | Produto interno FP32 4-lanes explícito `fma()` (`4` `ffma` vs `8` `fmul+fadd` sob `-fno-fast-math`, `scar_titan_shaders.metal` + `scar_qw4_shaders.metal`) |

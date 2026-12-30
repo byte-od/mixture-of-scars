@@ -2467,6 +2467,7 @@ int scar_qw4_metal_open(
                 goto fail;
             }
             if (eng->bpe_view.hdr.vocab_size != h->vocab_size) goto fail;
+            if (scar_bpe_view_build_cache(&eng->bpe_view) != 0) goto fail;
             eng->has_bpe = true;
         }
 
@@ -3726,6 +3727,7 @@ void scar_qw4_metal_close(ScarQw4MetalEngine* eng) {
     eng->embed_dedup_order.clear();
     eng->ple_step_hist_buf.clear();
     eng->qw4_zc.release_all();
+    scar_bpe_view_free_cache(&eng->bpe_view);
     scar_mmap_close(&eng->bpe_mm);
     scar_engram_reader_close(&eng->eng_reader);
     delete eng;

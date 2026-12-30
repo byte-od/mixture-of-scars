@@ -933,7 +933,8 @@ kernel void k_qw4_embed_lookup(
         ushort cm_h = msl_qw4_ld_u16(blob, cm_off + ulong(c) * 2UL);
         int    ce2  = int(msl_qw4_ld_i16(blob, ce_off + ulong(c) * 2UL));
         float out_v = (eq_m != 0.0f)
-            ? msl_sanitize_f32(msl_unscale_bilateral_2e_f32(eq_m, rm_h, re2 + eq_e, cm_h, ce2))
+            ? scar_core_unscale_bilateral_2e_f32(
+                eq_m, uint(rm_h), uint(cm_h), long(re2) + long(eq_e) + long(ce2))
             : 0.0f;
         ulong h_base = ulong(batch_b) * ulong(hc_count) * ulong(gp.cols);
         for (uint s = 0u; s < hc_count; ++s) {
@@ -1029,7 +1030,7 @@ inline float msl_qw4_raw_f16_epilogue(float sum_s, int row_max_e, uint use_alpha
                 float am = msl_frexp_ieee_bits(au, ae);
                 float sm = msl_frexp_ieee_bits(su, se);
                 if (sm != 0.0f) {
-                    sum = msl_ldexp_2e_ftz_safe(sm * am, row_max_e + se + ae);
+                    sum = msl_ldexp_2e_ftz_safe(sm * am, scar_core_sat_i64_to_i32(long(row_max_e) + long(se) + long(ae)));
                 }
             }
         } else {
@@ -1763,7 +1764,7 @@ inline void msl_qw4_raw_f16_vec4_chunk_step(
             if ((cu & 0x7FFFFFFFu) != 0u) {
                 int ce = 0;
                 float cm = msl_frexp_ieee_bits(cu, ce);
-                msl_add_scaled_2e_f32(row_m, row_e, cm, e_chunk + ce, row_m, row_e);
+                msl_add_scaled_2e_f32(row_m, row_e, cm, scar_core_sat_add_i32(e_chunk, ce), row_m, row_e);
             }
         }
     }
@@ -2505,7 +2506,7 @@ inline void msl_qw4_prep_scar_rank_dot_2e(
                 int pe = 0;
                 float pm = msl_frexp_ieee_bits(as_type<uint>(msl_sanitize_f32(float(qv) * sc * xm)), pe);
                 if (pm != 0.0f) {
-                    msl_add_scaled_2e_f32(lane_m, lane_e, pm, xe + pe, lane_m, lane_e);
+                    msl_add_scaled_2e_f32(lane_m, lane_e, pm, scar_core_sat_add_i32(xe, pe), lane_m, lane_e);
                 }
             }
         }
@@ -2537,7 +2538,7 @@ inline void msl_qw4_prep_scar_finalize_z_2e(
                 pe = -1;
             }
             out_z = prod;
-            out_e = rk_e + de + ge + pe;
+            out_e = scar_core_sat_i64_to_i32(long(rk_e) + long(de) + long(ge) + long(pe));
         }
     }
 }
@@ -2606,7 +2607,7 @@ kernel void k_qw4_gemv_prep_scar(
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     int rk_e = s_emax[0];
-    float lval = (lane_m != 0.0f && rk_e > SCAR_QW4_EMPTY_EXP_FLOOR) ? msl_ldexp_2e_ftz_safe(lane_m, lane_e - rk_e) : 0.0f;
+    float lval = (lane_m != 0.0f && rk_e > SCAR_QW4_EMPTY_EXP_FLOOR) ? msl_ldexp_2e_ftz_safe(lane_m, scar_core_sat_i64_to_i32(long(lane_e) - long(rk_e))) : 0.0f;
     float dot = msl_tg_reduce_sum(lval, s_red, tid, tg_size);
     if (tid == 0u) {
         ulong z_idx = ulong(slot_y) * 64UL + ulong(k);
@@ -2707,7 +2708,7 @@ kernel void k_qw4_hc_raw_act_prep_fused(
         msl_qw4_prep_scar_rank_dot_2e(blob, gp_val, s_xm, s_xe, k, lane, 32u, lane_m, lane_e);
         int l_key = (lane_m != 0.0f) ? lane_e : SCAR_QW4_EMPTY_EXP_SENTINEL;
         int rk_e  = simd_max(l_key);
-        float lval = (lane_m != 0.0f && rk_e > SCAR_QW4_EMPTY_EXP_FLOOR) ? msl_ldexp_2e_ftz_safe(lane_m, lane_e - rk_e) : 0.0f;
+        float lval = (lane_m != 0.0f && rk_e > SCAR_QW4_EMPTY_EXP_FLOOR) ? msl_ldexp_2e_ftz_safe(lane_m, scar_core_sat_i64_to_i32(long(lane_e) - long(rk_e))) : 0.0f;
         float dot  = simd_sum(lval);
         if (lane == 0u) {
             float z_out = 0.0f;
@@ -7347,7 +7348,7 @@ kernel void k_qw4_scache_mh_update(
                         if (dm != 0.0f) {
                             int ae = 0;
                             float am = msl_frexp_ieee_bits(as_type<uint>(alpha_u), ae);
-                            p_c = msl_ldexp_2e_ftz_safe(dm * am, de + ae);
+                            p_c = msl_ldexp_2e_ftz_safe(dm * am, scar_core_sat_add_i32(de, ae));
                         }
                     }
                     pred[c] = p_c;
@@ -8710,7 +8711,7 @@ inline float msl_qw4_scale_dot_2e_f32(
     if (max_ep <= SCAR_QW4_EMPTY_EXP_FLOOR || dot_s == 0.0f) return 0.0f;
     int de = 0;
     float dm = msl_frexp_ieee_bits(as_type<uint>(msl_sanitize_f32(dot_s)), de);
-    return (dm != 0.0f) ? msl_ldexp_2e_ftz_safe(dm * isd_m, max_ep + k_exp + de + isd_e) : 0.0f;
+    return (dm != 0.0f) ? msl_ldexp_2e_ftz_safe(dm * isd_m, scar_core_sat_i64_to_i32(long(max_ep) + long(k_exp) + long(de) + long(isd_e))) : 0.0f;
 }
 
 /* Wave 2H-1/2H-2 DRY: Exact 2^E Biorth score scaler folding bit-exact packed 32-bit ||k_rot||_2 + optional FP16 k_exp (0.0-ULP Law-7). */
@@ -8728,7 +8729,7 @@ inline float msl_qw4_scale_dot_2e_knorm_f32(
     scar_core_knorm_unpack_f32(knorm_u32, &km, &ke);
     int de = 0;
     float dm = msl_frexp_ieee_bits(as_type<uint>(msl_sanitize_f32(dot_s)), de);
-    return (dm != 0.0f) ? msl_ldexp_2e_ftz_safe((dm * km) * isd_m, max_ep + ke + k_exp + de + isd_e) : 0.0f;
+    return (dm != 0.0f) ? msl_ldexp_2e_ftz_safe((dm * km) * isd_m, scar_core_sat_i64_to_i32(long(max_ep) + long(ke) + long(k_exp) + long(de) + long(isd_e))) : 0.0f;
 }
 
 /* Single-source SIMDgroup ring-slot 2^E score helper (shared by Stage 1 & Stage 2 for 0.0-ULP parity) */
@@ -9765,7 +9766,7 @@ inline void msl_qw4_scache_wfast_blend_cell(
     int   ye = 0;
     msl_qw4_fma_2e_bits(wsp_u, as_type<uint>(y_cur), ym, ye);
     if (dm != 0.0f) {
-        msl_add_scaled_2e_f32(ym, ye, dm * wf_m, de + wf_e, ym, ye);
+        msl_add_scaled_2e_f32(ym, ye, dm * wf_m, scar_core_sat_add_i32(de, wf_e), ym, ye);
     }
     *y_cell = (ym != 0.0f) ? msl_ldexp_2e_ftz_safe(ym, ye) : 0.0f;
 }
@@ -10955,7 +10956,7 @@ kernel void k_qw4_elem_op(
                 if (acc_m != 0.0f) {
                     int ie = 0;
                     float im = msl_frexp_ieee_bits(as_type<uint>(1.0f / float(hc)), ie);
-                    val = msl_ldexp_2e_ftz_safe(acc_m * im, acc_e + ie);
+                    val = msl_ldexp_2e_ftz_safe(acc_m * im, scar_core_sat_add_i32(acc_e, ie));
                 }
                 buf_out[ulong(b) * ulong(D) + ulong(c)] = msl_sanitize_f32(val);
             }

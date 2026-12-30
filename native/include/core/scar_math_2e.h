@@ -64,6 +64,7 @@ SCAR_HD double scar_f32_abs_bits_to_f64(uint32_t abs_u) {
 #define SCAR_M2E_FN          SCAR_HD
 #define SCAR_M2E_U32         uint32_t
 #define SCAR_M2E_U64         uint64_t
+#define SCAR_M2E_I64         int64_t
 #define SCAR_M2E_U8          uint8_t
 #define SCAR_M2E_THR_PTR(T)  T*
 #define SCAR_M2E_F32_BITS    scar_f32_to_bits
@@ -98,6 +99,7 @@ SCAR_HD uint64_t scar_popcnt_u64(uint64_t x) {
 #undef SCAR_M2E_F32_BITS
 #undef SCAR_M2E_THR_PTR
 #undef SCAR_M2E_U8
+#undef SCAR_M2E_I64
 #undef SCAR_M2E_U64
 #undef SCAR_M2E_U32
 #undef SCAR_M2E_FN

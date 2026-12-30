@@ -224,7 +224,7 @@ SCAR_M2E_FN float scar_core_qw4_repulsion_pen_f32(
 #define SCAR_QW4_RAW_GEMV_ROWS_PER_TG     16u
 #define SCAR_QW4_HC_UP_CHANNELS_PER_TG     4u
 #define SCAR_QW4_GEMM_ROWS_PER_TG          4u
-#define SCAR_QW4_SPEC_EWMA_INIT_Q10      768u
+#define SCAR_QW4_SPEC_EWMA_INIT_Q10      512u
 #define SCAR_QW4_ENGRAM_IO_PAGE_BYTES  16384u
 #define SCAR_QW4_ENGRAM_BATCH_MAX_LOOKUPS 32768u
 /* Adaptive SC2DSCAR v2 B=1 Block-GEMV rows/SIMDgroup (4 SGs/TG = 128 threads; {4, 8, 16} rows/TG all divide 64):
@@ -959,8 +959,9 @@ SCAR_M2E_FN SCAR_M2E_U32 scar_core_qw4_spec_q15_head_stride(SCAR_M2E_U32 rl, SCA
     SCAR_M2E_U64 tot = (SCAR_M2E_U64)rl + (SCAR_M2E_U64)bmax + (SCAR_M2E_U64)SCAR_QW4_SPEC_MAX_DRAFT;
     return (tot > (SCAR_M2E_U64)0xFFFFFFFFULL) ? (SCAR_M2E_U32)0u : (SCAR_M2E_U32)tot;
 }
-/* Wave 2J-3 / 2K-2 DRY: Single-source speculative draft horizon selector with positive 2-gram continuation consensus,
- * SSD MoE-LRU awareness, and EWMA rolling acceptance throttling (Component 7 m_8 / max_prob + vacuum guard). */
+/* Wave 2J-3 / 2K-2 / U1 DRY: Single-source speculative draft horizon selector with strict positive 2-gram
+ * consensus on Full-ZC & SSD, hardware-aligned tile horizons K in {0, 3, 7} (B in {1, 4, 8} <= RAW_GEMM_TM),
+ * censored-renewal EWMA throttling, and match_len>=6 verbatim exemption (Component 7 m_8 / max_prob + vacuum guard). */
 SCAR_M2E_FN SCAR_M2E_U32 scar_core_qw4_spec_draft_horizon_ex(
     SCAR_M2E_U32 match_len,
     SCAR_M2E_U32 max_draft,
@@ -978,34 +979,28 @@ SCAR_M2E_FN SCAR_M2E_U32 scar_core_qw4_spec_draft_horizon_ex(
     }
     SCAR_M2E_U32 cap = (max_draft > (SCAR_M2E_U32)SCAR_QW4_SPEC_MAX_DRAFT)
         ? (SCAR_M2E_U32)SCAR_QW4_SPEC_MAX_DRAFT : max_draft;
-    SCAR_M2E_U32 h = (match_len >= (SCAR_M2E_U32)4u) ? (SCAR_M2E_U32)8u
-                   : ((match_len == (SCAR_M2E_U32)3u) ? (SCAR_M2E_U32)6u : (SCAR_M2E_U32)4u);
-    if (ssd_stream_mode != (SCAR_M2E_U32)0u) {
-        if (match_len == (SCAR_M2E_U32)2u) {
-            if (recent_same_2g < (SCAR_M2E_U32)1u || recent_diff_2g != (SCAR_M2E_U32)0u ||
-                !scar_core_isfinite_f32(last_max_prob) || last_max_prob < 0.85f || last_max_prob > 1.0001f ||
-                rolling_acc_pct < (SCAR_M2E_U32)50u) {
-                return (SCAR_M2E_U32)0u;
-            }
-            if (h > (SCAR_M2E_U32)2u) h = (SCAR_M2E_U32)2u;
-        } else if (rolling_acc_pct < (SCAR_M2E_U32)35u) {
-            if (match_len < (SCAR_M2E_U32)4u) return (SCAR_M2E_U32)0u;
-            if (match_len < (SCAR_M2E_U32)6u && h > (SCAR_M2E_U32)4u) h = (SCAR_M2E_U32)4u;
-        }
-    } else {
-        if (match_len == (SCAR_M2E_U32)2u && recent_diff_2g > recent_same_2g &&
-            rolling_acc_pct < (SCAR_M2E_U32)30u) {
+    const int is_ssd = (ssd_stream_mode != (SCAR_M2E_U32)0u) ? 1 : 0;
+    SCAR_M2E_U32 h = (match_len >= (SCAR_M2E_U32)4u) ? (SCAR_M2E_U32)7u : (SCAR_M2E_U32)3u;
+    if (match_len == (SCAR_M2E_U32)2u) {
+        const float        min_mp   = is_ssd ? 0.85f : 0.80f;
+        const SCAR_M2E_U32 min_acc2 = is_ssd ? (SCAR_M2E_U32)50u : (SCAR_M2E_U32)45u;
+        if (recent_same_2g < (SCAR_M2E_U32)1u || recent_diff_2g != (SCAR_M2E_U32)0u ||
+            !scar_core_isfinite_f32(last_max_prob) || last_max_prob < min_mp || last_max_prob > 1.0001f ||
+            rolling_acc_pct < min_acc2) {
             return (SCAR_M2E_U32)0u;
         }
-        if (rolling_acc_pct < (SCAR_M2E_U32)25u && match_len < (SCAR_M2E_U32)6u && h > (SCAR_M2E_U32)4u) {
-            h = (SCAR_M2E_U32)4u;
-        }
+        if (is_ssd) h = (SCAR_M2E_U32)2u;
+    } else if (match_len == (SCAR_M2E_U32)3u) {
+        if (rolling_acc_pct < (SCAR_M2E_U32)35u) return (SCAR_M2E_U32)0u;
+    } else if (match_len < (SCAR_M2E_U32)6u &&
+               rolling_acc_pct < (is_ssd ? (SCAR_M2E_U32)35u : (SCAR_M2E_U32)30u)) {
+        h = (SCAR_M2E_U32)3u;
     }
     float m8 = scar_core_sanitize_f32(last_cap_margin_m8);
     float mp = scar_core_sanitize_f32(last_max_prob);
     if ((m8 > 0.0f && m8 < SCAR_QW4_SPEC_LOW_M8_THRESH_F32) ||
         (m8 <= 0.0f && last_support_size > (SCAR_M2E_U32)8u && mp > 0.0f && mp < 0.35f)) {
-        if (h > (SCAR_M2E_U32)4u) h = (SCAR_M2E_U32)4u;
+        if (h > (SCAR_M2E_U32)3u) h = (SCAR_M2E_U32)3u;
     }
     return (h < cap) ? h : cap;
 }

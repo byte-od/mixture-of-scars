@@ -56,7 +56,7 @@ inline float msl_unscale_bilateral_prod_2e_f32(
     ulong p2_53 = scar_core_shr_rne_u64(p2 << lz2, 11u);
     int E = e1 + e_cm + re + ce - int(lz2);
     if (p2_53 >= (1UL << 53)) { p2_53 >>= 1u; ++E; }
-    return msl_round_u64_norm_to_f32(sign, p2_53 << 11u, E);
+    return scar_core_round_u64_norm_to_f32(sign, p2_53 << 11u, E);
 }
 /* 64-lane cooperative threadgroup butterfly FWHT-64 (normalized: (1/8) * H_64 * x, prescale-safe at +-FLT_MAX) */
 inline void msl_fwht64_tg(threadgroup float* s_buf, uint tid) {

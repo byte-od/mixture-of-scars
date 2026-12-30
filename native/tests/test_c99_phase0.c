@@ -14845,7 +14845,7 @@ static int test_gate32_wave2d1_profiles_routing_and_v2_prefix_cache(void) {
         CHECK_TRUE(scar_qw4_cache_capture_post_turn_routed(
                        &ops3, pc, bpe, ptoks, routes, NULL, (uint32_t)ntok, turn_toks,
                        sim_gen, 3u, 2u, 1 /* live_think_touched */, 0 /* enable_thinking */,
-                       vis_ans, strlen(vis_ans), NULL, 0u) == 1,
+                       vis_ans, strlen(vis_ans), NULL, 0u, NULL, NULL) == 1,
                    "Gate 32: Regime B post-turn capture with live_think_touched=1");
 
         /* Verify Turn k+1 cache hit is 0.0-ULP identical to cold Turn k+1! */
@@ -17322,17 +17322,17 @@ static int test_gate37_wave2e2_biorth_kb8_squared_energy_and_coherent_drain(void
  *          Fail-Closed Validators, C99 Spec Verify Parity & Router Guards)
  * ============================================================================ */
 static int test_gate38_wave2j3_speculative_decode_c99(void) {
-    /* 38a: scar_core_qw4_spec_draft_horizon & scar_core_qw4_spec_accept_match edge cases */
+    /* 38a: scar_core_qw4_spec_draft_horizon & scar_core_qw4_spec_accept_match edge cases (Wave U1 K in {0, 3, 7}) */
     CHECK_TRUE(scar_core_qw4_spec_draft_horizon(0u, 8u, 0.9f, 2u, 2.0f, 0u) == 0u, "Gate 38a: match<2 -> 0");
     CHECK_TRUE(scar_core_qw4_spec_draft_horizon(1u, 8u, 0.9f, 2u, 2.0f, 0u) == 0u, "Gate 38a: match==1 -> 0");
-    CHECK_TRUE(scar_core_qw4_spec_draft_horizon(2u, 8u, 0.9f, 2u, 2.0f, 0u) == 4u, "Gate 38a: match==2 -> 4");
-    CHECK_TRUE(scar_core_qw4_spec_draft_horizon(3u, 8u, 0.9f, 2u, 2.0f, 0u) == 6u, "Gate 38a: match==3 -> 6");
-    CHECK_TRUE(scar_core_qw4_spec_draft_horizon(4u, 8u, 0.9f, 2u, 2.0f, 0u) == 8u, "Gate 38a: match>=4 -> 8");
-    CHECK_TRUE(scar_core_qw4_spec_draft_horizon(8u, 99u, 0.9f, 2u, 2.0f, 0u) == SCAR_QW4_SPEC_MAX_DRAFT, "Gate 38a: cap max_draft");
+    CHECK_TRUE(scar_core_qw4_spec_draft_horizon(2u, 8u, 0.9f, 2u, 2.0f, 0u) == 3u, "Gate 38a: corroborated match==2 -> 3");
+    CHECK_TRUE(scar_core_qw4_spec_draft_horizon(3u, 8u, 0.9f, 2u, 2.0f, 0u) == 3u, "Gate 38a: match==3 -> 3");
+    CHECK_TRUE(scar_core_qw4_spec_draft_horizon(4u, 8u, 0.9f, 2u, 2.0f, 0u) == 7u, "Gate 38a: match>=4 -> 7 (B=8 tile-aligned)");
+    CHECK_TRUE(scar_core_qw4_spec_draft_horizon(8u, 99u, 0.9f, 2u, 2.0f, 0u) == 7u, "Gate 38a: cap max_draft -> 7");
     CHECK_TRUE(scar_core_qw4_spec_draft_horizon(8u, 8u, 0.9f, 2u, 2.0f, 1u) == 0u, "Gate 38a: vacuum -> 0");
-    CHECK_TRUE(scar_core_qw4_spec_draft_horizon(8u, 8u, 0.9f, 2u, 1.49f, 0u) == 4u, "Gate 38a: low m8 throttles <= 4");
-    CHECK_TRUE(scar_core_qw4_spec_draft_horizon(8u, 8u, 0.25f, 12u, 0.0f, 0u) == 4u, "Gate 38a: m8==0 uncertain throttles <= 4");
-    CHECK_TRUE(scar_core_qw4_spec_draft_horizon(8u, 8u, (float)NAN, 2u, (float)NAN, 0u) == 8u, "Gate 38a: NaN sanitize safe");
+    CHECK_TRUE(scar_core_qw4_spec_draft_horizon(8u, 8u, 0.9f, 2u, 1.49f, 0u) == 3u, "Gate 38a: low m8 throttles <= 3");
+    CHECK_TRUE(scar_core_qw4_spec_draft_horizon(8u, 8u, 0.25f, 12u, 0.0f, 0u) == 3u, "Gate 38a: m8==0 uncertain throttles <= 3");
+    CHECK_TRUE(scar_core_qw4_spec_draft_horizon(8u, 8u, (float)NAN, 2u, (float)NAN, 0u) == 7u, "Gate 38a: NaN sanitize safe");
     CHECK_TRUE(scar_core_qw4_spec_accept_match(0u, 42u, 42u) == 1 &&
                scar_core_qw4_spec_accept_match(0u, 42u, 43u) == 0 &&
                scar_core_qw4_spec_accept_match(1u, 42u, 42u) == 0 &&
@@ -17376,16 +17376,21 @@ static int test_gate38_wave2j3_speculative_decode_c99(void) {
         const uint32_t query4[4] = { 10u, 20u, 30u, 40u };
         scar_qw4_token_drafter_push_batch(d, query4, 4u);
         uint32_t nd = scar_qw4_token_drafter_propose(d, 8u, NULL, out_d, &mlen);
-        CHECK_TRUE(nd == 8u && mlen == 4u &&
-                   out_d[0] == 101u && out_d[7] == 108u,
+        CHECK_TRUE(nd == 7u && mlen == 4u &&
+                   out_d[0] == 101u && out_d[6] == 107u,
                    "Gate 38c: 4-gram direct hit failed past 40 intervening 2-gram hits");
 
-        /* Recency tie-break: push two identical 2-grams (50, 60) -> [71, 72] then (50, 60) -> [81, 82], then (50, 60) */
-        const uint32_t rec_seq[10] = { 50u, 60u, 71u, 72u, 50u, 60u, 81u, 82u, 50u, 60u };
-        scar_qw4_token_drafter_push_batch(d, rec_seq, 10u);
+        /* Conflicting 2-gram (50, 60) -> [71] then [81] MUST be suppressed on Full-ZC (Wave U1 zero-slowdown guard),
+         * while 3-gram recency tie-break (50, 60, 65) -> [71, 72, 73] then [81, 82, 83] MUST pick latest [81..83]! */
+        const uint32_t rec_2g[10] = { 50u, 60u, 71u, 72u, 50u, 60u, 81u, 82u, 50u, 60u };
+        scar_qw4_token_drafter_push_batch(d, rec_2g, 10u);
         nd = scar_qw4_token_drafter_propose(d, 8u, NULL, out_d, &mlen);
-        CHECK_TRUE(nd == 4u && mlen == 2u && out_d[0] == 81u && out_d[1] == 82u,
-                   "Gate 38c: recency tie-break did not pick latest match");
+        CHECK_TRUE(nd == 0u && mlen == 2u, "Gate 38c: conflicting 2-gram suppressed on Full-ZC");
+        const uint32_t rec_3g[15] = { 50u, 60u, 65u, 71u, 72u, 73u, 50u, 60u, 65u, 81u, 82u, 83u, 50u, 60u, 65u };
+        scar_qw4_token_drafter_push_batch(d, rec_3g, 15u);
+        nd = scar_qw4_token_drafter_propose(d, 8u, NULL, out_d, &mlen);
+        CHECK_TRUE(nd == 3u && mlen == 3u && out_d[0] == 81u && out_d[1] == 82u && out_d[2] == 83u,
+                   "Gate 38c: 3-gram recency tie-break did not pick latest match");
 
         /* Ring wrap past SCAR_QW4_SPEC_RING_CAP (32768) + pathological A^40000 O(1) bounded push/propose */
         scar_qw4_token_drafter_reset(d);
@@ -17491,8 +17496,11 @@ static int test_gate38_wave2j3_speculative_decode_c99(void) {
         scar_qw4_live_think_router_init(&rt, &roles, 0);
         ScarQw4TokenDrafter* dr = scar_qw4_token_drafter_create();
         CHECK_TRUE(dr != NULL, "Gate 38d: create router drafter");
-        const uint32_t seed_toks[8] = { 1u, gt_in[0], gt_in[1], gt_in[2], gt_in[3], gt_in[4], 1u, gt_in[0] };
-        scar_qw4_token_drafter_push_batch(dr, seed_toks, 8u);
+        const uint32_t seed_toks[12] = {
+            1u, 2u, 3u, gt_in[0], gt_in[1], gt_in[2], gt_in[3], gt_in[4],
+            1u, 2u, 3u, gt_in[0]
+        };
+        scar_qw4_token_drafter_push_batch(dr, seed_toks, 12u);
         uint32_t stepped_toks[SCAR_QW4_SPEC_MAX_BATCH];
         ScarQw4StepMetrics stepped_m[SCAR_QW4_SPEC_MAX_BATCH];
         uint32_t n_st = 0u;
@@ -18658,7 +18666,7 @@ static int test_gate40_wave2k1_engram_reader_biorth_nope_and_dry(void) {
         CHECK_TRUE(scar_qw4_cache_capture_post_turn_routed(
                        &ops_live, pc40, bpe40, pt0, NULL, NULL, (uint32_t)nt0, turn_t0,
                        gen_emit, /*n_gen=*/2u, /*stepped_gen=*/5u, /*live_think_touched=*/0,
-                       /*enable_thinking=*/0, "OK", 2u, NULL, 0u) == 1,
+                       /*enable_thinking=*/0, "OK", 2u, NULL, 0u, NULL, NULL) == 1,
                    "Gate 40d: stepped_gen > n_gen (5 > 2) reconciles via Regime B & caches Turn 0!");
 
         /* Turn 1 hit must match cold Turn 1 prefill 0.0-ULP! */
@@ -19084,23 +19092,26 @@ static int test_gate41_wave2k2_gemv_hc4_engram_batch_and_spec_consensus(void) {
         }
     }
 
-    /* 41d: scar_core_qw4_spec_draft_horizon_ex + ScarQw4TokenDrafter positive 2-gram consensus, SSD throttling & <think>->code exemption */
+    /* 41d: scar_core_qw4_spec_draft_horizon_ex + ScarQw4TokenDrafter positive 2-gram consensus, SSD/Full-ZC throttling & <think>->code exemption */
     {
-        CHECK_TRUE(SCAR_QW4_SPEC_EWMA_INIT_Q10 == 768u &&
+        CHECK_TRUE(SCAR_QW4_SPEC_EWMA_INIT_Q10 == 512u &&
                    /* SSD mode: unrepeated 2-gram (same=0) or conflicting 2-gram (diff=1) or max_prob<0.85 -> 0! */
                    scar_core_qw4_spec_draft_horizon_ex(2u, 8u, 0.95f, 1u, 2.0f, 0u, 0u, 0u, 1u, 75u) == 0u &&
                    scar_core_qw4_spec_draft_horizon_ex(2u, 8u, 0.95f, 1u, 2.0f, 0u, 2u, 1u, 1u, 75u) == 0u &&
                    scar_core_qw4_spec_draft_horizon_ex(2u, 8u, 0.80f, 1u, 2.0f, 0u, 2u, 0u, 1u, 75u) == 0u &&
                    /* SSD mode: repeated consistent 2-gram (same>=1, diff==0, max_prob>=0.85, acc>=50%) -> capped at 2! */
                    scar_core_qw4_spec_draft_horizon_ex(2u, 8u, 0.95f, 1u, 2.0f, 0u, 1u, 0u, 1u, 75u) == 2u &&
-                   /* SSD mode: low rolling acceptance (<35%) throttles 3-gram to 0 and 4-gram to 4, EXCEPT match_len>=6 (<think>->code) stays 8! */
+                   /* SSD mode: low rolling acceptance (<35%) throttles 3-gram to 0 and 4-gram to 3, EXCEPT match_len>=6 (<think>->code) stays 7! */
                    scar_core_qw4_spec_draft_horizon_ex(3u, 8u, 0.95f, 1u, 2.0f, 0u, 0u, 0u, 1u, 20u) == 0u &&
-                   scar_core_qw4_spec_draft_horizon_ex(4u, 8u, 0.95f, 1u, 2.0f, 0u, 0u, 0u, 1u, 20u) == 4u &&
-                   scar_core_qw4_spec_draft_horizon_ex(6u, 8u, 0.95f, 1u, 2.0f, 0u, 0u, 0u, 1u, 20u) == 8u &&
-                   /* Full-ZC mode: unrepeated 2-gram still allowed at healthy acc, rejected only on diff>same && acc<30% */
-                   scar_core_qw4_spec_draft_horizon_ex(2u, 8u, 0.95f, 1u, 2.0f, 0u, 0u, 0u, 0u, 75u) == 4u &&
-                   scar_core_qw4_spec_draft_horizon_ex(2u, 8u, 0.95f, 1u, 2.0f, 0u, 0u, 1u, 0u, 25u) == 0u,
-                   "Gate 41d: scar_core_qw4_spec_draft_horizon_ex positive 2-gram consensus, SSD cap & match_len>=6 exemption");
+                   scar_core_qw4_spec_draft_horizon_ex(4u, 8u, 0.95f, 1u, 2.0f, 0u, 0u, 0u, 1u, 20u) == 3u &&
+                   scar_core_qw4_spec_draft_horizon_ex(6u, 8u, 0.95f, 1u, 2.0f, 0u, 0u, 0u, 1u, 20u) == 7u &&
+                   /* Full-ZC mode (Wave U1): strict positive 2-gram consensus (same>=1, diff==0, mp>=0.80, acc>=45%) -> 3, unrepeated/conflicting -> 0! */
+                   scar_core_qw4_spec_draft_horizon_ex(2u, 8u, 0.95f, 1u, 2.0f, 0u, 0u, 0u, 0u, 75u) == 0u &&
+                   scar_core_qw4_spec_draft_horizon_ex(2u, 8u, 0.95f, 1u, 2.0f, 0u, 1u, 0u, 0u, 75u) == 3u &&
+                   scar_core_qw4_spec_draft_horizon_ex(2u, 8u, 0.95f, 1u, 2.0f, 0u, 1u, 1u, 0u, 75u) == 0u &&
+                   scar_core_qw4_spec_draft_horizon_ex(3u, 8u, 0.95f, 1u, 2.0f, 0u, 0u, 0u, 0u, 25u) == 0u &&
+                   scar_core_qw4_spec_draft_horizon_ex(6u, 8u, 0.95f, 1u, 2.0f, 0u, 0u, 0u, 0u, 20u) == 7u,
+                   "Gate 41d: scar_core_qw4_spec_draft_horizon_ex positive 2-gram consensus, tile-aligned K in {0,3,7} & match_len>=6 exemption");
 
         ScarQw4TokenDrafter* d = scar_qw4_token_drafter_create();
         CHECK_TRUE(d != NULL, "Gate 41d: create drafter");
@@ -19853,9 +19864,9 @@ static int test_gate45_wave2m2_top1_nope_ramp_nb_elastic_think_and_prev4(void) {
     {
         CHECK_TRUE(SCAR_QW4_SPEC_LOW_M8_THRESH_F32 == 1.50f &&
                    SCAR_QW4_SPEC_MAX_4G_HOPS == 4u &&
-                   scar_core_qw4_spec_draft_horizon(6u, 8u, 0.95f, 1u, 1.49f, 0u) == 4u &&
-                   scar_core_qw4_spec_draft_horizon(6u, 8u, 0.95f, 1u, 1.51f, 0u) == 8u,
-                   "Gate 45d: m_8=1.49f throttles <= 4 while m_8=1.51f stays 8");
+                   scar_core_qw4_spec_draft_horizon(6u, 8u, 0.95f, 1u, 1.49f, 0u) == 3u &&
+                   scar_core_qw4_spec_draft_horizon(6u, 8u, 0.95f, 1u, 1.51f, 0u) == 7u,
+                   "Gate 45d: m_8=1.49f throttles <= 3 while m_8=1.51f stays 7");
 
         ScarQw4TokenDrafter* d = scar_qw4_token_drafter_create();
         CHECK_TRUE(d != NULL, "Gate 45d: create drafter");
@@ -22645,6 +22656,216 @@ static int test_gate54_wave_s2_sane_defaults_spec_q15_and_engram(void) {
     return 0;
 }
 
+/* ============================================================================
+ * Gate 55: Wave U1 — Exact 0.0-ULP 64-bit Exponent Unscale, Persistent 61-bit
+ *          SCARBPE1 Cache, Visible Think Budget/Stop Floor & Spec Renewal Guard
+ * ============================================================================ */
+static int test_gate55_wave_u1_ux_bpe_cache_spec_and_2e_i64(void) {
+    /* 55a: scar_core_sat_i64_to_i32 & scar_core_unscale_bilateral_2e_f32 0.0-ULP parity vs FP64 */
+    {
+        CHECK_TRUE(scar_core_sat_i64_to_i32(INT64_MAX) == INT32_MAX &&
+                   scar_core_sat_i64_to_i32(INT64_MIN) == INT32_MIN &&
+                   scar_core_sat_i64_to_i32(0LL) == 0 &&
+                   scar_core_sat_i64_to_i32(-1000000LL) == -1000000 &&
+                   scar_core_sat_i64_to_i32(1000000LL) == 1000000,
+                   "Gate 55a: scar_core_sat_i64_to_i32 full int32 range without premature [-512,512] clamp");
+
+        /* Cancelling exponents (re2=-300, ce2=-300, eq_e=+550 -> total_e=-50) 0.0-ULP vs FP64 */
+        const uint16_t rm_h = (uint16_t)scar_core_f32_to_f16_bits(1.375f);
+        const uint16_t cm_h = (uint16_t)scar_core_f32_to_f16_bits(1.625f);
+        const float rm_f = scar_core_f16_bits_to_f32(rm_h);
+        const float cm_f = scar_core_f16_bits_to_f32(cm_h);
+        const float eq_v = -1.75f;
+        const int64_t cancel_e = (int64_t)(-300) + (int64_t)(-300) + (int64_t)550; /* -50 */
+        const float got_c = scar_core_unscale_bilateral_2e_f32(eq_v, (uint32_t)rm_h, (uint32_t)cm_h, cancel_e);
+        const float ref_c = scar_unscale_bilateral_2e_f64((double)eq_v, rm_f, -25, cm_f, -25);
+        CHECK_TRUE(scar_f32_to_bits(got_c) == scar_f32_to_bits(ref_c),
+                   "Gate 55a: cancelling exponents (-300 -300 +550 = -50) 0.0-ULP bit-identical to FP64");
+
+        /* Subnormal recovery: 2^-149 * 2^+200 == 2^+51 exact (previously flushed to 0 on CUDA!) */
+        const float sub_min = scar_bits_to_f32(0x00000001u);
+        const float got_sub = scar_core_unscale_bilateral_2e_f32(sub_min, SCAR_FP16_ONE_BITS, SCAR_FP16_ONE_BITS, 200LL);
+        const float ref_sub = scar_pow2_exact_f32(51);
+        CHECK_TRUE(scar_f32_to_bits(got_sub) == scar_f32_to_bits(ref_sub),
+                   "Gate 55a: subnormal 2^-149 * 2^+200 -> 2^+51 exact 0.0-ULP");
+
+        /* Subnormal output rounding & INT64_MAX/INT64_MIN saturation/underflow & NaN fail-safe */
+        const float got_dn = scar_core_unscale_bilateral_2e_f32(-1.5f, (uint32_t)rm_h, (uint32_t)cm_h, -140LL);
+        const float ref_dn = scar_unscale_bilateral_2e_f64(-1.5, rm_f, -70, cm_f, -70);
+        const float got_hi = scar_core_unscale_bilateral_2e_f32(1.0f, SCAR_FP16_ONE_BITS, SCAR_FP16_ONE_BITS, INT64_MAX);
+        const float got_lo = scar_core_unscale_bilateral_2e_f32(1.0f, SCAR_FP16_ONE_BITS, SCAR_FP16_ONE_BITS, INT64_MIN);
+        const float got_na = scar_core_unscale_bilateral_2e_f32((float)NAN, SCAR_FP16_ONE_BITS, SCAR_FP16_ONE_BITS, 0LL);
+        const float got_pi = scar_core_unscale_bilateral_2e_f32((float)INFINITY, SCAR_FP16_ONE_BITS, SCAR_FP16_ONE_BITS, 0LL);
+        const float got_ni = scar_core_unscale_bilateral_2e_f32(-(float)INFINITY, SCAR_FP16_ONE_BITS, SCAR_FP16_ONE_BITS, 0LL);
+        const float got_r_ovf = scar_core_round_u64_norm_to_f32(0u, 0xFFFFFFFFFFFFFFFFULL, INT32_MAX);
+        const float got_r_nov = scar_core_round_u64_norm_to_f32(0x80000000u, 0xFFFFFFFFFFFFFFFFULL, INT32_MAX);
+        const float got_f16pi = scar_core_unscale_bilateral_2e_f32(1.0f, 0x7C00u, SCAR_FP16_ONE_BITS, 0LL);
+        const float got_f16ni = scar_core_unscale_bilateral_2e_f32(1.0f, SCAR_FP16_ONE_BITS, 0xFC00u, -100LL);
+        CHECK_TRUE(scar_f32_to_bits(got_dn) == scar_f32_to_bits(ref_dn) &&
+                   got_hi == FLT_MAX && got_lo == 0.0f && got_na == 0.0f &&
+                   got_pi == FLT_MAX && got_ni == -FLT_MAX &&
+                   got_r_ovf == FLT_MAX && got_r_nov == -FLT_MAX &&
+                   got_f16pi == 0.0f && got_f16ni == 0.0f,
+                   "Gate 55a: subnormal output RNE, INT64/INT32_MAX saturation, +-Inf Law-7 & finite-FP16 scale safety");
+    }
+
+    /* 55b: Persistent 61-bit SCARBPE1 encode cache parity, double-build swap, mutated-copy rejection & free_cache */
+    {
+        /* Vocab: 0..255 bytes, 256="ab", 257="abc", 258="<|im_start|>", 259="<think>", 260="</think>" */
+        const uint32_t V = 261u;
+        uint32_t offs[262];
+        uint8_t strs[512];
+        uint32_t cur = 0u;
+        for (uint32_t i = 0u; i < 256u; ++i) { offs[i] = cur; strs[cur++] = (uint8_t)i; }
+        const char* extras[5] = { "ab", "abc", "<|im_start|>", "<think>", "</think>" };
+        for (uint32_t e = 0u; e < 5u; ++e) {
+            offs[256u + e] = cur;
+            size_t el = strlen(extras[e]);
+            memcpy(strs + cur, extras[e], el);
+            cur += (uint32_t)el;
+        }
+        offs[V] = cur;
+        const ScarBpeMergeEntry merges[2] = {
+            { (uint32_t)'a', (uint32_t)'b', 256u },
+            { 256u, (uint32_t)'c', 257u }
+        };
+        size_t need = scar_bpe_pack_to_buf(V, 2u, 258u, 258u, offs, strs, cur, merges, NULL, 0u);
+        uint8_t* bbuf = (need > 0u) ? (uint8_t*)malloc(need) : NULL;
+        ScarBpeView sbv;
+        CHECK_TRUE(bbuf != NULL &&
+                   scar_bpe_pack_to_buf(V, 2u, 258u, 258u, offs, strs, cur, merges, bbuf, need) == need &&
+                   scar_bpe_view_bind(bbuf, need, 1, &sbv) == 0 &&
+                   sbv.encode_cache == NULL,
+                   "Gate 55b: bind SCARBPE1 leaves encode_cache == NULL");
+
+        const char* sample = "<|im_start|><think>abc   ab</think>abc";
+        uint32_t *ids_unc = NULL, *ids_c1 = NULL, *ids_c2 = NULL, *ids_post = NULL;
+        size_t n_unc = 0u, n_c1 = 0u, n_c2 = 0u, n_post = 0u;
+        CHECK_TRUE(scar_bpe_encode_alloc_capped(&sbv, (const uint8_t*)sample, strlen(sample), 256u, &ids_unc, &n_unc) == 0,
+                   "Gate 55b: uncached encode");
+        CHECK_TRUE(scar_bpe_view_build_cache(&sbv) == 0 && sbv.encode_cache != NULL &&
+                   scar_bpe_encode_alloc_capped(&sbv, (const uint8_t*)sample, strlen(sample), 256u, &ids_c1, &n_c1) == 0 &&
+                   n_c1 == n_unc && memcmp(ids_c1, ids_unc, n_unc * sizeof(uint32_t)) == 0,
+                   "Gate 55b: persistent 61-bit cache matches uncached bit-for-bit");
+        /* Transactional double build_cache */
+        CHECK_TRUE(scar_bpe_view_build_cache(&sbv) == 0 && sbv.encode_cache != NULL &&
+                   scar_bpe_encode_alloc_capped(&sbv, (const uint8_t*)sample, strlen(sample), 256u, &ids_c2, &n_c2) == 0 &&
+                   n_c2 == n_unc && memcmp(ids_c2, ids_unc, n_unc * sizeof(uint32_t)) == 0,
+                   "Gate 55b: double build_cache transactional swap");
+        /* Mutated shallow copy must bypass mismatched cache and fail closed! */
+        ScarBpeView bad_sbv = sbv;
+        bad_sbv.merges_ptr = NULL;
+        uint32_t* bad_ids = NULL;
+        size_t bad_n = 0u;
+        CHECK_TRUE(scar_bpe_encode_alloc_capped(&bad_sbv, (const uint8_t*)sample, strlen(sample), 256u, &bad_ids, &bad_n) == -1,
+                   "Gate 55b: mutated shallow copy bypasses stale cache & fails closed");
+        /* Idempotent free_cache + post-free uncached fallback */
+        scar_bpe_view_free_cache(&sbv);
+        scar_bpe_view_free_cache(&sbv);
+        scar_bpe_view_free_cache(NULL);
+        CHECK_TRUE(sbv.encode_cache == NULL &&
+                   scar_bpe_encode_alloc_capped(&sbv, (const uint8_t*)sample, strlen(sample), 256u, &ids_post, &n_post) == 0 &&
+                   n_post == n_unc && memcmp(ids_post, ids_unc, n_unc * sizeof(uint32_t)) == 0,
+                   "Gate 55b: free_cache idempotent & uncached fallback intact");
+        free(ids_unc); free(ids_c1); free(ids_c2); free(ids_post); free(bbuf);
+    }
+
+    /* 55c: scar_qw4_effective_think_budget & scar_qw4_visible_stop_scan_floor monotonicity */
+    {
+        CHECK_TRUE(scar_qw4_effective_think_budget(0u, 2048u) == 0u &&
+                   scar_qw4_effective_think_budget(1536u, 0u) == 0u &&
+                   scar_qw4_effective_think_budget(1536u, 2048u) == 1536u &&
+                   scar_qw4_effective_think_budget(1536u, 512u) == 384u &&
+                   scar_qw4_effective_think_budget(1536u, 1u) == 1u &&
+                   scar_qw4_effective_think_budget(1536u, UINT32_MAX) == 1536u,
+                   "Gate 55c: scar_qw4_effective_think_budget 75% reserve & overflow/min-1 safety");
+
+        CHECK_TRUE(scar_qw4_visible_stop_scan_floor("<think>abc</think>\n\nHi", 22u, 0) == 0u &&
+                   scar_qw4_visible_stop_scan_floor("\n", 1u, 1) == 1u &&
+                   scar_qw4_visible_stop_scan_floor("<thi", 4u, 1) == 4u &&
+                   scar_qw4_visible_stop_scan_floor("  <th", 5u, 1) == 5u &&
+                   scar_qw4_visible_stop_scan_floor("\nHello", 6u, 1) == 0u &&
+                   scar_qw4_visible_stop_scan_floor("  <think>abc\n\ndef", 17u, 1) == 17u &&
+                   scar_qw4_visible_stop_scan_floor("<think>abc</think>\n\nHi", 22u, 1) == 20u &&
+                   scar_qw4_visible_stop_scan_floor("<think>x</think>Hi", 18u, 1) == 16u &&
+                   scar_qw4_visible_stop_scan_floor("Hello <think>not leading</think>", 32u, 1) == 0u,
+                   "Gate 55c: scar_qw4_visible_stop_scan_floor exact semantics (incl. ws & split-<think> deferral)");
+
+        const char* stream_s = " \n<think>a\n\nb</think>\n\nOK\n\n";
+        const size_t slen = strlen(stream_s);
+        size_t prev_fl = 0u;
+        for (size_t l = 0u; l <= slen; ++l) {
+            size_t fl = scar_qw4_visible_stop_scan_floor(stream_s, l, 1);
+            CHECK_TRUE(fl >= prev_fl && fl <= l, "Gate 55c: visible_stop_scan_floor strictly monotonic");
+            prev_fl = fl;
+        }
+    }
+
+    /* 55d: Censored-renewal EWMA (batched-only) & Full-ZC SGM-cliff retreat (k_safe in {1,2} -> 0 when max_draft>=3) */
+    {
+        ScarQw4TokenDrafter* d = scar_qw4_token_drafter_create();
+        CHECK_TRUE(d != NULL, "Gate 55d: create drafter");
+        /* Push pattern with only 2 continuation tokens available after 4-gram match -> raw k_safe == 2 (< SGM_MIN_BATCH-1 == 3) */
+        const uint32_t pat[10] = { 10u, 20u, 30u, 40u, 77u, 88u, 10u, 20u, 30u, 40u };
+        scar_qw4_token_drafter_push_batch(d, pat, 10u);
+        Gate41SpecMockCtx smc = { 0u /* Full-ZC */, 0u, 0u, 1u };
+        ScarQw4BackendOps sops;
+        memset(&sops, 0, sizeof(sops));
+        sops.ctx                = &smc;
+        sops.get_info           = gate41_mock_get_info;
+        sops.step_token_ex      = gate41_mock_step_ex;
+        sops.spec_verify_tokens = gate41_mock_spec_verify;
+        ScarQw4RingBankRoles sroles;
+        memset(&sroles, 0xFF, sizeof(sroles));
+        sroles.ctx_bank = 0u;
+        ScarQw4LiveThinkRouter srt;
+        scar_qw4_live_think_router_init(&srt, &sroles, 0);
+        srt.think_closed = 1u;
+        ScarQw4StepMetrics hi_m;
+        memset(&hi_m, 0, sizeof(hi_m));
+        hi_m.max_prob = 0.96f; hi_m.support_size = 1u; hi_m.cap_margin_m8 = 2.0f;
+        uint32_t stoks[SCAR_QW4_SPEC_MAX_BATCH];
+        ScarQw4StepMetrics smets[SCAR_QW4_SPEC_MAX_BATCH];
+        uint32_t n_st = 0u;
+        ScarQw4SpecStats st = { 0ULL, 0ULL, 0ULL, 0ULL, 0ULL };
+        /* 1) max_draft=7 on Full-ZC truncated to 2 drafts (rem_gen_budget=3 -> eff_max=2 < SGM_MIN_BATCH-1)
+         *    MUST retreat to B=1 fast path (spec_calls == 0)! */
+        CHECK_TRUE(scar_qw4_live_think_router_step_spec(
+                       &srt, &sops, NULL, d, 7u, 3u, 40u, (const uint8_t*)"x", 1u, &hi_m,
+                       stoks, smets, &n_st, &st) == 0 &&
+                   n_st == 1u && smc.spec_calls == 0u && st.fallback_steps == 1ULL,
+                   "Gate 55d: Full-ZC k_safe==2 under max_draft==7 retreats to B=1 fast path");
+        /* 2) Explicit max_draft==2 MUST still allow batched spec verify (preserves --spec-draft 2 tests)! */
+        smc.force_accept_n = 2u;
+        CHECK_TRUE(scar_qw4_live_think_router_step_spec(
+                       &srt, &sops, NULL, d, 2u, 32u, 40u, (const uint8_t*)"x", 1u, &hi_m,
+                       stoks, smets, &n_st, &st) == 0 &&
+                   smc.spec_calls == 1u && st.spec_rounds == 1ULL,
+                   "Gate 55d: explicit max_draft==2 preserves spec verify");
+        /* 3) Censored-renewal EWMA proof: 4 rounds of K=7 with a=2 (force_accept_n=3) has p_hat = 2/3 = 66.7% >= 45%
+         *    (naive a/K = 2/7 = 28.5% would decay EWMA < 36% and kill 3-gram drafting, whereas renewal keeps it alive!) */
+        smc.force_accept_n = 3u;
+        for (uint32_t r = 0u; r < 4u; ++r) {
+            CHECK_TRUE(scar_qw4_live_think_router_step_spec(
+                           &srt, &sops, NULL, d, 7u, 32u, 40u, (const uint8_t*)"x", 1u, &hi_m,
+                           stoks, smets, &n_st, &st) == 0,
+                       "Gate 55d: renewal EWMA round");
+        }
+        /* Push a 3-gram match suffix (20, 30, 40) after unrelated token 99 -> match_len==3 must STILL propose K==3! */
+        const uint32_t suf3[4] = { 99u, 20u, 30u, 40u };
+        scar_qw4_token_drafter_push_batch(d, suf3, 4u);
+        uint32_t p3[SCAR_QW4_SPEC_MAX_DRAFT];
+        uint32_t ml3 = 0u;
+        CHECK_TRUE(smc.spec_calls == 5u &&
+                   scar_qw4_token_drafter_propose(d, 7u, &hi_m, p3, &ml3) == 3u && ml3 == 3u,
+                   "Gate 55d: censored-renewal EWMA keeps 3-gram drafting alive after K=7/a=2 rounds");
+        scar_qw4_token_drafter_destroy(d);
+    }
+
+    printf("[PASS] Gate 55: Wave U1 0.0-ULP 64-bit Unscale, 61-bit Persistent BPE Cache, Visible Stop/Budget & Renewal Spec\n");
+    return 0;
+}
+
 int main(void) {
     printf("=== Sovereign Native C99/C11 Phase 0 & Phase 4 Verification Suite ===\n");
     if (test_gate1_math_2e_and_tsallis() != 0) return 1;
@@ -22701,6 +22922,7 @@ int main(void) {
     if (test_gate52_wave2c_v1_v2_v3_boundary_and_active_pareto_e2e() != 0) return 1;
     if (test_gate53_wave_s1_scache_precision_surgery() != 0) return 1;
     if (test_gate54_wave_s2_sane_defaults_spec_q15_and_engram() != 0) return 1;
-    printf("=== ALL 54 SOVEREIGN C99 PHASE 0 & PHASE 4 GATES PASSED 100%% ===\n");
+    if (test_gate55_wave_u1_ux_bpe_cache_spec_and_2e_i64() != 0) return 1;
+    printf("=== ALL 55 SOVEREIGN C99 PHASE 0 & PHASE 4 GATES PASSED 100%% ===\n");
     return 0;
 }
