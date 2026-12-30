@@ -2300,8 +2300,8 @@ static int qw4_run_scache_mh_layer(
     if (elastic_evict) {
         const uint32_t tail_len = scar_core_qw4_elastic_tail_len(b_cap);
         uint32_t tail_birth_floor = 0u;
-        if (nb <= 1u) {
-            tail_birth_floor = step_u32 - tail_len;
+        if (tail_len == 0u || nb <= 1u) {
+            tail_birth_floor = scar_core_qw4_elastic_single_bank_floor(step_u32, tail_len);
         } else {
             uint32_t lo = 0u, hi = step_u32;
             while (lo < hi) {

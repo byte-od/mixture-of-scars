@@ -1528,7 +1528,8 @@ static int qw4_metal_encode_layer_moe_lru_batch(
                 eng, hit_enc, pb0, 0u, pb1, pb2, pb3, eng->lru->d_moe_active_slots[0],
                 D, ly.moe_inter, hcaps.max_tiles_gu, hcaps.max_tiles_dn, hcaps.max_scar_gu, hcaps.max_scar_dn,
                 hcaps.all_blk64_gu, hcaps.all_blk64_dn,
-                h_use_sgm, false, 0u, h_assign, h_chunks, norm_in, norm_in_off);
+                h_use_sgm, false, 0u, h_assign, h_chunks, norm_in, norm_in_off,
+                hcaps.any_spikes_gu, hcaps.any_spikes_dn);
             [hit_enc endEncoding];
             hit_enc = nil;
             cbs.committed_any_cb = true;
@@ -1553,7 +1554,8 @@ static int qw4_metal_encode_layer_moe_lru_batch(
                 eng, cbs.enc, pb0, 0u, pb1, pb2, pb3, eng->lru->d_moe_active_slots[1],
                 D, ly.moe_inter, m1caps.max_tiles_gu, m1caps.max_tiles_dn, m1caps.max_scar_gu, m1caps.max_scar_dn,
                 m1caps.all_blk64_gu, m1caps.all_blk64_dn,
-                m1_use_sgm, false, 1u, m1_assign, m1_chunks, norm_in, norm_in_off);
+                m1_use_sgm, false, 1u, m1_assign, m1_chunks, norm_in, norm_in_off,
+                m1caps.any_spikes_gu, m1caps.any_spikes_dn);
 
             u_pos = h_cnt + m1_cnt;
             if (u_pos < plan.num_uniq) {
@@ -1591,7 +1593,8 @@ static int qw4_metal_encode_layer_moe_lru_batch(
                 eng, cbs.enc, pb0, 0u, pb1, pb2, pb3, eng->lru->d_moe_active_slots[0],
                 D, ly.moe_inter, wcaps.max_tiles_gu, wcaps.max_tiles_dn, wcaps.max_scar_gu, wcaps.max_scar_dn,
                 wcaps.all_blk64_gu, wcaps.all_blk64_dn,
-                w_use_sgm, false, 0u, w_assign, w_chunks, norm_in, norm_in_off);
+                w_use_sgm, false, 0u, w_assign, w_chunks, norm_in, norm_in_off,
+                wcaps.any_spikes_gu, wcaps.any_spikes_dn);
 
             if (!is_last_wave) {
                 [cbs.enc endEncoding];

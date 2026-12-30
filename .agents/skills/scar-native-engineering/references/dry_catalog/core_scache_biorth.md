@@ -145,11 +145,11 @@
 | `SCAR_BEHRENS_CALIB_GRAM_RIDGE_F64` | `native/include/core/scar_math_2e.h` | Núcleo aberto + overlay `scar_b2b`; promover no 2º calibrador |
 | `SCAR_WY_BETA_BASE_F32` | `native/include/core/scar_math_2e_core.inc` | `0.15f`, `1×` em `scar_core_wy_beta_f32` |
 | `SCAR_BIORTH_CHOL_DIAG_MIN_F32` | `native/include/core/scar_math_2e_core.inc` | `1e-6f`, `1×` em `scar_codec_simd.c` |
-| `SCAR_BEHRENS_INIT_DAMP_F32` | `native/include/core/scar_math_2e_core.inc` | `1×` em `scar_container.c` |
+| `SCAR_BEHRENS_INIT_DAMP_F32` | `native/include/core/scar_math_2e_core.inc` | `1×` em `scar_sfield_v9.c` |
 | `SCAR_GHOST_TRANS_LOGIT_W_F32` | `native/include/core/scar_math_2e_core.inc` | `1×` em `scar_core_ghost_trans_conf_f32` |
 | `SCAR_PROJ_CALIB_BETA_SCALE_F32` | `native/include/core/scar_math_2e.h` | Núcleo aberto + overlay `scar_b2b` |
 | `scar_core_wy_mh_decay_slope_f32` | `native/include/core/scar_math_2e_core.inc` | LUT periódica 16-entradas log-espaçada $\tau_h \in [4..8192]$, `1×` em `scar_core_wy_decay_slope_ex_f32` |
-| `scar_core_cycle_has_interleaved_mem` | `native/include/core/scar_math_2e_core.inc` | Regra canônica de posicionamento intercalado dos estágios internos `L_mem`, `1×` em `scar_container.c` |
+| `scar_core_cycle_has_interleaved_mem` | `native/include/core/scar_math_2e_core.inc` | Regra canônica de posicionamento intercalado dos estágios internos `L_mem`, `1×` em `scar_sfield_v9.c` |
 | `SCAR_GOLDEN_GRAD_CLAMP_F32` | `native/include/core/scar_math_2e_core.inc` | Núcleo aberto (`<=1` uso externo pós-separação Titan B2B) |
 | `scar_core_wy_gamma_f32` | `native/include/core/scar_math_2e_core.inc` | Núcleo aberto (`<=1` uso externo pós-separação Titan B2B) |
 | `SCAR_BEHRENS_CALIB_PIVOT_MIN_F64` | `native/include/core/scar_math_2e.h` | Núcleo aberto (`<=1` uso externo pós-separação Titan B2B) |

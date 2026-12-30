@@ -62,16 +62,12 @@ inline float msl_sanitize_f32(float x) { return scar_core_sanitize_f32(x); }
 inline float msl_abs_f32(float x) { return scar_core_abs_f32(x); }
 inline float msl_pow2_exact_f32(int e) { return scar_core_pow2_exact_f32(e); }
 inline float msl_f16_to_f32(ushort h) { return float(as_type<half>(h)); }
-/* Single-source 0.0-ULP unsigned FP16 magnitude -> finite FP32 decoder (1-cycle hardware fcvt normal + exact 2^-24
- * dyadic subnormal scale; caller guarantees 0 < mag < 0x7C00). Shared across codec & inference shaders. */
-inline float msl_f16_mag_to_f32(ushort mag) {
-    return (mag >= ushort(SCAR_FP16_NORM_MIN_BITS)) ? float(as_type<half>(mag)) : (float(mag) * 5.9604644775390625e-8f);
-}
-/* Single-source 0.0-ULP scalar IEEE FP16 -> finite FP32 across all 65,536 ushort values (0.0f for +/-0, Inf & NaN). */
+/* Single-source 0.0-ULP scalar IEEE FP16 -> finite FP32 across all 65,536 ushort values
+ * (0.0f for +/-0, Inf & NaN; 1-cycle hardware fcvt normal + exact 2^-24 dyadic subnormal scale). */
 inline float msl_f16_to_f32_finite(ushort sh) {
     ushort m = sh & ushort(SCAR_FP16_ABS_MASK);
     if (m == ushort(0u) || m >= ushort(SCAR_FP16_EXP_MASK)) return 0.0f;
-    float v = msl_f16_mag_to_f32(m);
+    float v = (m >= ushort(SCAR_FP16_NORM_MIN_BITS)) ? float(as_type<half>(m)) : (float(m) * 5.9604644775390625e-8f);
     return ((sh & ushort(SCAR_FP16_SIGN_MASK)) != ushort(0u)) ? -v : v;
 }
 /* Single-source explicit-FMA 4-lane FP32 dot product (4 ffma vs 8 fmul+fadd under -fno-fast-math / MTLMathModeSafe). */

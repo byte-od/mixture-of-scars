@@ -1,4 +1,4 @@
-# Catálogo DRY — Titan (Paper 2a) — `scar_model_layout.h` (`SCARFD9/10`, `HEAD_SCALARS`, CLI Treino) & `scar_titan_shaders.metal`
+# Catálogo DRY — Titan (Paper 2a) — `scar_model_layout.h` (`SCARFD10`, `HEAD_SCALARS`, CLI Treino) & `scar_titan_shaders.metal`
 
 > [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `TITAN`** · **`77` Estado 1 + `19` Estado 2 = `96` símbolos (`0` Estado 3)**
 
@@ -62,19 +62,19 @@
 | `msl_e8_gemm_a_tern_accum_tg` | `native/src/ai/titan/metal/scar_titan_shaders.metal` | MSL | Template único `<ZPtr>` acumulador `A_tern @ s_xrot` (SRAM `s_ztern` + device `pre_ztern`, `3×` em MSL) |
 | `msl_e8_gemm_b_tern_accum_tile` | `native/src/ai/titan/metal/scar_titan_shaders.metal` | MSL | Epílogo único `B_tern @ s_ztern` compartilhado por GEMM fundido e consumidor pré-estagiado |
 | `msl_unit64_simd_pair` | `native/src/ai/titan/metal/scar_titan_shaders.metal` | MSL | Normalização `unit_2e` 64-dim em 1 SIMD group (`0 B` SRAM, extreme-safe, `5×` em `SCache MH` / `inner WY` / `Ghost-Jump`) |
-| `SCAR_SFIELD_BUS_CAPS_TAG` | `native/include/ai/titan/scar_model_layout.h` | C/C++/CUDA | Bit 31 `0x80000000u` marcador de capacidades `ring_len`/`biorth_slots` em `HEAD_SCALARS` v9 |
-| `SCAR_SFIELD_MAX_RING_LEN` | `native/include/ai/titan/scar_model_layout.h` | C/C++/CUDA | Limite canônico `0x7FFFu` (`32767u`) de `ring_len` em `.sfield.scar v9` e CLI |
-| `SCAR_SFIELD_MAX_BIORTH_SLOTS` | `native/include/ai/titan/scar_model_layout.h` | C/C++/CUDA | Limite canônico `0xFFFFu` (`65535u`) de `biorth_slots` em `.sfield.scar v9` e CLI |
-| `SCAR_SFIELD_DEFAULT_RING_LEN` | `native/include/ai/titan/scar_model_layout.h` | C/C++/CUDA | Padrão canônico `16u` de `ring_len` Titan em `.sfield.scar v9` |
-| `SCAR_SFIELD_DEFAULT_BIORTH_SLOTS` | `native/include/ai/titan/scar_model_layout.h` | C/C++/CUDA | Padrão canônico `16u` de `biorth_slots` Titan em `.sfield.scar v9` |
-| `SCAR_SFIELD_DEFAULT_BIORTH_BUCKETS` | `native/include/ai/titan/scar_model_layout.h` | C/C++/CUDA | Padrão canônico `4u` de `biorth_buckets` Titan em `.sfield.scar v9` |
-| `scar_pack_sfield_bus_caps` | `native/include/ai/titan/scar_model_layout.h` | C/C++/CUDA | Empacotador de capacidades `ring_len`/`biorth_slots` em `HEAD_SCALARS` v9 |
-| `scar_unpack_sfield_bus_caps` | `native/include/ai/titan/scar_model_layout.h` | C/C++/CUDA | Desempacotador de capacidades `ring_len`/`biorth_slots` em `HEAD_SCALARS` v9 |
+| `SCAR_SFIELD_BUS_CAPS_TAG` | `native/include/ai/titan/scar_model_layout.h` | C/C++/CUDA | Bit 31 `0x80000000u` marcador de capacidades `ring_len`/`biorth_slots` em `HEAD_SCALARS` `SCARFD10` |
+| `SCAR_SFIELD_MAX_RING_LEN` | `native/include/ai/titan/scar_model_layout.h` | C/C++/CUDA | Limite canônico `0x7FFFu` (`32767u`) de `ring_len` em `.sfield.scar v10 (SCARFD10)` e CLI |
+| `SCAR_SFIELD_MAX_BIORTH_SLOTS` | `native/include/ai/titan/scar_model_layout.h` | C/C++/CUDA | Limite canônico `0xFFFFu` (`65535u`) de `biorth_slots` em `.sfield.scar v10 (SCARFD10)` e CLI |
+| `SCAR_SFIELD_DEFAULT_RING_LEN` | `native/include/ai/titan/scar_model_layout.h` | C/C++/CUDA | Padrão canônico `16u` de `ring_len` Titan em `.sfield.scar v10 (SCARFD10)` |
+| `SCAR_SFIELD_DEFAULT_BIORTH_SLOTS` | `native/include/ai/titan/scar_model_layout.h` | C/C++/CUDA | Padrão canônico `16u` de `biorth_slots` Titan em `.sfield.scar v10 (SCARFD10)` |
+| `SCAR_SFIELD_DEFAULT_BIORTH_BUCKETS` | `native/include/ai/titan/scar_model_layout.h` | C/C++/CUDA | Padrão canônico `4u` de `biorth_buckets` Titan em `.sfield.scar v10 (SCARFD10)` |
+| `scar_pack_sfield_bus_caps` | `native/include/ai/titan/scar_model_layout.h` | C/C++/CUDA | Empacotador de capacidades `ring_len`/`biorth_slots` em `HEAD_SCALARS` `SCARFD10` |
+| `scar_unpack_sfield_bus_caps` | `native/include/ai/titan/scar_model_layout.h` | C/C++/CUDA | Desempacotador de capacidades `ring_len`/`biorth_slots` em `HEAD_SCALARS` `SCARFD10` |
 | `scar_validate_biorth_buckets` | `native/include/ai/titan/scar_model_layout.h` | C/C++/CUDA | Validador único fail-closed de geometria `(biorth_slots, biorth_buckets)` em `scar_model_layout.h` |
-| `scar_validate_sfield_bus_caps` | `native/include/ai/titan/scar_model_layout.h` | C/C++/CUDA | Validador/canonicalizador único fail-closed de `(ring_len, biorth_slots, biorth_buckets)` v9 (`scar_titan_ops.c` + `scar_sfield_v9.c` + overlay `scar_b2b`) |
-| `scar_pack_sfield_biorth_buckets` | `native/include/ai/titan/scar_model_layout.h` | C/C++/CUDA | Empacotador de `biorth_buckets` (`SCAR_SFIELD_BUS_CAPS_TAG \| bb`) em `SCAR_LID_OUT_BUS_ANCHORS.rank` v9 (`scar_sfield_v9.c` + overlay `scar_b2b`) |
-| `scar_unpack_sfield_biorth_buckets` | `native/include/ai/titan/scar_model_layout.h` | C/C++/CUDA | Desempacotador e validador fail-closed Lei 1 de `biorth_buckets` em `SCAR_LID_OUT_BUS_ANCHORS.rank` v9 |
-| `scar_unpack_sfield_scache_caps` | `native/include/ai/titan/scar_model_layout.h` | C/C++/CUDA | Desempacotador/validador único fail-closed de `(ring_len, biorth_slots, biorth_buckets)` v9 (`scar_titan_ops.c` + `scar_sfield_v9.c`) |
+| `scar_validate_sfield_bus_caps` | `native/include/ai/titan/scar_model_layout.h` | C/C++/CUDA | Validador/canonicalizador único fail-closed de `(ring_len, biorth_slots, biorth_buckets)` `SCARFD10` (`scar_titan_ops.c` + `scar_sfield_v9.c` + overlay `scar_b2b`) |
+| `scar_pack_sfield_biorth_buckets` | `native/include/ai/titan/scar_model_layout.h` | C/C++/CUDA | Empacotador de `biorth_buckets` (`SCAR_SFIELD_BUS_CAPS_TAG \| bb`) em `SCAR_LID_OUT_BUS_ANCHORS.rank` `SCARFD10` (`scar_sfield_v9.c` + overlay `scar_b2b`) |
+| `scar_unpack_sfield_biorth_buckets` | `native/include/ai/titan/scar_model_layout.h` | C/C++/CUDA | Desempacotador e validador fail-closed Lei 1 de `biorth_buckets` em `SCAR_LID_OUT_BUS_ANCHORS.rank` `SCARFD10` |
+| `scar_unpack_sfield_scache_caps` | `native/include/ai/titan/scar_model_layout.h` | C/C++/CUDA | Desempacotador/validador único fail-closed de `(ring_len, biorth_slots, biorth_buckets)` `SCARFD10` (`scar_titan_ops.c` + `scar_sfield_v9.c`) |
 | `scar_sfield_v9_is_primary_e8_lid` | `native/include/ai/titan/scar_model_layout.h` | C/C++/CUDA | Predicado de camada `E8` primária obrigatória com `rank >= 1` |
 | `scar_canonical_eval_run_backend` | `native/include/ai/titan/scar_model_layout.h` | C/C++/CUDA | Executor unificado de avaliação canônica `L_FY` + `SCache` $\mathcal{O}(1)$ (`AGENTS.md §4.3`) |
 | `scar_cli_cosine_lr_scale` | `native/include/ai/titan/scar_model_layout.h` | C/C++/CUDA | Resfriamento cosseno determinístico (Zero-Gaussiana) |
@@ -88,10 +88,10 @@
 
 | Símbolo (`<= 1` / Local) | Local Atual | Alvo de Promoção no 2º Consumidor |
 | :--- | :--- | :--- |
-| `scar_head_scalar_default_v9` | `native/include/ai/titan/scar_model_layout.h` | `1×` em `scar_container.c`; promover no 2º construtor v9 |
+| `scar_head_scalar_default_v9` | `native/include/ai/titan/scar_model_layout.h` | `1×` em `scar_sfield_v9.c`; promover no 2º construtor `SCARFD10` |
 | `SCAR_TAU_UPDATE_LO_CUDA` | `native/include/ai/titan/scar_model_layout.h` | `-4.0f`, overlay `scar_b2b` |
 | `SCAR_TAU_UPDATE_HI_CUDA` | `native/include/ai/titan/scar_model_layout.h` | `4.0f`, overlay `scar_b2b` |
-| `SCAR_INIT_TAU_FLOW` | `native/include/ai/titan/scar_model_layout.h` | `0.50f`, `1×` em `scar_container.c` |
+| `SCAR_INIT_TAU_FLOW` | `native/include/ai/titan/scar_model_layout.h` | `0.50f`, `1×` em `scar_sfield_v9.c` |
 | `SCAR_MOS_KG_GAMMA_UPD_LO` | `native/include/ai/titan/scar_model_layout.h` | Núcleo aberto (`<=1` uso externo pós-separação Titan B2B) |
 | `SCAR_MOS_KG_KAPPA_LR_MULT` | `native/include/ai/titan/scar_model_layout.h` | Núcleo aberto (`<=1` uso externo pós-separação Titan B2B) |
 | `SCAR_MOS_KG_GAMMA_LR_MULT` | `native/include/ai/titan/scar_model_layout.h` | Núcleo aberto (`<=1` uso externo pós-separação Titan B2B) |

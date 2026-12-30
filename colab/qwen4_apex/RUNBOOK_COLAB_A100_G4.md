@@ -1,6 +1,6 @@
 # Runbook Colab — Reconversão Soberana `Qwen4-35B-A3B` (`Compact v3` Full-ZC Mac 16 GB + `Apex` Legado)
 
-> **Alvo Principal (`--preset compact-v3` — Padrão):** gera em **1 única passagem sobre o professor BF16** os dois containers **`Full-ZC` (`100%` residentes em RAM no Mac M2 16 GB, `0` swaps, `0` misses SSD, `~22–28 tok/s`!)** com `1.245 GiB` de backbone wired (`embed_tokens` `970 MiB` em `RAW_FP16` via `embed_host_pread` = `0 B` wired; Onda 5 libera `13.74 MiB` do backbone vs Onda 4 -> `~110` slots Mode-6 extras no RWF!):
+> **Alvo Principal (`--preset compact-v3` — Padrão):** gera em **1 única passagem sobre o professor BF16** os dois containers **`Full-ZC` (`100%` residentes em RAM no Mac M2 16 GB, `0` swaps, `0` misses SSD, `~15,3–16,9 tok/s` `B=1` warm / pico `17,86 tok/s`!)** com `1.245 GiB` de backbone wired (`embed_tokens` `970 MiB` em `RAW_FP16` via `embed_host_pread` = `0 B` wired; Onda 5 libera `13.74 MiB` do backbone vs Onda 4 -> `~110` slots Mode-6 extras no RWF!):
 > - **`Vitória #1` (`qwen4_35b_compact_v3_vitoria1.qw4.scar`, `8.50 GiB` wired / `9.45 GiB` disco):** `Reverse Water-Filling` convexo 3-tier por slot individual (`E8H_12B` frio `<=25%`, `E8H_14B_PURE` base + bordas `L0..3, L38..39`, `JOINT_RACE4_E8` slots quentes & `down_proj` críticos — curva real `W3-5`, `+8.68 / +6.84 dB/bpw`).
 > - **`Vitória #2B-Pure` (`qwen4_35b_compact_v3_vitoria2b_pure.qw4.scar`, `8.14 GiB` wired / `9.09 GiB` disco):** `100% E8H_14B_PURE + SCALE_TILE512` (compartilha a mesma passada Mode-9 da `Vitória #1` com **zero retrabalho GPU**!).
 >
@@ -142,7 +142,7 @@ Após baixar `qwen4_35b_compact_v3_vitoria1_distilled.qw4.scar` (`~9.45 GiB`) e/
 # 1. Atualizar build Metal local (inclui E8H_14B_PURE, SCALE_TILE512, HC-INT4 e ep.dim cache-tight!)
 make -C native metal
 
-# 2. Smoke test Full-ZC (auto-selecionado sem LRU/SSD, 0 swaps, ~22-28 tok/s!)
+# 2. Smoke test Full-ZC (auto-selecionado sem LRU/SSD, 0 swaps, ~15.3-16.9 tok/s B=1 warm / 17.86 peak!)
 ./native/build/scar-qw4-infer \
   --model ~/Downloads/qwen4_35b_compact_v3_vitoria1_distilled.qw4.scar \
   --engram ~/Downloads/qwen4_35b_int4.eng.scar \

@@ -17805,6 +17805,7 @@ static int test_gate39_wave2j4_calibrated_sc2d_and_qw4cal_c99(void) {
                        scar_core_qw4_sgm_post_scar_fail_f32(1.4141f, -7.55e-5f, 2.5f, 0.0f) == 1 &&
                        scar_core_qw4_sgm_post_scar_fail_f32(1.4141f, -7.55e-5f, 2.5f, 1.0e-10f) == 1 &&
                        scar_core_qw4_sgm_post_scar_fail_f32(1.0e-42f, 0.0f, 1.0f, 0.0f) == 1 &&
+                       scar_core_qw4_sgm_post_scar_fail_f32(1.0e-42f, 0.50f, 1.0f, 0.0f) == 0 &&
                        scar_core_qw4_sgm_post_scar_fail_f32(1.0f, 0.010f, 2.5f, 0.0f) == 0 &&
                        scar_core_qw4_sgm_post_scar_fail_f32(1.0f, 0.002f, 2.5f, 0.0f) == 1 &&
                        scar_core_qw4_sgm_post_scar_fail_f32(0.0f, 0.50f, 0.0f, 1.0e-10f) == 0 &&
@@ -20735,13 +20736,98 @@ static int test_gate50_wave_u2b_joint_race4_and_e8h(void) {
         const uint16_t* orbs = scar_get_canonical_e8h_orbits_u16();
         CHECK_TRUE(orbs != NULL && orbs[0] == 0xFFFFu && orbs[1] == 0x0000u,
                    "Gate 50a: canonical E8H orbit table export vacuum & (+1)^8 check");
+        static const uint32_t k_rm13_ref[16] = {
+            0x00u, 0x1Eu, 0x2Du, 0x33u, 0x4Bu, 0x55u, 0x66u, 0x78u,
+            0x87u, 0x99u, 0xAAu, 0xB4u, 0xCCu, 0xD2u, 0xE1u, 0xFFu
+        };
         for (uint32_t h = 0u; h < 16u; ++h) {
             uint32_t m  = scar_core_e8h_hamming84_mask(h);
             uint32_t ma = scar_core_e8h_hamming84_mask(h ^ 15u);
             uint32_t pop = 0u;
             for (uint32_t b = 0u; b < 8u; ++b) pop += (m >> b) & 1u;
-            CHECK_TRUE((pop == 0u || pop == 4u || pop == 8u) && (ma == (m ^ 0xFFu)),
-                       "Gate 50a: H8_CODE doubly-even & antipodal invariant");
+            CHECK_TRUE(m == k_rm13_ref[h] && (pop == 0u || pop == 4u || pop == 8u) && (ma == (m ^ 0xFFu)),
+                       "Gate 50a: H8_CODE exact RM(1,3) codeword, doubly-even & antipodal invariant");
+        }
+        /* Wave M4: Verify scar_fill_e8h_packed_metal_lut 12 KiB exact int8[8] payload + vacuum/forbidden zeros
+         * and scar_core_qw4_use_i4_wide_gemv boundary contract. */
+        {
+            uint8_t e8h_lut[SCAR_E8H_PACKED_METAL_LUT_BYTES];
+            memset(e8h_lut, 0xA5, sizeof(e8h_lut));
+            scar_fill_e8h_packed_metal_lut(e8h_lut);
+            const uint16_t* lut10 = scar_get_canonical_e8h10_orbits_u16();
+            CHECK_TRUE(memcmp(e8h_lut, lut10, SCAR_E8H_PACKED_C4_BYTE_OFF) == 0,
+                       "Gate 50a: scar_fill_e8h_packed_metal_lut [0..2047] exact uint16 lut10 copy");
+            const int8_t*   c4    = (const int8_t*)(e8h_lut + SCAR_E8H_PACKED_C4_BYTE_OFF);
+            for (uint32_t i = 0u; i < SCAR_E8H10_LUT_LEN + 256u; ++i) {
+                uint16_t pk = (i < SCAR_E8H10_LUT_LEN) ? lut10[i] : orbs[i - SCAR_E8H10_LUT_LEN];
+                for (uint32_t k = 0u; k < 8u; ++k) {
+                    int8_t exp_v = (pk == 0xFFFFu)
+                        ? (int8_t)0
+                        : (int8_t)scar_core_e8h10_digit_to_signed_i32(((uint32_t)pk >> (k * 2u)) & 3u);
+                    CHECK_TRUE(c4[(size_t)i * 8u + k] == exp_v,
+                               "Gate 50a: scar_fill_e8h_packed_metal_lut exact int8[8] & vacuum fail-closed zero");
+                }
+            }
+            CHECK_TRUE(scar_core_qw4_use_i4_wide_gemv(256u, 128u, SCAR_SCI2D_CODEC_INT4_BLK64, SCAR_SCI2D_SUBFLAG_FP16_SCALES, 0u, 0u) == 1 &&
+                       scar_core_qw4_use_i4_wide_gemv(512u, 32u,  SCAR_SCI2D_CODEC_INT4_BLK64, SCAR_SCI2D_SUBFLAG_FP16_SCALES, 0u, 0u) == 1 &&
+                       scar_core_qw4_use_i4_wide_gemv(513u, 32u,  SCAR_SCI2D_CODEC_INT4_BLK64, SCAR_SCI2D_SUBFLAG_FP16_SCALES, 0u, 0u) == 0 &&
+                       scar_core_qw4_use_i4_wide_gemv(256u, 31u,  SCAR_SCI2D_CODEC_INT4_BLK64, SCAR_SCI2D_SUBFLAG_FP16_SCALES, 0u, 0u) == 0 &&
+                       scar_core_qw4_use_i4_wide_gemv(256u, 128u, SCAR_SCI2D_CODEC_INT4_BLK64, SCAR_SCI2D_SUBFLAG_FP16_SCALES, 4u, 0u) == 0 &&
+                       scar_core_qw4_use_i4_wide_gemv(256u, 128u, SCAR_SCI2D_CODEC_INT4_BLK64, SCAR_SCI2D_SUBFLAG_FP16_SCALES, 0u, 4u) == 0 &&
+                       scar_core_qw4_use_i4_wide_gemv(256u, 128u, SCAR_SCI2D_CODEC_INT4_BLK64, 0u,                             0u, 0u) == 0 &&
+                       scar_core_qw4_use_i4_wide_gemv(256u, 128u, SCAR_SCI2D_CODEC_E8H_14B_PURE, SCAR_SCI2D_SUBFLAG_FP16_SCALES, 0u, 0u) == 0 &&
+                       scar_core_qw4_use_i4_wide_gemv(0u,   128u, SCAR_SCI2D_CODEC_INT4_BLK64, SCAR_SCI2D_SUBFLAG_FP16_SCALES, 0u, 0u) == 0,
+                       "Gate 50a: scar_core_qw4_use_i4_wide_gemv boundary & fail-closed checks");
+            CHECK_TRUE(scar_core_sci2d_scale_shift(0u) == 0u &&
+                       scar_core_sci2d_scale_shift(SCAR_SCI2D_SUBFLAG_SCALE_TILE512) == 3u &&
+                       scar_core_sci2d_scale_idx(19u, 0u) == 19u &&
+                       scar_core_sci2d_scale_idx(19u, SCAR_SCI2D_SUBFLAG_SCALE_TILE512) == 2u &&
+                       scar_core_sci2d_num_scales_u64(64u, SCAR_SCI2D_SUBFLAG_SCALE_TILE512) == 8u,
+                       "Gate 50a: scar_core_sci2d_scale_shift & scale_idx/num_scales parity");
+            CHECK_TRUE(scar_core_qw4_can_fuse_hc_raw_act_prep(256u, 4u, SCAR_SCI2D_CODEC_INT4_BLK64, SCAR_SCI2D_SUBFLAG_FP16_SCALES) == 1 &&
+                       scar_core_qw4_can_fuse_hc_raw_act_prep(196u, 4u, SCAR_SCI2D_CODEC_INT4_BLK64, 0u) == 1 &&
+                       scar_core_qw4_can_fuse_hc_raw_act_prep(0u,   1u, SCAR_SCI2D_CODEC_INT4_BLK64, 0u) == 0 &&
+                       scar_core_qw4_can_fuse_hc_raw_act_prep(257u, 4u, SCAR_SCI2D_CODEC_INT4_BLK64, 0u) == 0 &&
+                       scar_core_qw4_can_fuse_hc_raw_act_prep(196u, 3u, SCAR_SCI2D_CODEC_INT4_BLK64, 0u) == 0 &&
+                       scar_core_qw4_can_fuse_hc_raw_act_prep(256u, 5u, SCAR_SCI2D_CODEC_INT4_BLK64, 0u) == 0 &&
+                       scar_core_qw4_can_fuse_hc_raw_act_prep(256u, 4u, SCAR_SCI2D_CODEC_E8H_14B_PURE, 0u) == 0 &&
+                       scar_core_qw4_can_fuse_hc_raw_act_prep(256u, 4u, SCAR_SCI2D_CODEC_INT4_BLK64, SCAR_SCI2D_SUBFLAG_FWHT_WIDE) == 0,
+                       "Gate 50a: scar_core_qw4_can_fuse_hc_raw_act_prep boundary & fail-closed checks");
+            CHECK_TRUE(scar_core_qw4_can_fuse_dn_conv_recur(16u, 32u, 128u, 128u, 4u) == 1 &&
+                       scar_core_qw4_can_fuse_dn_conv_recur(1u,  1u,  256u, 256u, 16u) == 1 &&
+                       scar_core_qw4_can_fuse_dn_conv_recur(0u,  32u, 128u, 128u, 4u) == 0 &&
+                       scar_core_qw4_can_fuse_dn_conv_recur(16u, 8u,  128u, 128u, 4u) == 0 &&
+                       scar_core_qw4_can_fuse_dn_conv_recur(16u, 24u, 128u, 128u, 4u) == 0 &&
+                       scar_core_qw4_can_fuse_dn_conv_recur(16u, 32u, 0u,   128u, 4u) == 0 &&
+                       scar_core_qw4_can_fuse_dn_conv_recur(16u, 32u, 257u, 128u, 4u) == 0 &&
+                       scar_core_qw4_can_fuse_dn_conv_recur(16u, 32u, 128u, 257u, 4u) == 0 &&
+                       scar_core_qw4_can_fuse_dn_conv_recur(16u, 32u, 128u, 128u, 0u) == 0 &&
+                       scar_core_qw4_can_fuse_dn_conv_recur(16u, 32u, 128u, 128u, 17u) == 0,
+                       "Gate 50a: scar_core_qw4_can_fuse_dn_conv_recur boundary & fail-closed checks");
+            for (int hi = 0; hi < 2; ++hi) {
+                for (int hw = 0; hw < 2; ++hw) {
+                    uint32_t pk_rh = scar_core_qw4_pack_res_hc_rms_aux0(hi, hw);
+                    CHECK_TRUE(scar_core_qw4_res_hc_rms_has_inj(pk_rh) == hi &&
+                               scar_core_qw4_res_hc_rms_has_w(pk_rh)   == hw,
+                               "Gate 50a: scar_core_qw4_pack_res_hc_rms_aux0 / has_inj / has_w bijection");
+                }
+            }
+            /* Wave M5-D/F: scar_core_qw4_moe_prefer_fast_decode & scar_core_qw4_elastic_single_bank_floor contracts */
+            CHECK_TRUE(SCAR_QW4_MOE_FAST_DECODE_MAX_BATCH == 32u &&
+                       SCAR_QW4_MOE_IND_COUNT == 6u &&
+                       scar_core_qw4_moe_prefer_fast_decode(0u,  256u, 1, 1) == 0 &&
+                       scar_core_qw4_moe_prefer_fast_decode(5u,  4u,   0, 0) == 0 &&
+                       scar_core_qw4_moe_prefer_fast_decode(15u, 4u,   1, 0) == 1 &&
+                       scar_core_qw4_moe_prefer_fast_decode(16u, 4u,   1, 1) == 0 &&
+                       scar_core_qw4_moe_prefer_fast_decode(16u, 4u,   1, 0) == 1 &&
+                       scar_core_qw4_moe_prefer_fast_decode(16u, 64u,  1, 1) == 1 &&
+                       scar_core_qw4_moe_prefer_fast_decode(31u, 256u, 1, 1) == 1 &&
+                       scar_core_qw4_moe_prefer_fast_decode(32u, 256u, 1, 1) == 0 &&
+                       scar_core_qw4_elastic_single_bank_floor(100u, 0u)   == 100u &&
+                       scar_core_qw4_elastic_single_bank_floor(100u, 32u)  == 68u &&
+                       scar_core_qw4_elastic_single_bank_floor(10u,  32u)  == 0u &&
+                       scar_core_qw4_elastic_single_bank_floor(32u,  32u)  == 0u,
+                       "Gate 50a: Wave M5-D/F moe_prefer_fast_decode & elastic_single_bank_floor contracts");
         }
         float v_vac[8];
         for (int k = 0; k < 8; ++k) v_vac[k] = 99.0f;

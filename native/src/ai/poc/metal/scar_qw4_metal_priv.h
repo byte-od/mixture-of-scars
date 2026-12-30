@@ -135,6 +135,8 @@ struct SCAR_MTL_INTERNAL Qw4MtlLayer {
     uint32_t      moe_max_tiles_dn    = 1u;
     uint32_t      moe_max_scar_gu     = 0u;
     uint32_t      moe_max_scar_dn     = 0u;
+    bool          moe_any_spikes_gu   = false;
+    bool          moe_any_spikes_dn   = false;
     bool          moe_all_blk64_gu    = true;
     bool          moe_all_blk64_dn    = true;
     bool          moe_all_i4_sgm      = true;
@@ -231,14 +233,17 @@ struct SCAR_MTL_INTERNAL ScarQw4MetalEngine {
     id<MTLComputePipelineState> pso_prep_tiles           = nil;
     id<MTLComputePipelineState> pso_prep_tiles_blk64     = nil;
     id<MTLComputePipelineState> pso_prep_scar            = nil;
+    id<MTLComputePipelineState> pso_hc_raw_act_prep      = nil;
     id<MTLComputePipelineState> pso_block_gemv           = nil;
     id<MTLComputePipelineState> pso_block_gemv_i4        = nil;
     id<MTLComputePipelineState> pso_block_gemv_i4_scar   = nil;
     id<MTLComputePipelineState> pso_block_gemv_i4_scar_b4 = nil;
+    id<MTLComputePipelineState> pso_block_gemv_i4_wide   = nil;
     id<MTLComputePipelineState> pso_block_gemv_e8h       = nil;
     id<MTLComputePipelineState> pso_block_gemv_jrace4    = nil;
     id<MTLComputePipelineState> pso_block_gemm           = nil;
-    id<MTLComputePipelineState> pso_block_gemm_i4_sgm    = nil;
+    id<MTLComputePipelineState> pso_block_gemm_i4_sgm      = nil;
+    id<MTLComputePipelineState> pso_block_gemm_i4_sgm_base = nil;
     id<MTLComputePipelineState> pso_raw_f16_gemv         = nil;
     id<MTLComputePipelineState> pso_raw_f16_gemv_1tg_row = nil;
     id<MTLComputePipelineState> pso_raw_f16_gemm         = nil;
@@ -247,7 +252,7 @@ struct SCAR_MTL_INTERNAL ScarQw4MetalEngine {
     id<MTLComputePipelineState> pso_moe_route            = nil;
     id<MTLComputePipelineState> pso_moe_group_sort       = nil;
     id<MTLComputePipelineState> pso_dn_conv              = nil;
-    id<MTLComputePipelineState> pso_dn_recur             = nil;
+    id<MTLComputePipelineState> pso_dn_conv_recur        = nil;
     id<MTLComputePipelineState> pso_dn_recur_batch       = nil;
     id<MTLComputePipelineState> pso_scache_update        = nil;
     id<MTLComputePipelineState> pso_scache_biorth        = nil;
@@ -380,7 +385,6 @@ struct SCAR_MTL_INTERNAL ScarQw4MetalEngine {
     id<MTLBuffer>         d_moe_topk_w        = nil;
     id<MTLBuffer>         d_moe_sh_gate       = nil;
     id<MTLBuffer>         d_moe_gu            = nil;
-    id<MTLBuffer>         d_moe_act           = nil;
     id<MTLBuffer>         d_moe_exp_out       = nil;
     id<MTLBuffer>         d_moe_sh_out        = nil;
     id<MTLBuffer>         d_moe_chunks[2]     = {nil, nil};
@@ -518,6 +522,8 @@ struct SCAR_MTL_INTERNAL Qw4RoutedSlotCaps {
     uint32_t max_tiles_dn    = 1u;
     uint32_t max_scar_gu     = 0u;
     uint32_t max_scar_dn     = 0u;
+    bool     any_spikes_gu   = false;
+    bool     any_spikes_dn   = false;
     bool     all_blk64_gu    = true;
     bool     all_blk64_dn    = true;
     bool     all_i4_sgm      = true;
@@ -541,11 +547,13 @@ static inline void qw4_merge_routed_slot_caps(
     if (proj_kind == 0u) {
         if (nt > io->max_tiles_gu) io->max_tiles_gu = nt;
         if (gp.scar_rank > io->max_scar_gu) io->max_scar_gu = gp.scar_rank;
+        if (gp.num_col_spikes > 0u) io->any_spikes_gu = true;
         if (!b64) io->all_blk64_gu = false;
         io->fast_mask_gu = (uint8_t)(io->fast_mask_gu | fm);
     } else {
         if (nt > io->max_tiles_dn) io->max_tiles_dn = nt;
         if (gp.scar_rank > io->max_scar_dn) io->max_scar_dn = gp.scar_rank;
+        if (gp.num_col_spikes > 0u) io->any_spikes_dn = true;
         if (!b64) io->all_blk64_dn = false;
         io->fast_mask_dn = (uint8_t)(io->fast_mask_dn | fm);
     }
@@ -556,6 +564,8 @@ static inline void qw4_layer_apply_routed_caps(Qw4MtlLayer& ly, const Qw4RoutedS
     ly.moe_max_tiles_dn    = c.max_tiles_dn;
     ly.moe_max_scar_gu     = c.max_scar_gu;
     ly.moe_max_scar_dn     = c.max_scar_dn;
+    ly.moe_any_spikes_gu   = c.any_spikes_gu;
+    ly.moe_any_spikes_dn   = c.any_spikes_dn;
     ly.moe_all_blk64_gu    = c.all_blk64_gu;
     ly.moe_all_blk64_dn    = c.all_blk64_dn;
     ly.moe_all_i4_sgm      = c.all_i4_sgm;
@@ -570,6 +580,8 @@ static inline Qw4RoutedSlotCaps qw4_layer_read_routed_caps(const Qw4MtlLayer& ly
     c.max_tiles_dn    = ly.moe_max_tiles_dn;
     c.max_scar_gu     = ly.moe_max_scar_gu;
     c.max_scar_dn     = ly.moe_max_scar_dn;
+    c.any_spikes_gu   = ly.moe_any_spikes_gu;
+    c.any_spikes_dn   = ly.moe_any_spikes_dn;
     c.all_blk64_gu    = ly.moe_all_blk64_gu;
     c.all_blk64_dn    = ly.moe_all_blk64_dn;
     c.all_i4_sgm      = ly.moe_all_i4_sgm;
@@ -577,6 +589,15 @@ static inline Qw4RoutedSlotCaps qw4_layer_read_routed_caps(const Qw4MtlLayer& ly
     c.fast_mask_gu    = ly.moe_fast_mask_gu;
     c.fast_mask_dn    = ly.moe_fast_mask_dn;
     return c;
+}
+
+static inline id<MTLComputePipelineState> qw4_select_i4_sgm_pso(
+    const ScarQw4MetalEngine* eng,
+    bool has_scar_or_sp
+) {
+    return (!has_scar_or_sp && eng->pso_block_gemm_i4_sgm_base != nil)
+        ? eng->pso_block_gemm_i4_sgm_base
+        : eng->pso_block_gemm_i4_sgm;
 }
 
 static inline bool qw4_can_use_i4_sgm_batch(
@@ -716,7 +737,9 @@ SCAR_MTL_INTERNAL void qw4_encode_hc_mix_input(
     id<MTLBuffer> out_inj_opt,
     uint32_t batch_size = 1u,
     NSUInteger out_mixed_off = 0u,
-    NSUInteger out_inj_off = 0u
+    NSUInteger out_inj_off = 0u,
+    const Qw4MtlRawSlot* post_norm_opt = nullptr,
+    bool skip_hc_norm = false
 );
 SCAR_MTL_INTERNAL void qw4_encode_moe_route(
     ScarQw4MetalEngine* eng,
@@ -761,7 +784,9 @@ SCAR_MTL_INTERNAL void qw4_encode_moe_decode_wave(
     uint32_t n_slots,
     const Qw4RoutedSlotCaps& caps,
     id<MTLBuffer> norm_in,
-    NSUInteger exp_out_off
+    NSUInteger exp_out_off,
+    NSUInteger norm_in_off = 0u,
+    NSUInteger topk_ids_off = 0u
 );
 SCAR_MTL_INTERNAL void qw4_encode_moe_grouped_gemm(
     ScarQw4MetalEngine* eng,
@@ -786,7 +811,9 @@ SCAR_MTL_INTERNAL void qw4_encode_moe_grouped_gemm(
     uint32_t direct_total_assign,
     uint32_t direct_num_chunks,
     id<MTLBuffer> norm_in,
-    NSUInteger norm_in_off = 0u
+    NSUInteger norm_in_off = 0u,
+    bool any_spikes_gu = true,
+    bool any_spikes_dn = true
 );
 SCAR_MTL_INTERNAL void qw4_encode_moe_accum(
     ScarQw4MetalEngine* eng,
@@ -809,7 +836,8 @@ SCAR_MTL_INTERNAL void qw4_encode_final_readout(
     id<MTLComputeCommandEncoder> enc,
     id<MTLBuffer> h_buf,
     NSUInteger h_off,
-    uint64_t readout_step_idx
+    uint64_t readout_step_idx,
+    bool h_tmp_pre_normed = false
 );
 SCAR_MTL_INTERNAL void qw4_metal_encode_layer_attn_batch(
     ScarQw4MetalEngine* eng,

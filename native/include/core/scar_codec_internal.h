@@ -535,8 +535,8 @@ const uint16_t* scar_get_canonical_e8h_orbits_u16(void);
 const uint16_t* scar_get_canonical_e8h10_orbits_u16(void);
 
 /* Single-source Metal packed E8H LUT builder (12,288 B = 2,048 B uint16 E8H-10b orbits [0..1023]
- * followed at SCAR_E8H_PACKED_C4_BYTE_OFF=2048 by 10,240 B pre-decoded signed int8_t[8] 2*E8H octads
- * ([0..1023]=10b, [1024..1279]=8b, fail-closed 0 for all 0xFFFFu vacuum/forbidden sentinels)). */
+ * followed at SCAR_E8H_PACKED_C4_BYTE_OFF=2048 by 10,240 B pre-decoded exact signed int8[8] (uint2) 2*E8H octads
+ * ([0..1023]=10b, [1024..1279]=8b, fail-closed 0 for all 0xFFFFu vacuum/forbidden sentinels); 8 KiB active table fits M2 L1D). */
 static inline void scar_fill_e8h_packed_metal_lut(uint8_t out_buf[SCAR_E8H_PACKED_METAL_LUT_BYTES]) {
     if (out_buf == NULL) return;
     scar_ensure_global_luts();

@@ -2514,8 +2514,8 @@ __global__ void k_qw4_scache_mh_update(
         if (tid == 0u) {
             uint32_t tail_len = scar_core_qw4_elastic_tail_len(b_cap);
             uint32_t tail_birth_floor = 0u;
-            if (nb <= 1u) {
-                tail_birth_floor = sp.step_idx - tail_len;
+            if (tail_len == 0u || nb <= 1u) {
+                tail_birth_floor = scar_core_qw4_elastic_single_bank_floor(sp.step_idx, tail_len);
             } else {
                 uint32_t lo = 0u, hi = sp.step_idx;
                 while (lo < hi) {

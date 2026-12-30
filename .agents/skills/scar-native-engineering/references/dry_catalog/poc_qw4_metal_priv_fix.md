@@ -1,6 +1,6 @@
 # Catálogo DRY — PoC Qwen4 (Paper 2b) — `scar_qw4_metal_priv.h` & `scar_qw4_test_fixture.h`
 
-> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `POC5`** · **`66` Estado 1 + `10` Estado 2 = `76` símbolos (`0` Estado 3)**
+> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `POC5`** · **`67` Estado 1 + `10` Estado 2 = `77` símbolos (`0` Estado 3)**
 
 ### Estado 1 — Canônico Compartilhado (`>= 2` usos ativos)
 
@@ -17,6 +17,7 @@
 | `qw4_merge_routed_slot_caps` | `native/src/ai/poc/metal/scar_qw4_metal_priv.h` | ObjC++ | Fusão de capacidades de slots MoE roteados (`tiles`, `scar_rank`, `blk64`, `i4_sgm`) |
 | `qw4_validate_and_build_routed_slot` | `native/src/ai/poc/metal/scar_qw4_metal_priv.h` | ObjC++ | Wrapper Metal sobre `scar_qw4_validate_and_build_routed_slot` (Full-ZC + `lru_v1.mm`) |
 | `qw4_can_use_i4_sgm_moe_batch` | `native/src/ai/poc/metal/scar_qw4_metal_priv.h` | ObjC++ | Predicado de elegibilidade `simdgroup_matrix` para lotes MoE agrupados (Full-ZC + `lru_v1.mm`) |
+| `qw4_select_i4_sgm_pso` | `native/src/ai/poc/metal/scar_qw4_metal_priv.h` | ObjC++ | Seletor único de PSO SGM (`pso_block_gemm_i4_sgm_base` quando `r==0 && sp==0`, caso contrário `pso_block_gemm_i4_sgm`) compartilhado por GEMM denso e MoE `gate_up`/`down` |
 | `qw4_layer_apply_routed_caps` | `native/src/ai/poc/metal/scar_qw4_metal_priv.h` | ObjC++ | Aplicação de `Qw4RoutedSlotCaps` em `Qw4MtlLayer` (Full-ZC + `lru_v1.mm`) |
 | `qw4_layer_read_routed_caps` | `native/src/ai/poc/metal/scar_qw4_metal_priv.h` | ObjC++ | Leitor único de `Qw4RoutedSlotCaps` a partir de `Qw4MtlLayer` (Full-ZC + `lru_v1.mm`) |
 | `SCAR_QW4_FAST_GEMV_I4` | `native/src/ai/poc/metal/scar_qw4_metal_priv.h` | ObjC++ | Bitmask `0x01u` de especialização zero-SRAM `B=1` `INT4_BLK64` puro (`r==0 && sp==0`) |

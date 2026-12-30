@@ -15,7 +15,6 @@
 | `msl_scale_2e_ftz_safe` | `native/src/core/metal/scar_metal_common.metal.inc` | MSL | Escalonamento `2^E` rápido em faixa normal + bit-exato FTZ-imune em `\|shift_e\| > 118` ou entrada/saída subnormal |
 | `msl_round_u64_norm_to_f32` | `native/src/core/metal/scar_metal_common.metal.inc` | MSL | Arredondador único IEEE-754 RNE `uint64` normalizado (`bit 63 == 1`) + expoente `E` -> `float32` |
 | `msl_f16_to_f32` | `native/src/core/metal/scar_metal_common.metal.inc` | MSL | Decodificador IEEE-754 binary16 -> binary32 em MSL |
-| `msl_f16_mag_to_f32` | `native/src/core/metal/scar_metal_common.metal.inc` | MSL | Decodificador `0.0-ULP` de magnitude FP16 (`0 < mag < 0x7C00`: hardware `fcvt` normal + `2^-24` subnormal) compartilhado por `msl_f16_to_f32_finite`, `msl_qw4_block_gemv_hw16_impl` e `k_qw4_block_gemv_jrace4` |
 | `msl_f16_to_f32_finite` | `native/src/core/metal/scar_metal_common.metal.inc` | MSL | Conversão escalar `0.0-ULP` `ushort` FP16 -> `float` finito (zera `±0`/NaN/Inf; `scar_codec_shaders.metal` + `scar_qw4_shaders.metal`) |
 | `msl_fma_dot4` | `native/src/core/metal/scar_metal_common.metal.inc` | MSL | Produto interno FP32 4-lanes explícito `fma()` (`4` `ffma` vs `8` `fmul+fadd` sob `-fno-fast-math`, `scar_titan_shaders.metal` + `scar_qw4_shaders.metal`) |
 | `ScarGpuIndirectArgs` | `native/include/core/scar_gpu_abi_structs.inc` | All | Despacho indireto GPU (`12B`, `static_assert`) |
@@ -68,6 +67,7 @@
 | `msl_unscale_bilateral_2e_f32` | `native/src/core/metal/scar_metal_common.metal.inc` | MSL | Unscale bilateral 0-ULP FP64-equivalente `uint64` puro |
 | `msl_tg_cdf_tile_step` | `native/src/core/metal/scar_metal_common.metal.inc` | MSL | Passo cooperativo de varredura CDF por tile `Tsallis-1.5 + Noble-8 QMC` |
 | `SCAR_MTL_INTERNAL` | `native/src/core/metal/scar_metal_loader.h` | ObjC++ | Atributo `__attribute__((visibility("hidden")))` único para structs/helpers internos cross-TU dos 3 dylibs Metal |
+| `SCAR_METAL_RO_SHARED_OPTS` | `native/src/core/metal/scar_metal_loader.h` | ObjC++ | Opções `MTLResourceStorageModeShared \| MTLResourceHazardTrackingModeUntracked` para buffers imutáveis de pesos/LUTs Zero-Copy |
 | `SCAR_METAL_GEMM_DIRECT_N_MAX` | `native/src/core/metal/scar_metal_loader.h` | ObjC++ | Limiar `64u` de linhas para despacho 2D + pré-estágio 1-TG Zero-Sync em `scar_metal_infer.mm` |
 | `SCAR_METAL_ZC_HARD_WIN_CAP_BYTES` | `native/src/core/metal/scar_metal_loader.h` | ObjC++ | Teto rígido `2 GiB` por janela `MTLBuffer bytesNoCopy` multi-janela `mmap` |
 | `SCAR_METAL_ZC_MAX_WINDOWS` | `native/src/core/metal/scar_metal_loader.h` | ObjC++ | Teto anti-DoS `4096u` de janelas `MTLBuffer` por arquivo mapeado |

@@ -12,9 +12,9 @@
 | `scar_crc32_shift_zeros` | `native/include/core/scar_math_2e.h` | C/C++ | Deslocamento $\text{GF}(2)$ de CRC32 sobre zeros à direita |
 | `scar_crc32_delta_region` | `native/include/core/scar_math_2e.h` | C/C++ | Atualização incremental $\text{GF}(2)$ de CRC32 (`< 1 ms` GDPR wipe) |
 | `scar_spans64_verify_disjoint` | `native/include/core/scar_math_2e.h` | C/C++ | Validador global Lei 1 de intervalos disjuntos 64-bit |
-| `scar_pack_golden_exec_caps` | `native/include/core/scar_math_2e.h` | C/C++/CUDA | Empacotador de capacidades `f2_max_patch_bytes`/`wy_chunk_size` em v9 |
-| `scar_unpack_golden_exec_caps` | `native/include/core/scar_math_2e.h` | C/C++/CUDA | Desempacotador de capacidades de execução em `GOLDEN_U_LANG` v9 |
-| `SCAR_BIORTH_MAX_BUCKETS` | `native/include/core/scar_math_2e.h` | C/C++/CUDA | Limite canônico `64u` de `biorth_buckets` em `.sfield.scar v9` e CLI |
+| `scar_pack_golden_exec_caps` | `native/include/core/scar_math_2e.h` | C/C++/CUDA | Empacotador de capacidades `f2_max_patch_bytes`/`wy_chunk_size` em `SCARFD10` |
+| `scar_unpack_golden_exec_caps` | `native/include/core/scar_math_2e.h` | C/C++/CUDA | Desempacotador de capacidades de execução em `GOLDEN_U_LANG` `SCARFD10` |
+| `SCAR_BIORTH_MAX_BUCKETS` | `native/include/core/scar_math_2e.h` | C/C++/CUDA | Limite canônico `64u` de `biorth_buckets` em `.sfield.scar v10 (SCARFD10)` e CLI |
 | `SCAR_V6_2D_V3_ROW_DEQ_IDX` | `native/include/core/scar_containers.h` | C/C++ | Índice `0u` de metadado `row_deq` no cabeçalho `.scar v6` 2D v3 |
 | `SCAR_V6_2D_V3_GAMMA_OFF_IDX` | `native/include/core/scar_containers.h` | C/C++ | Índice `1u` de offset `gamma` per-rank no cabeçalho `.scar v6` 2D v3 |
 | `SCAR_V6_2D_V3_PADDED_COLS_IDX` | `native/include/core/scar_containers.h` | C/C++ | Índice `2u` de `padded_cols` no cabeçalho `.scar v6` 2D v3 |
@@ -64,18 +64,18 @@
 | `scar_v6_max_encoded_2d_bytes` | `native/include/core/scar_api.h` | C/C++ | Capacidade máxima determinística de container `.scar v6` 2D (`SC2DSCAR v1/v3`) |
 | `scar_v6_encode_2d_f32_to_buf` | `native/include/core/scar_api.h` | C/C++ | Codificador canônico `.scar v6` 2D em buffer |
 | `scar_v6_decode_f32_from_buf` | `native/include/core/scar_codec_internal.h` | C/C++ | Decodificador canônico `.scar v6` 1D/2D com verificação Lei 1 |
-| `scar_sfield_v9_max_descriptors` | `native/include/core/scar_operator_core.h` | C/C++/CUDA | Limite superior `40u + 29u * num_cycles` de descritores v9 (incl. `CYCLE_MEM_QKV`) |
-| `scar_sfield_v9_find_desc` | `native/include/core/scar_operator_core.h` | C/C++/CUDA | Busca de descritor `const` por `layer_id` em `.sfield.scar v9` |
-| `scar_sfield_v9_find_mut_desc` | `native/include/core/scar_operator_core.h` | C/C++/CUDA | Busca de descritor mutável por `layer_id` em `.sfield.scar v9` |
+| `scar_sfield_v9_max_descriptors` | `native/include/core/scar_operator_core.h` | C/C++/CUDA | Limite superior `40u + 29u * num_cycles` de descritores `SCARFD10` (incl. `CYCLE_MEM_QKV`) |
+| `scar_sfield_v9_find_desc` | `native/include/core/scar_operator_core.h` | C/C++/CUDA | Busca de descritor `const` por `layer_id` em `.sfield.scar v10 (SCARFD10)` |
+| `scar_sfield_v9_find_mut_desc` | `native/include/core/scar_operator_core.h` | C/C++/CUDA | Busca de descritor mutável por `layer_id` em `.sfield.scar v10 (SCARFD10)` |
 | `scar_sfield_v9_parse_mos_top_k` | `native/include/core/scar_operator_core.h` | C/C++/CUDA | Parser seguro de `mos_top_k` imune a `+Inf`/`NaN` UB |
-| `scar_sfield_v9_extract_config_and_core_f32` | `native/include/core/scar_operator_core.h` | C/C++/CUDA | Extrator + validador único de config e 11 tensores F32 v9 |
-| `scar_sfield_v9_validate_f32_desc` | `native/include/core/scar_operator_core.h` | C/C++/CUDA | Validador fail-closed de descritor F32 v9 (bounds + alinhamento + finitude) |
-| `scar_sfield_v9_validate_e8_scar_op` | `native/include/core/scar_operator_core.h` | C/C++/CUDA | Validador fail-closed de operador `E8 + TA/TB 2-bit` v9 |
+| `scar_sfield_v9_extract_config_and_core_f32` | `native/include/core/scar_operator_core.h` | C/C++/CUDA | Extrator + validador único de config e 11 tensores F32 `SCARFD10` |
+| `scar_sfield_v9_validate_f32_desc` | `native/include/core/scar_operator_core.h` | C/C++/CUDA | Validador fail-closed de descritor F32 `SCARFD10` (bounds + alinhamento + finitude) |
+| `scar_sfield_v9_validate_e8_scar_op` | `native/include/core/scar_operator_core.h` | C/C++/CUDA | Validador fail-closed de operador `E8 + TA/TB 2-bit` `SCARFD10` |
 | `scar_sfield_v9_has_any_mos_desc` | `native/include/core/scar_operator_core.h` | C/C++ | Varredura $\mathcal{O}(N_{\text{desc}})$ única de presença dos 10 descritores `MoS` em ciclos `0..M-1` |
 | `scar_sfield_v9_reconcile_mos_presence` | `native/include/core/scar_operator_core.h` | C/C++/CUDA | Reconciliador fail-closed único de flag `SCAR_SFIELD_FLAG_HAS_MOS` vs descritores `MoS` (CPU/Metal/CUDA) |
 | `scar_sfield_v9_reconcile_3d_presence` | `native/include/core/scar_operator_core.h` | C/C++/CUDA | Reconciliador fail-closed 1:1 único de flag `SCAR_SFIELD_FLAG_HAS_3D` vs descritores `POINT3D_*` (`memcpy` alignment-safe, preserva compat legada `rank==0`) |
-| `scar_sfield_v9_validate_mos_bank` | `native/include/core/scar_operator_core.h` | C/C++/CUDA | Validador fail-closed de banco `MoS` (5 descritores) v9 |
-| `scar_sfield_v9_verify_layout_bytes` | `native/include/core/scar_codec_internal.h` | C/C++/CUDA | Verificador canônico Lei 1 de `.sfield.scar v9` (wrapper de `_ex`) |
+| `scar_sfield_v9_validate_mos_bank` | `native/include/core/scar_operator_core.h` | C/C++/CUDA | Validador fail-closed de banco `MoS` (5 descritores) `SCARFD10` |
+| `scar_sfield_v9_verify_layout_bytes` | `native/include/core/scar_codec_internal.h` | C/C++/CUDA | Verificador canônico Lei 1 de `.sfield.scar v10 (SCARFD10)` (wrapper de `_ex`) |
 | `scar_sfield_v9_verify_layout_bytes_ex` | `native/include/core/scar_codec_internal.h` | C/C++/CUDA | Verificador granular Lei 1 (magic/CRC/disjunção/unicidade `layer_id`) |
 | `scar_cpu_engine_get_config` | `native/include/core/scar_api.h` | C/C++ | Acessor TOCTOU-free da configuração carregada em `ScarCpuEngine` |
 | `scar_metal_engine_get_config` | `native/include/core/scar_api.h` | C11 / ObjC++ | Acessor TOCTOU-free da configuração carregada em `ScarMetalEngine` |
@@ -210,8 +210,8 @@
 | `scar_test_cli_rejected_cleanly` | `native/tests/core/scar_test_common.h` | Tests (C11/ObjC++/CUDA) | Predicado `WIFEXITED && 0 < WEXITSTATUS < 126` para rejeição CLI sem crash/127 |
 | `scar_test_cos_f32` | `native/tests/core/scar_test_common.h` | Tests (C11/ObjC++/CUDA) | Cosseno FP32 delegando a `scar_cosine_similarity_f32_f64` |
 | `scar_test_v9_has_lid` | `native/tests/core/scar_test_common.h` | Tests (C11/ObjC++/CUDA) | Predicado de presença de `layer_id` delegando a `scar_sfield_v9_find_desc` |
-| `scar_test_reseal_v9_hdr_payload_only` | `native/tests/core/scar_test_common.h` | Tests (C11/ObjC++/CUDA) | Resselo de `payload_crc32` + `hdr_crc32` em `.sfield.scar v9` (preserva `tensor_crc32`) |
-| `scar_test_reseal_v9_crcs` | `native/tests/core/scar_test_common.h` | Tests (C11/ObjC++/CUDA) | Resselo bounds-checked + alignment-safe de CRCs `.sfield.scar v9` |
+| `scar_test_reseal_v9_hdr_payload_only` | `native/tests/core/scar_test_common.h` | Tests (C11/ObjC++/CUDA) | Resselo de `payload_crc32` + `hdr_crc32` em `.sfield.scar v10 (SCARFD10)` (preserva `tensor_crc32`) |
+| `scar_test_reseal_v9_crcs` | `native/tests/core/scar_test_common.h` | Tests (C11/ObjC++/CUDA) | Resselo bounds-checked + alignment-safe de CRCs `.sfield.scar v10 (SCARFD10)` |
 | `scar_test_reseal_v6_crcs` | `native/tests/core/scar_test_common.h` | Tests (C11/ObjC++/CUDA) | Resselo único de `payload_crc32` + `hdr_crc32` em `.scar v6` |
 | `scar_test_reseal_uscar_v2_crcs` | `native/tests/core/scar_test_common.h` | Tests (C11/ObjC++/CUDA) | Resselo único de `payload_crc32` + `hdr_crc32` em `.uscar v2` |
 | `scar_test_all_finite_f32` | `native/tests/core/scar_test_common.h` | Tests (C11/ObjC++/CUDA) | Verificação de finitude de array `float32` em testes |

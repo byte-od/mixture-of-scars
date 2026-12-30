@@ -1,6 +1,6 @@
 # Catálogo DRY — Core — `ByteShockFrontEnd`, `F2 CSR`, `Tsallis-1.5` $L_{\text{FY}}$, `Gate G0/S1/S2` & `SC2DSCAR` Core
 
-> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `CORE2`** · **`173` Estado 1 + `15` Estado 2 = `188` símbolos (`0` Estado 3)**
+> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `CORE2`** · **`174` Estado 1 + `15` Estado 2 = `189` símbolos (`0` Estado 3)**
 
 ### Estado 1 — Canônico Compartilhado (`>= 2` usos ativos)
 
@@ -54,8 +54,8 @@
 | `scar_core_vocab_token_to_nonvac_byte` | `native/include/core/scar_math_2e_core.inc` | All | Mapeamento canônico de token para byte UTF-8 não-vácuo (`!= 0x00`) |
 | `scar_core_is_delimiter_byte` | `native/include/core/scar_math_2e_core.inc` | All | Classificador ASCII/controle de delimitador de morfema |
 | `SCAR_EXEC_F2_THETA_MAX_F32` | `native/include/core/scar_math_2e.h` | C/C++/CUDA | Teto `1.0f` de `f2_coalesce_theta` |
-| `SCAR_EXEC_GATE_THETA_MAX_F32` | `native/include/core/scar_math_2e.h` | C/C++/CUDA | Teto `2.0f` de `s1_g0_theta` / `s2_surprise_theta` (`SCARFDv9`) |
-| `SCAR_EXEC_VACUUM_KAPPA_ABS_F32` | `native/include/core/scar_math_2e.h` | C/C++/CUDA | Limite simétrico `±2.0f` de `vacuum_kappa` (`SCARFDv9`, validadores) |
+| `SCAR_EXEC_GATE_THETA_MAX_F32` | `native/include/core/scar_math_2e.h` | C/C++/CUDA | Teto `2.0f` de `s1_g0_theta` / `s2_surprise_theta` (`SCARFD10`) |
+| `SCAR_EXEC_VACUUM_KAPPA_ABS_F32` | `native/include/core/scar_math_2e.h` | C/C++/CUDA | Limite simétrico `±2.0f` de `vacuum_kappa` (`SCARFD10`, validadores) |
 | `scar_vocab_token_to_nonvac_byte` | `native/include/core/scar_math_2e.h` | C/C++/CUDA | Projeção segura de token `v` para byte UTF-8 não-vácuo (`!= 0x00`) |
 | `scar_is_delimiter_byte` | `native/include/core/scar_math_2e.h` | C/C++/CUDA | Predicado único de delimitador de morfema UTF-8 |
 | `scar_top8_cap_margin_f32` | `native/include/core/scar_math_2e.h` | C/C++/CUDA | Margem FP64 overflow-safe `m_8` top-1 vs top-8 sobre logits raw pré-penalidade |
@@ -167,7 +167,7 @@
 | `scar_core_twisted_e8_butterfly_inplace_f32` | `native/include/core/scar_math_2e_core.inc` | All | Borboleta ortogonal enxuta in-place de 3 estágios $Q_m$/$Q_m^\top$ para octetos finitos limitados (`E8` / `s_tile` / encoder / C99 / Metal / CUDA) |
 | `scar_core_twisted_e8_add_plane_f32` | `native/include/core/scar_math_2e_core.inc` | All | Acumulador único in-place de plano residual `Twisted-E8` (`io_w8 += rho * Q_m io_u`, `-8` GPRs) em C99, Metal MSL e CUDA |
 | `scar_core_e8h_unpack_h4` | `native/include/core/scar_math_2e_core.inc` | All | Extrator canônico do nibble Hamming `[8,4,4]` (`h4`) de `h4_pack[g>>1]` por paridade de `octad_idx` |
-| `scar_core_e8h_hamming84_mask` | `native/include/core/scar_math_2e_core.inc` | All | Gerador branchless 4-XOR de palavras-código `RM(1,3)` Extended Hamming `[8,4,4]` (`0` tabelas) |
+| `scar_core_e8h_hamming84_mask` | `native/include/core/scar_math_2e_core.inc` | All | Gerador algébrico branchless 3-op (`0x6996u` + paridade) de palavras-código `RM(1,3)` Extended Hamming `[8,4,4]` (`0` tabelas) |
 | `scar_core_e8h_digit_to_signed_i32` | `native/include/core/scar_math_2e_core.inc` | All | Mapeador canônico de dígito 2-bit `E8H` para coordenada `2*E8` (`0→+1, 1→-3, 2→+5, 3→0` vácuo) |
 | `scar_core_e8h_orbit_pack_u16` | `native/include/core/scar_math_2e_core.inc` | All | Switch stateless das 255 órbitas ímpares mínimas `n2<=48` + `0xFFFFu` vácuo (`0` `#ifdef`, `0` `.local`, `0` `-Wunused-const-variable`) |
 | `scar_core_e8h_decode_octad_f32` | `native/include/core/scar_math_2e_core.inc` | All | Decodificador canônico `Construction-A E8H` em escala `0.5f` (`RMS ~ 1.0`) com rotação externa opcional `P_m` (`0=I, 1..3=Q_{0..2}`) |
@@ -179,6 +179,7 @@
 | `scar_get_canonical_e8h10_orbits_u16` | `native/include/core/scar_codec_internal.h` | `C11/C++20` | Exportador da tabela canônica de `1.024` entradas `E8H-10b` (`1.019` órbitas $S_8$-isotrópicas, CRC32 `0x9EE80AEFu`) |
 | `scar_e8h_rm13_fwht8_f64` | `native/include/core/scar_codec_internal.h` | `C11/C++20` | Borboleta bit-exata `FWHT-8 RM(1,3)` de 24 ops (`PERM={7,4,5,2,6,1,0,3}`, fonte única para `scar_scientific_2d.c` e `Gate 51`) |
 | `scar_core_int4_byte_sym_valid` | `native/include/core/scar_math_2e_core.inc` | `C11/C++20/CUDA/MSL` | Validador Law-1 de rejeição do nibble `-8`/`0x8` |
+| `scar_core_sci2d_scale_shift` | `native/include/core/scar_math_2e_core.inc` | All | Deslocamento canônico `0u`/`3u` para `SCALE_TILE512` (reutilizado por `scar_core_sci2d_scale_idx`, `scar_core_sci2d_num_scales_u64` e os 4 kernels rápidos `B=1` Metal) |
 
 ### Estado 2 — Uso Único em Header/Shader Compartilhado (`<= 1` consumidor ativo)
 

@@ -79,8 +79,8 @@ SCAR_M2E_FN int scar_core_v1_enabled(void) {
 #define SCAR_SCI2D_CODEC_E8H_14B_PURE         9u /* 12 B/blk64 [oi_lo8[8],h4_pack[4]] + 2 B shells_offset oi_hi2_u16 + 2 B scale (1019 S8-isotropic odd orbits, FWHT_WIDE mandatory, 1.781 bpw w/ TILE512) */
 #define SCAR_E8H10_MAX_ORBIT                  1019u /* Max valid 10-bit S8-isotropic odd orbit index (oi=0 vacuum, 1..1019 active, 1020..1023 forbidden) */
 #define SCAR_E8H10_LUT_LEN                    1024u /* 1024 x uint16_t = 2048 B canonical E8H-10b orbit table (0 extra SRAM in 2 KiB E8 LUT SMEM) */
-#define SCAR_E8H_PACKED_C4_BYTE_OFF           (SCAR_E8H10_LUT_LEN * 2u) /* 2048 B (2 KiB-aligned): start of pre-decoded int8[8] 2*E8H table */
-#define SCAR_E8H_PACKED_METAL_LUT_BYTES       (SCAR_E8H_PACKED_C4_BYTE_OFF + (SCAR_E8H10_LUT_LEN + 256u) * 8u) /* 12288 B (12 KiB) */
+#define SCAR_E8H_PACKED_C4_BYTE_OFF           (SCAR_E8H10_LUT_LEN * 2u) /* 2048 B (2 KiB-aligned): start of pre-decoded int8[8] (uint2) 2*E8H table */
+#define SCAR_E8H_PACKED_METAL_LUT_BYTES       (SCAR_E8H_PACKED_C4_BYTE_OFF + (SCAR_E8H10_LUT_LEN + 256u) * 8u) /* 12288 B (12 KiB; 8 KiB active table fits M2 L1D!) */
 #define SCAR_TWISTED_E8_RHO1_F32              0.5625f /* Exact dyadic 9/16 (2^-1 + 2^-4) for Leaf-2 twisted residual */
 #define SCAR_TWISTED_E8_RHO2_F32              0.3125f /* Exact dyadic 5/16 (2^-2 + 2^-4) for Leaf-3 twisted residual */
 #define SCAR_TWISTED_E8_NUM_ORIENTS           4u      /* Discrete orientation choices m in {0..3} for RACE4 / JOINT_RACE4 / HOLO4_E8H */
@@ -2861,17 +2861,20 @@ SCAR_M2E_FN SCAR_M2E_U32 scar_core_sci2d_fwht_wide_width(SCAR_M2E_U32 cols) {
     return (SCAR_M2E_U32)0u;
 }
 
-/* Single-source Block-64 -> scale-array index & scale count for SCALE_TILE512 (0x8000u):
+/* Single-source Block-64 -> scale-array shift, index & count for SCALE_TILE512 (0x8000u):
  * 1 shared FP16 scale per 512-col tile (8 consecutive Block-64s -> blk >> 3; exact bijection
  * because SCALE_TILE512 requires FP16_SCALES and cols >= 512 && cols % 512 == 0). */
-SCAR_M2E_FN SCAR_M2E_U32 scar_core_sci2d_scale_idx(SCAR_M2E_U32 blk, SCAR_M2E_U32 subflags2d) {
+SCAR_M2E_FN SCAR_M2E_U32 scar_core_sci2d_scale_shift(SCAR_M2E_U32 subflags2d) {
     return ((subflags2d & (SCAR_M2E_U32)SCAR_SCI2D_SUBFLAG_SCALE_TILE512) != (SCAR_M2E_U32)0u)
-        ? (blk >> (SCAR_M2E_U32)3u) : blk;
+        ? (SCAR_M2E_U32)3u : (SCAR_M2E_U32)0u;
+}
+
+SCAR_M2E_FN SCAR_M2E_U32 scar_core_sci2d_scale_idx(SCAR_M2E_U32 blk, SCAR_M2E_U32 subflags2d) {
+    return blk >> scar_core_sci2d_scale_shift(subflags2d);
 }
 
 SCAR_M2E_FN SCAR_M2E_U64 scar_core_sci2d_num_scales_u64(SCAR_M2E_U64 num_blocks, SCAR_M2E_U32 subflags2d) {
-    return ((subflags2d & (SCAR_M2E_U32)SCAR_SCI2D_SUBFLAG_SCALE_TILE512) != (SCAR_M2E_U32)0u)
-        ? (num_blocks >> 3u) : num_blocks;
+    return num_blocks >> scar_core_sci2d_scale_shift(subflags2d);
 }
 
 /* Symmetric signed INT4 [-7..+7] 4-bit two's-complement pack/unpack (LSB-first: even=lo, odd=hi;
@@ -3724,12 +3727,14 @@ SCAR_M2E_FN SCAR_M2E_U32 scar_core_e8h_unpack_h4(SCAR_M2E_U32 h_pair_byte, SCAR_
         : (h_pair_byte & (SCAR_M2E_U32)0x0Fu);
 }
 
-/* Branchless 4-XOR RM(1,3) [8,4,4] Extended Hamming codeword bitmask (weights {0,4,8}, 100% antipodal). */
+/* Branchless 3-op 32-bit RM(1,3) [8,4,4] Extended Hamming codeword bitmask (weights {0,4,8}, 100% antipodal).
+ * Systematic generators {0x1E,0x2D,0x4B,0x87} have parity matrix P4 = 1*1^T - I4 over F_2^4:
+ * high nibble = h4, low nibble = h4 flipped iff popcount(h4) is odd ((0x6996u >> h4) & 1u) — 0 memory/64b regs! */
 SCAR_M2E_FN SCAR_M2E_U32 scar_core_e8h_hamming84_mask(SCAR_M2E_U32 h4) {
-    return (((h4 & (SCAR_M2E_U32)1u) != (SCAR_M2E_U32)0u) ? (SCAR_M2E_U32)0x1Eu : (SCAR_M2E_U32)0u) ^
-           (((h4 & (SCAR_M2E_U32)2u) != (SCAR_M2E_U32)0u) ? (SCAR_M2E_U32)0x2Du : (SCAR_M2E_U32)0u) ^
-           (((h4 & (SCAR_M2E_U32)4u) != (SCAR_M2E_U32)0u) ? (SCAR_M2E_U32)0x4Bu : (SCAR_M2E_U32)0u) ^
-           (((h4 & (SCAR_M2E_U32)8u) != (SCAR_M2E_U32)0u) ? (SCAR_M2E_U32)0x87u : (SCAR_M2E_U32)0u);
+    SCAR_M2E_U32 h   = h4 & (SCAR_M2E_U32)15u;
+    SCAR_M2E_U32 odd = ((SCAR_M2E_U32)0x6996u >> h) & (SCAR_M2E_U32)1u;
+    SCAR_M2E_U32 p4  = (h ^ ((SCAR_M2E_U32)0u - odd)) & (SCAR_M2E_U32)15u;
+    return (h << (SCAR_M2E_U32)4u) | p4;
 }
 
 /* 2-bit E8H orbit digit -> Construction-A h=0 signed coordinate in 2*E8 (every non-zero coord == +1 mod 4):

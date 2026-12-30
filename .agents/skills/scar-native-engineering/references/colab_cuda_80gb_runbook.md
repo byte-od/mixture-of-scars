@@ -10,7 +10,7 @@
 
 ---
 
-## 2. Clone Sem LFS, Build Paralelo em 2 Etapas e Execução `91/91`
+## 2. Clone Sem LFS, Build Paralelo em 2 Etapas e Execução Completa
 
 1. **Clone Rápido sem Smudge Git LFS:**
    ```bash
@@ -25,7 +25,7 @@
      make -C /content/scar-cache/native -j8 CC=gcc CUDA_ARCH_FLAGS="-gencode arch=compute_120,code=sm_120" cuda
      ```
 3. **Diretório de Trabalho (`cwd = native/`) para Cobertura Completa:**
-   - Execute `test_c99_phase0` (`54/54`), `test_scar_lean_native` (`7/7`, incl. `Gate 7` `M=2` inline + Stiefel `GoldenSlice` + `--auto-grow` dual `best`+`final`), `test_scar_scientific_adversarial` (`25/25`, `188.407` asserções), `test_metal_phase1` (`27/27` no macOS), `test_qw4_cuda` (open-core) e `test_titan_cuda` (`118/118`, no overlay `byte-od/scar_b2b`) sempre com **`cwd = /content/scar-cache/native`** e `SCAR_TEST_TMPDIR=/content/scar_tmp` (`Gate 10.8`, `Gate 10.9o` e `Gate 11.4` no overlay B2B verificam `./build/scar_train` e `./build/scar_lean_cuda` por caminho relativo a `native/`).
+   - Execute `test_c99_phase0` (`54/54`), `test_scar_lean_native` (`7/7`, incl. `Gate 7` `M=2` inline + Stiefel `GoldenSlice` + `--auto-grow` dual `best`+`final`), `test_scar_scientific_adversarial` (`25/25`, `188.407` asserções), `test_metal_phase1` (`27/27` no macOS), `test_qw4_cuda` (open-core) e `test_titan_cuda` (`118/118` na Fase 2b `9dc8068` / `121/121` na Fase 5, no overlay `byte-od/scar_b2b`) sempre com **`cwd = /content/scar-cache/native`** e `SCAR_TEST_TMPDIR=/content/scar_tmp` (`Gate 10.8`, `Gate 10.9o` e `Gate 11.4` no overlay B2B verificam `./build/scar_train` e `./build/scar_lean_cuda` por caminho relativo a `native/`).
 
 ---
 
@@ -67,12 +67,12 @@ Instâncias `G4` (`96 GiB Blackwell`, `~12.35 CU/hr`) e `A100`/`H100` **jamais**
       --exclude='*.DS_Store' -czf /tmp/scar_ai_cuda_payload.tar.gz -C "$(git rev-parse --show-toplevel)" native
   ```
 - **Execução desacoplada anti-hang WebSocket:** jamais deixe `colab exec` preso em jobs longos; lance o script remoto via `nohup` (gravando `PID` + log), faça polling com `timeout` curto no OS (`<= 60s` + retries) e garanta `trap cleanup EXIT` (`colab stop`) para impedir idle burn mesmo em falha.
-- **Verificação rápida pós-refatoração (`sm_80` `-O3`):** valide sempre o pipeline completo em 2 estágios (`make clean && make -j4 c99 && make -j8 CUDA_ARCH_FLAGS='-gencode arch=compute_80,code=sm_80' cuda`) + inspeção `nvcc -Xptxas -v` nos kernels quentes (`0 B stack / 0 B spill`) seguido de `test_c99_phase0` (`54/54`), `test_scar_lean_native` (`7/7`), `test_qw4_cuda` (open-core) e `test_titan_cuda` (**`118/118`** no overlay `byte-od/scar_b2b`, `SCARFD10`), `compute-sanitizer --tool memcheck --error-exitcode=1` e `--tool racecheck --error-exitcode=1` nos kernels GEMM/WMMA tocados e smoke `memcheck` em `scar_train` (overlay `byte-od/scar_b2b`).
+- **Verificação rápida pós-refatoração (`sm_80` `-O3`):** valide sempre o pipeline completo em 2 estágios (`make clean && make -j4 c99 && make -j8 CUDA_ARCH_FLAGS='-gencode arch=compute_80,code=sm_80' cuda`) + inspeção `nvcc -Xptxas -v` nos kernels quentes (`0 B stack / 0 B spill`) seguido de `test_c99_phase0` (`54/54`), `test_scar_lean_native` (`7/7`), `test_qw4_cuda` (open-core) e `test_titan_cuda` (**`118/118` Fase 2b / `121/121` Fase 5** no overlay `byte-od/scar_b2b`, `SCARFD10`), `compute-sanitizer --tool memcheck --error-exitcode=1` e `--tool racecheck --error-exitcode=1` nos kernels GEMM/WMMA tocados e smoke `memcheck` em `scar_train` (overlay `byte-od/scar_b2b`).
 - **Higiene local pré-auditoria e `git push` (macOS):** ao alterar geometria de tiles (`64x128` → `64x64`), faça `grep` por referências/comentários residuais em `native/` e `.agents/` antes da revisão 5-papéis; no macOS, inclua `export PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"` ao executar `git push` para garantir `git-lfs` no `PATH`.
 
 ---
 
-## 6. Performance Esperada de Treino, Orçamento de VRAM $\mathcal{O}(1)$ e Dinâmica de Convergência (`v7.0.1`)
+## 6. Performance Esperada de Treino, Orçamento de VRAM $\mathcal{O}(1)$ e Dinâmica de Convergência (`v7.2.3`)
 
 ### 6.1 Unidade Física do Passo (`ByteShockFrontEnd` + `F2` `CSR`)
 - O motor não utiliza tokenizador BPE: o `ByteShockFrontEnd` processa **bytes UTF-8 brutos** (~`3.5–4` bytes por token BPE equivalente) com compactação física `CSR` `F2` (`T -> T_pulsos`).
@@ -95,7 +95,7 @@ Instâncias `G4` (`96 GiB Blackwell`, `~12.35 CU/hr`) e `A100`/`H100` **jamais**
 - **Densidade de estado plástico (`0` pesos sombra `[O,I]` `FP32/BF16`, `0` fita `autograd` $\mathcal{O}(L \cdot T)$, `0` fita $\mathcal{O}(M)$):** `~1.0–1.2 bpw` em `Scar Lean L8`, `~9.3–10.1 bpw` em `UVV(4,0) + V1` e `~17.8–18.5 bpw` em `UVV(8,16) + V1` (`PLANO_MIGRACAO_NATIVA_TITAN.md` no overlay privado `byte-od/scar_b2b`).
 - **Medição real (`D=512, M=2, B=16, T=256`, [train_d512.log](../../../../artifacts/scar_lean_colab/train_d512.log)):** apenas **`61.21 MiB` de VRAM** ativa para modelo/estado, com **`SCache_dB = 0`** do passo `1` ao fim (validado com `delta_bytes == 0` até `T = 200.000`).
 - **Orçamento total dos presets 80GB (`Arena + SCache + Modelo + Shards`, `Scar_Lean_Train_Colab_80GB.ipynb` no overlay privado `byte-od/scar_b2b`):** `quick_smoke` (`D=256, B=32×2048`) **`~9.6 GiB`**, `medium_512mb` (`D=512, B=32×2048`) **`~26.5 GiB`**, `heavy_80gb` (`D=1024, E=16, K=2, B=24×2048`) **`~43.8 GiB`** (mesmo `Titan XL D=2048, M=8` ocupa só `~5.16 GiB` de estado `UVV(8,16)`).
-- **Cristais cristalizados `.sfield.scar v9` (`0.0-ULP`):** **`7.60 MiB`** (`D=512, M=2`) e **`44.26 MiB`** (`Titan D=1024` auto-crescido, [scar_titan_d1024_autogrow.sfield.scar](../../../../artifacts/scar_titan_colab/scar_titan_d1024_autogrow.sfield.scar)), carregáveis via `mmap` Zero-Copy no Apple Metal em `< 50 ms`.
+- **Cristais cristalizados `.sfield.scar v10 (SCARFD10)` (`1.250 bpw E8-MultiShell`, `0.0-ULP`):** carregáveis via `mmap` Zero-Copy no Apple Metal em `< 50 ms` *(nota histórica: os artefatos arquivados de `7.60 MiB` [`D=512, M=2`] e `44.26 MiB` [`Titan D=1024`, [scar_titan_d1024_autogrow.sfield.scar](../../../../artifacts/scar_titan_colab/scar_titan_d1024_autogrow.sfield.scar)] preservam magic legado `SCARFDv9` e servem hoje como fixtures negativas fail-closed `-6` sob `SCARFD10` nos Gates `10d`/`17D`)*.
 
 ### 6.4 Dinâmica de Convergência Amostral (`T = 0` → Cristalização `0.0-ULP`)
 - **Curva medida em `TinyStories` (`D=512, B=32, T=512`, [saturation_curve.json](../../../../artifacts/scar_lean_colab/saturation_curve.json)):**

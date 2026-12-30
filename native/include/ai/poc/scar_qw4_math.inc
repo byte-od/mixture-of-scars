@@ -252,6 +252,64 @@ SCAR_M2E_FN SCAR_M2E_U32 scar_core_qw4_block_gemv_hw16_rows_per_hw(SCAR_M2E_U32 
 SCAR_M2E_FN SCAR_M2E_U32 scar_core_qw4_block_gemv_hw16_rows_per_tg(SCAR_M2E_U32 rows, SCAR_M2E_U32 n_slots) {
     return scar_core_qw4_block_gemv_hw16_rows_per_hw(rows, n_slots) << 3;
 }
+/* Wave M4 DRY: Single-source wide-col short-row standalone pure INT4 B=1 GEMV eligibility & grid
+ * (64 lanes/row = 2 SGs/row, 2 rows/TG, 128 threads/TG -> 4x more TGs & 60+ GB/s on hc_down [256x8192] & qsa_k/v [512x2048]). */
+#define SCAR_QW4_GEMV_I4_WIDE_ROWS_PER_TG 2u
+#define SCAR_QW4_GEMV_I4_WIDE_MAX_ROWS    512u
+#define SCAR_QW4_GEMV_I4_WIDE_MIN_BPR     32u
+SCAR_M2E_FN int scar_core_qw4_use_i4_wide_gemv(
+    SCAR_M2E_U32 rows,
+    SCAR_M2E_U32 bpr,
+    SCAR_M2E_U32 codec_mode,
+    SCAR_M2E_U32 subflags2d,
+    SCAR_M2E_U32 scar_rank,
+    SCAR_M2E_U32 num_col_spikes
+) {
+    return (codec_mode == (SCAR_M2E_U32)SCAR_SCI2D_CODEC_INT4_BLK64 &&
+            (subflags2d & (SCAR_M2E_U32)SCAR_SCI2D_SUBFLAG_FP16_SCALES) != (SCAR_M2E_U32)0u &&
+            scar_rank == (SCAR_M2E_U32)0u &&
+            num_col_spikes == (SCAR_M2E_U32)0u &&
+            rows > (SCAR_M2E_U32)0u &&
+            rows <= (SCAR_M2E_U32)SCAR_QW4_GEMV_I4_WIDE_MAX_ROWS &&
+            bpr >= (SCAR_M2E_U32)SCAR_QW4_GEMV_I4_WIDE_MIN_BPR) ? 1 : 0;
+}
+/* Wave M4 DRY: Single-source host+GPU eligibility & SRAM bounds for 1-TG fused HC_UP RAW_ACT + prep_tiles_blk64 + prep_scar. */
+#define SCAR_QW4_HC_FUSED_PREP_MAX_COLS  256u
+#define SCAR_QW4_HC_FUSED_PREP_MAX_TILES 4u
+SCAR_M2E_FN int scar_core_qw4_can_fuse_hc_raw_act_prep(
+    SCAR_M2E_U32 cols,
+    SCAR_M2E_U32 bpr,
+    SCAR_M2E_U32 codec_mode,
+    SCAR_M2E_U32 subflags2d
+) {
+    return (cols > (SCAR_M2E_U32)0u &&
+            cols <= (SCAR_M2E_U32)SCAR_QW4_HC_FUSED_PREP_MAX_COLS &&
+            bpr >= (SCAR_M2E_U32)1u &&
+            bpr <= (SCAR_M2E_U32)SCAR_QW4_HC_FUSED_PREP_MAX_TILES &&
+            cols <= (bpr << 6) &&
+            codec_mode == (SCAR_M2E_U32)SCAR_SCI2D_CODEC_INT4_BLK64 &&
+            (subflags2d & (SCAR_M2E_U32)SCAR_SCI2D_SUBFLAG_FWHT_WIDE) == (SCAR_M2E_U32)0u) ? 1 : 0;
+}
+/* Wave M4 DRY: Single-source host+GPU eligibility & SRAM bounds for B=1 fused DeltaNet Conv1d + Matrix Recurrence. */
+#define SCAR_QW4_DN_B1_MAX_HEAD_DIM 256u
+#define SCAR_QW4_DN_B1_MAX_CONV_K   16u
+SCAR_M2E_FN int scar_core_qw4_can_fuse_dn_conv_recur(
+    SCAR_M2E_U32 num_k_heads,
+    SCAR_M2E_U32 num_v_heads,
+    SCAR_M2E_U32 k_head_dim,
+    SCAR_M2E_U32 v_head_dim,
+    SCAR_M2E_U32 conv_kernel
+) {
+    return (num_k_heads > (SCAR_M2E_U32)0u &&
+            num_v_heads >= num_k_heads &&
+            (num_v_heads % num_k_heads) == (SCAR_M2E_U32)0u &&
+            k_head_dim >= (SCAR_M2E_U32)1u &&
+            k_head_dim <= (SCAR_M2E_U32)SCAR_QW4_DN_B1_MAX_HEAD_DIM &&
+            v_head_dim >= (SCAR_M2E_U32)1u &&
+            v_head_dim <= (SCAR_M2E_U32)SCAR_QW4_DN_B1_MAX_HEAD_DIM &&
+            conv_kernel >= (SCAR_M2E_U32)1u &&
+            conv_kernel <= (SCAR_M2E_U32)SCAR_QW4_DN_B1_MAX_CONV_K) ? 1 : 0;
+}
 /* Wave M3 DRY: Single-source fast B=1 GEMV slot eligibility shared by host dispatch (scar_qw4_metal_priv.h)
  * and GPU fail-closed mixed-MoE filtering (scar_qw4_shaders.metal). Returns 1 iff one of the 4 fast B=1 PSOs
  * (i4, i4_scar, e8h, jrace4) handles this (codec_mode, subflags2d, scar_rank, num_col_spikes) combination. */
@@ -309,6 +367,21 @@ SCAR_M2E_FN SCAR_M2E_U32 scar_core_qw4_row_tgs_u32(
 #define SCAR_QW4_SGM_BLOCK_MIN_BPR       4u
 #define SCAR_QW4_SGM_MIN_BATCH           4u
 #define SCAR_QW4_SGM_MOE_MIN_BATCH       16u
+#define SCAR_QW4_MOE_FAST_DECODE_MAX_BATCH 32u
+/* Wave M5-D DRY: Single-source sparse-MoE fast decode wave preference (eliminates B=16..31 SGM cliff on E>=64
+ * without splitting qw4_next_moe_indirect_win or demoting non-fast/small-E SGM models or V1=1 Wave-LRU). */
+SCAR_M2E_FN int scar_core_qw4_moe_prefer_fast_decode(
+    SCAR_M2E_U32 batch_size,
+    SCAR_M2E_U32 num_experts,
+    int fast_decode_ok,
+    int sgm_eligible
+) {
+    if (fast_decode_ok == 0 || batch_size == (SCAR_M2E_U32)0u) return 0;
+    if (batch_size < (SCAR_M2E_U32)SCAR_QW4_SGM_MOE_MIN_BATCH) return 1;
+    if (sgm_eligible == 0) return (batch_size < (SCAR_M2E_U32)SCAR_QW4_MOE_FAST_DECODE_MAX_BATCH) ? 1 : 0;
+    return (batch_size < (SCAR_M2E_U32)SCAR_QW4_MOE_FAST_DECODE_MAX_BATCH &&
+            num_experts >= (SCAR_M2E_U32)64u) ? 1 : 0;
+}
 /* Wave 2J-3: Sovereign Speculative Decode bounded O(1) constants (C11 / C++20 / CUDA / Metal MSL). */
 #define SCAR_QW4_SPEC_MAX_DRAFT          8u
 #define SCAR_QW4_SPEC_MAX_BATCH          (1u + SCAR_QW4_SPEC_MAX_DRAFT)
@@ -427,7 +500,7 @@ SCAR_M2E_FN int scar_core_qw4_sgm_post_scar_fail_f32(
     }
     if (w_ax == (SCAR_M2E_U32)0u) return (pre_ax == (SCAR_M2E_U32)0u) ? 0 : 1;
     if (scar_core_qw4_sgm_holder_fail_f32(post_raw_v, row_max_w, sub_a) != 0) return 1;
-    if (pre_ax != (SCAR_M2E_U32)0u) {
+    if (pre_ax != (SCAR_M2E_U32)0u && post_ax < pre_ax) {
         if (pre_ax < (SCAR_M2E_U32)SCAR_QW4_SGM_HOLDER_MIN_ABS_BITS) return 1;
         if (post_ax == (SCAR_M2E_U32)0u ||
             scar_core_abs_f32(post_raw_v) < SCAR_QW4_SGM_POST_SCAR_CANCEL_RATIO_F32 * scar_core_abs_f32(pre_raw_v)) {
@@ -456,11 +529,10 @@ SCAR_M2E_FN float scar_core_qw4_sgm_row_mw_mul_f32(SCAR_M2E_U32 codec_mode, SCAR
 #define SCAR_QW4_MOE_IND_PREP_GU         0u
 #define SCAR_QW4_MOE_IND_SCAR_GU         1u
 #define SCAR_QW4_MOE_IND_GU              2u
-#define SCAR_QW4_MOE_IND_ACT             3u
-#define SCAR_QW4_MOE_IND_PREP_DN         4u
-#define SCAR_QW4_MOE_IND_SCAR_DN         5u
-#define SCAR_QW4_MOE_IND_DN              6u
-#define SCAR_QW4_MOE_IND_COUNT           7u
+#define SCAR_QW4_MOE_IND_PREP_DN         3u
+#define SCAR_QW4_MOE_IND_SCAR_DN         4u
+#define SCAR_QW4_MOE_IND_DN              5u
+#define SCAR_QW4_MOE_IND_COUNT           6u
 #define SCAR_QW4_SO2_BASE_FREQ_F32       1.0e7f
 #define SCAR_QW4_SCACHE_RING_BETA_F32    0.5f
 #define SCAR_QW4_SCACHE_RING_BETA_MAX_F32 4.0f
@@ -671,6 +743,15 @@ SCAR_M2E_FN int scar_core_qw4_bank_should_elastic_evict(
     }
     return (wb != (SCAR_M2E_U32)0u || sink_cnt >= sink_len) ? 1 : 0;
 }
+/* Wave M5-F DRY: Underflow-safe single-bank (or tail_len==0) elastic tail birth floor (C11 / CUDA / Metal MSL).
+ * Returns cur_step when tail_len == 0 (0 slots protected), else saturates cur_step - tail_len at 0u. */
+SCAR_M2E_FN SCAR_M2E_U32 scar_core_qw4_elastic_single_bank_floor(
+    SCAR_M2E_U32 cur_step,
+    SCAR_M2E_U32 tail_len
+) {
+    if (tail_len == (SCAR_M2E_U32)0u) return cur_step;
+    return (cur_step > tail_len) ? (cur_step - tail_len) : (SCAR_M2E_U32)0u;
+}
 /* Wave L1: Rank-aware Biorth Gram ridge (guards FP32 Cholesky when bcnt > head_dim; identical in C99 & Metal). */
 SCAR_M2E_FN float scar_core_qw4_biorth_ridge_f32(SCAR_M2E_U32 bcnt, SCAR_M2E_U32 head_dim) {
     return (bcnt > head_dim) ? 5.0e-3f : SCAR_BIORTH_LAMBDA_DEFAULT_F32;
@@ -788,8 +869,9 @@ SCAR_M2E_FN SCAR_M2E_U32 scar_core_qw4_bank_ctrl_clear_mask(SCAR_M2E_U32 bank_ct
     return (bank_ctrl_flags >> (SCAR_M2E_U32)SCAR_QW4_SC_CTRL_CLEAR_SHIFT) & (SCAR_M2E_U32)0xFFu;
 }
 /* Wave 2G-1/2H-1/2H-2/2I-1/2I-2/2J-3/S2 DRY: Upper bits [16..26] of ScarGpuQw4ScacheParams.bank_ctrl_flags for
- * T_blk<=64 score precompute, chunked SCache, pre-quantized Q_rot FP16, and exact per-draft Q15 stash (0 ABI growth:
- * bit 16 = pre_en, bits [17..23] = sub_b / t_blk in [0..127], bit 24 = chunk_en, bit 25 = q_pre_f16, bit 26 = spec_q15_stash). */
+ * T_blk<=64 score precompute, chunked SCache, pre-quantized Q_rot FP16, and exact per-draft Q15 stash
+ * (0 ABI growth: bit 16 = pre_en, bits [17..23] = sub_b / t_blk in [0..127], bit 24 = chunk_en, bit 25 = q_pre_f16,
+ *  bit 26 = spec_q15_stash). */
 #define SCAR_QW4_SC_PRE_BLK                 64u
 #define SCAR_QW4_MAX_CHUNK_JOINT_SLOTS      (SCAR_QW4_MAX_JOINT_SLOTS + SCAR_QW4_SC_PRE_BLK)
 #define SCAR_QW4_SC_CTRL_PRE_EN_BIT         0x00010000u
@@ -1385,6 +1467,29 @@ SCAR_M2E_FN SCAR_M2E_U32 scar_core_qw4_uscar_cap_row_floats(SCAR_M2E_U32 d_model
 #define SCAR_QW4_ELEM_MODE_CALIB_ACCUM       11u
 #define SCAR_QW4_ELEM_MODE_MOE_WARM_COUNT    12u
 #define SCAR_QW4_ELEM_MODE_RAW_ACT           13u /* In-place 2^E alpha-scaled SCAR_QW4_RAW_ACT_* epilogue (ep.dim, aux0=use_alpha, aux1=act_mode, alpha) */
+#define SCAR_QW4_ELEM_MODE_HC4_CONTRACT_RMS_2E 14u /* Wave M4: Fused hc=4 contraction + 2^E RMS norm (Grid=(1,B,1), 0 d_x_in DRAM traffic) */
+#define SCAR_QW4_ELEM_MODE_RES_ADD_HC_RMS_2E   15u /* Wave M4: Fused residual add into h_state + next HC 2^E RMS norm into d_h_tmp (Grid=(hc,B,1)) */
+/* Wave M4 DRY: Single-source ep.aux0 bit-31 fused C^1 gate-mul flag for k_qw4_gemv_prep_tiles[_blk64]. */
+#define SCAR_QW4_PREP_AUX0_C1_GATE_MUL_BIT  0x80000000u
+SCAR_M2E_FN int scar_core_qw4_prep_aux0_c1_gate_mul(SCAR_M2E_U32 aux0) {
+    return ((aux0 & (SCAR_M2E_U32)SCAR_QW4_PREP_AUX0_C1_GATE_MUL_BIT) != (SCAR_M2E_U32)0u) ? 1 : 0;
+}
+SCAR_M2E_FN SCAR_M2E_U32 scar_core_qw4_prep_aux0_slot(SCAR_M2E_U32 aux0) {
+    return aux0 & (SCAR_M2E_U32)(~SCAR_QW4_PREP_AUX0_C1_GATE_MUL_BIT);
+}
+/* Wave M4 DRY: Single-source ep.aux0 pack/unpack for SCAR_QW4_ELEM_MODE_RES_ADD_HC_RMS_2E (bit0=has_inj, bit1=has_w). */
+SCAR_M2E_FN SCAR_M2E_U32 scar_core_qw4_pack_res_hc_rms_aux0(int has_inj, int has_w) {
+    SCAR_M2E_U32 f = (SCAR_M2E_U32)0u;
+    if (has_inj != 0) f |= (SCAR_M2E_U32)1u;
+    if (has_w   != 0) f |= (SCAR_M2E_U32)2u;
+    return f;
+}
+SCAR_M2E_FN int scar_core_qw4_res_hc_rms_has_inj(SCAR_M2E_U32 aux0) {
+    return ((aux0 & (SCAR_M2E_U32)1u) != (SCAR_M2E_U32)0u) ? 1 : 0;
+}
+SCAR_M2E_FN int scar_core_qw4_res_hc_rms_has_w(SCAR_M2E_U32 aux0) {
+    return ((aux0 & (SCAR_M2E_U32)2u) != (SCAR_M2E_U32)0u) ? 1 : 0;
+}
 /* Wave 2G-1 DRY: Backward-compatible ScarGpuQw4ElemParams.aux0 pack/unpack for SCAR_QW4_ELEM_MODE_RMS_2E
  * (bit 0 = has_w, bit 1 = skip_rms, bit 2 = apply_z_gate, bits [3..31] = explicit row_stride; 0/1 match legacy has_w!). */
 #define SCAR_QW4_RMS_AUX0_HAS_W_BIT         0x01u

@@ -999,6 +999,9 @@ static inline int scar_metal_zc_mmap_open(
     return 0;
 }
 
+/* Immutable Read-Only Zero-Copy / LUT Metal buffer options (strictly PROT_READ; zero GPU writes -> zero hazards). */
+#define SCAR_METAL_RO_SHARED_OPTS (MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked)
+
 static inline int scar_metal_zc_attach_single_window(
     id<MTLDevice> device,
     ScarMetalZeroCopyFile* zc
@@ -1011,7 +1014,7 @@ static inline int scar_metal_zc_attach_single_window(
         zc->windows.clear();
         id<MTLBuffer> buf = [device newBufferWithBytesNoCopy:zc->mmap_ptr
                                                       length:(NSUInteger)zc->aligned_len
-                                                     options:MTLResourceStorageModeShared
+                                                     options:SCAR_METAL_RO_SHARED_OPTS
                                                  deallocator:nil];
         if (buf == nil || [buf contents] != zc->mmap_ptr) {
             return -6;
@@ -1128,7 +1131,7 @@ static inline int scar_metal_zc_attach_windows_ex(
             void* wptr = static_cast<void*>(base_u8 + pw.start_off);
             id<MTLBuffer> buf = [device newBufferWithBytesNoCopy:wptr
                                                           length:(NSUInteger)wlen
-                                                         options:MTLResourceStorageModeShared
+                                                         options:SCAR_METAL_RO_SHARED_OPTS
                                                      deallocator:nil];
             if (buf == nil || [buf contents] != wptr) {
                 zc->windows.clear();
