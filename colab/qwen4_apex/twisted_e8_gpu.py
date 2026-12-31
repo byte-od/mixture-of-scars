@@ -5169,9 +5169,9 @@ def verify_gpu_math_against_c11(codec: ScarCodecLib, device: torch.device) -> No
     w_fn_init = torch.zeros((D_2b,), dtype=torch.float32, device=device)
     z_teach = sat_inv_rms_2e_gpu(h_2b, w_add_one=w_fn_true) @ w_lm_2b.T
     pt_v_2b, pt_i_2b, _, _ = tsallis15_active_support_gpu(z_teach, dim=-1, min_k=64)
-    # Zero-loss & shift-invariance sanity on tsallis15_fenchel_young_loss_sparse_gpu
-    l0_a, _, _ = tsallis15_fenchel_young_loss_sparse_gpu(z_teach, pt_i_2b[:, :64], pt_v_2b[:, :64], min_k=64)
-    l0_b, _, _ = tsallis15_fenchel_young_loss_sparse_gpu(z_teach + 100.0, pt_i_2b[:, :64], pt_v_2b[:, :64], min_k=64)
+    # Zero-loss & shift-invariance sanity on tsallis15_fenchel_young_loss_sparse_gpu (full active support -> exact 0!)
+    l0_a, _, _ = tsallis15_fenchel_young_loss_sparse_gpu(z_teach, pt_i_2b, pt_v_2b, min_k=64)
+    l0_b, _, _ = tsallis15_fenchel_young_loss_sparse_gpu(z_teach + 100.0, pt_i_2b, pt_v_2b, min_k=64)
     l0_max = float(l0_a[1:].max().item())
     shift_err = float((l0_a - l0_b).abs().max().item())
     assert l0_max < 1e-5 and shift_err < 5e-5, f"Tsallis-1.5 L_FY sanity failed: l0_max={l0_max:.3e} shift_err={shift_err:.3e}"
