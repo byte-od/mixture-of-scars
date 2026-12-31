@@ -1265,10 +1265,10 @@ def run_stage2a_self_test(lib_path: Optional[str] = None) -> None:
             "val_start_idx": [614],
         }, os.path.join(cache_dir, DISTILL_ANCHORS_FILE))
 
-        # Synthetic Stage-2B `final_head_tsallis15.pt` (teacher FINAL_NORM shifted by +0.06 -> must be accepted & sealed!)
+        # Synthetic Stage-2B `final_head_tsallis15.pt` (teacher FINAL_NORM shifted by +0.12..+0.28 -> must be accepted & sealed!)
         h_fin_syn = _det_bf16_mat((160, D), 0.5).to(device=device, dtype=torch.float32)
         w_lm_syn = tensors["lm_head.weight"].to(device=device, dtype=torch.float32)
-        w_fn_shift = torch.linspace(-0.06, 0.06, D, dtype=torch.float32, device=device)
+        w_fn_shift = torch.linspace(0.12, 0.28, D, dtype=torch.float32, device=device)
         z_t_syn = sat_inv_rms_2e_gpu(h_fin_syn, w_add_one=w_fn_shift) @ w_lm_syn.T
         pk_syn, idx_syn, _, _ = tsallis15_active_support_gpu(z_t_syn, dim=-1, min_k=V)
         torch.save({
@@ -1320,8 +1320,8 @@ def run_stage2a_self_test(lib_path: Optional[str] = None) -> None:
                 del arr_lm0
             finally:
                 lm_mv_nf.release()
-        h_nf = torch.sin(torch.arange(160 * D, dtype=torch.float32).reshape(160, D) * 0.13 + 0.2).to(torch.bfloat16)
-        g_shift = torch.linspace(0.92, 1.14, D, dtype=torch.float32)
+        h_nf = (torch.sin(torch.arange(160 * D, dtype=torch.float32).reshape(160, D) * 0.13 + 0.2) * 3.0).to(torch.bfloat16)
+        g_shift = torch.linspace(1.12, 1.28, D, dtype=torch.float32)
         pt_i_nf, pt_v_nf = extract_head_tsallis15_targets_gpu(
             h_nf, (w_lm0 * g_shift.unsqueeze(0)).to(device=device, dtype=torch.bfloat16), w_fn_f32_opt=None, k_top=min(64, V), tok_chunk=64
         )
