@@ -616,6 +616,7 @@ SCAR_M2E_FN float scar_core_qw4_sgm_row_mw_mul_f32(SCAR_M2E_U32 codec_mode, SCAR
 #define SCAR_QW4_SC_META_BSPEC_OFFSET_OFF    0u
 #define SCAR_QW4_SC_META_BSPEC_CAP_OFF       1u
 #define SCAR_QW4_SC_META_BSPEC_POL_OFF       2u
+#define SCAR_QW4_SC_META_BSPEC_EL_FLOOR_OFF  3u /* Wave 1A-2: Ephemeral per-(layer,bank) self-certifying O(1) elastic floor hint (pad0, 0 ABI) */
 #define SCAR_QW4_SC_PRE_SGM_K_TILE                    32u
 #define SCAR_QW4_SC_RECALL_FAST_CANDS                 64u
 /* Wave L1: Overflow-safe deterministic Q15 attention quantum per GQA ratio (512 * gqa_rep * unit <= 2^30 << UINT32_MAX). */
@@ -959,10 +960,10 @@ SCAR_M2E_FN int scar_core_qw4_bank_ctrl_has_q_gate(SCAR_M2E_U32 bank_ctrl_flags)
 SCAR_M2E_FN SCAR_M2E_U32 scar_core_qw4_bank_ctrl_clear_mask(SCAR_M2E_U32 bank_ctrl_flags) {
     return (bank_ctrl_flags >> (SCAR_M2E_U32)SCAR_QW4_SC_CTRL_CLEAR_SHIFT) & (SCAR_M2E_U32)0xFFu;
 }
-/* Wave 2G-1/2H-1/2H-2/2I-1/2I-2/2J-3/S2 DRY: Upper bits [16..26] of ScarGpuQw4ScacheParams.bank_ctrl_flags for
- * T_blk<=64 score precompute, chunked SCache, pre-quantized Q_rot FP16, and exact per-draft Q15 stash
+/* Wave 2G-1/2H-1/2H-2/2I-1/2I-2/2J-3/S2/1A-2 DRY: Upper bits [16..27] of ScarGpuQw4ScacheParams.bank_ctrl_flags for
+ * T_blk<=64 score precompute, chunked SCache, pre-quantized Q_rot FP16, exact per-draft Q15 stash, and deferred W_fast
  * (0 ABI growth: bit 16 = pre_en, bits [17..23] = sub_b / t_blk in [0..127], bit 24 = chunk_en, bit 25 = q_pre_f16,
- *  bit 26 = spec_q15_stash). */
+ *  bit 26 = spec_q15_stash, bit 27 = defer_wfast). */
 #define SCAR_QW4_SC_PRE_BLK                 64u
 #define SCAR_QW4_MAX_CHUNK_JOINT_SLOTS      (SCAR_QW4_MAX_JOINT_SLOTS + SCAR_QW4_SC_PRE_BLK)
 #define SCAR_QW4_SC_CTRL_PRE_EN_BIT         0x00010000u
@@ -971,6 +972,9 @@ SCAR_M2E_FN SCAR_M2E_U32 scar_core_qw4_bank_ctrl_clear_mask(SCAR_M2E_U32 bank_ct
 #define SCAR_QW4_SC_CTRL_CHUNK_BIT          0x01000000u
 #define SCAR_QW4_SC_CTRL_Q_PRE_F16          0x02000000u
 #define SCAR_QW4_SC_CTRL_SPEC_Q15_STASH     0x04000000u
+#define SCAR_QW4_SC_CTRL_DEFER_WFAST        0x08000000u
+#define SCAR_QW4_WFAST_DEFER_MIN_BATCH      4u
+#define SCAR_QW4_WFAST_ROWS_PER_TG          8u
 #define SCAR_QW4_Q_PRE_F16_MIN_HD           4u
 #define SCAR_QW4_SO2_PREP_QPRE_F16_BIT      0x80000000u
 SCAR_M2E_FN SCAR_M2E_U32 scar_core_qw4_pack_sc_pre_ctrl(
@@ -996,6 +1000,9 @@ SCAR_M2E_FN int scar_core_qw4_bank_ctrl_q_pre_f16(SCAR_M2E_U32 bank_ctrl_flags) 
 }
 SCAR_M2E_FN int scar_core_qw4_bank_ctrl_spec_q15_stash(SCAR_M2E_U32 bank_ctrl_flags) {
     return ((bank_ctrl_flags & (SCAR_M2E_U32)SCAR_QW4_SC_CTRL_SPEC_Q15_STASH) != (SCAR_M2E_U32)0u) ? 1 : 0;
+}
+SCAR_M2E_FN int scar_core_qw4_bank_ctrl_defer_wfast(SCAR_M2E_U32 bank_ctrl_flags) {
+    return ((bank_ctrl_flags & (SCAR_M2E_U32)SCAR_QW4_SC_CTRL_DEFER_WFAST) != (SCAR_M2E_U32)0u) ? 1 : 0;
 }
 /* Wave S2 (B6.4): Per-KV-head uint32 word stride of lazy spec_verify Q15 draft stash
  * [SCAR_QW4_SPEC_MAX_DRAFT, n_kv, rl + bmax + SCAR_QW4_SPEC_MAX_DRAFT] (sb >= 1 only;
@@ -1132,6 +1139,68 @@ SCAR_M2E_FN SCAR_M2E_U32 scar_core_qw4_work_sc_chunk_off(
     SCAR_M2E_U32 n_kv
 ) {
     return d_model + (SCAR_M2E_U32)3u * kv_out + (SCAR_M2E_U32)2u * n_kv;
+}
+/* Wave 1A-2 DRY: Overflow-safe 16B-aligned deferred chunk W_fast staging tail inside d_work_sc
+ * (0 new GPU bindings on 6a-1, 0 edits to 6b chunk_stash layout):
+ *   [wfast_ku(PRE_BLK * kv_stride) | wfast_pred(PRE_BLK * kv_stride) | wfast_flags(PRE_BLK)]. */
+SCAR_M2E_FN SCAR_M2E_U32 scar_core_qw4_wfast_kv_stride(SCAR_M2E_U32 kv_out) {
+    if (kv_out == (SCAR_M2E_U32)0u || kv_out > (SCAR_M2E_U32)0xFFFFFFFCu) return (SCAR_M2E_U32)0u;
+    return (kv_out + (SCAR_M2E_U32)3u) & ~(SCAR_M2E_U32)3u;
+}
+SCAR_M2E_FN SCAR_M2E_U32 scar_core_qw4_work_sc_wfast_ku_off(
+    SCAR_M2E_U32 d_model,
+    SCAR_M2E_U32 kv_out,
+    SCAR_M2E_U32 n_kv
+) {
+    SCAR_M2E_U64 chk_off = (SCAR_M2E_U64)d_model + (SCAR_M2E_U64)3ULL * (SCAR_M2E_U64)kv_out + (SCAR_M2E_U64)2ULL * (SCAR_M2E_U64)n_kv;
+    SCAR_M2E_U64 rec     = (SCAR_M2E_U64)2ULL * (SCAR_M2E_U64)kv_out + (SCAR_M2E_U64)3ULL * (SCAR_M2E_U64)n_kv + (SCAR_M2E_U64)1ULL;
+    SCAR_M2E_U64 end_chk = chk_off + (SCAR_M2E_U64)SCAR_QW4_SC_PRE_BLK * rec;
+    SCAR_M2E_U64 aligned = (end_chk + (SCAR_M2E_U64)3ULL) & ~(SCAR_M2E_U64)3ULL;
+    return (aligned > (SCAR_M2E_U64)0xFFFFFFFFULL) ? (SCAR_M2E_U32)0u : (SCAR_M2E_U32)aligned;
+}
+SCAR_M2E_FN SCAR_M2E_U32 scar_core_qw4_work_sc_wfast_pred_off(
+    SCAR_M2E_U32 d_model,
+    SCAR_M2E_U32 kv_out,
+    SCAR_M2E_U32 n_kv
+) {
+    SCAR_M2E_U32 ku_off = scar_core_qw4_work_sc_wfast_ku_off(d_model, kv_out, n_kv);
+    SCAR_M2E_U32 kvs    = scar_core_qw4_wfast_kv_stride(kv_out);
+    if (ku_off == (SCAR_M2E_U32)0u || kvs == (SCAR_M2E_U32)0u) return (SCAR_M2E_U32)0u;
+    SCAR_M2E_U64 off = (SCAR_M2E_U64)ku_off + (SCAR_M2E_U64)SCAR_QW4_SC_PRE_BLK * (SCAR_M2E_U64)kvs;
+    return (off > (SCAR_M2E_U64)0xFFFFFFFFULL) ? (SCAR_M2E_U32)0u : (SCAR_M2E_U32)off;
+}
+SCAR_M2E_FN SCAR_M2E_U32 scar_core_qw4_work_sc_wfast_flags_off(
+    SCAR_M2E_U32 d_model,
+    SCAR_M2E_U32 kv_out,
+    SCAR_M2E_U32 n_kv
+) {
+    SCAR_M2E_U32 pr_off = scar_core_qw4_work_sc_wfast_pred_off(d_model, kv_out, n_kv);
+    SCAR_M2E_U32 kvs    = scar_core_qw4_wfast_kv_stride(kv_out);
+    if (pr_off == (SCAR_M2E_U32)0u || kvs == (SCAR_M2E_U32)0u) return (SCAR_M2E_U32)0u;
+    SCAR_M2E_U64 off = (SCAR_M2E_U64)pr_off + (SCAR_M2E_U64)SCAR_QW4_SC_PRE_BLK * (SCAR_M2E_U64)kvs;
+    return (off > (SCAR_M2E_U64)0xFFFFFFFFULL) ? (SCAR_M2E_U32)0u : (SCAR_M2E_U32)off;
+}
+SCAR_M2E_FN int scar_core_qw4_can_defer_chunk_wfast(
+    SCAR_M2E_U32 t_cnt,
+    SCAR_M2E_U32 kv_dim,
+    SCAR_M2E_U32 h_kv_sub,
+    SCAR_M2E_U32 sub_d,
+    SCAR_M2E_U32 n_kv,
+    SCAR_M2E_U32 hd
+) {
+    if (t_cnt < (SCAR_M2E_U32)SCAR_QW4_WFAST_DEFER_MIN_BATCH ||
+        t_cnt > (SCAR_M2E_U32)SCAR_QW4_SC_PRE_BLK ||
+        kv_dim == (SCAR_M2E_U32)0u ||
+        sub_d < (SCAR_M2E_U32)4u ||
+        sub_d > (SCAR_M2E_U32)SCAR_QW4_WFAST_MAX_SUB_D ||
+        (sub_d & (SCAR_M2E_U32)3u) != (SCAR_M2E_U32)0u) {
+        return 0;
+    }
+    if ((SCAR_M2E_U64)h_kv_sub * (SCAR_M2E_U64)sub_d != (SCAR_M2E_U64)kv_dim ||
+        (SCAR_M2E_U64)n_kv * (SCAR_M2E_U64)hd != (SCAR_M2E_U64)kv_dim) {
+        return 0;
+    }
+    return 1;
 }
 /* Wave 2G-1/2I-1 DRY: Exact dirty-slot bitset word counts for T_blk<=64 score precompute
  * Layout: [0..ring_words-1] = physical ring slots; [ring_words + hkv*biorth_words ..] = physical biorth slots. */

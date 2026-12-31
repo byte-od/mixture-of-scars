@@ -7,7 +7,7 @@
 | Símbolo Canônico | Fonte Única | Alvos | Contrato / Papel |
 | :--- | :--- | :--- | :--- |
 | `SCAR_QW4_STATE_FLAG_BIORTH_FP16` | `native/include/ai/poc/scar_qw4_containers.h` | C/C++ | Bit `0x0020u` de `SCARQW4S v2` sinalizando `BIORTH_FP16` com payload `sc_bkvexp` Law-1 validado |
-| `ScarQw4RingBankSpec` | `native/include/ai/poc/scar_qw4_gpu_abi.inc` | All | Descritor ABI 16B de `ScarRingBank` (`offset, cap, policy_flags, pad0`) compartilhado em todos os backends e `SCARQW4S v2` |
+| `ScarQw4RingBankSpec` | `native/include/ai/poc/scar_qw4_gpu_abi.inc` | All | Descritor ABI 16B de `ScarRingBank` (`offset, cap, policy_flags, pad0`; `pad0==0` em config/`SCARQW4S v2`, espelho GPU `d_sc_meta` usa `+3` como hint efêmero do piso elástico $O(1)$) |
 | `scar_core_qw4_gemv_num_tiles` | `native/include/ai/poc/scar_qw4_math.inc` | All | Contagem exata de tiles `FWHT-64/512/1024` de um `ScarGpuBlockGemvParams` |
 | `scar_core_qw4_sgm_row_mw_mul_f32` | `native/include/ai/poc/scar_qw4_math.inc` | All | Limitante superior exato por modo (`0..9`) de `\|w_lat\|` na guarda de Hölder SGM (`8.0`/`3.25`/`2.0`/`2.5`/`3.625`/`4.5`/`4.0`/`3.5`) |
 | `ScarGpuMoeRouteParams` | `native/include/ai/poc/scar_qw4_gpu_abi.inc` | All | ABI `32B` roteamento MoE Top-K `<= 8` `Tsallis-1.5` |

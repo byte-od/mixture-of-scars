@@ -257,6 +257,8 @@ struct SCAR_MTL_INTERNAL ScarQw4MetalEngine {
     id<MTLComputePipelineState> pso_dn_conv_recur        = nil;
     id<MTLComputePipelineState> pso_dn_recur_batch       = nil;
     id<MTLComputePipelineState> pso_scache_update        = nil;
+    id<MTLComputePipelineState> pso_scache_wfast_rows    = nil;
+    id<MTLComputePipelineState> pso_scache_wfast_surp    = nil;
     id<MTLComputePipelineState> pso_scache_biorth        = nil;
     id<MTLComputePipelineState> pso_scache_score_precomp = nil;
     id<MTLComputePipelineState> pso_scache_recall           = nil;

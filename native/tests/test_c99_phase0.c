@@ -23281,9 +23281,41 @@ static int test_gate55_wave_u1_ux_bpe_cache_spec_and_2e_i64(void) {
                        raw_mp == 0.0f && raw_sp == 0u,
                        "Gate 55g: +Inf in slot 1 fails closed into vacuum (0,0)");
         }
+
+        /* Gate 55h (Wave 1A-2): Multi-TG deferred W_fast staging tail layout, overflow safety,
+         * eligibility predicate & persisted BSPEC elastic floor offset contracts */
+        {
+            CHECK_TRUE(SCAR_QW4_SC_META_BSPEC_EL_FLOOR_OFF == 3u &&
+                       scar_core_qw4_bank_ctrl_defer_wfast(SCAR_QW4_SC_CTRL_DEFER_WFAST) == 1 &&
+                       scar_core_qw4_bank_ctrl_defer_wfast(0u) == 0,
+                       "Gate 55h: BSPEC_EL_FLOOR_OFF & DEFER_WFAST bit contracts");
+            CHECK_TRUE(scar_core_qw4_wfast_kv_stride(0u) == 0u &&
+                       scar_core_qw4_wfast_kv_stride(0xFFFFFFFDu) == 0u &&
+                       scar_core_qw4_wfast_kv_stride(13u) == 16u &&
+                       scar_core_qw4_wfast_kv_stride(512u) == 512u,
+                       "Gate 55h: scar_core_qw4_wfast_kv_stride 16B alignment & overflow guards");
+            size_t ws_bytes = 0u;
+            const uint32_t D_t = 2048u, kv_t = 512u, nkv_t = 2u;
+            CHECK_TRUE(scar_qw4_calc_work_sc_bytes(D_t, kv_t, nkv_t, 1, &ws_bytes) == 0,
+                       "Gate 55h: scar_qw4_calc_work_sc_bytes succeeds for Qwen4-35B geom");
+            const uint32_t ku_o = scar_core_qw4_work_sc_wfast_ku_off(D_t, kv_t, nkv_t);
+            const uint32_t pr_o = scar_core_qw4_work_sc_wfast_pred_off(D_t, kv_t, nkv_t);
+            const uint32_t fl_o = scar_core_qw4_work_sc_wfast_flags_off(D_t, kv_t, nkv_t);
+            CHECK_TRUE((ku_o & 3u) == 0u && (pr_o & 3u) == 0u &&
+                       pr_o == ku_o + SCAR_QW4_SC_PRE_BLK * kv_t &&
+                       fl_o == pr_o + SCAR_QW4_SC_PRE_BLK * kv_t &&
+                       ((size_t)fl_o + (size_t)SCAR_QW4_SC_PRE_BLK) * sizeof(float) == ws_bytes,
+                       "Gate 55h: d_work_sc deferred W_fast tail 16B-aligned & exact byte fit");
+            CHECK_TRUE(scar_core_qw4_can_defer_chunk_wfast(64u, 512u, 2u, 256u, 2u, 256u) == 1 &&
+                       scar_core_qw4_can_defer_chunk_wfast(3u,  512u, 2u, 256u, 2u, 256u) == 0 &&
+                       scar_core_qw4_can_defer_chunk_wfast(64u, 512u, 2u, 260u, 2u, 256u) == 0 &&
+                       scar_core_qw4_can_defer_chunk_wfast(64u,  26u, 2u,  13u, 2u,  13u) == 0 &&
+                       scar_core_qw4_can_defer_chunk_wfast(64u, 512u, 2u, 128u, 2u, 256u) == 0,
+                       "Gate 55h: scar_core_qw4_can_defer_chunk_wfast eligibility guards");
+        }
     }
 
-    printf("[PASS] Gate 55: Wave U1/U2/D2/1A 0.0-ULP Unscale, BPE Cache, Spec, Small-B Dispatch, Topology Parser & T=1.0 Vacuum Gate\n");
+    printf("[PASS] Gate 55: Wave U1/U2/D2/1A/1A-2 0.0-ULP Unscale, BPE Cache, Spec, Small-B Dispatch, Topology, Vacuum & Multi-TG W_fast\n");
     return 0;
 }
 

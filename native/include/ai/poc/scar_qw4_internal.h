@@ -1154,9 +1154,10 @@ static inline int scar_qw4_calc_drain_ring_sizes(
     return 0;
 }
 
-/* Wave 2E-2/2H-2/L1 DRY: Single-source GPU d_work_sc layout sizing shared by Apple Metal & NVIDIA CUDA (zero d_L_h!).
+/* Wave 2E-2/2H-2/L1/1A-2 DRY: Single-source GPU d_work_sc layout sizing shared by Apple Metal & NVIDIA CUDA (zero d_L_h!).
  * Layout: [qu_D(D) | k_phase0(kv_out) | k_old_rot(kv_out) | v_old_stash(kv_out) | s_attn_stash(n_kv) | surp_stash(n_kv) |
- *          (optional chunk_stash: SCAR_QW4_SC_PRE_BLK * (2*kv_out + 3*n_kv + 1))]. */
+ *          (optional chunk_stash: SCAR_QW4_SC_PRE_BLK * (2*kv_out + 3*n_kv + 1) | pad4 |
+ *           wfast_ku(PRE_BLK * kv_stride) | wfast_pred(PRE_BLK * kv_stride) | wfast_flags(PRE_BLK))]. */
 static inline int scar_qw4_calc_work_sc_bytes(
     uint32_t d_model,
     uint32_t max_sc_kv_out,
@@ -1183,8 +1184,22 @@ static inline int scar_qw4_calc_work_sc_bytes(
     }
     if (scar_checked_add_sz(elems, sc_kv3, &elems) != 0 ||
         scar_checked_add_sz(elems, sc_nkv2, &elems) != 0 ||
-        scar_checked_add_sz(elems, sc_chk_elems, &elems) != 0 ||
-        scar_checked_mul_sz(elems, sizeof(float), &bytes) != 0) {
+        scar_checked_add_sz(elems, sc_chk_elems, &elems) != 0) {
+        return -1;
+    }
+    if (include_chunk_stash != 0 && max_sc_kv_out > 0u) {
+        const uint32_t kvs = scar_core_qw4_wfast_kv_stride(max_sc_kv_out);
+        size_t pad4 = (4u - (elems & 3u)) & 3u;
+        size_t wf2 = 0u, wf_tot = 0u;
+        if (kvs == 0u ||
+            scar_checked_mul_sz((size_t)(2u * SCAR_QW4_SC_PRE_BLK), (size_t)kvs, &wf2) != 0 ||
+            scar_checked_add_sz(wf2, (size_t)SCAR_QW4_SC_PRE_BLK, &wf_tot) != 0 ||
+            scar_checked_add_sz(elems, pad4, &elems) != 0 ||
+            scar_checked_add_sz(elems, wf_tot, &elems) != 0) {
+            return -1;
+        }
+    }
+    if (scar_checked_mul_sz(elems, sizeof(float), &bytes) != 0) {
         return -1;
     }
     *out_bytes = bytes;

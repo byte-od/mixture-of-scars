@@ -1,6 +1,6 @@
 # Catálogo DRY — PoC Qwen4 (Paper 2b) — `scar_qw4_shaders.metal` (Metal MSL Helpers)
 
-> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `POC6`** · **`126` Estado 1 + `12` Estado 2 = `138` símbolos (`0` Estado 3)**
+> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `POC6`** · **`129` Estado 1 + `13` Estado 2 = `142` símbolos (`0` Estado 3)**
 
 ### Estado 1 — Canônico Compartilhado (`>= 2` usos ativos)
 
@@ -132,6 +132,9 @@
 | `msl_qw4_small_b_e8h_tg_tile` | `native/src/ai/poc/metal/scar_qw4_shaders.metal` | MSL | Driver interno cooperativo `16 rows/TG` `2 KiB` `s_x4` `E8H_12B`/`E8H_14B_PURE` MoE agrupado para `TCap ∈ {4u, 8u}` |
 | `msl_qw4_small_b_jrace4_tg_tile` | `native/src/ai/poc/metal/scar_qw4_shaders.metal` | MSL | Driver interno cooperativo `16 rows/TG` 5-planos `s_x5_4` `JOINT_RACE4_E8` MoE agrupado para `TCap ∈ {4u, 8u}` |
 | `msl_qw4_raw_f16_gemm_vec4_fast` | `native/src/ai/poc/metal/scar_qw4_shaders.metal` | MSL | Template `<TCap>` zero-spill unrolled `float4 fast_acc4` (`<4u>`/`<SCAR_QW4_RAW_GEMM_TM>`, `0.0-ULP == k_qw4_raw_f16_gemv`) em `k_qw4_raw_f16_gemm` |
+| `msl_qw4_wfast_sv_2e_f32` | `native/src/ai/poc/metal/scar_qw4_shaders.metal` | MSL | Passo exato Law-7 `2^E` `lr * (vo - p)` compartilhado por `k_qw4_scache_mh_update` (`6a`) e `k_qw4_scache_wfast_chunk_rows` (`6a-2`) |
+| `msl_qw4_wfast_axpy_f32x4` | `native/src/ai/poc/metal/scar_qw4_shaders.metal` | MSL | Atualização rank-1 `float4` `alpha_u * wf4 + sv_v * ku4` com fallback Law-7 `2^E` compartilhada por `6a` e `6a-2` |
+| `msl_qw4_scache_compute_surp_tg` | `native/src/ai/poc/metal/scar_qw4_shaders.metal` | MSL | Redução cooperativa `2^E` `3-sum` de surpresa `W_fast` per-head + global compartilhada por `6a` (`DirectV=false`) e `6a-3` (`DirectV=true`) |
 
 ### Estado 2 — Uso Único em Header/Shader Compartilhado (`<= 1` consumidor ativo)
 
@@ -149,6 +152,7 @@
 | `msl_qw4_e8h_u2_unpack_f4` | `native/src/ai/poc/metal/scar_qw4_shaders.metal` | Desempacotador direto FP32 `uint2` `8 KiB` L1D + 3-op `RM(1,3)` sem round-trip `half4`, `1×` em `msl_qw4_small_b_e8h_tg_tile` |
 | `msl_qw4_q4_sum_f32` | `native/src/ai/poc/metal/scar_qw4_shaders.metal` | Redução soma 4-lane quad (`2` shuffles, `0` SRAM), `1×` em `msl_qw4_small_b_i4_tg_tile` |
 | `msl_qw4_q4_or_u32` | `native/src/ai/poc/metal/scar_qw4_shaders.metal` | Redução bitwise OR 4-lane quad (`2` shuffles, `0` SRAM), `1×` em `msl_qw4_small_b_i4_tg_tile` |
+| `msl_qw4_wfast_axpy_f32` | `native/src/ai/poc/metal/scar_qw4_shaders.metal` | Atualização escalar Law-7 `2^E` `alpha_u * wf + sv * ku`, `1×` no ramo escalar de `k_qw4_scache_mh_update` |
 
 ### Estado 3 — Dívida DRY Aberta
 

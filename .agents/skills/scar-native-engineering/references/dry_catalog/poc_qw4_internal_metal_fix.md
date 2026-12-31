@@ -70,7 +70,7 @@
 | `scar_qw4_init_gpu_sample_params` | `native/include/ai/poc/scar_qw4_internal.h` | C/C++/CUDA | Construtor único de `ScarGpuQw4SampleParams` (incl. `auto_cap_gain` + detecção reativa de ciclo) |
 | `scar_qw4_build_block_gemv_params` | `native/include/ai/poc/scar_qw4_internal.h` | C/C++/CUDA | Wrapper único PoC sobre `scar_sci2d_build_block_gemv_params` aplicando `scar_core_qw4_codec_enabled` fail-closed (C99, Metal, CUDA, Convert) |
 | `scar_qw4_calc_drain_ring_sizes` | `native/include/ai/poc/scar_qw4_internal.h` | C/C++/CUDA | Calculadora overflow-safe única de tamanho do anel drain `Biorth -> .uscar v2` |
-| `scar_qw4_calc_work_sc_bytes` | `native/include/ai/poc/scar_qw4_internal.h` | C/C++/CUDA | Calculadora overflow-safe única de `d_work_sc` (incl. `s_attn_stash` + `surp_stash` + `chunk_stash`, zero `d_L_h`) |
+| `scar_qw4_calc_work_sc_bytes` | `native/include/ai/poc/scar_qw4_internal.h` | C/C++/CUDA | Calculadora overflow-safe única de `d_work_sc` (incl. `s_attn_stash` + `surp_stash` + `chunk_stash` + cauda 16B `wfast_{ku,pred,flags}`, zero `d_L_h`) |
 | `scar_qw4_calc_uscar_scratch_bytes` | `native/include/ai/poc/scar_qw4_internal.h` | C/C++/CUDA | Calculadora overflow-safe única de `d_uscar_q`/`d_uscar_tmp` (`(max_sc_n_q + 1) * d_model + max_sc_n_q` floats incluindo cauda `g_u(hq)`, C99 + Metal + CUDA) |
 | `scar_qw4_init_scache_finish_params` | `native/include/ai/poc/scar_qw4_internal.h` | C/C++/CUDA | Construtor único de `ScarGpuQw4ElemParams` para `SCAR_QW4_ELEM_MODE_SCACHE_FINISH` (Metal + CUDA + testes) |
 | `scar_qw4_init_uscar_cap_obs_params` | `native/include/ai/poc/scar_qw4_internal.h` | C/C++/CUDA | Construtor único de `ScarGpuQw4ElemParams` para `SCAR_QW4_ELEM_MODE_USCAR_CAP_OBS` (Metal + CUDA + testes) |

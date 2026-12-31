@@ -1,6 +1,6 @@
 # Catálogo DRY — PoC Qwen4 (Paper 2b) — `scar_qw4_math.inc` (`SCache MH`, `ScarRingBank`, `Biorth`, Exp 5 & 2^E Math)
 
-> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `POC1`** · **`220` Estado 1 + `20` Estado 2 = `240` símbolos (`0` Estado 3)**
+> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `POC1`** · **`229` Estado 1 + `21` Estado 2 = `250` símbolos (`0` Estado 3)**
 
 ### Estado 1 — Canônico Compartilhado (`>= 2` usos ativos)
 
@@ -226,6 +226,15 @@
 | `SCAR_QW4_REACTIVE_MAX_PEN_F32` | `native/include/ai/poc/scar_qw4_math.inc` | `C11/C++20/CUDA/MSL` | Teto `8.0f` de penalidade reativa de repetição |
 | `SCAR_QW4_DEFAULT_CLI_BIORTH_SLOTS` | `native/include/ai/poc/scar_qw4_math.inc` | `C11/Tools` | Padrão CLI `1024u` (`kb=2×512`, `32K+` `O(1)` Wave L3) |
 | `SCAR_QW4_DEFAULT_CLI_SAL_DECAY_F32` | `native/include/ai/poc/scar_qw4_math.inc` | `C11/Tools` | Padrão CLI `0.99995f` (`τ=20K`, `32K+` `O(1)` Wave L3) |
+| `SCAR_QW4_SC_META_BSPEC_EL_FLOOR_OFF` | `native/include/ai/poc/scar_qw4_math.inc` | All | Offset `3u` (`pad0` efêmero em `bank_spec` de `d_sc_meta`, `0` ABI) do hint auto-certificável $O(1)$ de piso elástico |
+| `SCAR_QW4_SC_CTRL_DEFER_WFAST` | `native/include/ai/poc/scar_qw4_math.inc` | All | Bit `0x08000000u` (bit 27) de `bank_ctrl_flags` deferindo `W_fast` chunk para Multi-TG `6a-2 -> 6a-3` |
+| `SCAR_QW4_WFAST_ROWS_PER_TG` | `native/include/ai/poc/scar_qw4_math.inc` | All | `8u` linhas `W_fast` por TG (`8 × 16-lane` half-warps, `tg_size=128`) em `k_qw4_scache_wfast_chunk_rows` |
+| `scar_core_qw4_bank_ctrl_defer_wfast` | `native/include/ai/poc/scar_qw4_math.inc` | All | Extrator `SCAR_QW4_SC_CTRL_DEFER_WFAST` de `bank_ctrl_flags` |
+| `scar_core_qw4_wfast_kv_stride` | `native/include/ai/poc/scar_qw4_math.inc` | All | Stride alinhado a 16B `(kv_out + 3) & ~3` (overflow-safe) para linhas `wfast_ku`/`wfast_pred` em `d_work_sc` |
+| `scar_core_qw4_work_sc_wfast_ku_off` | `native/include/ai/poc/scar_qw4_math.inc` | All | Offset float 16B-alinhado de `wfast_ku` na cauda de `d_work_sc` após `chunk_stash` |
+| `scar_core_qw4_work_sc_wfast_pred_off` | `native/include/ai/poc/scar_qw4_math.inc` | All | Offset float 16B-alinhado de `wfast_pred` na cauda de `d_work_sc` |
+| `scar_core_qw4_work_sc_wfast_flags_off` | `native/include/ai/poc/scar_qw4_math.inc` | All | Offset uint32 de `wfast_flags[SCAR_QW4_SC_PRE_BLK]` na cauda de `d_work_sc` |
+| `scar_core_qw4_can_defer_chunk_wfast` | `native/include/ai/poc/scar_qw4_math.inc` | All | Predicado único fail-closed de elegibilidade Multi-TG `W_fast` (`t_cnt >= 4`, `4 <= sub_d <= 256`, `sub_d % 4 == 0`, geometria exata) |
 
 ### Estado 2 — Uso Único em Header/Shader Compartilhado (`<= 1` consumidor ativo)
 
@@ -248,6 +257,7 @@
 | `SCAR_QW4_SC_CTRL_PRE_SUB_SHIFT` | `native/include/ai/poc/scar_qw4_math.inc` | Shift `17u` de `sub_b`/`t_blk` em `bank_ctrl_flags` |
 | `SCAR_QW4_SC_CTRL_PRE_SUB_MASK` | `native/include/ai/poc/scar_qw4_math.inc` | Máscara 7-bit `0x7Fu` de `sub_b`/`t_blk` em `[0..127]` em `bank_ctrl_flags` |
 | `SCAR_QW4_ROUTE_KNOWN_MASK` | `native/include/ai/poc/scar_qw4_math.inc` | Máscara `0xC7u` de bits válidos em `route_ids[]`, `1×` em `scar_qw4_validate_route_step` |
+| `SCAR_QW4_WFAST_DEFER_MIN_BATCH` | `native/include/ai/poc/scar_qw4_math.inc` | Lote mínimo `4u` para deferimento Multi-TG `W_fast`, `1×` em `scar_core_qw4_can_defer_chunk_wfast` |
 | `SCAR_QW4_USCAR_TARGET_GAIN_F32` | `native/include/ai/poc/scar_qw4_math.inc` | Teto trust-region RMS (`0.25f`), `1×` em `scar_qw4_uscar_mint_from_cap_rows` (unificado C99+Metal+CUDA) |
 | `SCAR_QW4_USCAR_CLUSTER_COS_F32` | `native/include/ai/poc/scar_qw4_math.inc` | Limiar `0.55f` de clusterização esférica gulosa, `1×` em `scar_qw4_drain_biorth_ring_to_uscar` |
 | `SCAR_QW4_USCAR_KAPPA_MARGIN_F32` | `native/include/ai/poc/scar_qw4_math.inc` | Margem `0.08f` de `kappa_c = c_min - 0.08f`, `1×` em `scar_core_qw4_uscar_adaptive_kappa_f32` |
