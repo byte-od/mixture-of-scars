@@ -108,11 +108,13 @@ ROT_SEL_CODEC_MODES = frozenset({
     SCAR_SCI2D_CODEC_HOLO4_E8H_14B,
 })
 
+SCAR_SCI2D_SUBFLAG_RAW_BYPASS      = 0x0001
 SCAR_SCI2D_SUBFLAG_BILATERAL_DEQ   = 0x0002
 SCAR_SCI2D_SUBFLAG_FP16_SCALES     = 0x0400
 SCAR_SCI2D_SUBFLAG_E8_MULTISHELL   = 0x0800
 SCAR_SCI2D_SUBFLAG_INT4_SCAR       = 0x1000
 SCAR_SCI2D_SUBFLAG_FWHT_WIDE       = 0x2000
+SCAR_SCI2D_SUBFLAG_COL_SPIKE_FP16  = 0x4000
 SCAR_SCI2D_SUBFLAG_SCALE_TILE512   = 0x8000
 
 GPU_LATTICE_ALLOWED_SUBFLAGS = (
@@ -1673,6 +1675,46 @@ class ScarCodecLib:
             )
         return dst
 
+    def patch_sc2d_col_deq(
+        self,
+        blob_mv: Any,
+        col_m_f16: Any,
+        col_exp2: Any,
+    ) -> bytearray:
+        """
+        Single-source DRY helper: atomically replace ONLY `(col_m_f16, col_exp2)` in a Law-1-validated
+        `SC2DSCAR v2` blob (`BILATERAL_DEQ`, non-`RAW_BYPASS`, no CSR row spikes), recompute
+        `payload_crc32` ([56:60]) + `hdr_crc32` ([60:64]), and re-verify Law-1 + CRC32 fail-closed!
+        """
+        hdr = self.parse_sc2d_header(blob_mv, verify_law1=True)
+        sf = int(hdr["subflags2d"])
+        rows = int(hdr["rows"])
+        cols = int(hdr["cols"])
+        deq_off = int(hdr["deq_offset"])
+        if (sf & SCAR_SCI2D_SUBFLAG_RAW_BYPASS) != 0:
+            raise ValueError("patch_sc2d_col_deq: RAW_BYPASS blob has no bilateral deq table")
+        if (sf & SCAR_SCI2D_SUBFLAG_BILATERAL_DEQ) == 0 or deq_off < 64:
+            raise ValueError("patch_sc2d_col_deq: BILATERAL_DEQ required")
+        if int(hdr["num_spikes"]) > 0 and (sf & SCAR_SCI2D_SUBFLAG_COL_SPIKE_FP16) == 0:
+            raise ValueError("patch_sc2d_col_deq: CSR row spikes overwrite post-deq; col_deq scaling is not exact")
+        cm_b = bytes(col_m_f16)
+        ce_b = bytes(col_exp2)
+        if len(cm_b) != cols * 2 or len(ce_b) != cols * 2:
+            raise ValueError(f"patch_sc2d_col_deq: expected {cols*2}B each, got {len(cm_b)}B / {len(ce_b)}B")
+        buf = bytearray(blob_mv)
+        col_m_off = deq_off + rows * 4
+        col_e_off = col_m_off + cols * 2
+        if col_e_off + cols * 2 > len(buf):
+            raise ValueError(f"patch_sc2d_col_deq: col_deq span [{col_m_off}..{col_e_off + cols*2}) > blob {len(buf)}B")
+        buf[col_m_off:col_e_off] = cm_b
+        buf[col_e_off:col_e_off + cols * 2] = ce_b
+        payload_crc = zlib.crc32(memoryview(buf)[64:]) & 0xFFFFFFFF
+        struct.pack_into("<I", buf, 56, payload_crc)
+        hdr_crc = zlib.crc32(memoryview(buf)[:60]) & 0xFFFFFFFF
+        struct.pack_into("<I", buf, 60, hdr_crc)
+        self.parse_sc2d_header(buf, verify_law1=True)
+        return buf
+
     def encode_extended_sc2d(
         self,
         mat_f32: Any,
@@ -3025,6 +3067,19 @@ def run_bridge_self_test(lib_path: Optional[str] = None) -> None:
         assert leaked_mv is not None and bytes(leaked_mv[:8]) == bytes(slab[:8])
         leaked_mv.release()
         del leaked_mv
+
+        # Verify patch_sc2d_col_deq scales decoded columns by exact 2^E and passes Law-1 + CRC32!
+        w_b0, r_b0, c_b0 = codec.decode_sc2d(exp_blob_dn)
+        h_dn = codec.parse_sc2d_header(exp_blob_dn, verify_law1=True)
+        deq_dn = int(h_dn["deq_offset"])
+        cm_dn = exp_blob_dn[deq_dn + r_b0 * 4:deq_dn + r_b0 * 4 + c_b0 * 2]
+        ce_dn = list(struct.unpack(f"<{c_b0}h", exp_blob_dn[deq_dn + r_b0 * 4 + c_b0 * 2:deq_dn + r_b0 * 4 + c_b0 * 4]))
+        ce_dn_2x = struct.pack(f"<{c_b0}h", *(e + 1 for e in ce_dn))
+        patched_dn = codec.patch_sc2d_col_deq(exp_blob_dn, cm_dn, ce_dn_2x)
+        w_b1, r_b1, c_b1 = codec.decode_sc2d(patched_dn)
+        assert (r_b1, c_b1) == (r_b0, c_b0)
+        max_2x_err = max(abs(w_b1[i] - 2.0 * w_b0[i]) for i in range(len(w_b0)))
+        assert max_2x_err < 1.0e-5, f"patch_sc2d_col_deq 2x scale error too high: {max_2x_err}"
 
         # Verify _ModularLibProxy rejects CDLL builtin attribute shadowing & resolves symlinks
         if isinstance(codec.lib, _ModularLibProxy):

@@ -3991,6 +3991,45 @@ def tsallis15_fenchel_young_loss_sparse_gpu(
 
 
 @torch.no_grad()
+def extract_head_tsallis15_targets_gpu(
+    h_final_bf16: torch.Tensor,
+    w_lm_bf16: torch.Tensor,
+    w_fn_f32_opt: Optional[torch.Tensor] = None,
+    k_top: int = 128,
+    tok_chunk: int = 128,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """
+    Single-source DRY extractor for Stage-2B sparse Top-K `Tsallis-1.5` teacher targets
+    (`100% @torch.no_grad()`, ZERO Softmax, ZERO Autograd):
+      - When `w_fn_f32_opt is not None`: applies sovereign `sat_inv_rms_2e_gpu(hb, w_add_one=w_fn_f32_opt)`
+        matching `FINAL_NORM` (`SCAR_QW4_SUB_FINAL_NORM = 2`).
+      - When `w_fn_f32_opt is None`: feeds `hb` directly into `w_lm_bf16.T`, matching `FINAL_HC` checkpoints
+        where `FINAL_NORM` is absent (`scar_qw4_engine_cpu.c:3446`, `scar_qw4_metal.mm:4538`, `scar_qw4_cuda.cu:5988`).
+    """
+    dev = w_lm_bf16.device
+    N_hd = int(h_final_bf16.shape[0])
+    V_hd = int(w_lm_bf16.shape[0])
+    K_hd = min(int(k_top), V_hd)
+    pt_idx_all = torch.empty((N_hd, K_hd), dtype=torch.int32)
+    pt_val_all = torch.empty((N_hd, K_hd), dtype=torch.float16)
+    for t0_h in range(0, N_hd, tok_chunk):
+        t1_h = min(N_hd, t0_h + tok_chunk)
+        hb = _sanitize_f32_c11(h_final_bf16[t0_h:t1_h].to(device=dev, dtype=torch.float32))
+        if w_fn_f32_opt is not None:
+            ub = sat_inv_rms_2e_gpu(hb, w_add_one=w_fn_f32_opt).to(dtype=w_lm_bf16.dtype)
+        else:
+            ub = hb.to(dtype=w_lm_bf16.dtype)
+        zb = (ub @ w_lm_bf16.T).to(torch.float32)
+        pk_b, idx_b, _, _ = tsallis15_active_support_gpu(zb, dim=-1, min_k=K_hd)
+        p_top = pk_b[:, :K_hd].to(torch.float64).clamp_min(0.0)
+        p_top = p_top / p_top.sum(dim=-1, keepdim=True).clamp_min(1.0e-30)
+        pt_idx_all[t0_h:t1_h].copy_(idx_b[:, :K_hd].to(torch.int32).cpu())
+        pt_val_all[t0_h:t1_h].copy_(p_top.to(torch.float16).cpu())
+        del hb, ub, zb, pk_b, idx_b, p_top
+    return pt_idx_all, pt_val_all
+
+
+@torch.no_grad()
 def solve_final_norm_tsallis15_stage2b_gpu(
     h_final_stud: torch.Tensor,
     pt_idx: torch.Tensor,
@@ -4006,20 +4045,17 @@ def solve_final_norm_tsallis15_stage2b_gpu(
     rel_box_hi: float = 1.35,
     max_rel_l2: float = 0.15,
     val_improve_ratio: float = 0.9999,
+    apply_rms_norm: bool = True,
+    col_scale_old_f64: Optional[torch.Tensor] = None,
 ) -> Tuple[torch.Tensor, Dict[str, Any]]:
     """
-    Stage-2B Strictly Convex Analytical Tsallis-1.5 Fenchel-Young Solver on `FINAL_NORM [D]` ONLY
-    (`100% @torch.no_grad()`, ZERO Softmax, ZERO Autograd, ZERO STE, exact Qwen4 `add_one_w = 1`):
-      - Exact sovereign pre-scale `u_t = sat_inv_rms_2e_gpu(h_final_stud)` (`g = 1.0 + w_fn`, `z = (u * g) @ W_lm^T`).
-      - Candidate 1 (`base`): `g = g_0 = 1 + w_fn_0`.
-      - Candidate 2 (`scalar_beta`): 1-DOF temperature `beta in [0.70, 1.40]` folded into `g = beta * g_0`
-        (`w_fn = beta * (1 + w_fn_0) - 1`).
-      - Candidate 3 (`beta_plus_norm`): damped analytical diagonal-Newton over `g` starting from `beta^* * g_0`,
-        using the EXACT Tsallis-1.5 curvature `J_p = diag(s) - (s s^T) / S` (`s_k = sqrt(p_{s,k})`, `S = sum s_k`)
-        in O(|S| * D) sparse time per token (vocab-tiled fallback when `max_act > 128` for 0-OOM on flat tokens),
-        bounded by trust-region box `g_d / g_{beta,d} in [0.75, 1.35]` and sphere `||g - g_beta||_2 <= 0.15 * ||g_beta||_2`
-        with backtracking Armijo decrease on train `L_FY`.
-      - Strict 3-way unseen validation gate commits ONLY if `L_FY_val_best < 0.9999 * L_FY_val_base`.
+    Stage-2B Strictly Convex Analytical Tsallis-1.5 Fenchel-Young Solver (`100% @torch.no_grad()`, ZERO Softmax/Autograd/STE):
+      - `apply_rms_norm=True` (`FINAL_NORM [D]` mode): `u_t = sat_inv_rms_2e_gpu(h_final_stud)`, `g_0 = 1 + w_fn_0`,
+        returns updated `w_fn = g* - 1`.
+      - `apply_rms_norm=False` (`LM_HEAD d_c [D]` mode for `FINAL_HC` checkpoints without `FINAL_NORM`):
+        `u_t = _sanitize_f32_c11(h_final_stud)`, `g_0 = 1`, exact gauge equivalence `z(g) = (W_lm @ diag(g)) h_t`.
+        When `col_scale_old_f64` is supplied, every candidate is quantized through `split_pos_scale_2e_f16_gpu`
+        BEFORE the 3-way unseen validation `L_FY` gate so `L_FY_val` reflects the exact realized `2^E + FP16` gain!
     """
     dev = w_lm_f32.device
     N = int(h_final_stud.shape[0])
@@ -4027,14 +4063,23 @@ def solve_final_norm_tsallis15_stage2b_gpu(
     n_tr = max(0, min(int(val_start_idx), N))
     n_va = N - n_tr
     w0 = _sanitize_f32_c11(w_fn_0.to(device=dev, dtype=torch.float32).reshape(D))
+    default_ret = w_fn_0 if apply_rms_norm else torch.ones((D,), dtype=torch.float32, device=dev)
     if n_tr < 64 or n_va < 32 or int(h_final_stud.shape[1]) != D or int(w_lm_f32.shape[1]) != D:
-        return w_fn_0, {"accepted": False, "winner": "base", "reason": "insufficient_tokens"}
+        return default_ret, {"accepted": False, "winner": "base", "reason": "insufficient_tokens"}
 
-    g0 = (1.0 + w0.to(torch.float64))
+    col_old64 = None
+    if not apply_rms_norm and col_scale_old_f64 is not None:
+        col_old64 = col_scale_old_f64.to(device=dev, dtype=torch.float64).reshape(D)
+        if not bool((torch.isfinite(col_old64) & (col_old64 > 0.0)).all().item()):
+            return default_ret, {"accepted": False, "winner": "base", "reason": "non_positive_col_scale"}
+
+    g0 = (1.0 + w0.to(torch.float64)) if apply_rms_norm else torch.ones((D,), dtype=torch.float64, device=dev)
     w_lm_bf16 = w_lm_f32.to(dtype=torch.bfloat16) if dev.type == "cuda" else w_lm_f32.to(dtype=torch.float32)
 
-    # Pre-normalize u_t = sat_inv_rms_2e_gpu(h_final) once (exact mirror of C11/Metal FINAL_NORM!)
-    u_all = sat_inv_rms_2e_gpu(h_final_stud.to(device=dev, dtype=torch.float32), w_add_one=None)
+    # Pre-normalize u_t once (exact mirror of C11/Metal/CUDA FINAL_NORM vs direct FINAL_HC -> LM_HEAD!)
+    h_f32_clean = _sanitize_f32_c11(h_final_stud.to(device=dev, dtype=torch.float32))
+    u_all = sat_inv_rms_2e_gpu(h_f32_clean, w_add_one=None) if apply_rms_norm else h_f32_clean
+    del h_f32_clean
     u_tr = u_all[:n_tr]
     u_va = u_all[n_tr:]
     pt_idx_tr = pt_idx[:n_tr].to(device=dev, dtype=torch.long)
@@ -4183,13 +4228,32 @@ def solve_final_norm_tsallis15_stage2b_gpu(
             cur_loss, grad_g, hdiag_g = _eval_tr_loss_grad_hdiag(g_cur)
     g_norm = g_cur
 
-    # 3. Strict 3-way unseen validation L_FY gate: (base, scalar_beta, beta_plus_norm)!
-    va_lfy_base = _eval_lfy_mean(u_va, pt_idx_va, pt_val_va, g0)
-    va_lfy_beta = _eval_lfy_mean(u_va, pt_idx_va, pt_val_va, g_beta) if abs(beta_star - 1.0) > 1e-6 else va_lfy_base
-    va_lfy_norm = _eval_lfy_mean(u_va, pt_idx_va, pt_val_va, g_norm)
+    # 3. Quantize-before-gate when targeting LM_HEAD SC2D col_deq (2^E + FP16 exact realized gain!),
+    #    then run strict 3-way unseen validation L_FY gate: (base, scalar_beta, beta_plus_norm)!
+    def _quantize_col_cand(g_cand: torch.Tensor) -> Tuple[torch.Tensor, Optional[torch.Tensor], Optional[torch.Tensor]]:
+        if col_old64 is None:
+            return g_cand, None, None
+        g_pos = g_cand.clamp_min(1.0e-6)
+        cm_i16, ce_i16, _ = split_pos_scale_2e_f16_gpu(col_old64 * g_pos)
+        col_new_q = unscale_2e_f16_gpu(cm_i16, ce_i16, dtype=torch.float64)
+        g_real = col_new_q / col_old64
+        return g_real, cm_i16, ce_i16
 
-    cands = [("base", va_lfy_base, g0), ("scalar_beta", va_lfy_beta, g_beta), ("beta_plus_norm", va_lfy_norm, g_norm)]
-    winner_name, winner_va, winner_g = min(cands, key=lambda item: item[1] if math.isfinite(item[1]) else float("inf"))
+    g_beta_eval, cm_beta, ce_beta = _quantize_col_cand(g_beta)
+    g_norm_eval, cm_norm, ce_norm = _quantize_col_cand(g_norm)
+
+    va_lfy_base = _eval_lfy_mean(u_va, pt_idx_va, pt_val_va, g0)
+    va_lfy_beta = _eval_lfy_mean(u_va, pt_idx_va, pt_val_va, g_beta_eval) if abs(beta_star - 1.0) > 1e-6 else va_lfy_base
+    va_lfy_norm = _eval_lfy_mean(u_va, pt_idx_va, pt_val_va, g_norm_eval)
+
+    cands = [
+        ("base", va_lfy_base, g0, None, None),
+        ("scalar_beta", va_lfy_beta, g_beta_eval, cm_beta, ce_beta),
+        ("beta_plus_norm", va_lfy_norm, g_norm_eval, cm_norm, ce_norm),
+    ]
+    winner_name, winner_va, winner_g, win_cm, win_ce = min(
+        cands, key=lambda item: item[1] if math.isfinite(item[1]) else float("inf")
+    )
 
     accepted = (
         winner_name != "base"
@@ -4198,7 +4262,7 @@ def solve_final_norm_tsallis15_stage2b_gpu(
         and va_lfy_base > 0.0
         and winner_va < val_improve_ratio * va_lfy_base
     )
-    info = {
+    info: Dict[str, Any] = {
         "accepted": bool(accepted),
         "winner": winner_name if accepted else "base",
         "beta_star": float(beta_star),
@@ -4210,14 +4274,25 @@ def solve_final_norm_tsallis15_stage2b_gpu(
         "va_lfy_norm": float(va_lfy_norm),
         "n_tr": n_tr,
         "n_va": n_va,
+        "target_mode": "final_norm" if apply_rms_norm else "lm_head_col_deq",
     }
     if not accepted:
-        return w_fn_0, info
+        return default_ret, info
+    if not apply_rms_norm:
+        g_out = _sanitize_f32_c11(winner_g.to(torch.float32)).reshape(D)
+        if not bool((torch.isfinite(g_out) & (g_out > 0.0)).all().item()):
+            info["accepted"] = False
+            info["winner"] = "base"
+            return default_ret, info
+        if win_cm is not None and win_ce is not None:
+            info["col_m_f16_i16"] = win_cm.detach().cpu()
+            info["col_exp2_i16"] = win_ce.detach().cpu()
+        return g_out, info
     w_out = _sanitize_f32_c11((winner_g - 1.0).to(torch.float32)).reshape(w_fn_0.shape)
     if not bool(torch.isfinite(w_out).all().item()):
         info["accepted"] = False
         info["winner"] = "base"
-        return w_fn_0, info
+        return default_ret, info
     return w_out.to(dtype=w_fn_0.dtype), info
 
 

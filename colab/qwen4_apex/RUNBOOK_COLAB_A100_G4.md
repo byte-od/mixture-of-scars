@@ -137,6 +137,33 @@ print("Google Drive sincronizado e desmontado com segurança!")
 
 ## Célula 5 — Certificação Full-ZC no Mac M2 16 GB (`0` Swaps, `100%` Residente em RAM!)
 
+### Célula 4B (Fast Path `< 3 min`): Rodar **somente Stage-2B (`LM_HEAD.col_deq`)** sobre cristais já destilados no Drive (Zero re-execução do Stage-1 / Stage-2A!)
+
+Quando `stage1_distill_cache/final_head_tsallis15.pt` e os cristais `_distilled.qw4.scar` já estão no Google Drive, rode apenas Stage-2B (`--stage2b-only`) com `--teacher-lm-head-model Qwen/Qwen3.5-35B-A3B` (recomputa `p_teach` sem `RMSNorm` em ~4s a partir apenas do shard de `lm_head.weight` BF16, otimiza `LM_HEAD.col_deq [2048]` via `Tsallis-1.5 L_FY` estritamente convexo com `quantize-before-gate` e copia os 40 slabs MoE *zero-copy* com verificação `CRC32`):
+
+```bash
+%%bash
+set -euo pipefail
+mkdir -p /content/apex_out /content/stage1_distill_cache
+cp -f /content/drive/MyDrive/qwen4_compact_v3/stage1_distill_cache/final_head_tsallis15.pt /content/stage1_distill_cache/
+
+for stem in qwen4_35b_compact_v3_vitoria1_distilled qwen4_35b_compact_v3_vitoria2b_pure_distilled; do
+  cp -f "/content/drive/MyDrive/qwen4_compact_v3/${stem}.qw4.scar" "/content/apex_out/${stem}.qw4.scar"
+  python3 /content/mixture-of-scars/colab/qwen4_apex/stage2a_distill_apex.py \
+    --stage2b-only \
+    --teacher-lm-head-model Qwen/Qwen3.5-35B-A3B \
+    --in-qw4 "/content/apex_out/${stem}.qw4.scar" \
+    --out-qw4 "/content/apex_out/${stem}_s2b.qw4.scar" \
+    --cache-dir /content/stage1_distill_cache \
+    --drive-dir /content/drive/MyDrive/qwen4_compact_v3
+  rm -f "/content/apex_out/${stem}.qw4.scar"
+done
+cp -f /content/stage1_distill_cache/final_head_tsallis15.pt /content/drive/MyDrive/qwen4_compact_v3/stage1_distill_cache/
+ls -lh /content/drive/MyDrive/qwen4_compact_v3
+```
+
+---
+
 Após baixar `qwen4_35b_compact_v3_vitoria1_distilled.qw4.scar` (`~9.45 GiB`) e/ou `qwen4_35b_compact_v3_vitoria2b_pure_distilled.qw4.scar` (`~9.09 GiB`) para `~/Downloads/`:
 
 ```zsh

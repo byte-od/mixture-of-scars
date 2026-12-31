@@ -137,6 +137,7 @@ from twisted_e8_gpu import (
     compute_slot_rwf_plan,
     compute_streaming_layer_rwf_budget,
     damped_block8_cd1_gpu,
+    extract_head_tsallis15_targets_gpu,
     f32_to_f16_finite_bytes,
     fwht_lastdim,
     grouped_xtx_accum_gpu,
@@ -3580,7 +3581,7 @@ def run_stage1_streaming_mode(
                     H_lm_gpu.div_(float(lm_tok_cnt))
                 captured_h.clear()
 
-                # Save sparse Top-128 Tsallis-1.5 `final_head_tsallis15.pt` for Stage-2B FINAL_NORM [D] optimization!
+                # Save sparse Top-128 Tsallis-1.5 `final_head_tsallis15.pt` for Stage-2B (FINAL_NORM or LM_HEAD col_deq)!
                 lm_key_root = next(
                     (nm for nm, _, sid in widx["root_items"] if sid == SCAR_QW4_SUB_LM_HEAD),
                     next((nm for nm, _, sid in widx["root_items"] if sid == SCAR_QW4_SUB_EMBED_TOKENS), None),
@@ -3592,23 +3593,13 @@ def run_stage1_streaming_mode(
                     w_lm_bf16 = reader.get_tensor(lm_key_root).to(device=gpu_dev, dtype=torch.bfloat16)
                     w_fn_f32 = (
                         reader.get_tensor(fn_key_root).to(device=gpu_dev, dtype=torch.float32).reshape(d_model)
-                        if fn_key_root is not None else torch.zeros((d_model,), dtype=torch.float32, device=gpu_dev)
+                        if fn_key_root is not None else None
                     )
                     N_hd = int(h_head_cat.shape[0])
                     K_hd = min(128, vocab_size)
-                    pt_idx_all = torch.empty((N_hd, K_hd), dtype=torch.int32)
-                    pt_val_all = torch.empty((N_hd, K_hd), dtype=torch.float16)
-                    for t0_h in range(0, N_hd, 128):
-                        t1_h = min(N_hd, t0_h + 128)
-                        hb = h_head_cat[t0_h:t1_h].to(device=gpu_dev, dtype=torch.float32)
-                        ub = sat_inv_rms_2e_gpu(hb, w_add_one=w_fn_f32).to(torch.bfloat16)
-                        zb = (ub @ w_lm_bf16.T).to(torch.float32)
-                        pk_b, idx_b, _, _ = tsallis15_active_support_gpu(zb, dim=-1, min_k=K_hd)
-                        p_top = pk_b[:, :K_hd].to(torch.float64).clamp_min(0.0)
-                        p_top = p_top / p_top.sum(dim=-1, keepdim=True).clamp_min(1.0e-30)
-                        pt_idx_all[t0_h:t1_h].copy_(idx_b[:, :K_hd].to(torch.int32).cpu())
-                        pt_val_all[t0_h:t1_h].copy_(p_top.to(torch.float16).cpu())
-                        del hb, ub, zb, pk_b, idx_b, p_top
+                    pt_idx_all, pt_val_all = extract_head_tsallis15_targets_gpu(
+                        h_head_cat, w_lm_bf16, w_fn_f32_opt=w_fn_f32, k_top=K_hd, tok_chunk=128
+                    )
                     os.makedirs(cache_dir, exist_ok=True)
                     fh_path = os.path.join(cache_dir, FINAL_HEAD_TSALLIS15_FILE)
                     torch.save(
@@ -3619,6 +3610,7 @@ def run_stage1_streaming_mode(
                             "val_start_idx": int(head_val_start),
                             "primary_target": str(codec_names[0]),
                             "fresq": bool(fresq),
+                            "has_final_norm": bool(fn_key_root is not None),
                             "d_model": int(d_model),
                             "vocab_size": int(vocab_size),
                         },
@@ -3626,7 +3618,8 @@ def run_stage1_streaming_mode(
                     )
                     print(
                         f"[Stage 1/streaming] Saved Stage-2B head cache -> {fh_path} "
-                        f"(N={N_hd} [tr={head_val_start}/va={N_hd - head_val_start}], K={K_hd} Tsallis-1.5, primary={codec_names[0]})"
+                        f"(N={N_hd} [tr={head_val_start}/va={N_hd - head_val_start}], K={K_hd} Tsallis-1.5, "
+                        f"has_final_norm={fn_key_root is not None}, primary={codec_names[0]})"
                     )
                     del w_lm_bf16, w_fn_f32, h_head_cat, pt_idx_all, pt_val_all
                 else:

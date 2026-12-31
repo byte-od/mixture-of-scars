@@ -66,9 +66,11 @@ from scar_codec_bridge import (
     SCAR_QW4_TKIND_SC2D_BLOB,
     SCAR_SCI2D_CODEC_INT4_BLK64,
     SCAR_SCI2D_SUBFLAG_BILATERAL_DEQ,
+    SCAR_SCI2D_SUBFLAG_COL_SPIKE_FP16,
     SCAR_SCI2D_SUBFLAG_FP16_SCALES,
     SCAR_SCI2D_SUBFLAG_FWHT_WIDE,
     SCAR_SCI2D_SUBFLAG_INT4_SCAR,
+    SCAR_SCI2D_SUBFLAG_RAW_BYPASS,
     SCAR_SCI2D_SUBFLAG_SCALE_TILE512,
     BytesLike,
     Qw4MmapViewCtx,
@@ -92,6 +94,7 @@ from twisted_e8_gpu import (
     c1_swiglu_2e_gpu,
     c1_swiglu_packed_2e_gpu,
     decode_lattice_unscaled_q_gpu,
+    extract_head_tsallis15_targets_gpu,
     moe_route_topk_tsallis15_gpu,
     quantize_int4_blk64_ldlq_gpu,
     reconstruct_lattice_weight_gpu,
@@ -760,6 +763,95 @@ def _process_moe_slab_stage2a(
 
 
 @torch.no_grad()
+def _recompute_stage2b_teacher_targets_from_hf(
+    fh_path: str,
+    fh: Dict[str, Any],
+    model_id_or_dir: str,
+    D: int,
+    V: int,
+    device: torch.device,
+) -> Dict[str, Any]:
+    """
+    Recompute Stage-2B `p_teach_idx/val` directly from `h_final_stud` x teacher BF16 `lm_head.weight`
+    (NO `sat_inv_rms_2e_gpu`, matching `FINAL_HC` checkpoints without `FINAL_NORM`) in ~4s on GPU,
+    loading ONLY that single tensor via lazy `_SafetensorsReader` (zero full-model load, < 1 GiB VRAM),
+    then atomically updating `final_head_tsallis15.pt` (`has_final_norm=False`).
+    """
+    from stage1_convert_apex import _SafetensorsReader, _index_safetensors_weights
+
+    h_stud = fh["h_final_stud"]
+    val_start = int(fh.get("val_start_idx", 0))
+    if h_stud.ndim != 2 or int(h_stud.shape[1]) != D or val_start <= 0 or val_start >= int(h_stud.shape[0]):
+        raise ValueError(f"Stage-2B invalid h_final_stud shape={tuple(h_stud.shape)} val_start={val_start} (D={D})")
+    if not bool(torch.isfinite(h_stud.float()).all().item()):
+        raise ValueError("Stage-2B h_final_stud contains non-finite values — fail-closed!")
+
+    t_r = time.perf_counter()
+    if os.path.isdir(model_id_or_dir):
+        model_dir = model_id_or_dir
+    else:
+        from huggingface_hub import snapshot_download
+        model_dir = snapshot_download(
+            repo_id=model_id_or_dir,
+            allow_patterns=["config.json", "*.safetensors.index.json"],
+        )
+    import json
+    with open(os.path.join(model_dir, "config.json"), "r", encoding="utf-8") as cf:
+        cfg = json.load(cf)
+    tcfg = cfg.get("text_config", cfg)
+    num_layers = int(tcfg.get("num_hidden_layers", 40))
+    num_experts = int(tcfg.get("num_experts", tcfg.get("num_local_experts", 256)))
+    tie_emb = bool(tcfg.get("tie_word_embeddings", cfg.get("tie_word_embeddings", False)))
+
+    reader = _SafetensorsReader(model_dir)
+    widx = _index_safetensors_weights(reader, num_layers, num_experts, tie_word_embeddings=tie_emb)
+    fn_key = next((nm for nm, _, sid in widx["root_items"] if sid == SCAR_QW4_SUB_FINAL_NORM), None)
+    if fn_key is not None:
+        raise RuntimeError(
+            f"Teacher model '{model_id_or_dir}' has FINAL_NORM ('{fn_key}'), contradicting student without FINAL_NORM!"
+        )
+    lm_key = next(
+        (nm for nm, _, sid in widx["root_items"] if sid == SCAR_QW4_SUB_LM_HEAD),
+        next((nm for nm, _, sid in widx["root_items"] if sid == SCAR_QW4_SUB_EMBED_TOKENS), None),
+    )
+    if lm_key is None:
+        raise RuntimeError(f"Could not locate lm_head/embed_tokens in '{model_id_or_dir}'")
+    shard_rel = reader.weight_map.get(lm_key)
+    if shard_rel and not os.path.isfile(os.path.join(model_dir, shard_rel)) and not os.path.isdir(model_id_or_dir):
+        from huggingface_hub import snapshot_download
+        snapshot_download(repo_id=model_id_or_dir, allow_patterns=[shard_rel])
+    try:
+        w_lm_teach = reader.get_tensor(lm_key).to(device=device, dtype=torch.bfloat16)
+    finally:
+        if hasattr(reader, "clear_handles"):
+            reader.clear_handles()
+    if tuple(w_lm_teach.shape) != (V, D):
+        raise ValueError(f"Teacher lm_head '{lm_key}' shape={tuple(w_lm_teach.shape)} != ({V}, {D})")
+    pt_idx, pt_val = extract_head_tsallis15_targets_gpu(h_stud, w_lm_teach, w_fn_f32_opt=None, k_top=128, tok_chunk=128)
+    del w_lm_teach
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+
+    fh_new = dict(fh)
+    fh_new["p_teach_idx"] = pt_idx
+    fh_new["p_teach_val"] = pt_val
+    fh_new["has_final_norm"] = False
+    tmp_p = f"{fh_path}.tmp.{os.getpid()}"
+    try:
+        torch.save(fh_new, tmp_p)
+        os.replace(tmp_p, fh_path)
+    except BaseException:
+        if os.path.exists(tmp_p):
+            os.unlink(tmp_p)
+        raise
+    print(
+        f"[Stage 2B] Recomputed teacher Top-128 Tsallis-1.5 targets directly from '{lm_key}' (no RMSNorm) "
+        f"in {time.perf_counter() - t_r:.1f}s -> updated {fh_path}"
+    )
+    return fh_new
+
+
+@torch.no_grad()
 def _maybe_run_stage2b_final_norm(
     codec: ScarCodecLib,
     mv: Qw4MmapViewCtx,
@@ -769,18 +861,19 @@ def _maybe_run_stage2b_final_norm(
     D: int,
     V: int,
     device: torch.device,
-) -> Tuple[Optional[bytes], Optional[Dict[str, Any]]]:
+    teacher_lm_head_model: str = "",
+) -> Tuple[Optional[bytes], Optional[bytearray], Optional[Dict[str, Any]]]:
     """
-    Upfront Stage-2B Strictly Convex Tsallis-1.5 Fenchel-Young pass on `FINAL_NORM [D]` (`8 KiB` `RAW_FP32`):
-      - Gracefully skipped if `final_head_tsallis15.pt` is absent (full backwards compatibility with Wave-5 caches!).
-      - Decodes `LM_HEAD` read-only onto GPU, runs `solve_final_norm_tsallis15_stage2b_gpu` with strict 3-way
-        unseen validation `L_FY` gate (`base`, `scalar_beta`, `beta_plus_norm`), validates the output `RAW_FP32`
-        bytes via C11 `validate_raw_tensor_bytes`, and frees `W_lm` immediately before streaming Stage-2A!
+    Upfront Stage-2B Strictly Convex Tsallis-1.5 Fenchel-Young pass (strictly mutually exclusive):
+      - Path A (`FINAL_NORM` present): optimizes `FINAL_NORM [D]` (`8 KiB` `RAW_FP32`) via `sat_inv_rms_2e_gpu`.
+      - Path B (`FINAL_NORM` absent, e.g. real `Qwen4-35B-A3B` with `FINAL_HC_NORM`): optimizes `LM_HEAD`'s
+        `SC2D_BLOB` bilateral column equilibration `(col_m_f16, col_exp2)` (`0 B` extra, `0` ABI change,
+        quantize-before-gate via `split_pos_scale_2e_f16_gpu`, never mutating tied `EMBED_TOKENS`!).
     """
     fh_path = os.path.join(cache_dir, FINAL_HEAD_TSALLIS15_FILE)
     if not os.path.isfile(fh_path):
-        print(f"[Stage 2B] {FINAL_HEAD_TSALLIS15_FILE} not found in '{cache_dir}' — skipping Stage-2B FINAL_NORM.")
-        return None, None
+        print(f"[Stage 2B] {FINAL_HEAD_TSALLIS15_FILE} not found in '{cache_dir}' — skipping Stage-2B.")
+        return None, None, None
 
     t2b = time.perf_counter()
     fh = torch.load(fh_path, map_location="cpu", weights_only=True)
@@ -801,23 +894,70 @@ def _maybe_run_stage2b_final_norm(
         (d for d in descs if int(d.layer_idx) == SCAR_QW4_ROOT_LAYER and int(d.sub_id) == SCAR_QW4_SUB_LM_HEAD),
         next((d for d in descs if int(d.layer_idx) == SCAR_QW4_ROOT_LAYER and int(d.sub_id) == SCAR_QW4_SUB_EMBED_TOKENS), None),
     )
-    if fn_td is None or lm_td is None:
-        print("[Stage 2B] Root FINAL_NORM or LM_HEAD descriptor absent — skipping Stage-2B.")
-        return None, None
-    if int(fn_td.kind) != SCAR_QW4_TKIND_RAW_FP32 or int(fn_td.rows) * int(fn_td.cols) != D:
-        raise ValueError(f"Stage-2B unexpected FINAL_NORM descriptor kind={fn_td.kind} shape={fn_td.rows}x{fn_td.cols}")
+    if lm_td is None:
+        print("[Stage 2B] Root LM_HEAD/EMBED_TOKENS descriptor absent — skipping Stage-2B.")
+        return None, None, None
 
-    fn_mv = mv.memoryview_at(int(fn_td.byte_offset), int(fn_td.byte_len))
-    try:
-        codec.validate_raw_tensor_bytes(fn_mv, int(fn_td.rows), int(fn_td.cols), SCAR_QW4_TKIND_RAW_FP32)
-        w_fn_0 = _from_ro_buffer(fn_mv, dtype=torch.float32).reshape(D).to(device=device, dtype=torch.float32).clone()
-    finally:
-        fn_mv.release()
+    has_fn_flag = fh.get("has_final_norm", None)
+    if fn_td is not None:
+        # Path A: FINAL_NORM [D] RAW_FP32
+        if has_fn_flag is False:
+            raise ValueError("Stage-2B cache has has_final_norm=False but student has root FINAL_NORM — fail-closed!")
+        if int(fn_td.kind) != SCAR_QW4_TKIND_RAW_FP32 or int(fn_td.rows) * int(fn_td.cols) != D:
+            raise ValueError(f"Stage-2B unexpected FINAL_NORM descriptor kind={fn_td.kind} shape={fn_td.rows}x{fn_td.cols}")
+        fn_mv = mv.memoryview_at(int(fn_td.byte_offset), int(fn_td.byte_len))
+        try:
+            codec.validate_raw_tensor_bytes(fn_mv, int(fn_td.rows), int(fn_td.cols), SCAR_QW4_TKIND_RAW_FP32)
+            w_fn_0 = _from_ro_buffer(fn_mv, dtype=torch.float32).reshape(D).to(device=device, dtype=torch.float32).clone()
+        finally:
+            fn_mv.release()
+        col_old64 = None
+        lm_hdr_check = None
+    else:
+        # Path B: LM_HEAD SC2D_BLOB bilateral col_deq (strictly separate LM_HEAD — NEVER mutate tied EMBED_TOKENS!)
+        if int(lm_td.sub_id) != SCAR_QW4_SUB_LM_HEAD or int(lm_td.kind) != SCAR_QW4_TKIND_SC2D_BLOB:
+            print("[Stage 2B] Root FINAL_NORM absent and LM_HEAD is tied or non-SC2D — skipping Stage-2B.")
+            return None, None, None
+        if has_fn_flag is True:
+            raise ValueError("Stage-2B cache has has_final_norm=True but student has no root FINAL_NORM — fail-closed!")
+        if has_fn_flag is None:
+            if teacher_lm_head_model:
+                fh = _recompute_stage2b_teacher_targets_from_hf(fh_path, fh, teacher_lm_head_model, D, V, device)
+            else:
+                print(
+                    "[Stage 2B] Legacy head cache lacks 'has_final_norm' flag (was extracted with RMSNorm) while "
+                    "student has no FINAL_NORM — skipping Stage-2B fail-closed! Pass --teacher-lm-head-model <hf_id> to recompute in ~4s."
+                )
+                return None, None, None
+        lm_mv_chk = mv.memoryview_at(int(lm_td.byte_offset), int(lm_td.byte_len))
+        try:
+            lm_hdr_check = codec.parse_sc2d_header(lm_mv_chk, verify_law1=True)
+            sf_lm = int(lm_hdr_check["subflags2d"])
+            if (
+                (sf_lm & SCAR_SCI2D_SUBFLAG_RAW_BYPASS) != 0
+                or (sf_lm & SCAR_SCI2D_SUBFLAG_BILATERAL_DEQ) == 0
+                or (int(lm_hdr_check["num_spikes"]) > 0 and (sf_lm & SCAR_SCI2D_SUBFLAG_COL_SPIKE_FP16) == 0)
+            ):
+                print(f"[Stage 2B] LM_HEAD SC2D subflags=0x{sf_lm:x} / spikes={lm_hdr_check['num_spikes']} incompatible with col_deq — skipping.")
+                return None, None, None
+            deq_off = int(lm_hdr_check["deq_offset"])
+            r_lm_h = int(lm_hdr_check["rows"])
+            c_lm_h = int(lm_hdr_check["cols"])
+            if r_lm_h != V or c_lm_h != D:
+                raise ValueError(f"Stage-2B LM_HEAD shape ({r_lm_h}x{c_lm_h}) != ({V}x{D})")
+            col_m_off = deq_off + r_lm_h * 4
+            cm_old = _from_ro_buffer(lm_mv_chk[col_m_off:col_m_off + c_lm_h * 2], dtype=torch.int16).to(device)
+            ce_old = _from_ro_buffer(lm_mv_chk[col_m_off + c_lm_h * 2:col_m_off + c_lm_h * 4], dtype=torch.int16).to(device)
+            col_old64 = unscale_2e_f16_gpu(cm_old, ce_old, dtype=torch.float64)
+            del cm_old, ce_old
+        finally:
+            lm_mv_chk.release()
+        w_fn_0 = torch.zeros((D,), dtype=torch.float32, device=device)
 
     lm_mv = mv.memoryview_at(int(lm_td.byte_offset), int(lm_td.byte_len))
     try:
         if int(lm_td.kind) == SCAR_QW4_TKIND_SC2D_BLOB:
-            lm_hdr = codec.parse_sc2d_header(lm_mv, verify_law1=True)
+            lm_hdr = lm_hdr_check if lm_hdr_check is not None else codec.parse_sc2d_header(lm_mv, verify_law1=True)
             codec.assert_qw4_codec_enabled(int(lm_hdr["codec_mode"]), "Stage-2B LM_HEAD")
             arr_lm, r_lm, c_lm = codec.decode_sc2d(lm_mv)
             w_lm_f32 = torch.frombuffer(arr_lm, dtype=torch.float32).reshape(r_lm, c_lm).to(device=device, dtype=torch.float32)
@@ -827,37 +967,55 @@ def _maybe_run_stage2b_final_norm(
             w_lm_f32 = _from_ro_buffer(lm_mv, dtype=torch.float16).reshape(int(lm_td.rows), int(lm_td.cols)).to(device=device, dtype=torch.float32)
         else:
             print(f"[Stage 2B] Unsupported LM_HEAD kind={lm_td.kind} — skipping Stage-2B.")
-            return None, None
+            return None, None, None
     finally:
         lm_mv.release()
 
-    w_fn_opt, s2b_info = solve_final_norm_tsallis15_stage2b_gpu(
+    sol_opt, s2b_info = solve_final_norm_tsallis15_stage2b_gpu(
         fh["h_final_stud"], fh["p_teach_idx"], fh["p_teach_val"], int(fh["val_start_idx"]),
         w_fn_0, w_lm_f32, tok_chunk=128, max_iters=12,
+        apply_rms_norm=(fn_td is not None),
+        col_scale_old_f64=col_old64,
     )
     del w_lm_f32, fh
     if torch.cuda.is_available():
         torch.cuda.empty_cache()
 
+    tgt_lbl = "FINAL_NORM" if fn_td is not None else "LM_HEAD.col_deq"
     if not s2b_info.get("accepted", False):
         print(
-            f"[Stage 2B] FINAL_NORM KEPT verbatim in {time.perf_counter() - t2b:.1f}s | "
+            f"[Stage 2B] {tgt_lbl} KEPT verbatim in {time.perf_counter() - t2b:.1f}s | "
             f"unseen L_FY: base={s2b_info.get('va_lfy_base', float('nan')):.5e} "
             f"beta={s2b_info.get('va_lfy_beta', float('nan')):.5e} "
             f"norm={s2b_info.get('va_lfy_norm', float('nan')):.5e}"
         )
-        return None, s2b_info
+        return None, None, s2b_info
 
-    w_fn_cpu = _sanitize_f32_c11(w_fn_opt.detach().cpu()).reshape(D)
-    fn_bytes = struct.pack(f"<{D}f", *w_fn_cpu.tolist())
-    codec.validate_raw_tensor_bytes(fn_bytes, int(fn_td.rows), int(fn_td.cols), SCAR_QW4_TKIND_RAW_FP32)
     va_win = s2b_info["va_lfy_beta"] if s2b_info["winner"] == "scalar_beta" else s2b_info["va_lfy_norm"]
+    if fn_td is not None:
+        w_fn_cpu = _sanitize_f32_c11(sol_opt.detach().cpu()).reshape(D)
+        fn_bytes = struct.pack(f"<{D}f", *w_fn_cpu.tolist())
+        codec.validate_raw_tensor_bytes(fn_bytes, int(fn_td.rows), int(fn_td.cols), SCAR_QW4_TKIND_RAW_FP32)
+        print(
+            f"[Stage 2B] FINAL_NORM ACCEPTED [{s2b_info['winner']}] (beta*={s2b_info['beta_star']:.2f}) "
+            f"in {time.perf_counter() - t2b:.1f}s | unseen Tsallis-1.5 L_FY: "
+            f"{s2b_info['va_lfy_base']:.5e} -> {va_win:.5e}"
+        )
+        return fn_bytes, None, s2b_info
+
+    cm_new_b = struct.pack(f"<{D}h", *s2b_info["col_m_f16_i16"].tolist())
+    ce_new_b = struct.pack(f"<{D}h", *s2b_info["col_exp2_i16"].tolist())
+    lm_mv_patch = mv.memoryview_at(int(lm_td.byte_offset), int(lm_td.byte_len))
+    try:
+        lm_patched = codec.patch_sc2d_col_deq(lm_mv_patch, cm_new_b, ce_new_b)
+    finally:
+        lm_mv_patch.release()
     print(
-        f"[Stage 2B] FINAL_NORM ACCEPTED [{s2b_info['winner']}] (beta*={s2b_info['beta_star']:.2f}) "
+        f"[Stage 2B] LM_HEAD.col_deq ACCEPTED [{s2b_info['winner']}] (beta*={s2b_info['beta_star']:.2f}) "
         f"in {time.perf_counter() - t2b:.1f}s | unseen Tsallis-1.5 L_FY: "
-        f"{s2b_info['va_lfy_base']:.5e} -> {va_win:.5e}"
+        f"{s2b_info['va_lfy_base']:.5e} -> {va_win:.5e} (0 B extra, Law-1 CRC32 OK)"
     )
-    return fn_bytes, s2b_info
+    return None, lm_patched, s2b_info
 
 
 @torch.no_grad()
@@ -869,26 +1027,30 @@ def run_stage2a_distill(
     ridge_scales: float = 1.0e-2,
     enable_shared_absorb: bool = True,
     enable_stage2b_head: bool = True,
+    stage2b_only: bool = False,
+    teacher_lm_head_model: str = "",
     device: Optional[torch.device] = None,
 ) -> str:
     """
     Stage-2A + Stage-2B Continuous-Parameter Refinement on frozen lattice codes (Modes 3..9, Block-64 & SCALE_TILE512!):
       - Enforces `SCAR_ENABLE_V1=0` fail-closed at entry.
-      - Upfront anchors-vs-header schema validation + input CRC32 + per-blob C11 Law-1 + raw validation.
-      - Optional Stage-2B strictly convex `Tsallis-1.5` Fenchel-Young on `FINAL_NORM [D]` (`8 KiB`) when
-        `final_head_tsallis15.pt` is present in `cache_dir` (3-way unseen validation `L_FY` gate).
-      - Pass 2A (routed `down_proj` scales) + Pass 2B (`shared_expert.down_proj` FP64 thin-SVD GCV absorption)
-        with strict 4-way post-C11 unseen validation monotonicity gate!
+      - Optional `stage2b_only=True`: skips `layer_anchors_fp16.pt` and copies all 40 `LAYER_MOE_SLAB`s verbatim
+        zero-copy while running ONLY Stage-2B (`FINAL_NORM` or `LM_HEAD.col_deq`) in ~30s!
     """
     if codec.runtime_v1_enabled():
         raise RuntimeError("Sovereign Qw4 PoC requires SCAR_ENABLE_V1=0 (libscar_qw4 was built with V1=1)!")
+    if stage2b_only and not enable_stage2b_head:
+        raise ValueError("--stage2b-only cannot be combined with --no-stage2b-head (fail-closed)!")
     if device is None:
         device = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
     t0 = time.perf_counter()
 
-    anchors_path = os.path.join(cache_dir, DISTILL_ANCHORS_FILE)
-    anchors = torch.load(anchors_path, map_location="cpu", weights_only=True)
-    ctx = build_lattice_gpu_ctx(codec, device)
+    anchors: Optional[Dict[str, Any]] = None
+    ctx: Optional[Dict[str, Any]] = None
+    if not stage2b_only:
+        anchors_path = os.path.join(cache_dir, DISTILL_ANCHORS_FILE)
+        anchors = torch.load(anchors_path, map_location="cpu", weights_only=True)
+        ctx = build_lattice_gpu_ctx(codec, device)
     pack_workers = max(2, min(6, os.cpu_count() or 4))
 
     with Qw4MmapViewCtx(codec, in_qw4, verify_crc=True) as mv:
@@ -900,21 +1062,29 @@ def run_stage2a_distill(
         K = int(hdr.moe_top_k)
         descs = mv.get_descs()
 
-        for k_name, expected in (("num_layers", L), ("d_model", D), ("num_experts", E), ("moe_top_k", K)):
-            got_v = int(anchors.get(k_name, -1))
-            if got_v != expected:
-                raise ValueError(f"Distill anchors metadata mismatch on '{k_name}': cache={got_v} vs qw4={expected}")
-        if len(anchors.get("x_mlp", ())) != L or len(anchors.get("y_mlp", ())) != L:
-            raise ValueError(f"Distill anchors x_mlp/y_mlp list length must equal num_layers={L}!")
-        val_starts = anchors.get("val_start_idx", None)
+        val_starts = None
+        if not stage2b_only:
+            assert anchors is not None
+            for k_name, expected in (("num_layers", L), ("d_model", D), ("num_experts", E), ("moe_top_k", K)):
+                got_v = int(anchors.get(k_name, -1))
+                if got_v != expected:
+                    raise ValueError(f"Distill anchors metadata mismatch on '{k_name}': cache={got_v} vs qw4={expected}")
+            if len(anchors.get("x_mlp", ())) != L or len(anchors.get("y_mlp", ())) != L:
+                raise ValueError(f"Distill anchors x_mlp/y_mlp list length must equal num_layers={L}!")
+            val_starts = anchors.get("val_start_idx", None)
         print(
-            f"[Stage 2A] Verified CRC32 & opened {in_qw4} ({mv.byte_len / (1024 ** 3):.2f} GiB) | "
-            f"L={L} D={D} V={V} E={E} K={K} | shared_absorb={enable_shared_absorb} stage2b_head={enable_stage2b_head}"
+            f"[Stage 2{'B-only' if stage2b_only else 'A'}] Verified CRC32 & opened {in_qw4} ({mv.byte_len / (1024 ** 3):.2f} GiB) | "
+            f"L={L} D={D} V={V} E={E} K={K} | shared_absorb={enable_shared_absorb and not stage2b_only} "
+            f"stage2b_head={enable_stage2b_head}"
         )
 
         final_norm_override: Optional[bytes] = None
+        lm_head_override: Optional[bytearray] = None
         if enable_stage2b_head:
-            final_norm_override, _ = _maybe_run_stage2b_final_norm(codec, mv, descs, in_qw4, cache_dir, D, V, device)
+            final_norm_override, lm_head_override, _ = _maybe_run_stage2b_final_norm(
+                codec, mv, descs, in_qw4, cache_dir, D, V, device,
+                teacher_lm_head_model=teacher_lm_head_model,
+            )
 
         moe_gate_by_layer = {int(d.layer_idx): d for d in descs if int(d.sub_id) == SCAR_QW4_SUB_MOE_GATE}
         shared_gate_by_layer = {int(d.layer_idx): d for d in descs if int(d.sub_id) == SCAR_QW4_SUB_MOE_SHARED_GATE}
@@ -939,7 +1109,8 @@ def run_stage2a_distill(
                             sub_id = int(td.sub_id)
                             kind = int(td.kind)
 
-                            if kind == SCAR_QW4_TKIND_LAYER_MOE_SLAB:
+                            if kind == SCAR_QW4_TKIND_LAYER_MOE_SLAB and not stage2b_only:
+                                assert anchors is not None and ctx is not None
                                 if sub_id != SCAR_QW4_SUB_MOE_SLAB or l_idx >= L:
                                     raise ValueError(
                                         f"Non-canonical LAYER_MOE_SLAB descriptor (layer={l_idx}, sub_id={sub_id}) — fail-closed!"
@@ -982,9 +1153,16 @@ def run_stage2a_distill(
                                 ))
                                 continue
 
+                            if l_idx == SCAR_QW4_ROOT_LAYER and sub_id == SCAR_QW4_SUB_LM_HEAD and lm_head_override is not None:
+                                pending_writes.append(write_pool.submit(
+                                    writer.append, l_idx, sub_id, kind, int(td.rows), int(td.cols),
+                                    lm_head_override, int(td.aux0), verify_inner=False,
+                                ))
+                                continue
+
                             pending_writes.append(write_pool.submit(
                                 writer.append, l_idx, sub_id, kind, int(td.rows), int(td.cols),
-                                mv.ptr_at(off, blen), int(td.aux0), blen,
+                                mv.ptr_at(off, blen), int(td.aux0), blen, verify_inner=(not stage2b_only),
                             ))
                         for wf in pending_writes:
                             wf.result()
@@ -994,12 +1172,12 @@ def run_stage2a_distill(
                             wf.cancel()
                         raise
 
-    if lattice_experts_seen == 0:
+    if not stage2b_only and lattice_experts_seen == 0:
         print("[Stage 2A] WARNING: 0 clean GPU-lattice routed experts were found in input file (all slabs copied verbatim).")
 
     info = codec.verify_qw4_file(out_qw4, verify_crc=True)
     print(
-        f"[Stage 2A] DONE in {(time.perf_counter() - t0) / 60.0:.2f} min | "
+        f"[Stage 2{'B-only' if stage2b_only else 'A'}] DONE in {(time.perf_counter() - t0) / 60.0:.2f} min | "
         f"refined_layers={refined_layers_total}/{L} | refined_experts={refined_experts_total} | "
         f"shared_absorbed={shared_absorbed_total}/{L} | "
         f"VERIFIED CRC32 OK -> {out_qw4} ({info['total_bytes'] / (1024 ** 3):.2f} GiB)"
@@ -1118,6 +1296,57 @@ def run_stage2a_self_test(lib_path: Optional[str] = None) -> None:
             finally:
                 fn_mv_chk.release()
             assert float(fn_out_t.abs().max().item()) > 1.0e-3, "Stage-2B did not update FINAL_NORM on shifted teacher!"
+
+        # Also verify Path B: no-FINAL_NORM checkpoint + SC2D_BLOB LM_HEAD.col_deq + --stage2b-only (0 B extra!)
+        no_fn_qw4 = os.path.join(td, "vitoria2b_nofn.qw4.scar")
+        with Qw4MmapViewCtx(codec, out_paths["vitoria2b-pure"], verify_crc=True) as mv_src:
+            sh = mv_src.hdr
+            with Qw4StreamWriterCtx(codec, no_fn_qw4, int(sh.flags), D, L, V, E, K, max_descriptors=4096) as wr_nf:
+                for td_i in mv_src.get_descs():
+                    if int(td_i.layer_idx) == SCAR_QW4_ROOT_LAYER and int(td_i.sub_id) == SCAR_QW4_SUB_FINAL_NORM:
+                        continue
+                    wr_nf.append(
+                        int(td_i.layer_idx), int(td_i.sub_id), int(td_i.kind),
+                        int(td_i.rows), int(td_i.cols),
+                        mv_src.ptr_at(int(td_i.byte_offset), int(td_i.byte_len)),
+                        int(td_i.aux0), int(td_i.byte_len), verify_inner=False,
+                    )
+        with Qw4MmapViewCtx(codec, no_fn_qw4, verify_crc=True) as mv_nf:
+            lm_td_nf = next(d for d in mv_nf.get_descs() if int(d.layer_idx) == SCAR_QW4_ROOT_LAYER and int(d.sub_id) == SCAR_QW4_SUB_LM_HEAD)
+            lm_mv_nf = mv_nf.memoryview_at(int(lm_td_nf.byte_offset), int(lm_td_nf.byte_len))
+            try:
+                arr_lm0, r_lm0, c_lm0 = codec.decode_sc2d(lm_mv_nf)
+                w_lm0 = torch.frombuffer(arr_lm0, dtype=torch.float32).reshape(r_lm0, c_lm0).clone()
+                del arr_lm0
+            finally:
+                lm_mv_nf.release()
+        h_nf = torch.sin(torch.arange(160 * D, dtype=torch.float32).reshape(160, D) * 0.13 + 0.2).to(torch.bfloat16)
+        g_shift = torch.linspace(0.92, 1.14, D, dtype=torch.float32)
+        pt_i_nf, pt_v_nf = extract_head_tsallis15_targets_gpu(
+            h_nf, (w_lm0 * g_shift.unsqueeze(0)).to(device=device, dtype=torch.bfloat16), w_fn_f32_opt=None, k_top=min(64, V), tok_chunk=64
+        )
+        nf_cache = os.path.join(td, "cache_nofn")
+        os.makedirs(nf_cache, exist_ok=True)
+        torch.save({
+            "h_final_stud": h_nf, "p_teach_idx": pt_i_nf, "p_teach_val": pt_v_nf,
+            "val_start_idx": 112, "primary_target": "vitoria2b-pure",
+            "has_final_norm": False, "d_model": D, "vocab_size": V,
+        }, os.path.join(nf_cache, FINAL_HEAD_TSALLIS15_FILE))
+        out_s2b_only = os.path.join(td, "vitoria2b_nofn_s2b.qw4.scar")
+        run_stage2a_distill(
+            codec, no_fn_qw4, out_s2b_only, nf_cache,
+            enable_shared_absorb=False, enable_stage2b_head=True, stage2b_only=True, device=device,
+        )
+        with Qw4MmapViewCtx(codec, out_s2b_only, verify_crc=True) as mv_nf_out:
+            lm_td_out = next(d for d in mv_nf_out.get_descs() if int(d.layer_idx) == SCAR_QW4_ROOT_LAYER and int(d.sub_id) == SCAR_QW4_SUB_LM_HEAD)
+            lm_mv_out = mv_nf_out.memoryview_at(int(lm_td_out.byte_offset), int(lm_td_out.byte_len))
+            try:
+                arr_lm1, r_lm1, c_lm1 = codec.decode_sc2d(lm_mv_out)
+                w_lm1 = torch.frombuffer(arr_lm1, dtype=torch.float32).reshape(r_lm1, c_lm1).clone()
+                del arr_lm1
+            finally:
+                lm_mv_out.release()
+            assert float((w_lm1 - w_lm0).abs().max().item()) > 1.0e-3, "Stage-2B did not update LM_HEAD.col_deq!"
 
         # Explicitly verify BOTH Wave-5 H-5D (r=0, sp=0 GPU LDLQ) AND legacy (r=8, sp=8 C11 fallback) in Pass 2B!
         w_sd_syn = wd_sh.to(device)
@@ -1300,7 +1529,11 @@ def main() -> None:
     ap.add_argument("--shared-absorb", action=argparse.BooleanOptionalAction, default=True,
                     help="Pass 2B FP64 thin-SVD GCV residual absorption into shared_expert.down_proj (default: enabled)")
     ap.add_argument("--stage2b-head", action=argparse.BooleanOptionalAction, default=True,
-                    help="Stage-2B strictly convex Tsallis-1.5 Fenchel-Young on FINAL_NORM [D] (default: enabled when head cache exists)")
+                    help="Stage-2B strictly convex Tsallis-1.5 Fenchel-Young on FINAL_NORM or LM_HEAD.col_deq [D] (default: enabled)")
+    ap.add_argument("--stage2b-only", action="store_true",
+                    help="Run ONLY Stage-2B (skipping layer_anchors_fp16.pt & copying all 40 MoE slabs verbatim zero-copy)")
+    ap.add_argument("--teacher-lm-head-model", default="",
+                    help="Optional HF model ID or local dir to recompute Stage-2B p_teach from h_final_stud x lm_head.weight (no RMSNorm)")
     ap.add_argument("--lib-path", default=None)
     args = ap.parse_args()
 
@@ -1316,6 +1549,8 @@ def main() -> None:
     codec = ScarCodecLib(args.lib_path)
     if codec.runtime_v1_enabled():
         raise RuntimeError("Sovereign Qw4 PoC requires SCAR_ENABLE_V1=0 (libscar_qw4 was built with V1=1)!")
+    if args.stage2b_only and not args.stage2b_head:
+        raise ValueError("--stage2b-only cannot be combined with --no-stage2b-head (fail-closed)!")
 
     if args.drive_dir:
         verify_drive_mount(args.drive_dir, tag="Stage 2A")
@@ -1335,6 +1570,8 @@ def main() -> None:
         ridge_scales=args.ridge_scales,
         enable_shared_absorb=args.shared_absorb,
         enable_stage2b_head=args.stage2b_head,
+        stage2b_only=args.stage2b_only,
+        teacher_lm_head_model=args.teacher_lm_head_model,
         device=dev,
     )
     if args.drive_dir:
