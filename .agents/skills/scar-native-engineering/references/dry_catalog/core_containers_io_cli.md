@@ -1,6 +1,6 @@
 # Catálogo DRY — Core — Containers `mmap`/Lei 1, `.uscar v2`, `.stel`, I/O Atômico `O_EXCL`, `scar_cli_args.h` & `scar_test_common.h`
 
-> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `CORE5`** · **`237` Estado 1 + `16` Estado 2 = `253` símbolos (`0` Estado 3)**
+> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `CORE5`** · **`238` Estado 1 + `16` Estado 2 = `254` símbolos (`0` Estado 3)**
 
 ### Estado 1 — Canônico Compartilhado (`>= 2` usos ativos)
 
@@ -212,6 +212,7 @@
 | `scar_test_err_within_f64` | `native/tests/core/scar_test_common.h` | Tests (C11/ObjC++/CUDA) | Predicado `NaN`-safe `scar_isfinite_f64(val) && scar_isfinite_f64(tol) && val <= tol` |
 | `scar_test_find_cli_bin` | `native/tests/core/scar_test_common.h` | Tests (C11/ObjC++/CUDA) | Resolvedor único `access(X_OK)` de binários CLI em `build/`, `build_san/` e CMake |
 | `scar_test_cli_rejected_cleanly` | `native/tests/core/scar_test_common.h` | Tests (C11/ObjC++/CUDA) | Predicado `WIFEXITED && 0 < WEXITSTATUS < 126` para rejeição CLI sem crash/127 |
+| `scar_test_v1_delta_mode` | `native/tests/core/scar_test_common.h` | Tests (C11/ObjC++/CUDA) | Seletor fail-closed `SCAR_TEST_V1_DELTA=1` (estritamente sob `SCAR_ENABLE_V1==1` compile+runtime; `-1` em `V1=0` ou inválido) |
 | `scar_test_cos_f32` | `native/tests/core/scar_test_common.h` | Tests (C11/ObjC++/CUDA) | Cosseno FP32 delegando a `scar_cosine_similarity_f32_f64` |
 | `scar_test_v9_has_lid` | `native/tests/core/scar_test_common.h` | Tests (C11/ObjC++/CUDA) | Predicado de presença de `layer_id` delegando a `scar_sfield_v9_find_desc` |
 | `scar_test_reseal_v9_hdr_payload_only` | `native/tests/core/scar_test_common.h` | Tests (C11/ObjC++/CUDA) | Resselo de `payload_crc32` + `hdr_crc32` em `.sfield.scar v10 (SCARFD10)` (preserva `tensor_crc32`) |

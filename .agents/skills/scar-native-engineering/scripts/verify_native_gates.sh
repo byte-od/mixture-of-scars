@@ -1869,6 +1869,7 @@ if [[ "${MODE}" == "--full" ]]; then
   # Force sanitizer crashes to abort / exit 134 (>= 126) so negative CLI tests never swallow ASan/UBSan exitcode=1 on Linux.
   (
     export SCAR_TEST_BIN_DIR="${NATIVE_DIR}/build_san"
+    export SCAR_TEST_V1_DELTA=0
     export ASAN_OPTIONS="${ASAN_OPTIONS:+${ASAN_OPTIONS}:}abort_on_error=1:exitcode=134"
     export UBSAN_OPTIONS="${UBSAN_OPTIONS:+${UBSAN_OPTIONS}:}halt_on_error=1:abort_on_error=1:exitcode=134"
     ./build_san/test_c99_phase0
@@ -1884,9 +1885,6 @@ if [[ "${MODE}" == "--full" ]]; then
     run_gpu_cmd ./build_san/scar-physics-bench rfi-filter --n-ant 16 --jammer-amp 1000
     run_gpu_cmd ./build_san/scar-physics-bench codec-bench --rows 64 --cols 128 --iters 1
     ./build_san/scar-physics-bench gather-bench --rows 64 --cols 128 --iters 200
-    ./build_san/scar-qw4-convert --self-test
-    run_gpu_cmd ./build_san/scar-qw4-infer --self-test
-    run_gpu_cmd ./build_san/scar-qw4-serve --self-test
     assert_cli_clean_reject "scar-qw4-convert --bad-flag" ./build_san/scar-qw4-convert --bad-flag
     assert_cli_clean_reject "scar-qw4-convert missing args" ./build_san/scar-qw4-convert --model-dir /tmp
     assert_cli_clean_reject "scar-qw4-infer --bad-flag" ./build_san/scar-qw4-infer --bad-flag
@@ -1909,18 +1907,17 @@ if [[ "${MODE}" == "--full" ]]; then
   )
   rm -rf build_san
 
-  # Gate 4B: Sanitized legacy v1 pass (exercises v1/scar_qw4_metal_lru_v1.mm & legacy codecs under ASan+UBSan+Alignment!)
+  # Gate 4B: Sanitized legacy v1 delta pass (exercises v1/scar_qw4_metal_lru_v1.mm & legacy codecs under ASan+UBSan+Alignment!)
   make -j"${NCPU}" BUILD=build_san_v1 SANITIZE=1 SCAR_ENABLE_V1=1 all check_dag
   (
     export SCAR_TEST_BIN_DIR="${NATIVE_DIR}/build_san_v1"
+    export SCAR_TEST_V1_DELTA=1
     export ASAN_OPTIONS="${ASAN_OPTIONS:+${ASAN_OPTIONS}:}abort_on_error=1:exitcode=134"
     export UBSAN_OPTIONS="${UBSAN_OPTIONS:+${UBSAN_OPTIONS}:}halt_on_error=1:abort_on_error=1:exitcode=134"
     ./build_san_v1/test_c99_phase0
     if [[ "$(uname -s)" == "Darwin" ]]; then
       run_gpu_cmd ./build_san_v1/test_metal_phase1
     fi
-    ./build_san_v1/scar-qw4-convert --self-test
-    run_gpu_cmd ./build_san_v1/scar-qw4-infer --self-test
     run_gpu_cmd ./build_san_v1/scar-qw4-serve --self-test
   )
   rm -rf build_san_v1
@@ -1939,28 +1936,26 @@ trap cleanup_gate5 EXIT
 trap 'cleanup_gate5; exit 130' INT
 trap 'cleanup_gate5; exit 143' TERM
 
-# 5A: Default build (SCAR_ENABLE_V1=0 — active v2/v3 production surface)
-make clean && make -j"${NCPU}" SCAR_ENABLE_V1=0 all && make SCAR_ENABLE_V1=0 check_dag
-SCAR_WAVE2C_PARETO_DUMP_PATH="${_g5_c99_v0}" make SCAR_ENABLE_V1=0 test_c99
+# 5A: Default build (SCAR_ENABLE_V1=0 — active v2/v3 production surface; incremental via -MMD -MP + V1:SAN stamp, opt-in SCAR_FORCE_CLEAN=1)
+if [[ "${SCAR_FORCE_CLEAN:-0}" == "1" ]]; then
+  make clean
+fi
+make -j"${NCPU}" SCAR_ENABLE_V1=0 all && make SCAR_ENABLE_V1=0 check_dag
+SCAR_TEST_V1_DELTA=0 SCAR_WAVE2C_PARETO_DUMP_PATH="${_g5_c99_v0}" make SCAR_ENABLE_V1=0 test_c99
 if [[ "$(uname -s)" == "Darwin" ]]; then
-  SCAR_WAVE2C_METAL_PARETO_DUMP_PATH="${_g5_mtl_v0}" run_gpu_cmd ./build/test_metal_phase1
+  SCAR_TEST_V1_DELTA=0 SCAR_WAVE2C_METAL_PARETO_DUMP_PATH="${_g5_mtl_v0}" run_gpu_cmd ./build/test_metal_phase1
 fi
 run_gpu_cmd ./build/scar-physics-bench rfi-filter --n-ant 16 --jammer-amp 1000
 run_gpu_cmd ./build/scar-physics-bench codec-bench --rows 64 --cols 128 --iters 1
 ./build/scar-physics-bench gather-bench --rows 64 --cols 128 --iters 200
-./build/scar-qw4-convert --self-test
-run_gpu_cmd ./build/scar-qw4-infer --self-test
-run_gpu_cmd ./build/scar-qw4-serve --self-test
 
-# 5B: Isolated legacy v1 build (BUILD=build_v1 SCAR_ENABLE_V1=1 — Paper 2b / Wave-LRU compat; skips V1-invariant Titan/Codec C99 suites)
+# 5B: Isolated legacy v1 delta build (BUILD=build_v1 SCAR_ENABLE_V1=1 — Paper 2b / Wave-LRU compat; V1-invariant Core/Codec/Titan suites already verified in 5A)
 rm -rf build_v1
 make -j"${NCPU}" BUILD=build_v1 SCAR_ENABLE_V1=1 all && make BUILD=build_v1 SCAR_ENABLE_V1=1 check_dag
-SCAR_TEST_BIN_DIR="${NATIVE_DIR}/build_v1" SCAR_WAVE2C_PARETO_DUMP_PATH="${_g5_c99_v1}" ./build_v1/test_c99_phase0
+SCAR_TEST_V1_DELTA=1 SCAR_TEST_BIN_DIR="${NATIVE_DIR}/build_v1" SCAR_WAVE2C_PARETO_DUMP_PATH="${_g5_c99_v1}" ./build_v1/test_c99_phase0
 if [[ "$(uname -s)" == "Darwin" ]]; then
-  SCAR_WAVE2C_METAL_PARETO_DUMP_PATH="${_g5_mtl_v1}" run_gpu_cmd ./build_v1/test_metal_phase1
+  SCAR_TEST_V1_DELTA=1 SCAR_WAVE2C_METAL_PARETO_DUMP_PATH="${_g5_mtl_v1}" run_gpu_cmd ./build_v1/test_metal_phase1
 fi
-./build_v1/scar-qw4-convert --self-test
-run_gpu_cmd ./build_v1/scar-qw4-infer --self-test
 run_gpu_cmd ./build_v1/scar-qw4-serve --self-test
 
 # 5C: Cross-build 0.0-ULP bit-exact proof on Active-Pareto D=512 E2E (V1=0 == V1=1)

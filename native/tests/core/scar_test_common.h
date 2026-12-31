@@ -128,6 +128,24 @@ static inline int scar_test_cli_rejected_cleanly(int sys_rc) {
 #endif
 }
 
+/* Wave D1 fail-closed V1-delta test selector (Gate 4B/5B in verify_native_gates.sh):
+ *   returns  0 when SCAR_TEST_V1_DELTA is unset, empty, or "0" (run 100% full suite);
+ *   returns  1 strictly when SCAR_TEST_V1_DELTA=="1" AND both compile/runtime SCAR_ENABLE_V1==1;
+ *   returns -1 (fail-closed) when "1" is requested on a V1=0 build or on any invalid value. */
+static inline int scar_test_v1_delta_mode(void) {
+    const char* v = getenv("SCAR_TEST_V1_DELTA");
+    if (v == NULL || v[0] == '\0' || (v[0] == '0' && v[1] == '\0')) {
+        return 0;
+    }
+    if (v[0] == '1' && v[1] == '\0') {
+        if (scar_core_v1_enabled() == 1 && scar_runtime_v1_enabled() == 1) {
+            return 1;
+        }
+        return -1;
+    }
+    return -1;
+}
+
 static inline float scar_test_cos_f32(const float* a, const float* b, size_t n) {
     return (float)scar_cosine_similarity_f32_f64(a, b, n);
 }

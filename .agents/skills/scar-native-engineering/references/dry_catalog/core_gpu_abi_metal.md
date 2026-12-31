@@ -1,6 +1,6 @@
 # Catálogo DRY — Core — `scar_gpu_abi_structs.inc`, `scar_metal_loader.h` & `scar_metal_common.metal.inc`
 
-> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `CORE6`** · **`90` Estado 1 + `4` Estado 2 = `94` símbolos (`0` Estado 3)**
+> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `CORE6`** · **`91` Estado 1 + `4` Estado 2 = `95` símbolos (`0` Estado 3)**
 
 ### Estado 1 — Canônico Compartilhado (`>= 2` usos ativos)
 
@@ -44,6 +44,7 @@
 | `ScarGpuObliqueProjParams` | `native/include/core/scar_gpu_abi_structs.inc` | All | ABI projetor oblíquo `Behrens–Scharf` em GPU (`16B`) |
 | `ScarGpuBlockGemvParams` | `native/include/core/scar_gpu_abi_structs.inc` | All | ABI `64B` Block-GEMV estendido `SC2DSCAR v2` |
 | `scar_metal_load_library_domain` | `native/src/core/metal/scar_metal_loader.h` | ObjC++ | Carregador AOT `.metallib` único por domínio com fallback JIT `MTLMathModeSafe` |
+| `scar_metal_has_loader_env_override` | `native/src/core/metal/scar_metal_loader.h` | ObjC++ | Predicado único de overrides env do loader Metal (`FORCE_JIT`/`FORCE_EMBEDDED`/`METALLIB_PATH`/`SHADER_PATH`/`LOG_LOAD`) para bypass de contexto compartilhado |
 | `scar_metal_lib_has_required_fns` | `native/src/core/metal/scar_metal_loader.h` | ObjC++ | Validador de funções obrigatórias em `MTLLibrary` (AOT e JIT) |
 | `scar_metal_expand_jit_includes` | `native/src/core/metal/scar_metal_loader.h` | ObjC++ | Expansor `once-per-TU` comment-aware de `#include "*.inc"` para MSL JIT |
 | `scar_metal_probe_device_available` | `native/src/core/metal/scar_metal_loader.h` | `Metal` | Sonda única `MTLCreateSystemDefaultDevice` + `newCommandQueue` compartilhada pelos 3 dylibs Metal |

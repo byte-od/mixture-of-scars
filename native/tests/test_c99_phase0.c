@@ -18060,21 +18060,19 @@ typedef struct {
     const ScarEngramView*   ref_view;
     uint32_t                dim;
     uint64_t                n_rows;
-    volatile int            failed;
+    int                     failed;
 } Gate40EngramMtCtx;
 
-static void gate40_engram_mt_worker(size_t start, size_t end, void* raw_ctx) {
+static void gate40_engram_mt_worker(size_t chunk_idx, size_t total_chunks, void* raw_ctx) {
+    (void)total_chunks;
     Gate40EngramMtCtx* ctx = (Gate40EngramMtCtx*)raw_ctx;
+    if (__atomic_load_n(&ctx->failed, __ATOMIC_RELAXED) != 0) return;
     float r_got[128], r_ref[128];
-    for (size_t q = start; q < end; ++q) {
-        if (ctx->failed) return;
-        uint64_t ridx = (scar_core_splitmix64((uint64_t)q * 0x9E3779B97F4A7C15ULL + 17ULL)) % ctx->n_rows;
-        if (scar_engram_reader_decode_row_o1_f32(ctx->reader, ridx, r_got) != 0 ||
-            scar_engram_decode_row_o1_f32(ctx->ref_view, ridx, r_ref) != 0 ||
-            memcmp(r_got, r_ref, (size_t)ctx->dim * sizeof(float)) != 0) {
-            ctx->failed = 1;
-            return;
-        }
+    uint64_t ridx = (scar_core_splitmix64((uint64_t)chunk_idx * 0x9E3779B97F4A7C15ULL + 17ULL)) % ctx->n_rows;
+    if (scar_engram_reader_decode_row_o1_f32(ctx->reader, ridx, r_got) != 0 ||
+        scar_engram_decode_row_o1_f32(ctx->ref_view, ridx, r_ref) != 0 ||
+        memcmp(r_got, r_ref, (size_t)ctx->dim * sizeof(float)) != 0) {
+        __atomic_store_n(&ctx->failed, 1, __ATOMIC_RELAXED);
     }
 }
 
@@ -21860,6 +21858,28 @@ static int test_gate52_wave2c_v1_v2_v3_boundary_and_active_pareto_e2e(void) {
         scar_qw4_cpu_close(e_seq);
     }
 
+    /* Wave D1 fail-closed contract for scar_test_v1_delta_mode() (safe save/restore via local buffer) */
+    {
+        char prev_delta[64];
+        int  had_delta = 0;
+        const char* cur_delta = getenv("SCAR_TEST_V1_DELTA");
+        if (cur_delta != NULL) {
+            had_delta = 1;
+            snprintf(prev_delta, sizeof(prev_delta), "%s", cur_delta);
+        }
+        (void)unsetenv("SCAR_TEST_V1_DELTA");
+        CHECK_TRUE(scar_test_v1_delta_mode() == 0, "Gate 52d: unset SCAR_TEST_V1_DELTA -> 0");
+        CHECK_TRUE(setenv("SCAR_TEST_V1_DELTA", "0", 1) == 0 && scar_test_v1_delta_mode() == 0,
+                   "Gate 52d: SCAR_TEST_V1_DELTA=0 -> 0");
+        CHECK_TRUE(setenv("SCAR_TEST_V1_DELTA", "10", 1) == 0 && scar_test_v1_delta_mode() == -1,
+                   "Gate 52d: invalid SCAR_TEST_V1_DELTA='10' -> fail-closed -1");
+        CHECK_TRUE(setenv("SCAR_TEST_V1_DELTA", "1", 1) == 0 &&
+                   scar_test_v1_delta_mode() == (SCAR_ENABLE_V1 ? 1 : -1),
+                   "Gate 52d: SCAR_TEST_V1_DELTA=1 strictly requires V1=1 (fail-closed -1 on V1=0)");
+        if (had_delta) (void)setenv("SCAR_TEST_V1_DELTA", prev_delta, 1);
+        else           (void)unsetenv("SCAR_TEST_V1_DELTA");
+    }
+
     (void)unlink(p_v1); (void)unlink(p_v3); (void)unlink(p_u3);
     printf("[PASS] Gate 52: Wave 2C v1/v2/v3 Edge-Dispatch Boundary (SCAR_ENABLE_V1=%d) & Active-Pareto D=512 E2E\n", SCAR_ENABLE_V1);
     return 0;
@@ -22905,6 +22925,26 @@ static int test_gate55_wave_u1_ux_bpe_cache_spec_and_2e_i64(void) {
 }
 
 int main(void) {
+    const int v1_delta = scar_test_v1_delta_mode();
+    if (v1_delta < 0) {
+        fprintf(stderr, "[FAIL] Invalid SCAR_TEST_V1_DELTA setting for SCAR_ENABLE_V1=%d build.\n", SCAR_ENABLE_V1);
+        return 1;
+    }
+    if (v1_delta == 1) {
+        printf("=== Sovereign Native C99/C11 V1-Delta Verification Suite (10/55 V1-Affected PoC Gates) ===\n");
+        if (test_gate28_marco2_qw4_streaming_and_cli() != 0) return 1;
+        if (test_gate29_marco3_qw4_c99_engine_and_cli() != 0) return 1;
+        if (test_gate42_wave2l1_moe_lru_budget_s3fifo_and_4k_dma_dry() != 0) return 1;
+        if (test_gate47_apex_twisted_e8_and_coupled2_int4_scar() != 0) return 1;
+        if (test_gate48_wave_u1_tsallis_active_set_twisted_fixes_and_tile512() != 0) return 1;
+        if (test_gate49_wave_u2a_full_zc_and_hc_int4() != 0) return 1;
+        if (test_gate50_wave_u2b_joint_race4_and_e8h() != 0) return 1;
+        if (test_gate51_wave_u2c1_e8h_14b_pure() != 0) return 1;
+        if (test_gate52_wave2c_v1_v2_v3_boundary_and_active_pareto_e2e() != 0) return 1;
+        if (test_gate55_wave_u1_ux_bpe_cache_spec_and_2e_i64() != 0) return 1;
+        printf("=== ALL 10 V1-DELTA SOVEREIGN C99 POC GATES PASSED 100%% ===\n");
+        return 0;
+    }
     printf("=== Sovereign Native C99/C11 Phase 0 & Phase 4 Verification Suite ===\n");
     if (test_gate1_math_2e_and_tsallis() != 0) return 1;
     if (test_gate2_simd_e8_gemm_and_gather() != 0) return 1;

@@ -239,6 +239,21 @@ static inline int scar_metal_expand_jit_includes(
     return 0;
 }
 
+/* Single-source check: true when any runtime Metal library-loader env override is active
+ * (shared contexts MUST bypass cached AOT MTLLibrary/PSOs so dynamic JIT/path overrides work). */
+static inline int scar_metal_has_loader_env_override(void) {
+    const char* v_jit = getenv("SCAR_METAL_FORCE_JIT");
+    const char* v_emb = getenv("SCAR_METAL_FORCE_EMBEDDED");
+    const char* v_lib = getenv("SCAR_METALLIB_PATH");
+    const char* v_src = getenv("SCAR_METAL_SHADER_PATH");
+    const char* v_log = getenv("SCAR_METAL_LOG_LOAD");
+    return ((v_jit != nullptr && v_jit[0] == '1') ||
+            (v_emb != nullptr && v_emb[0] == '1') ||
+            (v_lib != nullptr && v_lib[0] != '\0') ||
+            (v_src != nullptr && v_src[0] != '\0') ||
+            (v_log != nullptr && v_log[0] == '1')) ? 1 : 0;
+}
+
 static inline id<MTLLibrary> scar_metal_load_library_domain(
     id<MTLDevice> device,
     const void* anchor_sym,

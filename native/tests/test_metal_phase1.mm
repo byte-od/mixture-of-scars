@@ -182,7 +182,13 @@ static double cosine_similarity_ns_f32(
 
 int main(void) {
     @autoreleasepool {
-        printf("=== [Phase 1] Sovereign Apple Metal Zero-Copy Crystal-Only Test Suite ===\n");
+        const int v1_delta = scar_test_v1_delta_mode();
+        if (v1_delta < 0) {
+            fprintf(stderr, "FAIL: Invalid SCAR_TEST_V1_DELTA setting for SCAR_ENABLE_V1=%d build.\n", SCAR_ENABLE_V1);
+            return 1;
+        }
+        printf("=== [Phase 1] Sovereign Apple Metal Zero-Copy Crystal-Only Test Suite%s ===\n",
+               v1_delta ? " (V1-Delta PoC Mode)" : "");
 
         id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
         if (dev == nil || !scar_metal_is_available()) {
@@ -195,9 +201,10 @@ int main(void) {
         }
         printf("[Metal] Device: %s (page_size=%d bytes)\n", [[dev name] UTF8String], getpagesize());
 
+        pid_t pid = getpid();
+        if (!v1_delta) {
         char sfield_path[512];
         char uscar_path[512];
-        pid_t pid = getpid();
         (void)scar_fmt_tmp_path(sfield_path, sizeof(sfield_path), "scar_phase1_test_%d.sfield.scar", (int)pid);
         (void)scar_fmt_tmp_path(uscar_path, sizeof(uscar_path), "scar_phase1_test_%d.uscar",       (int)pid);
 
@@ -864,8 +871,10 @@ int main(void) {
                 return 23;
             }
 
-            const uint32_t B2k = 2u;
-            const uint32_t T2k = 16u;
+            const uint32_t B2k   = 2u;
+            const uint32_t T2k   = 16u;
+            const uint32_t T2k_s = 4u;
+            const size_t   n_log_s = (size_t)B2k * T2k_s * 256u;
             ScarBusStateO1 c2k_st = {}, m2k_st = {};
             if (scar_cpu_bus_state_init(c2k_eng, B2k, &c2k_st) != 0 ||
                 scar_metal_bus_state_init(m2k_eng, B2k, &m2k_st) != 0) {
@@ -879,9 +888,13 @@ int main(void) {
             }
 
             std::vector<uint8_t> seq2k((size_t)B2k * T2k);
+            std::vector<uint8_t> seq2k_s((size_t)B2k * T2k_s);
             for (uint32_t b = 0; b < B2k; ++b) {
                 for (uint32_t t = 0; t < T2k; ++t) {
                     seq2k[(size_t)b * T2k + t] = (uint8_t)natural_phrase[(t + b * 7u) % phrase_len];
+                }
+                for (uint32_t t = 0; t < T2k_s; ++t) {
+                    seq2k_s[(size_t)b * T2k_s + t] = (uint8_t)natural_phrase[(t + b * 7u + 3u) % phrase_len];
                 }
             }
             std::vector<float> c2k_log((size_t)B2k * T2k * 256u), m2k_log((size_t)B2k * T2k * 256u);
@@ -897,11 +910,11 @@ int main(void) {
 
             /* Streaming chunk 2: persistent k_prev_state (has_prev==1, 1-hop roll64 at d_key=2048, B=2) */
             uint32_t c2k_p2 = 0u, m2k_p2 = 0u;
-            int rc_c2k2 = scar_cpu_forward_sequence(c2k_eng, &c2k_st, seq2k.data(), B2k, T2k,
+            int rc_c2k2 = scar_cpu_forward_sequence(c2k_eng, &c2k_st, seq2k_s.data(), B2k, T2k_s,
                                                     c2k_log.data(), c2k_prb.data(), c2k_act.data(), &c2k_p2);
-            int rc_m2k2 = scar_metal_forward_sequence(m2k_eng, &m2k_st, seq2k.data(), B2k, T2k,
+            int rc_m2k2 = scar_metal_forward_sequence(m2k_eng, &m2k_st, seq2k_s.data(), B2k, T2k_s,
                                                       m2k_log.data(), m2k_prb.data(), m2k_act.data(), &m2k_p2);
-            double cos2k_b = scar_test_cos_strict_f64(c2k_log.data(), m2k_log.data(), c2k_log.size());
+            double cos2k_b = scar_test_cos_strict_f64(c2k_log.data(), m2k_log.data(), n_log_s);
 
             /* Chunk 3: b=0 amax>2 extreme (1e30+NAN+±4); b=1 super-unit amax<=2 (1.5f -> n2=4608 > 4.0) */
             for (uint32_t c = 0u; c < cfg2k.d_key; ++c) {
@@ -915,11 +928,11 @@ int main(void) {
             c2k_st.has_prev_key[0] = 1u; c2k_st.has_prev_key[1] = 1u;
             m2k_st.has_prev_key[0] = 1u; m2k_st.has_prev_key[1] = 1u;
             uint32_t c2k_p3 = 0u, m2k_p3 = 0u;
-            int rc_c2k3 = scar_cpu_forward_sequence(c2k_eng, &c2k_st, seq2k.data(), B2k, T2k,
+            int rc_c2k3 = scar_cpu_forward_sequence(c2k_eng, &c2k_st, seq2k_s.data(), B2k, T2k_s,
                                                     c2k_log.data(), c2k_prb.data(), c2k_act.data(), &c2k_p3);
-            int rc_m2k3 = scar_metal_forward_sequence(m2k_eng, &m2k_st, seq2k.data(), B2k, T2k,
+            int rc_m2k3 = scar_metal_forward_sequence(m2k_eng, &m2k_st, seq2k_s.data(), B2k, T2k_s,
                                                       m2k_log.data(), m2k_prb.data(), m2k_act.data(), &m2k_p3);
-            double cos2k_c = scar_test_cos_strict_f64(c2k_log.data(), m2k_log.data(), c2k_log.size());
+            double cos2k_c = scar_test_cos_strict_f64(c2k_log.data(), m2k_log.data(), n_log_s);
 
             /* Chunk 4: b=0 NAN + 1.0f (amax<=2, non-finite); b=1 pure 1e-42f subnormals (finite n2<=4) */
             for (uint32_t c = 0u; c < cfg2k.d_key; ++c) {
@@ -931,11 +944,11 @@ int main(void) {
                 m2k_st.k_prev[(size_t)cfg2k.d_key + c] = v1;
             }
             uint32_t c2k_p4 = 0u, m2k_p4 = 0u;
-            int rc_c2k4 = scar_cpu_forward_sequence(c2k_eng, &c2k_st, seq2k.data(), B2k, T2k,
+            int rc_c2k4 = scar_cpu_forward_sequence(c2k_eng, &c2k_st, seq2k_s.data(), B2k, T2k_s,
                                                     c2k_log.data(), c2k_prb.data(), c2k_act.data(), &c2k_p4);
-            int rc_m2k4 = scar_metal_forward_sequence(m2k_eng, &m2k_st, seq2k.data(), B2k, T2k,
+            int rc_m2k4 = scar_metal_forward_sequence(m2k_eng, &m2k_st, seq2k_s.data(), B2k, T2k_s,
                                                       m2k_log.data(), m2k_prb.data(), m2k_act.data(), &m2k_p4);
-            double cos2k_d = scar_test_cos_strict_f64(c2k_log.data(), m2k_log.data(), c2k_log.size());
+            double cos2k_d = scar_test_cos_strict_f64(c2k_log.data(), m2k_log.data(), n_log_s);
 
             size_t alloc2k = scar_metal_allocated_bytes(m2k_eng);
             double cos2k = std::min(std::min(cos2k_a, cos2k_b), std::min(cos2k_c, cos2k_d));
@@ -973,6 +986,7 @@ int main(void) {
             if (rc_c2k != 0 || rc_m2k != 0 || rc_c2k2 != 0 || rc_m2k2 != 0 ||
                 rc_c2k3 != 0 || rc_m2k3 != 0 || rc_c2k4 != 0 || rc_m2k4 != 0 ||
                 cos2k <= 0.99999 || cos_kp <= 0.99999 || c2k_p < 4u ||
+                c2k_p2 < B2k || c2k_p3 < B2k || c2k_p4 < B2k ||
                 m2k_p != c2k_p || m2k_p2 != c2k_p2 || m2k_p3 != c2k_p3 || m2k_p4 != c2k_p4 ||
                 !kp_fin_ok || rc_over_build != 0 || rc_over_load != -8 ||
                 alloc2k >= (1536ULL * 1024ULL * 1024ULL)) {
@@ -2939,6 +2953,7 @@ int main(void) {
                 }
 
                 setenv("SCAR_METAL_FORCE_JIT", "1", 1);
+                if (!scar_metal_has_loader_env_override()) ok_15a = false;
                 ScarCpuEngine* ec53 = nullptr;
                 ScarMetalEngine* em53 = nullptr;
                 int rc_c53 = scar_cpu_engine_load_mmap(f_r53_prm.path, nullptr, &ec53);
@@ -2975,6 +2990,13 @@ int main(void) {
                     }
                 }
                 unsetenv("SCAR_METAL_FORCE_JIT");
+                if (scar_metal_has_loader_env_override() != 0 &&
+                    getenv("SCAR_METAL_FORCE_EMBEDDED") == nullptr &&
+                    getenv("SCAR_METALLIB_PATH") == nullptr &&
+                    getenv("SCAR_METAL_SHADER_PATH") == nullptr &&
+                    getenv("SCAR_METAL_LOG_LOAD") == nullptr) {
+                    ok_15a = false;
+                }
                 if (rc_c53 != 0 || rc_m53 != 0 || ec53 == nullptr || em53 == nullptr) {
                     ok_15a = false;
                 } else {
@@ -5448,6 +5470,12 @@ int main(void) {
                 return 65;
             }
         }
+
+        scar_metal_engine_free(m_eng);
+        scar_cpu_engine_free(c_eng);
+        unlink(sfield_path);
+        unlink(uscar_path);
+        } /* end if (!v1_delta) — Titan Gates 1..26 (100% V1-invariant) */
 
         /* =====================================================================
          * Gate 27: Marco 3 Route 1 Qwen4-35B-SCache Apple Metal Zero-Copy Parity:
@@ -22776,18 +22804,11 @@ int main(void) {
                    max_rel_27a, min_cos_27b, win_cnt_27b, ok_27a ? 1 : 0, ok_27b ? 1 : 0, ok_27c ? 1 : 0);
             if (!(ok_27a && ok_27b && ok_27c)) {
                 fprintf(stderr, "FAIL: Gate 27 Marco 3 Qwen4-SCache Metal Zero-Copy verification failed!\n");
-                scar_metal_engine_free(m_eng); scar_cpu_engine_free(c_eng);
-                unlink(sfield_path); unlink(uscar_path);
                 return 66;
             }
         }
 
-        scar_metal_engine_free(m_eng);
-        scar_cpu_engine_free(c_eng);
-        unlink(sfield_path);
-        unlink(uscar_path);
-
-        printf("=== ALL PHASE 1 METAL GATES PASSED ===\n");
+        printf("=== ALL PHASE 1 METAL GATES PASSED%s ===\n", v1_delta ? " (V1-DELTA POC)" : "");
         return 0;
     }
 }

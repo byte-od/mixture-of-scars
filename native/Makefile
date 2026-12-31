@@ -19,6 +19,11 @@ BUILD          ?= build
 SANITIZE       ?= 0
 SCAR_ENABLE_V1 ?= 0
 
+ifneq ($(SANITIZE),0)
+ifneq ($(SANITIZE),1)
+$(error SANITIZE must be 0 or 1 (got '$(SANITIZE)'))
+endif
+endif
 ifneq ($(SCAR_ENABLE_V1),0)
 ifneq ($(SCAR_ENABLE_V1),1)
 $(error SCAR_ENABLE_V1 must be 0 or 1 (got '$(SCAR_ENABLE_V1)'))
@@ -116,8 +121,9 @@ CUDA_CORE_HDRS := $(wildcard include/core/*.h include/core/*.inc) src/core/cuda/
 CUDA_SCI_HDRS  := $(CUDA_CORE_HDRS) $(wildcard include/codec/*.h)
 CUDA_QW4_HDRS  := $(CUDA_SCI_HDRS) $(wildcard include/ai/poc/*.h include/ai/poc/*.inc)
 
-OBJ_DIR       := $(BUILD)/obj_v$(SCAR_ENABLE_V1)
+OBJ_DIR       := $(BUILD)/obj_v$(SCAR_ENABLE_V1)_s$(SANITIZE)
 V1_STAMP      := $(BUILD)/.scar_v1_mode
+_BUILD_MODE   := $(SCAR_ENABLE_V1):$(SANITIZE)
 _V1_PREV      := $(shell cat "$(V1_STAMP)" 2>/dev/null)
 .PHONY: _scar_v1_force _scar_clean_force
 _scar_v1_force:
@@ -129,17 +135,17 @@ ifneq (,$(filter-out clean,$(MAKECMDGOALS)))
 _CLEAN_DEP    := _scar_clean_force
 endif
 endif
-ifneq ($(_V1_PREV),$(SCAR_ENABLE_V1))
+ifneq ($(_V1_PREV),$(_BUILD_MODE))
 $(V1_STAMP): _scar_v1_force $(_CLEAN_DEP) | $(BUILD)
 else
 $(V1_STAMP): $(_CLEAN_DEP) | $(BUILD)
 endif
 	@mkdir -p "$(BUILD)"
-	@if [ ! -f "$@" ] || [ "$$(cat "$@" 2>/dev/null)" != "$(SCAR_ENABLE_V1)" ]; then \
+	@if [ ! -f "$@" ] || [ "$$(cat "$@" 2>/dev/null)" != "$(_BUILD_MODE)" ]; then \
 		rm -f "$(BUILD)"/*.dylib "$(BUILD)"/*.so \
 		      "$(BUILD)"/scar-cli "$(BUILD)"/scar_lean* "$(BUILD)"/scar_expand_isometric \
 		      "$(BUILD)"/scar-physics-bench* "$(BUILD)"/scar-qw4-* "$(BUILD)"/test_*; \
-		printf '%s\n' "$(SCAR_ENABLE_V1)" > "$@.tmp.$$$$" && mv -f "$@.tmp.$$$$" "$@"; \
+		printf '%s\n' "$(_BUILD_MODE)" > "$@.tmp.$$$$" && mv -f "$@.tmp.$$$$" "$@"; \
 	fi
 CORE_OBJS     := $(patsubst %.c,$(OBJ_DIR)/cpu/%.o,$(CORE_SRCS))
 CODEC_OBJS    := $(patsubst %.c,$(OBJ_DIR)/cpu/%.o,$(CODEC_SRCS))
@@ -437,11 +443,11 @@ $(BUILD)/test_qw4_cuda: $(OBJ_DIR)/cuda/tests/poc/test_qw4_cuda.o $(BUILD)/libsc
 	$(CC) $(SAN_LINK_FLAGS) $< $(BUILD)/libscar_qw4_cuda.so $(LINK_QW4_APP) $(RPATH_FLAG) -o $@ $(HOST_LIBS)
 
 # GNU Make 3.81 1-second st_mtime guard: force relink of all linked targets on `make clean <target>`
-# or `SCAR_ENABLE_V1` toggle even when the recipe completes within the same integer wall-clock second.
+# or `SCAR_ENABLE_V1`/`SANITIZE` mode toggle even when the recipe completes within the same integer wall-clock second.
 ifneq ($(strip $(_CLEAN_DEP)),)
 $(C99_TARGETS) $(METAL_TARGETS) $(CUDA_SCI_TARGETS) $(QW4_CUDA_TARGETS): $(_CLEAN_DEP)
 endif
-ifneq ($(_V1_PREV),$(SCAR_ENABLE_V1))
+ifneq ($(_V1_PREV),$(_BUILD_MODE))
 $(C99_TARGETS) $(filter-out %.metallib,$(METAL_TARGETS)) $(CUDA_SCI_TARGETS) $(QW4_CUDA_TARGETS): _scar_v1_force
 endif
 
