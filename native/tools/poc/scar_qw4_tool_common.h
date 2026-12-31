@@ -65,6 +65,7 @@ typedef struct {
     int                 temp_set;
     int                 ring_profile_set;
     int                 think_budget_set;
+    int                 spec_draft_set;
 } ScarQw4ToolOpts;
 
 /* Wave 2M-2 DRY: Single-source effective CLI ring_len. Preserves exact 512 default for single-bank & explicit
@@ -303,6 +304,7 @@ static inline int scar_qw4_tool_parse_common_opt(
                                        0u, SCAR_QW4_SPEC_MAX_DRAFT, &o->spec_draft) != 0) {
             return -1;
         }
+        o->spec_draft_set = 1;
     } else if (strcmp(a, "--moe-lru-mb") == 0) {
         if (++(*io_idx) >= argc) {
             fprintf(stderr, "%s missing value for --moe-lru-mb\n", prog_tag);
@@ -1028,8 +1030,8 @@ static inline void scar_qw4_tool_print_common_opts(FILE* fp) {
         "  --no-reactive-anti-loop   Disable reactive suffix-cycle logit repulsion (default)\n"
         "  --think-cycle-brake       Enable decoupled MDL circular <think> brake (default)\n"
         "  --no-think-cycle-brake    Disable decoupled MDL circular <think> brake\n"
-        "  --think-budget <u32>      Hard token budget for <think> before deterministic </think> close (default: 0=off in infer, %u in serve)\n"
-        "  --spec-draft <0..8>       Sovereign bounded O(1) speculative draft horizon (0=off, lossless GPU verify)\n"
+        "  --think-budget <u32>      Hard token budget for <think> before deterministic </think> close (default: 0=off in infer, auto 50%% in --agent-gates, %u in serve)\n"
+        "  --spec-draft <0..8>       Sovereign bounded O(1) speculative draft horizon (0=off in infer, default 7 in Metal Full-ZC serve w/o .uscar)\n"
         "  --so2-phase <0|mult64>    Component-5 planar SO(2) phase dim (default: 64)\n"
         "  --ring-beta <f32>         SCache SlidingRing Tsallis-1.5 scale in (0,4] (default: 0.5)\n"
         "  --backend <auto|metal|cuda|cpu> Execution backend (default: auto)\n"
@@ -1491,7 +1493,8 @@ typedef struct {
     const char* selector;       /* "core", "long", "all", or "G01".."G10" / full gate ID */
     uint32_t    long_tokens;    /* Horizon target for G09/G10 [256..65536] (0 => default 16384) */
     uint32_t    max_tokens_ovr; /* 0 => per-gate default; >0 => explicit CLI override */
-    uint32_t    think_budget;   /* Effective <think> token cap (0 = off) */
+    uint32_t    think_budget;   /* Effective <think> token cap (0 = off when think_budget_set != 0) */
+    int         think_budget_set; /* 0 => proportional per-gate default (50% of gate_max_toks); 1 => explicit think_budget */
     uint32_t    spec_draft;     /* Sovereign O(1) speculative draft horizon [0..8] */
     uint32_t    seed;           /* 0 = deterministic regression baseline; >0 = permutation seed */
     int         think_cycle_brake;

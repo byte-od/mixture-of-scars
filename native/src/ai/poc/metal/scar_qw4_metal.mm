@@ -1056,7 +1056,8 @@ SCAR_MTL_INTERNAL void qw4_encode_moe_grouped_gemm(
     uint8_t fast_mask_dn,
     uint32_t norm_in_stride
 ) {
-    if ((!use_indirect && (direct_total_assign == 0u || direct_num_chunks == 0u)) || stage_idx >= 2u) return;
+    if ((!use_indirect && (direct_total_assign == 0u || direct_num_chunks == 0u)) ||
+        stage_idx >= (eng->moe_lru_enabled ? 2u : 1u)) return;
     id<MTLBuffer> b1 = (blob_buf1 != nil) ? blob_buf1 : eng->d_dummy;
     id<MTLBuffer> b2 = (blob_buf2 != nil) ? blob_buf2 : eng->d_dummy;
     id<MTLBuffer> b3 = (blob_buf3 != nil) ? blob_buf3 : eng->d_dummy;
@@ -3284,22 +3285,24 @@ int scar_qw4_metal_open(
          * and clean total_scratch_bytes rollback; explicit SCAR_METAL_PREFILL_SUPER_BATCH remains strict fail-closed! */
         {
             const uint64_t pre_super_scratch = total_scratch_bytes;
+            const bool need_engram_cat = (eng->has_engram && eng->any_ple);
             uint32_t b_cand = B_super;
             bool super_ok = false;
             for (;;) {
-                const uint32_t B_eng = eng->any_ple ? b_cand : B_max;
                 size_t sz_bh = 0u, sz_btok = 0u, sz_eng = 0u;
                 bool sz_ok = (scar_checked_mul3_sz((size_t)b_cand, (size_t)hc_tot,    sizeof(float),    &sz_bh)   == 0 &&
                               scar_checked_mul_sz ((size_t)b_cand,                    sizeof(uint32_t), &sz_btok) == 0 &&
-                              scar_checked_mul3_sz((size_t)B_eng,  (size_t)max_e_dim, sizeof(float),    &sz_eng)  == 0 &&
-                              sz_bh <= max_buf_len && sz_btok <= max_buf_len && sz_eng <= max_buf_len);
+                              (!need_engram_cat ||
+                               (scar_checked_mul3_sz((size_t)b_cand, (size_t)max_e_dim, sizeof(float), &sz_eng) == 0 &&
+                                sz_eng <= max_buf_len)) &&
+                              sz_bh <= max_buf_len && sz_btok <= max_buf_len);
                 if (sz_ok) {
                     eng->d_batch_h_state   = alloc_scratch_opt(sz_bh, eng->embed_host_pread ? shr : priv);
                     eng->d_batch_token_ids = eng->embed_host_pread ? nil : alloc_scratch(sz_btok);
-                    eng->d_engram_cat      = alloc_scratch(sz_eng);
+                    eng->d_engram_cat      = need_engram_cat ? alloc_scratch(sz_eng) : nil;
                     if (eng->d_batch_h_state != nil &&
                         (eng->embed_host_pread || eng->d_batch_token_ids != nil) &&
-                        eng->d_engram_cat != nil) {
+                        (!need_engram_cat || eng->d_engram_cat != nil)) {
                         super_ok = true;
                         break;
                     }
@@ -3317,7 +3320,7 @@ int scar_qw4_metal_open(
             if (eng->embed_host_pread) {
                 eng->embed_dedup_order.assign((size_t)b_cand, 0u);
             }
-            if (eng->has_engram && eng->any_ple) {
+            if (need_engram_cat) {
                 size_t ple_hist_elems = 0u;
                 if (scar_checked_mul_sz((size_t)b_cand, 3u, &ple_hist_elems) != 0) goto fail;
                 eng->ple_step_hist_buf.assign(ple_hist_elems, 0u);
@@ -3380,19 +3383,26 @@ int scar_qw4_metal_open(
             out->sz_t_buf = std::max(std::max(sz_t_dense, sz_t_moe), sz_t_sh);
             out->sz_meta  = 2u * sizeof(uint32_t);
             out->sz_ind   = (size_t)SCAR_ALIGN64_U64((uint64_t)SCAR_QW4_MOE_IND_COUNT * sizeof(ScarGpuIndirectArgs));
+            const uint32_t n_moe_stages = eng->moe_lru_enabled ? 2u : 1u;
             const size_t bufs[] = {
                 out->sz_x_col_buf, out->sz_x_col_buf, out->sz_x_rot_buf, out->sz_t_buf, out->sz_z, out->sz_z,
                 out->sz_d_moe, out->sz_d_moe, out->sz_hc_inj, out->sz_msc, out->sz_topk, out->sz_topk, out->sz_sh_gate,
                 out->sz_mgu, out->sz_mout, out->sz_d_moe,
-                out->sz_chunks, out->sz_chunks,
-                out->sz_assign_u32, out->sz_assign_u32, out->sz_assign_u32, out->sz_assign_u32,
-                out->sz_assign_u32, out->sz_assign_u32,
-                out->sz_meta, out->sz_meta, out->sz_ind
+                out->sz_ind
             };
             uint64_t tot = 0ULL;
             for (size_t bs : bufs) {
                 if (bs == 0u || bs > max_buf_len) return false;
                 if (scar_checked_add_u64(&tot, (uint64_t)bs) != 0) return false;
+            }
+            const size_t st_bufs[] = {
+                out->sz_chunks, out->sz_assign_u32, out->sz_assign_u32, out->sz_assign_u32, out->sz_meta
+            };
+            for (uint32_t st = 0u; st < n_moe_stages; ++st) {
+                for (size_t bs : st_bufs) {
+                    if (bs == 0u || bs > max_buf_len) return false;
+                    if (scar_checked_add_u64(&tot, (uint64_t)bs) != 0) return false;
+                }
             }
             out->total_bytes = tot;
             return true;
@@ -3438,7 +3448,8 @@ int scar_qw4_metal_open(
             eng->d_moe_gu       = alloc_priv_scratch(mp.sz_mgu);
             eng->d_moe_exp_out  = alloc_priv_scratch(mp.sz_mout);
             eng->d_moe_sh_out   = alloc_priv_scratch(mp.sz_d_moe);
-            for (uint32_t st = 0u; st < 2u; ++st) {
+            const uint32_t n_moe_stages = eng->moe_lru_enabled ? 2u : 1u;
+            for (uint32_t st = 0u; st < n_moe_stages; ++st) {
                 eng->d_moe_chunks[st]     = alloc_scratch_opt(mp.sz_chunks,     lru_cpu_opts);
                 eng->d_moe_assign_eid[st] = alloc_scratch_opt(mp.sz_assign_u32, lru_cpu_opts);
                 eng->d_moe_assign_tok[st] = alloc_scratch_opt(mp.sz_assign_u32, lru_cpu_opts);
@@ -3446,15 +3457,18 @@ int scar_qw4_metal_open(
                 eng->d_moe_meta[st]       = alloc_priv_scratch(mp.sz_meta);
             }
             eng->d_moe_indirect = alloc_priv_scratch(mp.sz_ind);
+            bool stages_ok = true;
+            for (uint32_t st = 0u; st < n_moe_stages; ++st) {
+                if (!eng->d_moe_chunks[st] || !eng->d_moe_assign_eid[st] || !eng->d_moe_assign_tok[st] ||
+                    !eng->d_moe_assign_dst[st] || !eng->d_moe_meta[st]) {
+                    stages_ok = false;
+                }
+            }
             if (!eng->d_x_col_m || !eng->d_x_col_e || !eng->d_x_rot || !eng->d_tile_e || !eng->d_z_scar || !eng->d_z_e ||
                 !eng->d_x_norm || !eng->d_sub_out || !eng->d_hc_inj ||
                 !eng->d_moe_scores || !eng->d_moe_topk_ids || !eng->d_moe_topk_w || !eng->d_moe_sh_gate ||
                 !eng->d_moe_gu || !eng->d_moe_exp_out || !eng->d_moe_sh_out ||
-                !eng->d_moe_chunks[0] || !eng->d_moe_chunks[1] ||
-                !eng->d_moe_assign_eid[0] || !eng->d_moe_assign_eid[1] ||
-                !eng->d_moe_assign_tok[0] || !eng->d_moe_assign_tok[1] ||
-                !eng->d_moe_assign_dst[0] || !eng->d_moe_assign_dst[1] ||
-                !eng->d_moe_meta[0] || !eng->d_moe_meta[1] || !eng->d_moe_indirect) {
+                !stages_ok || !eng->d_moe_indirect) {
                 release_moe_scratch();
                 return false;
             }
@@ -4361,11 +4375,13 @@ static void qw4_encode_scache_mh_step(
     const uint32_t nb       = (eng->cfg.num_ring_banks > 0u) ? eng->cfg.num_ring_banks : 1u;
     const uint32_t wb       = (nb >= 2u) ? scar_qw4_step_flags_route_bank(step_flags) : 0u;
     const bool use_pre      = pre_en && (eng->d_sc_pre_scores != nil) && (eng->d_sc_dirty_log != nil);
-    /* Wave 2L-1: For B=1 decode once Biorth is active (step_idx >= ring_len + sink_len) with biorth >= 2048,
-     * run exact 0.0-ULP FP32 6p (t_blk=1) between 6b and 6c so biorth_k is read 1x per KV head (not 8x),
-     * while short contexts (bcnt == 0) pay 0 extra GPU dispatches! */
-    const bool use_decode_pre = decode_pre_en && !use_pre && (o_off == 0u) && (eng->cfg.biorth_slots >= 2048u) &&
-                                (step_idx >= (uint64_t)eng->cfg.ring_len + (uint64_t)eng->cfg.sink_len) &&
+    /* Wave 1A: For B=1 GQA decode once >= 512 keys are active under ring_len+biorth_slots >= 1024 (e.g. agent-pro
+     * ring=1280, biorth=1024), run exact 0.0-ULP FP32 6p (t_blk=1) with register-resident float4 GQA broadcast
+     * so ring_k/biorth_k are read 1x per KV head instead of 8x (live M2 A/B on G09 11.5K: 10.70 -> 11.21 tok/s,
+     * +4.8% / -4.3 ms/tok, 0.0-ULP bit-identical!). */
+    const bool use_decode_pre = decode_pre_en && !use_pre && (o_off == 0u) &&
+                                (((uint64_t)eng->cfg.ring_len + (uint64_t)eng->cfg.biorth_slots) >= 1024ULL) &&
+                                (step_idx >= 512ULL) &&
                                 (eng->d_sc_pre_scores != nil) &&
                                 (eng->d_sc_dirty_log != nil) && (ly.qsa_hd <= SCAR_QW4_MAX_HEAD_DIM) &&
                                 (ly.qsa_n_kv > 0u) && ((ly.qsa_n_q % ly.qsa_n_kv) == 0u) &&
@@ -5074,7 +5090,7 @@ int scar_qw4_metal_step_token_ex(
             Qw4MtlLayer& ly = eng->layers[l];
 
             /* Optional Layer-1 PLE/Engram fuse (Qwen4MoeTextPLELayer exact equation; 2-way concurrent key || value) */
-            if (ly.has_ple) {
+            if (ly.has_ple && eng->has_engram) {
                 h_tmp_ready = false; /* PLE mutates d_h_state in-place BEFORE hc_attn_norm! */
                 const Qw4GemvGroupItem ple_items[2] = {
                     { &ly.ple_key_proj,   eng->d_work_b, 0u },
@@ -5378,7 +5394,7 @@ extern "C++" SCAR_MTL_INTERNAL void qw4_metal_encode_layer_attn_batch(
     const NSUInteger h_off = (NSUInteger)((size_t)m_tok_off * (size_t)hc * (size_t)D * sizeof(float));
 
     /* Optional Layer-1 PLE/Engram: batched Block-GEMM projections + causal dilated conv1d per token b */
-    if (ly.has_ple) {
+    if (ly.has_ple && eng->has_engram) {
         const uint32_t pr    = ly.ple_key_proj.rows;
         const uint32_t e_dim = ly.ple_key_proj.cols;
         const NSUInteger eng_off = (NSUInteger)((size_t)m_tok_off * (size_t)e_dim * sizeof(float));
@@ -5696,7 +5712,7 @@ extern "C++" SCAR_MTL_INTERNAL void qw4_metal_encode_layer_moe_indirect_window(
     uint32_t stage_idx,
     id<MTLComputeCommandEncoder> enc
 ) {
-    if (!ly.has_moe || B_w == 0u || stage_idx >= 2u) return;
+    if (!ly.has_moe || B_w == 0u || stage_idx >= (eng->moe_lru_enabled ? 2u : 1u)) return;
     const uint32_t D     = eng->info.d_model;
     const uint32_t hc    = eng->info.hc_count;
     const uint32_t B_max = SCAR_QW4_PREFILL_MAX_BATCH;
@@ -6517,7 +6533,7 @@ int scar_qw4_metal_spec_verify_tokens(
                                     toBuffer:ly.dn_conv_ring destinationOffset:0 size:[ly.dn_conv_ring length]];
                     }
                 }
-                if (ly.has_ple && ly.ple_conv_k > 0u && ly.ple_conv_ring_len > 0u &&
+                if (ly.has_ple && eng->has_engram && ly.ple_conv_k > 0u && ly.ple_conv_ring_len > 0u &&
                     ly.ple_conv_ring != nil && sa.d_ple_conv_shadow != nil && sa.d_ple_k_stash != nil) {
                     [blit copyFromBuffer:sa.d_ple_conv_shadow sourceOffset:sa.ple_conv_off[l]
                                 toBuffer:ly.ple_conv_ring destinationOffset:0 size:[ly.ple_conv_ring length]];

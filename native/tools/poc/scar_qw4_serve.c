@@ -2884,6 +2884,13 @@ int main(int argc, char** argv) {
     st.base_anti_loop     = opts.cfg.anti_loop_pen;
     st.auto_cap_gain      = opts.cfg.auto_cap_gain;
     st.think_budget       = opts.think_budget;
+    /* Wave 1A: Auto-enable lossless FP32 speculative verification (--spec-draft 7, B=8, 1.70x code-edit speedup,
+     * 0.0% novel-prose overhead, 100% byte-identical) on Metal Full-ZC when --spec-draft is not explicitly set
+     * and no .uscar v2 is attached (explicit --spec-draft 0 opts out cleanly). */
+    if (!opts.spec_draft_set && te.use_metal && st.info.moe_lru_active == 0u && st.info.has_uscar == 0u &&
+        st.ops.spec_verify_tokens != NULL) {
+        opts.spec_draft = 7u;
+    }
     st.spec_draft         = opts.spec_draft;
     st.drafter            = (opts.spec_draft > 0u) ? scar_qw4_token_drafter_create() : NULL;
     if (opts.spec_draft > 0u && st.drafter == NULL) {

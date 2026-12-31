@@ -23226,9 +23226,64 @@ static int test_gate55_wave_u1_ux_bpe_cache_spec_and_2e_i64(void) {
                        "Gate 55f: HC4 + FINAL_HC + separate LM_HEAD happy path");
             scar_qw4_parsed_topology_free(&topo);
         }
+
+        /* Gate 55g (Wave 1A): Temperature-invariant T=1.0 Top-8 epistemic vacuum certificate
+         * (scar_top8_cap_margin_ex_f32 + scar_core_tsallis15_raw_top8_vac_triggers_f32) */
+        {
+            const float sharp_lg[16] = {
+                -2.0f, 6.0f, -1.5f, 0.5f, -3.0f, 0.0f, -0.5f, -1.0f,
+                -2.5f, -4.0f, -0.2f, -0.8f, -1.2f, -1.8f, -2.2f, -3.5f
+            };
+            float top8_s[SCAR_CAP_MARGIN_TOP_K];
+            const float m8_base = scar_top8_cap_margin_f32(sharp_lg, 16u);
+            const float m8_ex   = scar_top8_cap_margin_ex_f32(sharp_lg, 16u, top8_s);
+            CHECK_TRUE(fabsf(m8_ex - m8_base) == 0.0f && top8_s[0] == 6.0f && top8_s[1] == 0.5f &&
+                       top8_s[0] >= top8_s[1] && top8_s[1] >= top8_s[2] && top8_s[6] >= top8_s[7],
+                       "Gate 55g: scar_top8_cap_margin_ex_f32 exact parity & sorted top8");
+
+            float raw_mp = 0.0f; uint32_t raw_sp = 0u;
+            /* Grounded sharp logits: max_p(T=1) == 1.0 -> must NOT trigger vacuum at kappa=0.55 or kappa=1.0 */
+            CHECK_TRUE(scar_core_tsallis15_raw_top8_vac_triggers_f32(top8_s, 8u, 0.0f, &raw_mp, &raw_sp) == 0,
+                       "Gate 55g: kappa<=0 never triggers");
+            CHECK_TRUE(scar_core_tsallis15_raw_top8_vac_triggers_f32(top8_s, 8u, 1.01f, &raw_mp, &raw_sp) == 1,
+                       "Gate 55g: kappa>1 always triggers");
+            CHECK_TRUE(scar_core_tsallis15_raw_top8_vac_triggers_f32(top8_s, 8u, 0.55f, &raw_mp, &raw_sp) == 0,
+                       "Gate 55g: grounded sharp logits stay non-vacuum");
+            CHECK_TRUE(scar_core_tsallis15_raw_top8_vac_triggers_f32(top8_s, 8u, 1.0f, &raw_mp, &raw_sp) == 0,
+                       "Gate 55g: kappa==1.0 on single sharp peak has zero false positives (1+1e-5)");
+
+            /* Exact tie at top-2: max_p(T=1) == 0.5 -> triggers at kappa=0.55 and kappa=1.0 */
+            const float tie_top8[8] = { 5.0f, 5.0f, 0.0f, -1.0f, -2.0f, -3.0f, -4.0f, -5.0f };
+            CHECK_TRUE(scar_core_tsallis15_raw_top8_vac_triggers_f32(tie_top8, 8u, 0.55f, &raw_mp, &raw_sp) == 1 &&
+                       fabsf(raw_mp - 0.5f) < 1.0e-4f && raw_sp == 2u,
+                       "Gate 55g: top-2 tie triggers vacuum at kappa=0.55 with exact max_p=0.5");
+
+            /* Ungrounded flat logits (the --temp 0 failure mode): must trigger at kappa=0.55 */
+            const float flat_top8[8] = { 1.00f, 0.90f, 0.85f, 0.82f, 0.80f, 0.78f, 0.75f, 0.72f };
+            CHECK_TRUE(scar_core_tsallis15_raw_top8_vac_triggers_f32(flat_top8, 8u, 0.55f, &raw_mp, &raw_sp) == 1 &&
+                       raw_mp > 0.0f && raw_mp < 0.55f && raw_sp >= 4u,
+                       "Gate 55g: ungrounded flat logits trigger vacuum at T=1.0");
+
+            /* n_top < 8 (V=3) + non-finite fail-closed */
+            const float small_v[3] = { 5.0f, 2.0f, 1.0f };
+            CHECK_TRUE(scar_core_tsallis15_raw_top8_vac_triggers_f32(small_v, 3u, 0.55f, &raw_mp, &raw_sp) == 0,
+                       "Gate 55g: n_top<8 (V=3) sharp peak stays non-vacuum");
+            const float nan_top8[8] = { NAN, 10.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f };
+            CHECK_TRUE(scar_core_tsallis15_raw_top8_vac_triggers_f32(nan_top8, 8u, 0.55f, &raw_mp, &raw_sp) == 1 &&
+                       raw_mp == 0.0f && raw_sp == 0u,
+                       "Gate 55g: NaN top-1 fails closed into vacuum");
+            const float nan_s1[4] = { -5.0f, NAN, NAN, NAN };
+            CHECK_TRUE(scar_core_tsallis15_raw_top8_vac_triggers_f32(nan_s1, 4u, 0.50f, &raw_mp, &raw_sp) == 1 &&
+                       raw_mp == 0.0f && raw_sp == 0u,
+                       "Gate 55g: NaN in slot 1..3 fails closed into vacuum (0,0)");
+            const float inf_s1[2] = { 10.0f, INFINITY };
+            CHECK_TRUE(scar_core_tsallis15_raw_top8_vac_triggers_f32(inf_s1, 2u, 0.50f, &raw_mp, &raw_sp) == 1 &&
+                       raw_mp == 0.0f && raw_sp == 0u,
+                       "Gate 55g: +Inf in slot 1 fails closed into vacuum (0,0)");
+        }
     }
 
-    printf("[PASS] Gate 55: Wave U1/U2/D2 0.0-ULP Unscale, BPE Cache, Spec, Small-B Dispatch & Metadata-Only Topology Parser\n");
+    printf("[PASS] Gate 55: Wave U1/U2/D2/1A 0.0-ULP Unscale, BPE Cache, Spec, Small-B Dispatch, Topology Parser & T=1.0 Vacuum Gate\n");
     return 0;
 }
 

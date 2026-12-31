@@ -1504,8 +1504,12 @@ static int ag_execute_chat_turn(
     out_tel->prefill_innov_mean = (double)pf.last_metrics.scache_innovation;
     if (pf.last_metrics.delta_bytes != 0) out_tel->max_delta_bytes = pf.last_metrics.delta_bytes;
 
-    /* Clamp effective think_budget to <= 75% of max_tokens (>= 25% visible output reserve) */
-    const uint32_t eff_tb = scar_qw4_effective_think_budget(opts->think_budget, max_tokens);
+    /* Clamp effective think_budget to <= 75% of max_tokens (>= 25% visible output reserve).
+     * Wave 1A: when --think-budget is not explicitly passed, scale proportionally (50% of max_tokens,
+     * 0 when max_tokens < 64) instead of a fixed 384-token budget that throttles long-context gates. */
+    const uint32_t raw_tb = opts->think_budget_set ? opts->think_budget
+                                                   : ((max_tokens >= 64u) ? (max_tokens / 2u) : 0u);
+    const uint32_t eff_tb = scar_qw4_effective_think_budget(raw_tb, max_tokens);
 
     ScarQw4LiveThinkRouter think_rt;
     scar_qw4_live_think_router_init(&think_rt, &prep.roles, req->enable_thinking);
@@ -2013,13 +2017,19 @@ int scar_qw4_run_agent_gates(
         memset(&us, 0, sizeof(us));
         if (ops->uscar_get_stats(ops->ctx, &us) == 0) uscar_active_slots = us.active_cartridges;
     }
+    char tb_buf[32];
+    if (opts->think_budget_set) {
+        (void)snprintf(tb_buf, sizeof(tb_buf), "%u", opts->think_budget);
+    } else {
+        (void)snprintf(tb_buf, sizeof(tb_buf), "auto(50%%)");
+    }
     printf("[agent-gates] selector=%s backend=%s profile=%s ring=%u banks=%u kb=%u rf16=%u bf16=%u el=%u "
-           "engram=%u/%u uscar=%u(active=%u) auto_rrr=%d inv_temp=%.2f vac_kappa=%.3f think_budget=%u spec=%u long_toks=%u seed=%u\n",
+           "engram=%u/%u uscar=%u(active=%u) auto_rrr=%d inv_temp=%.2f vac_kappa=%.3f think_budget=%s spec=%u long_toks=%u seed=%u\n",
            opts->selector, ops->backend_name ? ops->backend_name : "unknown", prof_name,
            total_ring_len, info->num_ring_banks, info->biorth_buckets, info->ring_fp16, info->biorth_fp16,
            info->ring_elastic, info->has_engram, info->expects_engram, info->has_uscar, uscar_active_slots,
            opts->auto_rrr_drain, (double)opts->base_inv_temp, (double)opts->base_vacuum_kappa,
-           opts->think_budget, opts->spec_draft, long_toks, opts->seed);
+           tb_buf, opts->spec_draft, long_toks, opts->seed);
     if (info->expects_engram != 0u && info->has_engram == 0u) {
         printf("[agent-gates] WARNING: Layer-1 PLE/Engram missing (--engram not supplied); observer fidelity degraded!\n");
     }
@@ -2624,7 +2634,7 @@ int scar_qw4_agent_gates_selftest(void) {
 
         ScarQw4AgentGatesOpts aopts;
         memset(&aopts, 0, sizeof(aopts));
-        aopts.long_tokens = 320u; aopts.max_tokens_ovr = 8u; aopts.think_budget = 4u;
+        aopts.long_tokens = 320u; aopts.max_tokens_ovr = 8u; aopts.think_budget = 4u; aopts.think_budget_set = 1;
         aopts.spec_draft = 2u; aopts.think_cycle_brake = 1; aopts.base_inv_temp = cfg.inv_temp;
 
         ScarQw4ChatRequest dreq;
@@ -2709,7 +2719,7 @@ int scar_qw4_agent_gates_selftest(void) {
                     ScarQw4AgentGatesOpts ropts;
                     memset(&ropts, 0, sizeof(ropts));
                     ropts.selector = "G10"; ropts.long_tokens = 2560u; ropts.max_tokens_ovr = 6u;
-                    ropts.think_budget = 2u; ropts.think_cycle_brake = 1; ropts.auto_rrr_drain = 1;
+                    ropts.think_budget = 2u; ropts.think_budget_set = 1; ropts.think_cycle_brake = 1; ropts.auto_rrr_drain = 1;
                     ropts.base_inv_temp = rcfg.inv_temp;
                     if (scar_qw4_run_agent_gates(&rops, &rinfo, &ropts) == 0 &&
                         ag_wipe_ephemeral_auto_rrr_uscar(&rops, &rinfo) == 0) {

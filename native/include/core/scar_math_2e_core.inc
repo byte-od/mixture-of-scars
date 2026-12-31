@@ -3056,6 +3056,7 @@ SCAR_M2E_FN float scar_core_c1_decay_f32(float rate) {
 }
 
 #define SCAR_TSALLIS15_VAC_SUM_CEIL_F32  (1.0f - 1.0e-5f)
+#define SCAR_TSALLIS15_VAC_SUM_TRIG_F32  (1.0f + 1.0e-5f)
 #define SCAR_BIORTH_DD_ABS_MIN_BITS                   0x33800000u /* 2^-24 (Law-7 48-bit DD normal floor: 0 AGX FTZ even on 24b cancel) */
 #define SCAR_BIORTH_DD_ABS_MAX_BITS                   0x49742400u /* 1e6f (Law-7 48-bit DD normal ceiling for unit Biorth keys) */
 /* Wave L1 (L-C): Sparse Active-Set Local Biorth (k <= 16) stateless constants & helpers (0 persistent G^{-1}, C11/C++20/CUDA/Metal MSL). */
@@ -3415,6 +3416,64 @@ SCAR_M2E_FN float scar_core_tsallis15_vac_term_f32(float z, float zmax, float sq
 
 SCAR_M2E_FN int scar_core_tsallis15_vac_allows_cap_gain_f32(float s_vac) {
     return (scar_core_isfinite_f32(s_vac) && s_vac <= SCAR_TSALLIS15_VAC_SUM_CEIL_F32) ? 1 : 0;
+}
+
+/* Wave 1A DRY: Temperature-invariant raw T=1.0 Top-8 epistemic vacuum trigger (0 B VRAM, 0 false positives).
+ * Theorem: For raw Top-K (K <= 8) logits, sum_{i<K} max(0.5*(z_i - zmax) + sqrt(k), 0)^2 <= F_V(-2*sqrt(k)),
+ * so sum > SCAR_TSALLIS15_VAC_SUM_TRIG_F32 (1 + 1e-5) guarantees p_max^V(T=1) < vacuum_kappa unconditionally, with exact
+ * equivalence whenever |S(T=1)| <= 8. On trigger, solves exact small Tsallis-1.5 on the <= 8 raw logits so callers preserve
+ * the invariant (is_vacuum == 1 && max_prob < vacuum_kappa). */
+SCAR_M2E_FN int scar_core_tsallis15_raw_top8_vac_triggers_f32(
+    SCAR_M2E_THR_PTR(const float) top8_raw,
+    SCAR_M2E_U32                  n_top,
+    float                         vacuum_kappa,
+    SCAR_M2E_THR_PTR(float)       out_raw_maxp_opt,
+    SCAR_M2E_THR_PTR(SCAR_M2E_U32) out_raw_supp_opt
+) {
+    float sqrt_k = scar_core_tsallis15_vac_sqrt_k_f32(vacuum_kappa);
+    if (!(sqrt_k > 0.0f)) return 0;
+    if (n_top == (SCAR_M2E_U32)0u || top8_raw == 0 || !scar_core_isfinite_f32(top8_raw[0])) {
+        if (out_raw_maxp_opt != 0) *out_raw_maxp_opt = 0.0f;
+        if (out_raw_supp_opt != 0) *out_raw_supp_opt = (SCAR_M2E_U32)0u;
+        return 1;
+    }
+    SCAR_M2E_U32 lim = (n_top < (SCAR_M2E_U32)SCAR_CAP_MARGIN_TOP_K) ? n_top : (SCAR_M2E_U32)SCAR_CAP_MARGIN_TOP_K;
+    float z_loc[SCAR_CAP_MARGIN_TOP_K];
+    float zmax = top8_raw[0];
+    z_loc[0] = zmax;
+    for (SCAR_M2E_U32 i = (SCAR_M2E_U32)1u; i < lim; ++i) {
+        float zi = top8_raw[i];
+        if (!scar_core_isfinite_f32(zi)) {
+            if (out_raw_maxp_opt != 0) *out_raw_maxp_opt = 0.0f;
+            if (out_raw_supp_opt != 0) *out_raw_supp_opt = (SCAR_M2E_U32)0u;
+            return 1;
+        }
+        z_loc[i] = zi;
+        if (zi > zmax) zmax = zi;
+    }
+    float s_vac = 0.0f;
+    for (SCAR_M2E_U32 i = (SCAR_M2E_U32)0u; i < lim; ++i) {
+        s_vac += scar_core_tsallis15_vac_term_f32(z_loc[i], zmax, sqrt_k);
+    }
+    if (!scar_core_isfinite_f32(s_vac) || !(s_vac > SCAR_TSALLIS15_VAC_SUM_TRIG_F32)) return 0;
+
+    float p_loc[SCAR_CAP_MARGIN_TOP_K];
+    if (lim == (SCAR_M2E_U32)1u) {
+        p_loc[0] = 1.0f;
+    } else {
+        scar_core_tsallis15_probs_small_f32(z_loc, p_loc, (int)lim);
+    }
+    float maxp = 0.0f;
+    SCAR_M2E_U32 supp = (SCAR_M2E_U32)0u;
+    for (SCAR_M2E_U32 i = (SCAR_M2E_U32)0u; i < lim; ++i) {
+        if (p_loc[i] > 0.0f) {
+            supp++;
+            if (p_loc[i] > maxp) maxp = p_loc[i];
+        }
+    }
+    if (out_raw_maxp_opt != 0) *out_raw_maxp_opt = maxp;
+    if (out_raw_supp_opt != 0) *out_raw_supp_opt = supp;
+    return 1;
 }
 
 #define SCAR_CS_BALL_EPS_F32                1.0e-4f

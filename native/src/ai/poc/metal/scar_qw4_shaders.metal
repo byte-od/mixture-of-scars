@@ -55,10 +55,16 @@ inline float msl_top8_margin_tg_top8(
     threadgroup float*  s_red,
     threadgroup uint*   s_idx,
     uint                tid,
-    uint                tg_size
+    uint                tg_size,
+    thread float*       out_top8_opt = nullptr
 ) {
     const uint k_cap = min(SCAR_CAP_MARGIN_TOP_K, vocab_size);
-    if (k_cap <= 1u) return 0.0f;
+    if (k_cap <= 1u) {
+        if (out_top8_opt != nullptr) {
+            for (uint j = 0u; j < SCAR_CAP_MARGIN_TOP_K; ++j) out_top8_opt[j] = -SCAR_FLT_MAX_F32;
+        }
+        return 0.0f;
+    }
     float loc_val[SCAR_CAP_MARGIN_TOP_K];
     for (uint j = 0u; j < SCAR_CAP_MARGIN_TOP_K; ++j) loc_val[j] = -SCAR_FLT_MAX_F32;
     uint loc_cnt = 0u;
@@ -71,7 +77,7 @@ inline float msl_top8_margin_tg_top8(
             msl_top8_insert_f32(loc_val, loc_cnt, msl_sanitize_f32(tg_top8_val[flat]));
         }
     }
-    return msl_top8_extract_margin_f32(loc_val, loc_cnt, k_cap, s_red, s_idx, tid, tg_size);
+    return msl_top8_extract_margin_f32(loc_val, loc_cnt, k_cap, s_red, s_idx, tid, tg_size, out_top8_opt);
 }
 
 /* ============================================================================
@@ -10147,28 +10153,94 @@ kernel void k_qw4_scache_score_precomp(
     }
 #endif
 
-    /* Law-3 / non-SGM fallback: exact 2^E cooperative SG dots across k_cnt x Q_M */
+    /* Law-3 / non-SGM fallback: exact 2^E cooperative SG dots across k_cnt x Q_M.
+     * Wave 1A: For B=1 GQA decode (t_blk==1, gqa_rep>1, hd<=256, 4-aligned), load each key ONCE into
+     * register-resident float4 rk4[2] (0 B TG SRAM, 0 extra barriers, exact c4=lane/lane+32 0.0-ULP layout
+     * matching msl_qw4_simd32_dot_2e_tg_dev[_f16]), cutting 8x redundant ring/biorth key reads in agent-pro! */
     if (sg_id < n_sg) {
+        const bool gqa_bcast_ok = (t_blk == 1u && gqa_rep > 1u && (hd & 3u) == 0u && hd <= 256u &&
+                                   ((ulong(q_rot) & 15UL) == 0UL));
+        const uint n4 = hd >> 2;
         for (uint ki = sg_id; ki < k_cnt; ki += n_sg) {
             bool is_bio = (s_k_is_bio[ki] != 0u);
             uint ksrc   = s_ksrc[ki];
             uint p_slot = s_pslot[ki];
+            bool k_f16  = ((!is_bio && is_fp16) || (is_bio && is_bfp16));
+            device const ushort* kh = k_f16
+                ? (is_bio ? (bk_u16 + ulong(ksrc) * ulong(hd))
+                          : (rk_u16 + ulong(ksrc) * ulong(kv_dim) + kv_hoff))
+                : nullptr;
+            device const float* kf = !k_f16
+                ? (is_bio ? (bk_h + ulong(ksrc) * ulong(hd))
+                          : (ring_k + ulong(ksrc) * ulong(kv_dim) + kv_hoff))
+                : nullptr;
+            bool k_fast = false;
+            float4 rk4_0 = float4(0.0f);
+            float4 rk4_1 = float4(0.0f);
+            if (gqa_bcast_ok) {
+                if (k_f16 && ((ulong(kh) & 7UL) == 0UL)) {
+                    device const ushort4* b4 = reinterpret_cast<device const ushort4*>(kh);
+                    uint ok = 1u;
+                    if (lane < n4) {
+                        ushort4 uh0 = b4[lane];
+                        if (!msl_qw4_f16x4_is_fast_normal(uh0)) ok = 0u;
+                        else rk4_0 = float4(as_type<half4>(uh0));
+                    }
+                    if (lane + 32u < n4) {
+                        ushort4 uh1 = b4[lane + 32u];
+                        if (!msl_qw4_f16x4_is_fast_normal(uh1)) ok = 0u;
+                        else rk4_1 = float4(as_type<half4>(uh1));
+                    }
+                    k_fast = (simd_min(ok) != 0u);
+                } else if (!k_f16 && ((ulong(kf) & 15UL) == 0UL)) {
+                    device const float4* b4 = reinterpret_cast<device const float4*>(kf);
+                    uint ok = 1u;
+                    if (lane < n4) {
+                        float4 v0 = b4[lane];
+                        if (!msl_qw4_f32x4_is_fast_normal(v0)) ok = 0u;
+                        else rk4_0 = v0;
+                    }
+                    if (lane + 32u < n4) {
+                        float4 v1 = b4[lane + 32u];
+                        if (!msl_qw4_f32x4_is_fast_normal(v1)) ok = 0u;
+                        else rk4_1 = v1;
+                    }
+                    k_fast = (simd_min(ok) != 0u);
+                }
+            }
             for (uint q_lin = 0u; q_lin < Q_M; ++q_lin) {
                 uint sb = q_lin / gqa_rep;
                 uint hq = hkv * gqa_rep + (q_lin - sb * gqa_rep);
                 device const float* qp = q_rot + (ulong(sb) * ulong(n_q) + ulong(hq)) * ulong(hd);
                 float dot_s = 0.0f;
                 int   max_ep = SCAR_QW4_EMPTY_EXP_SENTINEL;
-                if ((!is_bio && is_fp16) || (is_bio && is_bfp16)) {
-                    device const ushort* kh = is_bio
-                        ? (bk_u16 + ulong(ksrc) * ulong(hd))
-                        : (rk_u16 + ulong(ksrc) * ulong(kv_dim) + kv_hoff);
-                    msl_qw4_simd32_dot_2e_tg_dev_f16(qp, kh, hd, lane, dot_s, max_ep);
-                } else {
-                    device const float* kf = is_bio
-                        ? (bk_h + ulong(ksrc) * ulong(hd))
-                        : (ring_k + ulong(ksrc) * ulong(kv_dim) + kv_hoff);
-                    msl_qw4_simd32_dot_2e_tg_dev(qp, kf, hd, lane, dot_s, max_ep);
+                bool  done = false;
+                if (k_fast) {
+                    device const float4* a4 = reinterpret_cast<device const float4*>(qp);
+                    float acc = 0.0f;
+                    uint qok = 1u;
+                    if (lane < n4) {
+                        float4 va0 = a4[lane];
+                        if (!msl_qw4_f32x4_is_fast_normal(va0)) qok = 0u;
+                        else acc += dot(va0, rk4_0);
+                    }
+                    if (lane + 32u < n4) {
+                        float4 va1 = a4[lane + 32u];
+                        if (!msl_qw4_f32x4_is_fast_normal(va1)) qok = 0u;
+                        else acc += dot(va1, rk4_1);
+                    }
+                    if (simd_min(qok) != 0u) {
+                        float s = simd_sum(acc);
+                        if (scar_core_isfinite_f32(s)) {
+                            dot_s  = s;
+                            max_ep = 0;
+                            done   = true;
+                        }
+                    }
+                }
+                if (!done) {
+                    if (k_f16) msl_qw4_simd32_dot_2e_tg_dev_f16(qp, kh, hd, lane, dot_s, max_ep);
+                    else       msl_qw4_simd32_dot_2e_tg_dev(qp, kf, hd, lane, dot_s, max_ep);
                 }
                 if (lane == 0u) {
                     float sc_v = is_bio
@@ -12348,8 +12420,26 @@ kernel void k_qw4_tsallis15_stage3(
 
     uint ccnt = d_cand_cnt[0];
     /* Wave 2M-3 / Exp 5: Always-on exact pre-penalty raw-logit Top-8 margin m_8 via Stage-1 per-TG Top-8 SRAM merge (0 DRAM scan). */
+    float top8_raw[SCAR_CAP_MARGIN_TOP_K];
     float cap_m8 = msl_top8_margin_tg_top8(
-        tg_top8_val, tg_top8_cnt, V, s_red, s_idx, tid, tg_size);
+        tg_top8_val, tg_top8_cnt, V, s_red, s_idx, tid, tg_size, top8_raw);
+    /* Wave 1A: Temperature-invariant raw T=1.0 Top-8 epistemic vacuum gate (TG-uniform, 0 B VRAM, 0 false positives). */
+    if (scar_core_sanitize_inv_temp_f32(sp.inv_temp) > 1.0f && sp.vacuum_kappa > 0.0f) {
+        float raw_vac_maxp = 0.0f;
+        uint  raw_vac_supp = 0u;
+        const uint k_top8 = min(SCAR_CAP_MARGIN_TOP_K, V);
+        if (scar_core_tsallis15_raw_top8_vac_triggers_f32(top8_raw, k_top8, sp.vacuum_kappa,
+                                                          &raw_vac_maxp, &raw_vac_supp) != 0) {
+            if (tid == 0u) {
+                out_meta[0] = SCAR_QW4_VACUUM_TOKEN_SENTINEL;
+                out_meta[1] = 1u;
+                out_meta[2] = raw_vac_supp;
+                out_meta[3] = as_type<uint>(raw_vac_maxp);
+                out_meta[4] = as_type<uint>(cap_m8);
+            }
+            return;
+        }
+    }
     float cap_gain_mult = 1.0f;
 
     if (ccnt >= 1u && ccnt <= SCAR_QW4_SAMP_MAX_CANDS) {

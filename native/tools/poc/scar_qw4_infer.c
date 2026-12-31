@@ -572,13 +572,7 @@ int main(int argc, char** argv) {
         }
         if (!opts.temp_set)         opts.temp         = 0.0f;
         if (!opts.ring_profile_set) opts.ring_profile = SCAR_QW4_RING_PROFILE_AGENT_PRO;
-        if (!opts.think_budget_set) {
-            uint32_t def_tb = 384u;
-            if (max_tokens_set) {
-                def_tb = (max_tokens < 64u) ? 0u : scar_qw4_effective_think_budget(def_tb, max_tokens);
-            }
-            opts.think_budget = def_tb;
-        } else if (max_tokens_set && opts.think_budget > 0u && max_tokens < opts.think_budget + 64u) {
+        if (opts.think_budget_set && max_tokens_set && opts.think_budget > 0u && max_tokens < opts.think_budget + 64u) {
             fprintf(stderr, "scar-qw4-infer: --max-tokens (%u) must be >= --think-budget (%u) + 64 under --agent-gates\n",
                     max_tokens, opts.think_budget);
             return 1;
@@ -747,6 +741,7 @@ int main(int argc, char** argv) {
         aopts.long_tokens       = long_tokens;
         aopts.max_tokens_ovr    = max_tokens_set ? max_tokens : 0u;
         aopts.think_budget      = opts.think_budget;
+        aopts.think_budget_set  = opts.think_budget_set;
         aopts.spec_draft        = opts.spec_draft;
         aopts.seed              = agent_seed;
         aopts.think_cycle_brake = opts.think_cycle_brake;

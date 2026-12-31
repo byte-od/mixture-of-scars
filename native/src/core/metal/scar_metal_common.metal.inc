@@ -550,10 +550,14 @@ inline float msl_top8_extract_margin_f32(
     threadgroup float* s_red,
     threadgroup uint*  s_idx,
     uint               tid,
-    uint               tg_size
+    uint               tg_size,
+    thread float*      out_top8_opt = nullptr
 ) {
     k_cap   = min(k_cap, SCAR_CAP_MARGIN_TOP_K);
     loc_cnt = min(loc_cnt, SCAR_CAP_MARGIN_TOP_K);
+    if (out_top8_opt != nullptr) {
+        for (uint j = 0u; j < SCAR_CAP_MARGIN_TOP_K; ++j) out_top8_opt[j] = -SCAR_FLT_MAX_F32;
+    }
     if (k_cap <= 1u) return 0.0f;
     uint cur = 0u;
     float top0 = 0.0f;
@@ -565,6 +569,7 @@ inline float msl_top8_extract_margin_f32(
         uint  win_t  = msl_tg_reduce_min_uint(cand_t, s_idx, tid, tg_size);
         if (win_t == 0xFFFFFFFFu) return 0.0f;
         if (tid == win_t) ++cur;
+        if (out_top8_opt != nullptr) out_top8_opt[j] = best_v;
         if (j == 0u) top0 = best_v;
         else half_acc += scar_core_top8_margin_term_f32(top0, best_v, k_cap);
     }

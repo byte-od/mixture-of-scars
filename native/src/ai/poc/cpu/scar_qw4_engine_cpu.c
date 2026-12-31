@@ -3487,10 +3487,21 @@ int scar_qw4_cpu_step_token_ex(
         if (any_finite) {
             /* Exp 5: Compute epistemic Top-8 cap margin m_8 on raw pre-penalty, unscaled logits so anti-loop repulsion
              * never creates false sharpness/uncertainty and extreme inv_temp never needs 2^E unscaling. */
-            if (V > 1u) {
-                cap_m8 = scar_top8_cap_margin_f32(eng->logits_buf, V);
-            }
+            float top8_raw[SCAR_CAP_MARGIN_TOP_K];
+            const uint32_t k_top8 = (V < SCAR_CAP_MARGIN_TOP_K) ? V : SCAR_CAP_MARGIN_TOP_K;
+            cap_m8 = scar_top8_cap_margin_ex_f32(eng->logits_buf, V, top8_raw);
             const float inv_t  = scar_core_sanitize_inv_temp_f32(eng->cfg.inv_temp);
+            /* Wave 1A: Temperature-invariant raw T=1.0 Top-8 epistemic vacuum gate (prevents inv_temp > 1 from masking 0xFFFFFFFFu). */
+            float raw_vac_maxp = 0.0f;
+            uint32_t raw_vac_supp = 0u;
+            if (inv_t > 1.0f && eng->cfg.vacuum_kappa > 0.0f &&
+                scar_core_tsallis15_raw_top8_vac_triggers_f32(top8_raw, k_top8, eng->cfg.vacuum_kappa,
+                                                              &raw_vac_maxp, &raw_vac_supp) != 0) {
+                chosen = SCAR_QW4_VACUUM_TOKEN_SENTINEL;
+                is_vac = 1u;
+                supp   = raw_vac_supp;
+                max_p  = raw_vac_maxp;
+            } else {
             const float al_pen = scar_core_sanitize_f32(eng->cfg.anti_loop_pen);
             const uint32_t rlen = (eng->recent_len <= SCAR_QW4_RECENT_RING_CAP)
                 ? eng->recent_len : SCAR_QW4_RECENT_RING_CAP;
@@ -3594,6 +3605,7 @@ int scar_qw4_cpu_step_token_ex(
                 }
                 if (chosen == SCAR_QW4_VACUUM_TOKEN_SENTINEL) chosen = last_supp;
                 is_vac = (chosen == SCAR_QW4_VACUUM_TOKEN_SENTINEL) ? 1u : 0u;
+            }
             }
         }
     }

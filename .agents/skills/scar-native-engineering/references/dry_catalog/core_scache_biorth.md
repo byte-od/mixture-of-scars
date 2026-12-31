@@ -1,6 +1,6 @@
 # Catálogo DRY — Core — `SCache` $\mathcal{O}(1)$, `Chunkwise WY`, `Biorthogonal`, `Behrens–Scharf`, `GoldenSlice` & `Ghost-Jump`
 
-> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `CORE3`** · **`143` Estado 1 + `31` Estado 2 = `174` símbolos (`0` Estado 3)**
+> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `CORE3`** · **`144` Estado 1 + `32` Estado 2 = `176` símbolos (`0` Estado 3)**
 
 ### Estado 1 — Canônico Compartilhado (`>= 2` usos ativos)
 
@@ -111,6 +111,7 @@
 | `scar_core_tsallis15_vac_sqrt_k_f32` | `native/include/core/scar_math_2e_core.inc` | All | $\sqrt{\kappa}$ sanitizado para teste exato de vácuo epistêmico pré-`cap_gain` em 1 passo |
 | `scar_core_tsallis15_vac_term_f32` | `native/include/core/scar_math_2e_core.inc` | All | Termo exato $\max(\frac{1}{2}z - \frac{1}{2}z_{\max} + \sqrt{\kappa}, 0)^2$ imune a `±FLT_MAX` para vácuo pré-`cap_gain` |
 | `scar_core_tsallis15_vac_allows_cap_gain_f32` | `native/include/core/scar_math_2e_core.inc` | All | Predicado canônico fail-closed `isfinite(s_vac) && s_vac <= 1 - 1e-5` de permissão de `cap_gain` pré-vácuo |
+| `scar_core_tsallis15_raw_top8_vac_triggers_f32` | `native/include/core/scar_math_2e_core.inc` | All | Certificado epistêmico temperatura-invariante `T=1.0` sobre Top-8 raw (`max_p < kappa` independente de `inv_temp > 1`) |
 | `scar_core_biorth_proj_sq_ok_f32` | `native/include/core/scar_math_2e_core.inc` | All | Predicado canônico fail-closed `g^T G^{-1} g ∈ [-1e-4, 1.01]` em chaves unitárias |
 | `SCAR_BIORTH_LOCAL_K_MAX` | `native/include/core/scar_math_2e_core.inc` | All | Teto canônico `16u` do subespaço ativo Local-16 Biorth (`0` VRAM $G^{-1}$, C99/Metal/CUDA) |
 | `SCAR_BIORTH_LOCAL_VERIFY_MAX` | `native/include/core/scar_math_2e_core.inc` | All | Limite canônico `2u` de verificações preguiçosas exatas de evicção Local-16 (`0` regressão em agulhas stale-low) |
@@ -179,6 +180,7 @@
 | `SCAR_BIORTH_CHOL_DIAG_MIN_F64` | `native/include/core/scar_math_2e.h` | Núcleo aberto (`<=1` uso externo pós-separação Titan B2B) |
 | `scar_core_wy_decay_slope_ex_f32` | `native/include/core/scar_math_2e_core.inc` | Núcleo aberto (`<=1` uso externo pós-separação Titan B2B) |
 | `SCAR_TSALLIS15_VAC_SUM_CEIL_F32` | `native/include/core/scar_math_2e_core.inc` | `1.0f - 1.0e-5f`, `1×` em `scar_core_tsallis15_vac_allows_cap_gain_f32` |
+| `SCAR_TSALLIS15_VAC_SUM_TRIG_F32` | `native/include/core/scar_math_2e_core.inc` | `1.0f + 1.0e-5f`, `1×` em `scar_core_tsallis15_raw_top8_vac_triggers_f32` |
 | `SCAR_BIORTH_KNORM_EB_MIN` | `native/include/core/scar_math_2e_core.inc` | `108u` = `e=-148`, `1×` em `scar_core_knorm_valid_u32` |
 | `SCAR_BIORTH_KNORM_EB_MAX` | `native/include/core/scar_math_2e_core.inc` | `392u` = `e=+136`, `1×` em `scar_core_knorm_valid_u32` |
 | `SCAR_CS_PRUNE_MARGIN_F32` | `native/include/core/scar_math_2e_core.inc` | Margem absoluta `1e-3f` em `scar_core_tsallis15_can_prune_f32` |

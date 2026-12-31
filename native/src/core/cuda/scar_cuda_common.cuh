@@ -5163,9 +5163,13 @@ SCAR_DEV void scar_dev_coop256_extract_top8_f64(
     int lane,
     double* out_top1,
     double* out_topk,
-    double* out_sum_topk
+    double* out_sum_topk,
+    float* out_top8_opt = nullptr
 ) {
     if (k_cap > SCAR_CAP_MARGIN_TOP_K) k_cap = SCAR_CAP_MARGIN_TOP_K;
+    if (out_top8_opt != nullptr) {
+        for (uint32_t j = 0u; j < SCAR_CAP_MARGIN_TOP_K; ++j) out_top8_opt[j] = -SCAR_FLT_MAX_F32;
+    }
     int safe_cnt = (my_cnt < 0) ? 0 : ((my_cnt > (int)SCAR_CAP_MARGIN_TOP_K) ? (int)SCAR_CAP_MARGIN_TOP_K : my_cnt);
     int cur_ptr = 0;
     double top1_d = 0.0;
@@ -5179,6 +5183,7 @@ SCAR_DEV void scar_dev_coop256_extract_top8_f64(
         int   go = INT_MAX;
         scar_dev_coop256_argmax_tiebreak_f32(cand, cand_idx, tid, warp, lane, &gc, &go);
         if (go == INT_MAX) { top1_d = 0.0; topk_d = 0.0; sum_d = 0.0; break; }
+        if (out_top8_opt != nullptr) out_top8_opt[k] = gc;
         if (k == 0u) top1_d = (double)gc;
         if (k == k_cap - 1u) topk_d = (double)gc;
         sum_d += (double)gc;

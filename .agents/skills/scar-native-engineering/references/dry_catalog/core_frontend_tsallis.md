@@ -1,6 +1,6 @@
 # Catálogo DRY — Core — `ByteShockFrontEnd`, `F2 CSR`, `Tsallis-1.5` $L_{\text{FY}}$, `Gate G0/S1/S2` & `SC2DSCAR` Core
 
-> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `CORE2`** · **`174` Estado 1 + `15` Estado 2 = `189` símbolos (`0` Estado 3)**
+> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `CORE2`** · **`175` Estado 1 + `15` Estado 2 = `190` símbolos (`0` Estado 3)**
 
 ### Estado 1 — Canônico Compartilhado (`>= 2` usos ativos)
 
@@ -59,6 +59,7 @@
 | `scar_vocab_token_to_nonvac_byte` | `native/include/core/scar_math_2e.h` | C/C++/CUDA | Projeção segura de token `v` para byte UTF-8 não-vácuo (`!= 0x00`) |
 | `scar_is_delimiter_byte` | `native/include/core/scar_math_2e.h` | C/C++/CUDA | Predicado único de delimitador de morfema UTF-8 |
 | `scar_top8_cap_margin_f32` | `native/include/core/scar_math_2e.h` | C/C++/CUDA | Margem FP64 overflow-safe `m_8` top-1 vs top-8 sobre logits raw pré-penalidade |
+| `scar_top8_cap_margin_ex_f32` | `native/include/core/scar_math_2e.h` | C/C++/CUDA | Extração `m_8` + cópia opcional `out_top8_opt[8]` ordenada decrescentemente para certificado de vácuo `T=1.0` |
 | `scar_adaptive_cap_temp_f64` | `native/include/core/scar_math_2e.h` | C/C++/CUDA | Temperatura adaptativa `T_eff` + derivadas exatas em FP64 |
 | `scar_tsallis15_solve_tau_shift_f64` | `native/include/core/scar_math_2e.h` | C/C++/CUDA | Solver quadrático active-set salvaguardado FP64 (Welford + certificado KKT + bisseção anti-stall) de `tau = lambda* - zmax` `Tsallis-1.5` |
 | `scar_tsallis15_probs_f32` | `native/include/core/scar_math_2e.h` | C/C++/CUDA | Projeção `Tsallis-1.5` shift-invariante delegando a `scar_tsallis15_solve_tau_shift_f64` |

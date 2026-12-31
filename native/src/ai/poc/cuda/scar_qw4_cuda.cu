@@ -4984,10 +4984,16 @@ SCAR_DEV float qw4_cu_top8_margin_tg_top8(
     uint32_t vocab_size,
     uint32_t tid,
     int warp,
-    int lane
+    int lane,
+    float* out_top8_opt = nullptr
 ) {
     const uint32_t k_cap = qw4_cu_min_u32(SCAR_CAP_MARGIN_TOP_K, vocab_size);
-    if (k_cap <= 1u) return 0.0f;
+    if (k_cap <= 1u) {
+        if (out_top8_opt != nullptr) {
+            for (uint32_t j = 0u; j < SCAR_CAP_MARGIN_TOP_K; ++j) out_top8_opt[j] = -SCAR_FLT_MAX_F32;
+        }
+        return 0.0f;
+    }
     float my_top[SCAR_CAP_MARGIN_TOP_K];
     for (uint32_t j = 0u; j < SCAR_CAP_MARGIN_TOP_K; ++j) my_top[j] = -SCAR_FLT_MAX_F32;
     int my_cnt = 0;
@@ -5001,7 +5007,7 @@ SCAR_DEV float qw4_cu_top8_margin_tg_top8(
         }
     }
     double top1_d = 0.0, sum_d = 0.0;
-    scar_dev_coop256_extract_top8_f64(my_top, my_cnt, k_cap, (int)tid, warp, lane, &top1_d, nullptr, &sum_d);
+    scar_dev_coop256_extract_top8_f64(my_top, my_cnt, k_cap, (int)tid, warp, lane, &top1_d, nullptr, &sum_d, out_top8_opt);
     double m8_d = top1_d - (sum_d / (double)k_cap);
     return (m8_d > 0.0 && scar_isfinite_f64(m8_d)) ? scar_dev_clamp_f64_to_f32(m8_d) : 0.0f;
 }
@@ -5065,8 +5071,26 @@ __global__ void k_qw4_tsallis15_stage3(
 
     uint32_t ccnt  = d_cand_cnt[0];
     /* Wave 2M-3 / Exp 5: Always-on exact pre-penalty raw-logit Top-8 margin m_8 via Stage-1 per-TG Top-8 SRAM merge (0 DRAM scan). */
+    float top8_raw[SCAR_CAP_MARGIN_TOP_K];
     float cap_m8 = qw4_cu_top8_margin_tg_top8(
-        tg_top8_val, tg_top8_cnt, V, tid, warp, lane);
+        tg_top8_val, tg_top8_cnt, V, tid, warp, lane, top8_raw);
+    /* Wave 1A: Temperature-invariant raw T=1.0 Top-8 epistemic vacuum gate (CTA-uniform, 0 B VRAM, 0 false positives). */
+    if (scar_core_sanitize_inv_temp_f32(sp.inv_temp) > 1.0f && sp.vacuum_kappa > 0.0f) {
+        float raw_vac_maxp = 0.0f;
+        uint32_t raw_vac_supp = 0u;
+        const uint32_t k_top8 = qw4_cu_min_u32(SCAR_CAP_MARGIN_TOP_K, V);
+        if (scar_core_tsallis15_raw_top8_vac_triggers_f32(top8_raw, k_top8, sp.vacuum_kappa,
+                                                          &raw_vac_maxp, &raw_vac_supp) != 0) {
+            if (tid == 0u) {
+                out_meta[0] = SCAR_QW4_VACUUM_TOKEN_SENTINEL;
+                out_meta[1] = 1u;
+                out_meta[2] = raw_vac_supp;
+                out_meta[3] = __float_as_uint(raw_vac_maxp);
+                out_meta[4] = __float_as_uint(cap_m8);
+            }
+            return;
+        }
+    }
     float cap_gain_mult = 1.0f;
 
     if (ccnt >= 1u && ccnt <= SCAR_QW4_SAMP_MAX_CANDS) {
@@ -7205,12 +7229,14 @@ int scar_qw4_cuda_open(
             goto fail;
         }
 
-        for (uint32_t s = 0u; s < QW4_CU_ENGRAM_RING_SLOTS; ++s) {
-            if (cudaMalloc((void**)&eng->d_engram_cat[s], sz_eng) != cudaSuccess ||
-                cudaHostAlloc((void**)&eng->h_pin_engram_cat[s], sz_eng, cudaHostAllocDefault) != cudaSuccess ||
-                cudaEventCreateWithFlags(&eng->engram_h2d_done_ev[s], cudaEventDisableTiming) != cudaSuccess ||
-                cudaEventCreateWithFlags(&eng->engram_ple_done_ev[s], cudaEventDisableTiming) != cudaSuccess) {
-                goto fail;
+        if (eng->has_engram && eng->any_ple) {
+            for (uint32_t s = 0u; s < QW4_CU_ENGRAM_RING_SLOTS; ++s) {
+                if (cudaMalloc((void**)&eng->d_engram_cat[s], sz_eng) != cudaSuccess ||
+                    cudaHostAlloc((void**)&eng->h_pin_engram_cat[s], sz_eng, cudaHostAllocDefault) != cudaSuccess ||
+                    cudaEventCreateWithFlags(&eng->engram_h2d_done_ev[s], cudaEventDisableTiming) != cudaSuccess ||
+                    cudaEventCreateWithFlags(&eng->engram_ple_done_ev[s], cudaEventDisableTiming) != cudaSuccess) {
+                    goto fail;
+                }
             }
         }
 
@@ -7616,7 +7642,7 @@ int scar_qw4_cuda_step_token_ex(
     for (uint32_t l = 0u; l < eng->info.num_layers; ++l) {
         Qw4CudaLayer& ly = eng->layers[l];
 
-        if (ly.has_ple) {
+        if (ly.has_ple && eng->has_engram) {
             qw4_cu_launch_block_gemv(eng, ly.ple_key_proj, eng->d_engram_cat[0], eng->d_work_b);
             qw4_cu_launch_block_gemv(eng, ly.ple_value_proj, eng->d_engram_cat[0], eng->d_work_c);
             ScarGpuEngramFuseParams fp = {};
@@ -7927,8 +7953,8 @@ static int qw4_cu_prefill_chunk_async(
     for (uint32_t l = 0u; l < eng->info.num_layers; ++l) {
         Qw4CudaLayer& ly = eng->layers[l];
 
-        if (ly.has_ple) {
-            if (eng->has_engram && eng->any_ple && !waited_h2d) {
+        if (ly.has_ple && eng->has_engram) {
+            if (!waited_h2d) {
                 if (cudaStreamWaitEvent(eng->stream, eng->engram_h2d_done_ev[engram_slot], 0) != cudaSuccess) {
                     return -1;
                 }
@@ -7937,7 +7963,7 @@ static int qw4_cu_prefill_chunk_async(
             const uint32_t pr = ly.ple_key_proj.rows;
             qw4_cu_launch_block_gemm(eng, ly.ple_key_proj, eng->d_engram_cat[engram_slot], eng->d_work_b, B, pr);
             qw4_cu_launch_block_gemm(eng, ly.ple_value_proj, eng->d_engram_cat[engram_slot], eng->d_work_c, B, D);
-            if (eng->has_engram && eng->any_ple && l == eng->last_ple_layer) {
+            if (l == eng->last_ple_layer) {
                 if (cudaEventRecord(eng->engram_ple_done_ev[engram_slot], eng->stream) != cudaSuccess) {
                     return -1;
                 }
