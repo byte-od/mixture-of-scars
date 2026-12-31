@@ -1,18 +1,18 @@
-# Runbook Colab — Reconversão Soberana `Qwen4-35B-A3B` (`Compact v3` Full-ZC Mac 16 GB + `Apex` Legado)
+# Runbook Colab — Reconversão Soberana `Qwen4-35B-A3B` (`Compact v3.1` Full-ZC Mac 16 GB, Zero-ABI)
 
-> **Alvo Principal (`--preset compact-v3` — Padrão):** gera em **1 única passagem sobre o professor BF16** os dois containers **`Full-ZC` (`100%` residentes em RAM no Mac M2 16 GB, `0` swaps, `0` misses SSD, `~15,3–16,9 tok/s` `B=1` warm / pico `17,86 tok/s`!)** com `1.245 GiB` de backbone wired (`embed_tokens` `970 MiB` em `RAW_FP16` via `embed_host_pread` = `0 B` wired; Onda 5 libera `13.74 MiB` do backbone vs Onda 4 -> `~110` slots Mode-6 extras no RWF!):
-> - **`Vitória #1` (`qwen4_35b_compact_v3_vitoria1.qw4.scar`, `8.50 GiB` wired / `9.45 GiB` disco):** `Reverse Water-Filling` convexo 3-tier por slot individual (`E8H_12B` frio `<=25%`, `E8H_14B_PURE` base + bordas `L0..3, L38..39`, `JOINT_RACE4_E8` slots quentes & `down_proj` críticos — curva real `W3-5`, `+8.68 / +6.84 dB/bpw`).
+> **Alvo Principal (`--preset compact-v3` — Padrão `Compact v3.1`, `--fresq` ativo por padrão):** gera em fluxo fechado camada-a-camada (*On-Policy `FreSQ`*) os dois containers **`Full-ZC` (`100%` residentes em RAM no Mac M2 16 GB, `0` swaps, `0` misses SSD, `~15,3–16,9 tok/s` `B=1` warm / pico `17,86 tok/s`!)** com `1.245 GiB` de backbone wired (`embed_tokens` `970 MiB` em `RAW_FP16` via `embed_host_pread` = `0 B` wired) e **100% Zero-Softmax / Zero-SiLU / Zero-Autograd / Zero-Gaussiana (`SCAR_ENABLE_V1=0`)**:
+> - **`Vitória #1` (`qwen4_35b_compact_v3_vitoria1.qw4.scar`, `8.50 GiB` wired / `9.45 GiB` disco):** `Reverse Water-Filling` convexo 3-tier por slot individual com **Bug `B3` corrigido** (ledger exato `remaining_routed_bytes` camada-a-camada + `border_boost=1.25` em `L0..3, L38..39`, `E8H_12B` frio `<=25%`, `E8H_14B_PURE` base, `JOINT_RACE4_E8` com `CD-1` ativo em `gate_up` e `down_proj`!).
 > - **`Vitória #2B-Pure` (`qwen4_35b_compact_v3_vitoria2b_pure.qw4.scar`, `8.14 GiB` wired / `9.09 GiB` disco):** `100% E8H_14B_PURE + SCALE_TILE512` (compartilha a mesma passada Mode-9 da `Vitória #1` com **zero retrabalho GPU**!).
 >
 > **Suporte Automático a Hardware (`--mode auto --expert-batch 0`):**
-> - **Colab A100 80 GB High-RAM (`80 GiB VRAM / 167 GiB RAM / 236 GiB disco`) ou G4 Blackwell (`96 GiB VRAM / 176 GiB RAM`):** ativa `--mode full` (`262.144` tokens, `seq_len=2048`, divisão 80/20 **100% disjunta** treino/val por domínio e por documento-semente!) + `expert_batch=64` + **kernel Triton FWHT-8 `E8H` fundido em registradores (`30×` mais rápido na A100, `-20 min`!)** -> ambos os modelos juntos em **`~16–29 min` totais!**
-> - **Colab A100 40 GB High-RAM (`40 GiB VRAM / 83.5 GiB RAM`):** ativa `--mode streaming` (`65.536` tokens, `seq_len=1024`) + `expert_batch=32` com `lm_head` LDLQ adiado pós-camada-39.
-> - **100% Selado em Lei 1 + CRC32 por `libscar_qw4.so` (`libscar_core` + `libscar_codec` + `libscar_qw4`)** (estritamente fora de `native/`) e pareamento direto com seus `qwen4_35b_int4.eng.scar` (`3.58 GiB`) e `qwen4_35b.bpe.scar` já baixados no Mac!
+> - **Compact v3.1 (`--preset compact-v3` com `--fresq` ativo por padrão — A100 40 GB, A100 80 GB & G4 96 GB):** `--mode auto` seleciona automaticamente `--mode streaming` (`131.072` tokens, `seq_len=1024`, split 80/20 **por documento inteiro** em WikiText + GSM8K/MetaMath CoT + CodeFeedback/Python + 10 seeds C11/Rust/TS/SQL/TOML/JSON/PT-BR/`<tool_call>`/`<think>`) com **On-Policy `FreSQ`** (Pass 1 coleta Hessianas do aluno + âncoras do professor $\to$ empacota + **1-DOF `SRA` soberano via `Tsallis-1.5`** no roteador `MOE_GATE` do alvo primário $\to$ Pass 2 propaga `captured_h` via fechamento MLP quantizado sem mutar Dense/HC/PLE) e salva `final_head_tsallis15.pt` na Camada 39 para o Estágio 2B (`FINAL_NORM [2048]`)! Na A100 40 GB (`VRAM < 48 GiB`), `captured_h` (`~2.0 GiB`) fica em RAM CPU BF16 (`< 12 GiB` pico VRAM, Zero-OOM).
+> - **Modo `full` sem `FreSQ` (`--no-fresq --mode full`, apenas A100 80 GB / G4 96 GB):** calibração teacher-forcing de 1 passada (`262.144` tokens, `seq_len=2048`).
+> - **100% Selado em Lei 1 + CRC32 por `libscar_qw4.so` (`libscar_core` + `libscar_codec` + `libscar_qw4`, `SCAR_ENABLE_V1=0` fail-closed)** (estritamente fora de `native/`) e pareamento direto com seus `qwen4_35b_int4.eng.scar` (`3.58 GiB`) e `qwen4_35b.bpe.scar` já baixados no Mac!
 >
 > | Preset (`stage1_convert_apex.py`) | Status | Calibração Sensível ao Observador (`Qwen/Qwen4-35B-A3B`) | Alvo no Mac 16 GB |
 > | :--- | :--- | :--- | :--- |
-> | **`--preset compact-v3`** *(padrão)* | **Ativo (v3)** | `H_gu` (`gate_up_proj`, `G_pol=8`) **e** `H_dn` (`down_proj`, Spectral OAS + diagonal frio `16<=n_eff<64`) sob `fb_mean <= 0.50` + Block-8 `CD-1` + Schur–Hadamard SPD-Cholesky + `H-5D` em `shared.{gate,up,down}` (`c1_swiglu_2e * c1_logistic_2e` + SwiGLU `D_e` em `shared.down`) + `RWF 3-tier` (`E8H_12B` / `E8H_14B_PURE` / `JOINT_RACE4_E8`) + `SCALE_TILE512` | **`8.14–8.50 GiB` wired Full-ZC** (`0` swaps) |
-> | **`--preset apex`** *(legado v2)* | **Arquivado** | `TWISTED_TRIPLE_E8` (`15.74 GiB`) / `RACE4_TWISTED_E8` (`12.93 GiB`) — mantido apenas para auditoria comparativa pré-v3 sob `--model-id Qwen/Qwen4-35B-A3B` | Parcial (LRU/streaming) |
+> | **`--preset compact-v3`** *(padrão v3.1)* | **Ativo (v3.1)** | **On-Policy `FreSQ`** (`131K` tokens doc-disjoint) + **Bug `B3` RWF Ledger** (`border_boost=1.25`) + **`CD-1` em Modes `{6, 7, 9}`** + **1-DOF `SRA` (`Tsallis-1.5`, zero Softmax)** + `H-5A/B/C-Schur/D` (`r=0, sp=0`) + **Stage-2B `FINAL_NORM [2048]` (`Tsallis-1.5` Fenchel–Young convexo)** | **`8.14–8.50 GiB` wired Full-ZC** (`0` swaps) |
+> | **`--preset apex`** *(legado v2)* | **Arquivado** | `TWISTED_TRIPLE_E8` (`15.74 GiB`, modo `5` sob `V1=0`) — mantido apenas para auditoria comparativa | Parcial (LRU/streaming) |
 
 ---
 
@@ -103,9 +103,10 @@ ls -lh /content/apex_out /content/drive/MyDrive/qwen4_compact_v3
 
 ---
 
-## Célula 4 — Estágio 2A (`~2–4 min` na GPU, Zero Professor BF16): Pass 2A (`QO-5` `w_e^2` + `TILE512` `row_scale` 22-bit) + Pass 2B (`H-5D` `shared_expert.down_proj` Thin-SVD GCV + GPU LDLQ) com Gate 4-Vias *Held-Out* Disjunto (Bash)
+## Célula 4 — Estágio 2A + Estágio 2B (`~2–4 min` na GPU, Zero Professor BF16): `FINAL_NORM [2048]` `Tsallis-1.5` Fenchel–Young + Pass 2A (`QO-5` `w_e^2` + `TILE512` `row_scale` 22-bit) + Pass 2B (`H-5D` `shared_expert.down_proj` Thin-SVD GCV + GPU LDLQ) (Bash)
 
-> - Honra o limite exato `val_start_idx` 100% disjunto do Estágio 1 (`0` vazamento treino/val!).
+> - Honra os limites exatos `val_start_idx` 100% disjuntos por documento do Estágio 1 (`0` vazamento treino/val!).
+> - **Stage-2B (`FINAL_NORM [2048]`, `8 KiB` `RAW_FP32`, `100%` Zero-Softmax / Zero-Autograd):** otimizador analítico estritamente convexo `Tsallis-1.5` Fenchel–Young com curvatura exata $J_p = \operatorname{diag}(s) - \frac{s s^\top}{S}$ ($s = \sqrt{p_s}$) + temperatura escalar `beta` dobrada em `1 + w_fn` + gate estrito 3-vias `(base, scalar_beta, beta_plus_norm)` em `L_FY` *held-out* não visto!
 > - **Pass 2A (`QO-5`):** ponderação `w_e^2` normalizada a RMS unitário + guarda Kish `n_eff_2a` (`+95%` queda de MSE não visto!).
 > - **Pass 2B (`H-5D`):** absorção GCV FP64 thin-SVD re-encodada via GPU `quantize_int4_blk64_ldlq_gpu` sobre `H_sh_tr` treino-only + Kish `n_eff` para checkpoints `r=0, sp=0` (preservando fallback C11 `r=8` em checkpoints legados).
 > - Avalia **todas as 4 combinações `(Estágio-1, 2A, 2B, 2A+2B)` após re-encode/decode C11 real** nos tokens *held-out* não vistos e só aplica se o MSE cair estritamente (`< 0.9999 × base`).

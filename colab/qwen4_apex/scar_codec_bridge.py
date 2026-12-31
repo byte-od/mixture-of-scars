@@ -64,13 +64,22 @@ E8H10_CODEC_MODES = frozenset({
     SCAR_SCI2D_CODEC_E8H_14B_PURE,
 })
 
-# All GPU-decodable lattice codecs (Modes 3..9, including legacy Mode 8 decode for Stage-2A)
+# Active-Pareto Qw4 PoC codec modes enabled under default SCAR_ENABLE_V1=0
+# (1:1 mirror of scar_core_qw4_codec_enabled in native/include/ai/poc/scar_qw4_math.inc).
+QW4_ACTIVE_PARETO_CODEC_MODES = frozenset({
+    SCAR_SCI2D_CODEC_GOSSET_E8,
+    SCAR_SCI2D_CODEC_INT4_BLK64,
+    SCAR_SCI2D_CODEC_TWISTED_TRIPLE_E8,
+    SCAR_SCI2D_CODEC_JOINT_RACE4_E8,
+    SCAR_SCI2D_CODEC_E8H_12B,
+    SCAR_SCI2D_CODEC_E8H_14B_PURE,
+})
+
+# All GPU-decodable lattice codecs (Modes 3..9, retaining legacy V1 decode for Stage-2A when SCAR_ENABLE_V1=1)
 GPU_LATTICE_CODEC_MODES = TWISTED_E8_CODEC_MODES | E8H_CODEC_MODES | E8H10_CODEC_MODES
 
-# Stage-1 GPU LDLQ-quantizable lattice codecs (Mode 8 pruned from Stage-1; Mode 9 strictly dominates under FWHT-512)
+# Stage-1 Active-Pareto GPU LDLQ-quantizable lattice codecs (V1-only Modes 3, 4, 8 pruned!)
 STAGE1_GPU_LATTICE_CODEC_MODES = frozenset({
-    SCAR_SCI2D_CODEC_TWISTED_DUAL_E8,
-    SCAR_SCI2D_CODEC_RACE4_TWISTED_E8,
     SCAR_SCI2D_CODEC_TWISTED_TRIPLE_E8,
     SCAR_SCI2D_CODEC_JOINT_RACE4_E8,
     SCAR_SCI2D_CODEC_E8H_12B,
@@ -100,7 +109,6 @@ ROT_SEL_CODEC_MODES = frozenset({
 })
 
 SCAR_SCI2D_SUBFLAG_BILATERAL_DEQ   = 0x0002
-SCAR_SCI2D_SUBFLAG_BIORTH_DUAL     = 0x0080
 SCAR_SCI2D_SUBFLAG_FP16_SCALES     = 0x0400
 SCAR_SCI2D_SUBFLAG_E8_MULTISHELL   = 0x0800
 SCAR_SCI2D_SUBFLAG_INT4_SCAR       = 0x1000
@@ -109,7 +117,6 @@ SCAR_SCI2D_SUBFLAG_SCALE_TILE512   = 0x8000
 
 GPU_LATTICE_ALLOWED_SUBFLAGS = (
     SCAR_SCI2D_SUBFLAG_BILATERAL_DEQ
-    | SCAR_SCI2D_SUBFLAG_BIORTH_DUAL
     | SCAR_SCI2D_SUBFLAG_FP16_SCALES
     | SCAR_SCI2D_SUBFLAG_FWHT_WIDE
     | SCAR_SCI2D_SUBFLAG_SCALE_TILE512
@@ -138,7 +145,6 @@ SCAR_APEX_COL_IMP_ALPHA_F32        = 0.5   # LDLQ-paired Ruiz exponent (softer t
 SCAR_QW4_MAX_PLE_SHARDS            = 4096
 SCAR_QW4_MAX_EXPERTS               = 4096  # Mirror of scar_qw4_containers.h SCAR_QW4_MAX_EXPERTS
 SCAR_MOE_MAX_TOPK                  = 8     # Mirror of scar_qw4_math.inc SCAR_MOE_MAX_TOPK
-SCAR_MOE_MAX_SLAB_ENTRIES          = 16384 # Mirror of scar_qw4_containers.c scar_qw4_validate_moe_slab
 
 SCAR_TWISTED_E8_RHO1_F32           = 0.5625   # Exact dyadic 9/16
 SCAR_TWISTED_E8_RHO2_F32           = 0.3125   # Exact dyadic 5/16
@@ -304,6 +310,7 @@ APEX_EXPERT_CODEC_NAMES = frozenset(
 )
 
 DISTILL_ANCHORS_FILE = "layer_anchors_fp16.pt"
+FINAL_HEAD_TSALLIS15_FILE = "final_head_tsallis15.pt"
 
 # Uniform3+SignMask exact IEEE-754 Givens constants (1:1 mirror of scar_math_2e_core.inc)
 TWISTED_E8_STAGE_PARAMS = (
@@ -331,18 +338,16 @@ BytesLike = Union[bytes, bytearray, memoryview]
 
 
 def validate_moe_slab_structure(
+    codec: "ScarCodecLib",
     slab_buf: BytesLike,
     l_idx: int,
     num_experts: int,
 ) -> Tuple["ScarMoeSlabHeaderV1", List["ScarMoeExpertEntry"], Dict[Tuple[int, int], BytesLike]]:
     """
-    Single-source structural Law-1 validator for `LayerMoESlab` (1:1 parity with C11 `scar_qw4_validate_moe_slab`;
-    shared by `validate_moe_slab_inner_blobs` and Stage-2A active `_process_moe_slab_stage2a`):
-      - Enforces `1 <= num_experts <= SCAR_QW4_MAX_EXPERTS (4096)`, `64 <= blen <= 0x7FFFFFFF`,
-        `magic == b"MOESLAB1"`, `ent_off == 64`, `has_shared in {0, 1}`,
-        `1 <= top_k <= min(SCAR_MOE_MAX_TOPK (8), num_experts)`, `reserved[0..7] == 0`, `slab_bytes == blen`,
-        exact entry count `<= 16384`, valid `(expert_id, proj_kind)` domain/bijection, 64B-aligned non-overlapping
-        entry spans (`>= SCAR_SCI2D_HDR_BYTES`), and unique keys.
+    Single-source structural Law-1 validator for `LayerMoESlab`:
+      - Delegates 100% of structural Law-1 validation directly to C11 `scar_qw4_validate_moe_slab`
+        (magic, bounds, reserved, top_k <= min(8, E), entry bijection, 64B alignment, non-overlapping spans).
+      - Adds only the external `num_experts` match check and builds `(sh, entries_meta, blob_map)`.
     """
     hdr_sz = ctypes.sizeof(ScarMoeSlabHeaderV1)
     ent_sz = ctypes.sizeof(ScarMoeExpertEntry)
@@ -351,70 +356,60 @@ def validate_moe_slab_structure(
         raise ValueError(f"Layer {l_idx}: LayerMoESlab num_experts={num_experts} out of [1, {SCAR_QW4_MAX_EXPERTS}]")
     if blen is None or blen < hdr_sz or blen > 0x7FFFFFFF:
         raise ValueError(f"Layer {l_idx}: LayerMoESlab invalid byte_len ({blen}B)")
-    sh = ScarMoeSlabHeaderV1.from_buffer_copy(slab_buf[:hdr_sz])
-    if sh.magic != b"MOESLAB1":
-        raise ValueError(f"Layer {l_idx}: LayerMoESlab bad magic {sh.magic!r}")
-    if (
-        int(sh.num_experts) != num_experts
-        or int(sh.has_shared) not in (0, 1)
-        or int(sh.slab_bytes) != blen
-        or not (1 <= int(sh.top_k) <= min(SCAR_MOE_MAX_TOPK, num_experts))
-        or any(int(r) != 0 for r in sh.reserved)
-    ):
+    addr, keep = _as_c_ptr(slab_buf)
+    sh = ScarMoeSlabHeaderV1()
+    try:
+        rc = codec.lib.scar_qw4_validate_moe_slab(addr, blen, ctypes.byref(sh))
+    finally:
+        _release_keep(keep)
+    if rc != 0:
+        raise ValueError(f"Layer {l_idx}: scar_qw4_validate_moe_slab FAILED (rc={rc}, blen={blen}B)")
+    if int(sh.num_experts) != num_experts:
         raise ValueError(
-            f"Layer {l_idx}: LayerMoESlab header mismatch "
-            f"(E={sh.num_experts}/{num_experts}, has_shared={sh.has_shared}, top_k={sh.top_k}, bytes={sh.slab_bytes}/{blen})"
+            f"Layer {l_idx}: LayerMoESlab num_experts mismatch (got={sh.num_experts}, expected={num_experts})"
         )
     ent_off = int(sh.entries_offset)
     n_ent = int(sh.num_entries)
-    exp_ent = 2 * num_experts + (3 if int(sh.has_shared) == 1 else 0)
-    if ent_off != hdr_sz or n_ent != exp_ent or n_ent > SCAR_MOE_MAX_SLAB_ENTRIES or ent_off + n_ent * ent_sz > blen:
-        raise ValueError(
-            f"Layer {l_idx}: LayerMoESlab entry table invalid "
-            f"(ent_off={ent_off}/{hdr_sz}, n_ent={n_ent}/{exp_ent}, blen={blen})"
-        )
-    data_start = ent_off + n_ent * ent_sz
     entries_meta: List[ScarMoeExpertEntry] = []
     blob_map: Dict[Tuple[int, int], BytesLike] = {}
-    spans: List[Tuple[int, int]] = []
     for i in range(n_ent):
         em = ScarMoeExpertEntry.from_buffer_copy(slab_buf[ent_off + i * ent_sz:ent_off + (i + 1) * ent_sz])
-        eid = int(em.expert_id)
-        pk = int(em.proj_kind)
-        if pk < 0 or pk > SCAR_MOE_PROJ_SHARED_DOWN:
-            raise ValueError(f"Layer {l_idx}: LayerMoESlab entry {i} invalid proj_kind={pk}")
-        if pk <= SCAR_MOE_PROJ_DOWN:
-            if not (0 <= eid < num_experts):
-                raise ValueError(f"Layer {l_idx}: LayerMoESlab entry {i} routed expert_id={eid} out of [0, {num_experts})")
-        else:
-            if int(sh.has_shared) != 1 or eid != num_experts:
-                raise ValueError(
-                    f"Layer {l_idx}: LayerMoESlab entry {i} shared proj_kind={pk} invalid (eid={eid}, has_shared={sh.has_shared})"
-                )
-        rel_off = int(em.rel_offset)
-        ent_len = int(em.byte_len)
-        if (
-            rel_off < data_start
-            or (rel_off & 63) != 0
-            or ent_len < SCAR_SCI2D_HDR_BYTES
-            or rel_off + ent_len > blen
-        ):
-            raise ValueError(
-                f"Layer {l_idx}: LayerMoESlab entry {i} invalid/unaligned span [{rel_off}..{rel_off + ent_len}) ({blen}B)"
-            )
-        key = (eid, pk)
-        if key in blob_map:
-            raise ValueError(f"Layer {l_idx}: LayerMoESlab duplicate entry key={key}")
+        key = (int(em.expert_id), int(em.proj_kind))
         entries_meta.append(em)
-        blob_map[key] = slab_buf[rel_off:rel_off + ent_len]
-        spans.append((rel_off, rel_off + ent_len))
-    spans.sort()
-    for si in range(1, len(spans)):
-        if spans[si - 1][1] > spans[si][0]:
-            raise ValueError(
-                f"Layer {l_idx}: LayerMoESlab overlapping spans {spans[si - 1]} vs {spans[si]} — fail-closed!"
-            )
+        blob_map[key] = slab_buf[int(em.rel_offset):int(em.rel_offset) + int(em.byte_len)]
     return sh, entries_meta, blob_map
+
+
+def assert_forged_qw4_rejected(
+    codec: "ScarCodecLib",
+    mut_buf: bytearray,
+    tmp_dir: str,
+    tag: str,
+    also_check_outer_valid: bool = True,
+    extra_check_fn: Optional[Any] = None,
+) -> None:
+    """Shared self-test helper: forges outer SCARQW41 CRCs and proves fail-closed inner rejection."""
+    _forge_qw4_outer_crcs(mut_buf)
+    bp = os.path.join(tmp_dir, f"forged_{tag}.qw4.scar")
+    with open(bp, "wb") as bf:
+        bf.write(mut_buf)
+    exc_types = ValueError if also_check_outer_valid else (ValueError, RuntimeError)
+    if also_check_outer_valid:
+        with Qw4MmapViewCtx(codec, bp, verify_crc=True):
+            pass
+    rej = False
+    try:
+        codec.verify_qw4_file(bp, verify_crc=True)
+    except exc_types:
+        rej = True
+    assert rej, f"verify_qw4_file failed to reject forged-outer-CRC case '{tag}'!"
+    if extra_check_fn is not None:
+        ext_rej = False
+        try:
+            extra_check_fn(bp)
+        except exc_types:
+            ext_rej = True
+        assert ext_rej, f"extra_check_fn failed to reject forged-outer-CRC case '{tag}'!"
 
 
 def validate_moe_slab_hdr_shapes(
@@ -645,15 +640,6 @@ def align64(n: int) -> int:
     return (n + 63) & ~63
 
 
-def scar_sci_default_signs64() -> List[float]:
-    """Exact mirror of scar_sci_build_default_signs64 (used by SC2DSCAR v2 when !FWHT_WIDE & != INT4_BLK64)."""
-    out: List[float] = []
-    for i in range(64):
-        h = ((i * 2654435761) & 0xFFFFFFFF) ^ (i >> 3)
-        out.append(-1.0 if (h & 1) else 1.0)
-    return out
-
-
 def scar_rademacher0_signs(width: int) -> List[float]:
     """Exact mirror of scar_core_rademacher0_sign(0..width-1) (used by SC2DSCAR v2 when FWHT_WIDE)."""
     mask64 = 0xFFFFFFFFFFFFFFFF
@@ -669,7 +655,7 @@ def scar_rademacher0_signs(width: int) -> List[float]:
 
 
 def _py_fwht64(vals: Sequence[float]) -> List[float]:
-    """Single-source orthonormal FWHT-64 helper (stdlib-only)."""
+    """Stdlib orthonormal FWHT-64 helper (used exclusively by run_bridge_self_test for 64-col parity)."""
     row = [float(x) for x in vals]
     h = 1
     while h < 64:
@@ -683,7 +669,13 @@ def _py_fwht64(vals: Sequence[float]) -> List[float]:
 
 
 def free_disk_gib(path: Optional[str] = None) -> float:
-    target = path if path is not None else ("/content" if os.path.isdir("/content") else ".")
+    if path is None:
+        target = "/content" if os.path.isdir("/content") else "."
+    else:
+        p = Path(path).resolve()
+        while not p.exists() and p != p.parent:
+            p = p.parent
+        target = str(p) if p.exists() else "."
     return shutil.disk_usage(target).free / (1024 ** 3)
 
 
@@ -1330,7 +1322,6 @@ class ScarCodecLib:
         alt_ext = "so" if ext == "dylib" else "dylib"
 
         candidate_dirs: List[Path] = []
-        explicit_file: Optional[Path] = None
         if lib_path is None:
             _self_resolved = Path(__file__).resolve()
             _cwd_resolved = Path.cwd().resolve()
@@ -1346,7 +1337,6 @@ class ScarCodecLib:
             if p.is_dir():
                 candidate_dirs.append(p)
             elif p.is_file():
-                explicit_file = p
                 candidate_dirs.append(p.parent)
                 resolved_parent = p.resolve().parent
                 if resolved_parent != p.parent:
@@ -1379,19 +1369,27 @@ class ScarCodecLib:
             self._qw4_lib   = ctypes.CDLL(ap_qw4)
             self.lib_path   = ap_qw4
             lib: Any = _ModularLibProxy(self._core_lib, self._codec_lib, self._qw4_lib)
-        elif explicit_file is not None:
-            # Legacy single-monolith fallback when explicitly passed an old monolithic libscar_codec
-            ap_mono = os.path.abspath(str(explicit_file))
-            mono = ctypes.CDLL(ap_mono)
-            self._core_lib = self._codec_lib = self._qw4_lib = mono
-            self.lib_path = ap_mono
-            lib = mono
         else:
             raise FileNotFoundError(
                 "Modular native libraries (libscar_core, libscar_codec, libscar_qw4) not found in "
                 f"{candidate_dirs[0]}. Build them first via `make -C native CC=gcc build/libscar_qw4.so`."
             )
         self.lib = lib
+
+        # Core/Codec/Qw4 single-source runtime queries & tables (Frente D Python<->C11 DRY!)
+        lib.scar_runtime_v1_enabled.argtypes = []
+        lib.scar_runtime_v1_enabled.restype = ctypes.c_int
+
+        lib.scar_get_canonical_e8_lut.argtypes = []
+        lib.scar_get_canonical_e8_lut.restype = ctypes.POINTER(ctypes.c_float)
+
+        lib.scar_sci_build_default_signs64.argtypes = [ctypes.c_void_p]
+        lib.scar_sci_build_default_signs64.restype = None
+
+        lib.scar_qw4_validate_moe_slab.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.POINTER(ScarMoeSlabHeaderV1)]
+        lib.scar_qw4_validate_moe_slab.restype = ctypes.c_int
+
+        self._v1_enabled: bool = bool(lib.scar_runtime_v1_enabled())
 
         # scar_mmap_open / scar_mmap_close (true read-only MAP_PRIVATE zero-copy!)
         lib.scar_mmap_open.argtypes = [ctypes.c_char_p, ctypes.c_int, ctypes.POINTER(ScarMmapView)]
@@ -1512,35 +1510,42 @@ class ScarCodecLib:
         if rc != 0:
             raise ValueError(f"scar_qw4_validate_raw_tensor_bytes FAILED (kind={kind}, {rows}x{cols}, bytes={blen})")
 
+    def runtime_v1_enabled(self) -> bool:
+        """Return live C11 SCAR_ENABLE_V1 flag from libscar_core (`scar_runtime_v1_enabled`)."""
+        return self._v1_enabled
+
+    def is_qw4_codec_enabled(self, codec_mode: int) -> bool:
+        """1:1 mirror of `scar_core_qw4_codec_enabled` (`native/include/ai/poc/scar_qw4_math.inc`)."""
+        if codec_mode in QW4_ACTIVE_PARETO_CODEC_MODES:
+            return True
+        if self._v1_enabled and (0 <= int(codec_mode) <= 9):
+            return True
+        return False
+
+    def assert_qw4_codec_enabled(self, codec_mode: int, ctx: str = "SCARQW41") -> None:
+        if not self.is_qw4_codec_enabled(int(codec_mode)):
+            raise ValueError(
+                f"{ctx}: codec_mode={codec_mode} is disabled under SCAR_ENABLE_V1=0 "
+                f"(active Pareto modes: {sorted(QW4_ACTIVE_PARETO_CODEC_MODES)}) — fail-closed!"
+            )
+
+    def extract_default_signs64(self) -> List[float]:
+        """Pull exact 64-element default Rademacher signs directly from libscar_codec (`scar_sci_build_default_signs64`)."""
+        buf = (ctypes.c_float * 64)()
+        self.lib.scar_sci_build_default_signs64(ctypes.byref(buf))
+        return [float(buf[i]) for i in range(64)]
+
     def extract_canonical_e8_lut(self) -> List[List[float]]:
         """
         Query the EXACT 241 x 8 Gosset E8 LUT (0x00 vacuum + 240 roots, ||u||^2 = 8)
-        directly from libscar_codec via SC2DSCAR v2 GOSSET_E8 decode + exact inverse FWHT-64.
+        directly from libscar_core (`scar_get_canonical_e8_lut`).
         """
-        rows, cols = 241, 64
-        codes = bytearray(rows * 8)
-        for c in range(rows):
-            codes[c * 8] = c
-        row_m = array.array("H", [SCAR_FP16_ONE_BITS] * rows)
-        row_e = array.array("h", [0] * rows)
-        col_m = array.array("H", [SCAR_FP16_ONE_BITS] * cols)
-        col_e = array.array("h", [0] * cols)
-        scales = array.array("H", [SCAR_FP16_ONE_BITS] * rows)
-        subf = SCAR_SCI2D_SUBFLAG_BILATERAL_DEQ | SCAR_SCI2D_SUBFLAG_FP16_SCALES
-        blob = self.pack_precomputed_sc2d(
-            rows=rows, cols=cols, codec_mode=SCAR_SCI2D_CODEC_GOSSET_E8, subflags2d=subf,
-            row_m_f16=row_m, row_exp2=row_e, col_m_f16=col_m, col_exp2=col_e,
-            codes_u8=codes, block_scales=scales,
-        )
-        dec, dr, dc = self.decode_sc2d(blob)
-        assert (dr, dc) == (rows, cols)
-        signs64 = scar_sci_default_signs64()
+        ptr = self.lib.scar_get_canonical_e8_lut()
+        if not ptr:
+            raise RuntimeError("scar_get_canonical_e8_lut returned NULL")
         lut: List[List[float]] = []
-        for c in range(rows):
-            raw64 = _py_fwht64([float(dec[c * 64 + k]) * signs64[k] for k in range(64)])
-            row = raw64[:8]
-            tail_err = max(abs(x) for x in raw64[8:])
-            assert tail_err < 1e-6, f"E8 LUT row {c} non-zero tail: {tail_err}"
+        for c in range(241):
+            row = [float(ptr[c * 8 + k]) for k in range(8)]
             norm2 = sum(x * x for x in row)
             if c == 0:
                 assert norm2 == 0.0, f"E8 vacuum row 0 non-zero: {norm2}"
@@ -1828,7 +1833,9 @@ class ScarCodecLib:
                     key = (int(eid), int(pkind))
                     if key in hdr_map:
                         raise ValueError(f"pack_moe_slab duplicate entry key={key} — fail-closed!")
-                    hdr_map[key] = self.parse_sc2d_header(blob, verify_law1=True)
+                    h_ent = self.parse_sc2d_header(blob, verify_law1=True)
+                    self.assert_qw4_codec_enabled(h_ent["codec_mode"], f"pack_moe_slab(e={eid},p={pkind})")
+                    hdr_map[key] = h_ent
                 addr, keep = _as_c_ptr(blob)
                 keepalive.append(keep)
                 arr[i].expert_id = eid
@@ -1869,7 +1876,7 @@ class ScarCodecLib:
         Validates header bounds, entry spans, duplicate keys, every routed/shared inner `SC2DSCAR v2` CRC32 & Law-1,
         mandatory `0..E-1` routed pairs, uniform `moe_inter`, and shared triple shapes.
         """
-        sh, _, blob_map = validate_moe_slab_structure(slab_buf, l_idx, num_experts)
+        sh, _, blob_map = validate_moe_slab_structure(self, slab_buf, l_idx, num_experts)
 
         futs: Dict[Tuple[int, int], Any] = {}
         try:
@@ -1879,6 +1886,8 @@ class ScarCodecLib:
                 futs.clear()
             else:
                 hdr_map = {key: self.parse_sc2d_header(b_mv, True) for key, b_mv in blob_map.items()}
+            for key, h_ent in hdr_map.items():
+                self.assert_qw4_codec_enabled(h_ent["codec_mode"], f"Layer {l_idx} LayerMoESlab{key}")
             validate_moe_slab_hdr_shapes(hdr_map, l_idx, d_model, num_experts, has_shared_opt=int(sh.has_shared))
             return hdr_map
         finally:
@@ -1963,6 +1972,7 @@ class ScarCodecLib:
 
                 def _check_sc2d_desc(buf_mv: memoryview, r_exp: int, c_exp: int, l_i: int, s_i: int) -> None:
                     sh2 = self.parse_sc2d_header(buf_mv, verify_law1=True)
+                    self.assert_qw4_codec_enabled(sh2["codec_mode"], f"SC2D_BLOB(layer={l_i},sub={s_i})")
                     if sh2["rows"] != r_exp or sh2["cols"] != c_exp:
                         raise ValueError(
                             f"SC2D_BLOB shape mismatch (layer={l_i}, sub={s_i}, expected={r_exp}x{c_exp}, "
@@ -2234,6 +2244,12 @@ class Qw4StreamWriterCtx:
                     )
             elif kind == SCAR_QW4_TKIND_SC2D_BLOB:
                 if verify_inner:
+                    if nbytes < SCAR_SCI2D_HDR_BYTES:
+                        raise ValueError(f"SC2D_BLOB < {SCAR_SCI2D_HDR_BYTES}B (layer={layer_idx}, sub={sub_id})")
+                    h1_chk = ScarContainerHeaderV6.from_address(addr)
+                    self.codec.assert_qw4_codec_enabled(
+                        int(h1_chk.codec_mode), f"Qw4StreamWriterCtx.append(layer={layer_idx},sub={sub_id})"
+                    )
                     orows = ctypes.c_uint32(0)
                     ocols = ctypes.c_uint32(0)
                     numel = self.codec.lib.scar_sci2d_decode_from_buf(
@@ -2348,7 +2364,8 @@ def run_bridge_self_test(lib_path: Optional[str] = None) -> None:
     col_m = array.array("H", [SCAR_FP16_ONE_BITS] * cols)
     col_e = array.array("h", [0] * cols)
     scales = array.array("H", [SCAR_FP16_ONE_BITS] * (rows * bpr))
-    s64 = scar_sci_default_signs64()
+    s64 = codec.extract_default_signs64()
+    assert len(s64) == 64 and all(x in (-1.0, 1.0) for x in s64)
 
     for mode, stride, has_rot in (
         (SCAR_SCI2D_CODEC_TWISTED_DUAL_E8, 16, False),
@@ -2741,8 +2758,22 @@ def run_bridge_self_test(lib_path: Optional[str] = None) -> None:
     )
     exp_blob_dn = codec.encode_extended_sc2d(
         array.array("f", [math.sin(0.09 * i) for i in range(64 * 32)]), 64, 32,
-        codec_mode=SCAR_SCI2D_CODEC_RACE4_TWISTED_E8, use_fwht_wide=0,
+        codec_mode=SCAR_SCI2D_CODEC_JOINT_RACE4_E8, use_fwht_wide=0,
     )
+    if not codec.runtime_v1_enabled():
+        v1_blob_dn = codec.encode_extended_sc2d(
+            array.array("f", [math.sin(0.09 * i) for i in range(64 * 32)]), 64, 32,
+            codec_mode=SCAR_SCI2D_CODEC_RACE4_TWISTED_E8, use_fwht_wide=0,
+        )
+        v1_slab_rej = False
+        try:
+            codec.pack_moe_slab(
+                num_experts=1, has_shared=0, top_k=1,
+                entries=[(0, SCAR_MOE_PROJ_GATE_UP, exp_blob_gu), (0, SCAR_MOE_PROJ_DOWN, v1_blob_dn)],
+            )
+        except ValueError:
+            v1_slab_rej = True
+        assert v1_slab_rej, "pack_moe_slab failed to reject V1-only Mode 4 under SCAR_ENABLE_V1=0!"
     sh_blob_g = codec.encode_extended_sc2d(
         array.array("f", [math.sin(0.05 * i) for i in range(32 * 64)]), 32, 64,
         codec_mode=SCAR_SCI2D_CODEC_INT4_BLK64, use_fwht_wide=0,
@@ -2838,6 +2869,15 @@ def run_bridge_self_test(lib_path: Optional[str] = None) -> None:
                 non_canon_rej = True
             assert non_canon_rej, "Qw4StreamWriterCtx.append failed to reject non-canonical root LAYER_MOE_SLAB!"
 
+        if not codec.runtime_v1_enabled():
+            v1_sc2d_rej = False
+            try:
+                with Qw4StreamWriterCtx(codec, os.path.join(td, "v1_rej.qw4.scar"), 0, 64, 1, 16, 1, 1, 8) as wv1:
+                    wv1.append(0, SCAR_QW4_SUB_DN_OUT_PROJ, SCAR_QW4_TKIND_SC2D_BLOB, 64, 32, v1_blob_dn)
+            except ValueError:
+                v1_sc2d_rej = True
+            assert v1_sc2d_rej, "Qw4StreamWriterCtx.append failed to reject V1-only Mode 4 under SCAR_ENABLE_V1=0!"
+
         # Full end-to-end outer + inner verify_qw4_file MUST pass on clean container!
         vinfo = codec.verify_qw4_file(out_p, verify_crc=True)
         assert vinfo["num_descriptors"] == 3 and vinfo["d_model"] == 64
@@ -2850,18 +2890,7 @@ def run_bridge_self_test(lib_path: Optional[str] = None) -> None:
         en_sz = ctypes.sizeof(ScarMoeExpertEntry)
 
         def _assert_forged_rejected(mut_buf: bytearray, tag: str) -> None:
-            _forge_qw4_outer_crcs(mut_buf)
-            bp = os.path.join(td, f"forged_{tag}.qw4.scar")
-            with open(bp, "wb") as bf:
-                bf.write(mut_buf)
-            with Qw4MmapViewCtx(codec, bp, verify_crc=True):
-                pass
-            rej = False
-            try:
-                codec.verify_qw4_file(bp, verify_crc=True)
-            except ValueError:
-                rej = True
-            assert rej, f"verify_qw4_file failed to reject forged-outer-CRC case '{tag}'!"
+            assert_forged_qw4_rejected(codec, mut_buf, td, tag)
 
         # (a) Tampered inner dense SC2D_BLOB
         b_dense = bytearray(clean_bytes)
@@ -2942,7 +2971,7 @@ def run_bridge_self_test(lib_path: Optional[str] = None) -> None:
             mut_s(bad_slab)
             s_rej = False
             try:
-                validate_moe_slab_structure(bad_slab, 0, 2)
+                validate_moe_slab_structure(codec, bad_slab, 0, 2)
             except ValueError:
                 s_rej = True
             assert s_rej, f"validate_moe_slab_structure failed to reject '{s_tag}'!"
@@ -2958,7 +2987,7 @@ def run_bridge_self_test(lib_path: Optional[str] = None) -> None:
         ScarMoeSlabHeaderV1.from_buffer(slab9, 0).top_k = 9
         t9_rej = False
         try:
-            validate_moe_slab_structure(slab9, 0, 10)
+            validate_moe_slab_structure(codec, slab9, 0, 10)
         except ValueError:
             t9_rej = True
         assert t9_rej, "validate_moe_slab_structure failed to reject top_k=9 (> SCAR_MOE_MAX_TOPK=8)!"

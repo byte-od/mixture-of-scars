@@ -72,6 +72,7 @@ from scar_codec_bridge import (
     APEX_EXPERT_CODEC_NAMES,
     CODEC_NAME_TO_MODE,
     DISTILL_ANCHORS_FILE,
+    FINAL_HEAD_TSALLIS15_FILE,
     HC_DOWN_SC2D_SUBS,
     HC_UP_SC2D_SUBS,
     SCAR_APEX_COL_IMP_ALPHA_F32,
@@ -88,6 +89,7 @@ from scar_codec_bridge import (
     SCAR_QW4_SUB_DN_IN_Z,
     SCAR_QW4_SUB_DN_OUT_PROJ,
     SCAR_QW4_SUB_EMBED_TOKENS,
+    SCAR_QW4_SUB_FINAL_NORM,
     SCAR_QW4_SUB_HC_ATTN_DOWN,
     SCAR_QW4_SUB_HC_ATTN_UP,
     SCAR_QW4_SUB_HC_MLP_DOWN,
@@ -122,7 +124,7 @@ from scar_codec_bridge import (
     verify_drive_mount,
 )
 from twisted_e8_gpu import (
-    CD1_E8H_CODEC_MODES,
+    CD1_SUPPORTED_CODEC_MODES,
     apply_block_fwht_to_hessian,
     block8_cholesky_ldlq_factors_batched,
     build_lattice_gpu_ctx,
@@ -131,8 +133,10 @@ from twisted_e8_gpu import (
     c1_swiglu_2e_gpu,
     c1_swiglu_packed_2e_gpu,
     compute_oas_damp_gpu,
+    compute_rwf_plan_bytes,
     compute_slot_rwf_plan,
-    damped_block8_cd1_e8h_gpu,
+    compute_streaming_layer_rwf_budget,
+    damped_block8_cd1_gpu,
     f32_to_f16_finite_bytes,
     fwht_lastdim,
     grouped_xtx_accum_gpu,
@@ -141,8 +145,14 @@ from twisted_e8_gpu import (
     quantize_int4_blk64_ldlq_gpu,
     quantize_int4_tilediag_ldlq_gpu,
     quantize_lattice_ldlq_batched_gpu,
+    sat_inv_rms_2e_gpu,
+    solve_router_alpha_sra_gpu,
+    sovereign_moe_mlp_forward_gpu,
     swiglu_pow2_smooth_gpu,
+    tsallis15_active_support_gpu,
+    unscale_2e_f16_gpu,
     verify_gpu_math_against_c11,
+    verify_gpu_math_smoke_against_c11,
     weighted_bilateral_ruiz_gpu,
 )
 
@@ -291,12 +301,63 @@ def detect_hardware_gb() -> Tuple[str, float, float, float]:
     return gpu_name, vram_gib, ram_gib, free_disk_gib()
 
 
-def resolve_execution_mode(req_mode: str, vram_gib: float, ram_gib: float) -> str:
+def resolve_execution_mode(req_mode: str, vram_gib: float, ram_gib: float, fresq: bool = False) -> str:
     if req_mode in ("full", "streaming"):
+        if req_mode == "full" and fresq:
+            raise ValueError("--fresq (closed-loop student propagation) requires --mode streaming (or --mode auto)!")
         return req_mode
+    if fresq:
+        return "streaming"
     if vram_gib >= 74.0 and ram_gib >= 140.0:
         return "full"
     return "streaming"
+
+
+def _compute_anchor_budget(
+    anchor_tokens_per_layer: int, n_tr_batches: int, n_va_batches: int
+) -> Tuple[int, int, int, int]:
+    """Single-source disjoint train/val anchor quota calculator shared by full & streaming modes."""
+    tr_cap = int(round(0.8 * anchor_tokens_per_layer)) if n_va_batches > 0 else anchor_tokens_per_layer
+    va_cap = max(0, anchor_tokens_per_layer - tr_cap)
+    tr_per_b = max(1, math.ceil(tr_cap / max(1, n_tr_batches))) if tr_cap > 0 else 0
+    va_per_b = max(1, math.ceil(va_cap / max(1, n_va_batches))) if (va_cap > 0 and n_va_batches > 0) else 0
+    return tr_cap, va_cap, tr_per_b, va_per_b
+
+
+@torch.no_grad()
+def _select_anchor_indices(
+    n_tok: int, cur_cnt: int, per_batch: int, cap: int, device: torch.device
+) -> Optional[torch.Tensor]:
+    """Single-source deterministic stride anchor index selector (zero RNG)."""
+    if cur_cnt >= cap or per_batch <= 0 or n_tok <= 0:
+        return None
+    take_n = min(cap - cur_cnt, per_batch, n_tok)
+    if take_n <= 0:
+        return None
+    stride_a = max(1, n_tok // take_n)
+    return torch.arange(0, n_tok, stride_a, device=device)[:take_n]
+
+
+def _check_disk_space(
+    out_dir: str,
+    codec_names: Sequence[str],
+    dims: Dict[str, Any],
+    lm_head_int4: bool,
+    hc_int4: bool,
+    scale_tile512: bool,
+    shared_scar_r8: bool,
+    rwf_target_wired_gib: float,
+    tag: str,
+) -> None:
+    """Single-source fail-closed free disk check shared by main, full, and streaming modes."""
+    need_disk = estimate_targets_disk_gib(
+        codec_names, dims, lm_head_int4, hc_int4, scale_tile512, shared_scar_r8, rwf_target_wired_gib
+    ) + 2.0
+    avail = free_disk_gib(out_dir)
+    if avail < need_disk:
+        raise RuntimeError(
+            f"[{tag}] Insufficient free disk ({avail:.1f} GiB < {need_disk:.1f} GiB needed for {list(codec_names)})!"
+        )
 
 
 def resolve_expert_batch(req_batch: int, vram_gib: float) -> int:
@@ -406,10 +467,12 @@ def _check_not_fp8_tensor(name: str, t: torch.Tensor) -> None:
 
 # =============================================================================
 # 2. Benchmark-Disjoint Multi-Domain Calibration Corpus Builder
-#    (Interleaved seed docs + WikiText-103, with 100% disjoint held-out tail!)
+#    (10 diverse docs: C11, Python, Rust, TypeScript, SQL, JSON/TOML, PT-BR,
+#     <tool_call> & <think> CoT + doc-disjoint 80/20 HF streams — 0 benchmark overlap!)
 # =============================================================================
 
 _CALIB_SEED_DOCUMENTS: Tuple[str, ...] = (
+    # [0..7] STRICTLY TRAIN ONLY (80%)
     """/* Lock-free MPMC bounded queue and IEEE-754 compensated summation */
 #include <stdint.h>
 #include <stddef.h>
@@ -480,19 +543,66 @@ localidade espacial e temporal das estruturas de dados. Estruturas alinhadas a l
 Quando tabelas de consulta compactas de 2 KiB permanecem residentes na memória compartilhada do núcleo
 gráfico, cada bloco de 64 elementos é decodificado em registradores sem pressões adicionais de DRAM.
 
-Exemplo de registro estruturado de telemetria industrial:
-{"sensor_id": "TURB-04", "pressao_kpa": 1014.2, "temperatura_c": 68.5, "status": "nominal", "alertas": []}
-{"sensor_id": "BOMBA-11", "pressao_kpa": 842.7, "temperatura_c": 74.1, "status": "calibracao", "alertas": ["vibracao_leve"]}
+Resumo técnico em português:
+1. Priorize leituras sequenciais alinhadas em memória mapeada para evitar page faults desnecessários.
+2. Separe metadados imutáveis dos buffers dinâmicos para manter o conjunto residente estável.
 """,
-    """Atmospheric dynamics across mid-latitude ocean basins are governed by the balance between
-pressure-gradient forces, Coriolis acceleration, and baroclinic instability. Satellite altimetry
-paired with autonomous profiling floats reveals how mesoscale eddies transport heat and salinity
-across subtropical gyres on timescales ranging from weeks to several years.
+    """// TypeScript discriminated union state machine with exhaustive checks
+type JobState =
+  | { kind: "queued"; enqueuedAtMs: number; attempt: number }
+  | { kind: "running"; workerId: string; startedAtMs: number }
+  | { kind: "done"; elapsedMs: number; checksumHex: string }
+  | { kind: "failed"; retryable: boolean; reason: string };
 
-Step-by-step analytical verification:
-1. Identify the conserved invariants of the coupled differential system before discretizing time.
-2. Check boundary conditions at extreme regimes (very small amplitudes, steep shock gradients, and long horizons).
-3. Validate numerical convergence by halving the step size and confirming quadratic error reduction.
+export function nextBackoffMs(state: JobState, baseMs = 250, capMs = 15000): number {
+  switch (state.kind) {
+    case "queued":
+      return Math.min(capMs, baseMs * Math.pow(2, Math.min(state.attempt, 8)));
+    case "running":
+    case "done":
+      return 0;
+    case "failed":
+      return state.retryable ? baseMs : -1;
+  }
+}
+""",
+    """# Service configuration (TOML) + structured tool invocation trace
+[storage.wal]
+segment_bytes = 67108864
+fsync_policy = "group_commit"
+checksum = "crc32c"
+
+[telemetry]
+sample_interval_ms = 500
+export_format = "ndjson"
+
+<|im_start|>user
+Check disk usage on /var/log and report the three largest files.<|im_end|>
+<|im_start|>assistant
+<think>First invoke the read-only filesystem inspection tool on /var/log, then sort by size descending.</think>
+<tool_call>
+{"name": "list_directory", "arguments": {"path": "/var/log", "sort_by": "bytes_desc", "limit": 3}}
+</tool_call><|im_end|>
+<|im_start|>user
+<tool_response>
+{"files": [{"path": "/var/log/syslog", "bytes": 41820160}, {"path": "/var/log/kern.log", "bytes": 12904448}, {"path": "/var/log/auth.log", "bytes": 3891200}]}
+</tool_response><|im_end|>
+<|im_start|>assistant
+<think>Convert bytes to MiB using 1048576 B/MiB and summarize cleanly.</think>
+The three largest logs in `/var/log` are `syslog` (39.88 MiB), `kern.log` (12.31 MiB), and `auth.log` (3.71 MiB).<|im_end|>
+""",
+    """Multi-step engineering reasoning trace:
+<|im_start|>user
+A water reservoir starts with 1,240 cubic meters. Pipe A adds 35 m^3/h while Pipe B drains 19 m^3/h.
+After 6 hours, Pipe A closes and Pipe B continues alone for 4 hours. What is the final volume?<|im_end|>
+<|im_start|>assistant
+<think>
+Step 1: Net inflow rate during the first 6 hours is 35 - 19 = 16 m^3/h.
+Step 2: Volume gained in 6 hours is 16 * 6 = 96 m^3, giving 1240 + 96 = 1336 m^3.
+Step 3: During the next 4 hours, only Pipe B drains at 19 m^3/h, removing 19 * 4 = 76 m^3.
+Step 4: Final volume = 1336 - 76 = 1260 m^3. Double check: total in = 35*6 = 210, total out = 19*10 = 190, net = +20, 1240 + 20 = 1260.
+</think>
+The final volume of the reservoir is **1,260 cubic meters**.<|im_end|>
 """,
     """SELECT department, COUNT(*) AS active_projects, ROUND(AVG(budget_usd), 2) AS mean_budget
 FROM engineering_projects
@@ -514,6 +624,27 @@ pub fn binary_gcd(mut u: u64, mut v: u64) -> u64 {
     }
 }
 """,
+    # [8..9] STRICTLY VAL ONLY (20%, 100% doc-disjoint from train!)
+    """Atmospheric dynamics across mid-latitude ocean basins are governed by the balance between
+pressure-gradient forces, Coriolis acceleration, and baroclinic instability. Satellite altimetry
+paired with autonomous profiling floats reveals how mesoscale eddies transport heat and salinity
+across subtropical gyres on timescales ranging from weeks to several years.
+
+Step-by-step analytical verification:
+1. Identify the conserved invariants of the coupled differential system before discretizing time.
+2. Check boundary conditions at extreme regimes (very small amplitudes, steep shock gradients, and long horizons).
+3. Validate numerical convergence by halving the step size and confirming quadratic error reduction.
+""",
+    """# Diagnóstico de Latência e Schemas JSON em Produção (PT-BR + Tooling)
+{"service": "ingest-gateway", "p50_ms": 4.2, "p99_ms": 18.7, "drop_rate": 0.0, "region": "sa-east-1"}
+{"service": "index-builder", "p50_ms": 11.8, "p99_ms": 46.3, "drop_rate": 0.0002, "region": "sa-east-1"}
+
+<|im_start|>user
+Qual serviço apresenta maior razão p99/p50 e qual ajuste inicial de fila você recomenda?<|im_end|>
+<|im_start|>assistant
+<think>Calcular p99/p50 para ambos: ingest-gateway = 18.7 / 4.2 = 4.45; index-builder = 46.3 / 11.8 = 3.92. Logo ingest-gateway tem maior cauda relativa.</think>
+O `ingest-gateway` apresenta a maior razão `p99/p50` (4,45x contra 3,92x do `index-builder`). Recomenda-se limitar o batch de entrada por janela fixa e monitorar contenção de lock na fila de saída.<|im_end|>
+""",
 )
 
 
@@ -526,20 +657,20 @@ def build_calibration_batches(
     hf_dataset: str = "auto",
 ) -> Tuple[List[torch.Tensor], int]:
     """
-    Build deterministic [batch_size, seq_len] multi-domain calibration batches with an AIRTIGHT 80/20
-    train/val split across ALL domains (WikiText-103, GSM8K math, Python code, and C/Rust/SQL/PT/JSON):
-      - `batches[:n_tr_batches]` contains strictly the first 80% prefix of every domain stream.
-      - `batches[n_tr_batches:]` contains strictly the unseen final 20% tail of every domain stream.
-      - Stage-1 Hessians/stats MUST ONLY accumulate on `bi < n_tr_batches` so Stage-2A's validation
-        split `val_start_idx` is 100% disjoint from Stage-1 calibration across ALL domains!
+    Build deterministic [batch_size, seq_len] multi-domain calibration batches with an AIRTIGHT whole-document
+    80/20 train/val split across ALL domains (WikiText-103, GSM8K math, Python/multi-lang code, CoT/tooling,
+    PT-BR/JSON/TOML/C11/Rust/TS/SQL):
+      - Every HF stream routes whole tokenized documents via `doc_idx % 5 != 4 -> train`, `== 4 -> val`
+        (ZERO mid-document leakage between Stage-1 train Hessians and Stage-2A/SRA/Stage-2B val gates!).
+      - Stage-1 Hessians/stats MUST ONLY accumulate on `bi < n_tr_batches`.
     Returns `(batches, n_tr_batches)`.
     """
     stride = batch_size * seq_len
     need_tokens = max(total_tokens, stride)
 
-    # Disjoint seed documents by index ([0..3] train ONLY, [4..5] val ONLY — zero verbatim seed leak!)
-    seed_docs_tr = _CALIB_SEED_DOCUMENTS[:4]
-    seed_docs_va = _CALIB_SEED_DOCUMENTS[4:]
+    # Disjoint seed documents by index ([0..7] train ONLY, [8..9] val ONLY — exact 80/20 zero verbatim leak!)
+    seed_docs_tr = _CALIB_SEED_DOCUMENTS[:8]
+    seed_docs_va = _CALIB_SEED_DOCUMENTS[8:]
 
     def _encode_seed_subset(docs: Sequence[str], cap: int, salt_idx: int) -> List[int]:
         toks: List[int] = []
@@ -557,12 +688,12 @@ def build_calibration_batches(
             idx += 1
         return toks
 
-    seed_cap = min(max(stride, int(need_tokens * 0.15)), 32768)
+    seed_cap = min(max(stride, int(need_tokens * 0.16)), 40960)
     seed_tr = _encode_seed_subset(seed_docs_tr, max(256, int(seed_cap * 0.8)), salt_idx=0)
     seed_va = _encode_seed_subset(seed_docs_va, max(256, seed_cap - int(seed_cap * 0.8)), salt_idx=1000)
 
-    wiki_tokens: List[int] = []
-    extra_streams: List[List[int]] = []
+    wiki_docs: List[List[int]] = []
+    extra_doc_streams: List[List[List[int]]] = []
     if hf_dataset != "offline":
         try:
             from datasets import load_dataset
@@ -570,36 +701,30 @@ def build_calibration_batches(
                 ("Salesforce/wikitext", "wikitext-103-raw-v1", "train", "text"),
                 ("wikitext", "wikitext-103-raw-v1", "train", "text"),
             ):
-                if len(wiki_tokens) >= need_tokens:
+                if sum(len(d) for d in wiki_docs) >= need_tokens:
                     break
                 try:
                     ds = load_dataset(ds_name, ds_cfg, split=split, streaming=True)
-                    buf: List[str] = []
+                    tot_w = 0
                     for row in ds:
                         t = row.get(col, "")
                         if len(t) >= 80:
-                            buf.append(t)
-                            if len(buf) >= 16:
-                                ids = tokenizer.encode("\n\n".join(buf), add_special_tokens=False)
-                                if ids:
-                                    wiki_tokens.extend(ids)
-                                buf.clear()
-                                if len(wiki_tokens) >= need_tokens:
+                            ids = tokenizer.encode(t + "\n\n", add_special_tokens=False)
+                            if ids:
+                                wiki_docs.append(ids)
+                                tot_w += len(ids)
+                                if tot_w >= need_tokens:
                                     break
-                    if buf and len(wiki_tokens) < need_tokens:
-                        ids = tokenizer.encode("\n\n".join(buf), add_special_tokens=False)
-                        if ids:
-                            wiki_tokens.extend(ids)
-                    print(f"[Calib] Streamed {len(wiki_tokens):,} WikiText tokens using {ds_name}/{ds_cfg}")
+                    print(f"[Calib] Streamed {tot_w:,} WikiText tokens ({len(wiki_docs)} docs) using {ds_name}/{ds_cfg}")
                     break
                 except Exception as exc:
                     print(f"[Calib] Optional dataset {ds_name} skipped ({exc}); trying fallback...")
 
-            # Stream open ungated Math (GSM8K) + Code instructions so BOTH train & val cover non-WikiText subspaces!
-            mc_quota = int(need_tokens * 0.15)
+            # Stream open ungated Parquet/JSONL Math/CoT + Multi-Lang Code datasets (datasets 4.x safe!)
+            mc_quota = int(need_tokens * 0.14)
             for label, ds_name, ds_cfg, split, fmt_fn in (
                 (
-                    "GSM8K-math", "openai/gsm8k", "main", "train",
+                    "GSM8K-CoT", "openai/gsm8k", "main", "train",
                     lambda r: (
                         f"<|im_start|>user\n{r.get('question', '')}<|im_end|>\n"
                         f"<|im_start|>assistant\n<think>Solving step by step.</think>\n{r.get('answer', '')}<|im_end|>\n"
@@ -612,49 +737,69 @@ def build_calibration_batches(
                         f"<|im_start|>assistant\n<think>Writing clean code.</think>\n{r.get('output', '')}<|im_end|>\n"
                     ),
                 ),
+                (
+                    "CodeFeedback-multi", "m-a-p/CodeFeedback-Filtered-Instruction", None, "train",
+                    lambda r: (
+                        f"<|im_start|>user\n{r.get('query', '')}<|im_end|>\n"
+                        f"<|im_start|>assistant\n<think>Structuring a precise solution.</think>\n{r.get('answer', '')}<|im_end|>\n"
+                    ),
+                ),
+                (
+                    "MetaMath-CoT", "meta-math/MetaMathQA", None, "train",
+                    lambda r: (
+                        f"<|im_start|>user\n{r.get('query', '')}<|im_end|>\n"
+                        f"<|im_start|>assistant\n<think>Verifying intermediate arithmetic.</think>\n{r.get('response', '')}<|im_end|>\n"
+                    ),
+                ),
             ):
-                ds_toks: List[int] = []
+                ds_docs: List[List[int]] = []
+                tot_d = 0
                 try:
                     ds = (
                         load_dataset(ds_name, ds_cfg, split=split, streaming=True)
                         if ds_cfg is not None else load_dataset(ds_name, split=split, streaming=True)
                     )
-                    buf = []
                     for row in ds:
                         txt = fmt_fn(row)
                         if len(txt) >= 60:
-                            buf.append(txt)
-                            if len(buf) >= 16:
-                                ids = tokenizer.encode("".join(buf), add_special_tokens=False)
-                                if ids:
-                                    ds_toks.extend(ids)
-                                buf.clear()
-                                if len(ds_toks) >= mc_quota:
+                            ids = tokenizer.encode(txt, add_special_tokens=False)
+                            if ids:
+                                ds_docs.append(ids)
+                                tot_d += len(ids)
+                                if tot_d >= mc_quota:
                                     break
-                    if buf and len(ds_toks) < mc_quota:
-                        ids = tokenizer.encode("".join(buf), add_special_tokens=False)
-                        if ids:
-                            ds_toks.extend(ids)
-                    if ds_toks:
-                        extra_streams.append(ds_toks)
-                    print(f"[Calib] Streamed {len(ds_toks):,} {label} tokens using {ds_name}")
+                    if ds_docs:
+                        extra_doc_streams.append(ds_docs)
+                    print(f"[Calib] Streamed {tot_d:,} {label} tokens ({len(ds_docs)} docs) using {ds_name}")
                 except Exception as exc:
                     print(f"[Calib] Optional {label} dataset {ds_name} skipped ({exc}); continuing.")
         except ImportError:
             print("[Calib] `datasets` unavailable; using built-in deterministic multi-domain corpus.")
 
-    # Airtight 80/20 split of EVERY domain stream individually so BOTH train and val are multi-domain & 100% disjoint!
+    # Airtight whole-document 80/20 split of EVERY domain stream (`doc_idx % 5 != 4 -> train`, `== 4 -> val`)!
     n_steps = max(1, (need_tokens + stride - 1) // stride)
     n_tr_batches = 1 if n_steps == 1 else max(1, min(n_steps - 1, int(round(0.8 * n_steps))))
     n_va_batches = n_steps - n_tr_batches
     tr_need = n_tr_batches * stride
     va_need = n_va_batches * stride
 
-    def _split_80_20(toks: List[int]) -> Tuple[List[int], List[int]]:
-        if not toks or n_va_batches == 0:
-            return toks, []
-        cut = max(1, min(len(toks) - 1, int(len(toks) * 0.8))) if len(toks) >= 2 else len(toks)
-        return toks[:cut], toks[cut:]
+    def _split_docs_80_20(docs: List[List[int]]) -> Tuple[List[int], List[int]]:
+        if not docs:
+            return [], []
+        if n_va_batches == 0:
+            out_all: List[int] = []
+            for d in docs:
+                out_all.extend(d)
+            return out_all, []
+        tr_out: List[int] = []
+        va_out: List[int] = []
+        n_docs = len(docs)
+        for idx, d in enumerate(docs):
+            if (idx % 5) == 4 or (2 <= n_docs < 5 and idx == n_docs - 1):
+                va_out.extend(d)
+            else:
+                tr_out.extend(d)
+        return tr_out, va_out
 
     def _interleave(streams: List[List[int]], slice_w: int = 256) -> List[int]:
         non_empty = [s for s in streams if s]
@@ -668,11 +813,11 @@ def build_calibration_batches(
                     pos[i] = p + slice_w
         return out
 
-    wiki_tr, wiki_va = _split_80_20(wiki_tokens)
+    wiki_tr, wiki_va = _split_docs_80_20(wiki_docs)
     extra_tr: List[List[int]] = []
     extra_va: List[List[int]] = []
-    for st in extra_streams:
-        s_t, s_v = _split_80_20(st)
+    for ds_docs in extra_doc_streams:
+        s_t, s_v = _split_docs_80_20(ds_docs)
         extra_tr.append(s_t)
         extra_va.append(s_v)
 
@@ -1419,10 +1564,8 @@ def _accumulate_layer_mlp_hessians_gpu(
     torch.nan_to_num_(xf, nan=0.0, posinf=0.0, neginf=0.0)
 
     added_anc = 0
-    if anchor_cur_cnt < anchor_cap and anchor_per_batch > 0:
-        take_n = min(anchor_cap - anchor_cur_cnt, anchor_per_batch, N_tok)
-        stride_a = max(1, N_tok // take_n)
-        sel = torch.arange(0, N_tok, stride_a, device=xf.device)[:take_n]
+    sel = _select_anchor_indices(N_tok, anchor_cur_cnt, anchor_per_batch, anchor_cap, xf.device)
+    if sel is not None:
         yf_sel = yf[sel].to(torch.float32)
         torch.nan_to_num_(yf_sel, nan=0.0, posinf=0.0, neginf=0.0)
         pending_anchors_gpu.append((
@@ -1629,7 +1772,10 @@ def _pack_single_layer_apex(
     H_sh_dn_l: Optional[torch.Tensor] = None,
     sh_n_eff_l: Optional[float] = None,
     gu_cnt_l: Optional[float] = None,
-) -> Future:
+    return_primary_mlp_q: bool = False,
+    sra_anchors_opt: Optional[Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]] = None,
+    shared_gate_raw: Optional[torch.Tensor] = None,
+) -> Any:
     """
     Single-source per-layer Wave-5 Compact v3 / Apex packing with 3-way pipeline overlap & multi-target deduplication:
       - `dense_pool(1)` encodes `L1..39 HC_*_UP` (`r=8 sp=8`) and any C11 fallbacks on CPU FIRST so they overlap
@@ -1796,12 +1942,15 @@ def _pack_single_layer_apex(
                 )
         del w_sg, w_su, w_sd, w_sgu_cat, w_sgu_sm, w_sd_sm, h_sh_gpu, h_sh_sm
 
-    # 2. Verbatim lossless RAW_FP16 moe_gate (routing stability > router tampering!)
+    # 2. Load verbatim lossless RAW_FP16 moe_gate (optionally refined via 1-DOF sovereign SRA for primary target ONLY!)
     moe_gate_payload: Optional[Tuple[int, int, Any]] = None
+    moe_gate_raw_gpu: Optional[torch.Tensor] = None
     if moe_gate_name is not None:
         w_gate_raw = reader.get_tensor(moe_gate_name)
         raw_g, rg, cg = _tensor_to_raw_bytes(w_gate_raw, SCAR_QW4_TKIND_RAW_FP16)
         moe_gate_payload = (rg, cg, raw_g)
+        if return_primary_mlp_q:
+            moe_gate_raw_gpu = w_gate_raw.detach().to(device=device, dtype=torch.float32)
         del w_gate_raw
 
     # 3. GPU Routed-Expert Quantization (deduplicated across ALL requested targets!)
@@ -1863,6 +2012,12 @@ def _pack_single_layer_apex(
     dn_fbm_chunks: List[torch.Tensor] = []
     dn_iso_tot = 0
     dn_diag_tot = 0
+    primary_t = target_names[0]
+    primary_w_gu_q: Optional[torch.Tensor] = None
+    primary_w_dn_q: Optional[torch.Tensor] = None
+    if return_primary_mlp_q and num_experts > 0 and w_gu_all is not None and w_dn_all is not None:
+        primary_w_gu_q = torch.empty((num_experts, 2 * moe_inter, d_model), dtype=torch.bfloat16, device=device)
+        primary_w_dn_q = torch.empty((num_experts, d_model, moe_inter), dtype=torch.bfloat16, device=device)
 
     if w_gu_all is not None and w_dn_all is not None:
         gu_r = int(w_gu_all.shape[2] if gu_need_t else w_gu_all.shape[1])
@@ -1871,8 +2026,8 @@ def _pack_single_layer_apex(
         dn_c = int(w_dn_all.shape[1] if dn_need_t else w_dn_all.shape[2])
         fw_gu = scar_sci2d_fwht_wide_width(gu_c)
         fw_dn = scar_sci2d_fwht_wide_width(dn_c)
-        rad_gu = build_sc2d_rademacher_signs_gpu(gu_c, fw_gu if fw_gu > 0 else 64, fw_gu > 0, device) if any_gpu_lat else None
-        rad_dn = build_sc2d_rademacher_signs_gpu(dn_c, fw_dn if fw_dn > 0 else 64, fw_dn > 0, device) if any_gpu_lat else None
+        rad_gu = build_sc2d_rademacher_signs_gpu(gu_c, fw_gu if fw_gu > 0 else 64, fw_gu > 0, device, codec=codec) if any_gpu_lat else None
+        rad_dn = build_sc2d_rademacher_signs_gpu(dn_c, fw_dn if fw_dn > 0 else 64, fw_dn > 0, device, codec=codec) if any_gpu_lat else None
 
         corr_gu, layer_d_gu = _compute_layer_corr_and_diag(H_gu_gpu)
         h_dn_is_packed = (H_dn_l.ndim == 2)
@@ -1977,7 +2132,7 @@ def _pack_single_layer_apex(
                 gu_lam_chunks.append(lam_eff_gu_b.detach().cpu())
                 gu_fbm_chunks.append(ldlq_gu_stats["fb_mean_vec"].detach().cpu())
                 gu_iso_tot += int(ldlq_gu_stats["n_iso_fallback"])
-                need_gu_cd1 = bool(enable_cd1) and any(cm in CD1_E8H_CODEC_MODES for cm, _ in batch_gu_specs)
+                need_gu_cd1 = bool(enable_cd1) and any(cm in CD1_SUPPORTED_CODEC_MODES for cm, _ in batch_gu_specs)
                 h_gu_rot_keep = h_gu_rot if need_gu_cd1 else None
                 del h_gu_rot
 
@@ -1990,7 +2145,7 @@ def _pack_single_layer_apex(
                         g for g in range(G)
                         if any(target_slot_specs[tn][e0 + g][0] == sp for tn in target_names)
                     ]
-                    do_gu_cd1 = bool(enable_cd1) and (cmode in CD1_E8H_CODEC_MODES)
+                    do_gu_cd1 = bool(enable_cd1) and (cmode in CD1_SUPPORTED_CODEC_MODES)
                     n_sub = len(sub_g)
                     if n_sub == G:
                         s_idx_gu: Optional[torch.Tensor] = None
@@ -2004,10 +2159,11 @@ def _pack_single_layer_apex(
                     )
                     del lg_sub, cg_sub
                     if do_gu_cd1 and h_gu_rot_keep is not None:
-                        cd_gu_st = damped_block8_cd1_e8h_gpu(
+                        cd_gu_st = damped_block8_cd1_gpu(
                             w_sub, q_gu["W_hat_rot"], q_gu["codes_u8"], q_gu["e8_shells_u16"], q_gu["scales_f16"],
                             h_gu_rot_keep, cmode, ctx, lam_eff=lam_gu_sub,
                             n_eff_vec=None, cd1_damp=cd1_damp, use_tile512=use_t512, h_group_idx=s_idx_gu,
+                            beam_k=beam_k,
                         )
                         cd1_gu_acc_tot += cd_gu_st["n_accepted_octads"]
                     # Wave-5 H-5C-Schur (`G_pol=8`, SPD Cholesky, per-spec `(cm_gu_p, ce_gu_p)`, zero cross-spec overwrite!)
@@ -2032,6 +2188,15 @@ def _pack_single_layer_apex(
                         cm_gu_p[p0:p1].copy_(cm_c)
                         ce_gu_p[p0:p1].copy_(ce_c)
                         schur_gu_acc_gpu.add_(acc_c.sum())
+                        if primary_w_gu_q is not None:
+                            cs_post_gu = unscale_2e_f16_gpu(cm_c, ce_c, dtype=torch.float32)
+                            rs_post_gu = unscale_2e_f16_gpu(ruiz_gu["row_m_f16"][g_idx_c], ruiz_gu["row_exp2"][g_idx_c], dtype=torch.float32)
+                            wh_post_gu = (wh_eq_c * rs_post_gu.unsqueeze(-1) * cs_post_gu.unsqueeze(-2)).to(torch.bfloat16)
+                            for loc_i in range(p1 - p0):
+                                eid_i = e0 + sub_g[p0 + loc_i]
+                                if target_slot_specs[primary_t][eid_i][0] == sp:
+                                    primary_w_gu_q[eid_i].copy_(wh_post_gu[loc_i])
+                            del cs_post_gu, rs_post_gu, wh_post_gu
                         del wh_eq_c, wh_phys_c, imp_c, imp_n, h_phys_c, lam_c, damp_c, cm_c, ce_c, acc_c
                     # Submit GU CPU packing immediately to overlap with DN GPU quantization!
                     c_gu = q_gu["codes_u8"].cpu()
@@ -2109,11 +2274,13 @@ def _pack_single_layer_apex(
                         wd_rot_s, (ld_s, cd_s), cmode, ctx,
                         beam_k=beam_k, use_tile512=use_t512, use_fwht_wide=(fw_dn > 0), return_w_hat=True,
                     )
-                    if enable_cd1 and cmode in CD1_E8H_CODEC_MODES:
-                        cd_st = damped_block8_cd1_e8h_gpu(
+                    if enable_cd1 and cmode in CD1_SUPPORTED_CODEC_MODES:
+                        cd1_damp_dn_eff = max(float(cd1_damp), 0.20) if cmode == SCAR_SCI2D_CODEC_JOINT_RACE4_E8 else float(cd1_damp)
+                        cd_st = damped_block8_cd1_gpu(
                             wd_rot_s, q_dn["W_hat_rot"], q_dn["codes_u8"], q_dn["e8_shells_u16"], q_dn["scales_f16"],
                             hd_rot_s, cmode, ctx, lam_eff=lam_s,
-                            n_eff_vec=neff_s, cd1_damp=cd1_damp, use_tile512=use_t512,
+                            n_eff_vec=neff_s, cd1_damp=cd1_damp_dn_eff, use_tile512=use_t512,
+                            beam_k=beam_k,
                         )
                         cd1_dn_acc_tot += cd_st["n_accepted_octads"]
 
@@ -2131,12 +2298,20 @@ def _pack_single_layer_apex(
                     h_sub64 = hd_sm_s.to(torch.float64)
                     dn_spec_snr_sig[sp].add_((torch.bmm(w_sub64, h_sub64) * w_sub64).sum())
                     dn_spec_wsnr_sig[sp].add_((w_sub64 * w_sub64).sum())
-                    cs_post = torch.ldexp(cm_dn_p.view(torch.float16).to(torch.float64), ce_dn_p.to(torch.int64))
-                    rs_post = torch.ldexp(rm_s.view(torch.float16).to(torch.float64), re_s.to(torch.int64))
-                    e_phys64 = w_sub64 - (wh_eq_dn.to(torch.float64) * rs_post.unsqueeze(-1) * cs_post.unsqueeze(-2))
+                    cs_post = unscale_2e_f16_gpu(cm_dn_p, ce_dn_p, dtype=torch.float64)
+                    rs_post = unscale_2e_f16_gpu(rm_s, re_s, dtype=torch.float64)
+                    wh_post64 = wh_eq_dn.to(torch.float64) * rs_post.unsqueeze(-1) * cs_post.unsqueeze(-2)
+                    e_phys64 = w_sub64 - wh_post64
                     dn_spec_snr_noi[sp].add_((torch.bmm(e_phys64, h_sub64) * e_phys64).sum())
                     dn_spec_wsnr_noi[sp].add_((e_phys64 * e_phys64).sum())
-                    del wh_eq_dn, wh_phys_dn, w_sub64, h_sub64, cs_post, rs_post, e_phys64
+                    if primary_w_dn_q is not None:
+                        wh_post_dn_bf16 = wh_post64.to(torch.bfloat16)
+                        for loc_i, g_val in enumerate(sub_g):
+                            eid_i = e0 + g_val
+                            if target_slot_specs[primary_t][eid_i][1] == sp:
+                                primary_w_dn_q[eid_i].copy_(wh_post_dn_bf16[loc_i])
+                        del wh_post_dn_bf16
+                    del wh_eq_dn, wh_phys_dn, w_sub64, h_sub64, cs_post, rs_post, wh_post64, e_phys64
 
                     c_dn = q_dn["codes_u8"].cpu()
                     s_dn = q_dn["scales_f16"].cpu()
@@ -2180,6 +2355,57 @@ def _pack_single_layer_apex(
             )
     snr_str = " | ".join(snr_parts) if snr_parts else "int4"
 
+    # 3b. Wave FQ-1: Reconstruct primary shared_expert + run 1-DOF Sovereign Router Alignment (SRA, Tsallis-1.5 ONLY!)
+    #     SRA applies strictly to `target_names[0]` (`MOE_GATE`); secondary targets always write verbatim `moe_gate_payload`!
+    shared_q_primary: Optional[Tuple[torch.Tensor, torch.Tensor, torch.Tensor, Optional[torch.Tensor]]] = None
+    moe_gate_payload_primary: Optional[Tuple[int, int, Any]] = moe_gate_payload
+    w_gate_eff_primary: Optional[torch.Tensor] = moe_gate_raw_gpu
+    sra_info: Optional[Dict[str, Any]] = None
+    if return_primary_mlp_q and primary_w_gu_q is not None and primary_w_dn_q is not None:
+        # Handle any INT4_BLK64 routed primary slots (e.g. `--codecs int4 --fresq`) so buffers are never uninitialized!
+        for eid_i in range(num_experts):
+            sp_gu_p, sp_dn_p = target_slot_specs[primary_t][eid_i]
+            if sp_gu_p[0] == SCAR_SCI2D_CODEC_INT4_BLK64:
+                b_gu_p = packed_blob_futs[(eid_i, SCAR_MOE_PROJ_GATE_UP, sp_gu_p[0], sp_gu_p[1])].result()
+                arr_gu, r_gu, c_gu = codec.decode_sc2d(b_gu_p)
+                primary_w_gu_q[eid_i].copy_(torch.frombuffer(arr_gu, dtype=torch.float32).reshape(r_gu, c_gu).to(device=device, dtype=torch.bfloat16))
+            if sp_dn_p[0] == SCAR_SCI2D_CODEC_INT4_BLK64:
+                b_dn_p = packed_blob_futs[(eid_i, SCAR_MOE_PROJ_DOWN, sp_dn_p[0], sp_dn_p[1])].result()
+                arr_dn, r_dn, c_dn = codec.decode_sc2d(b_dn_p)
+                primary_w_dn_q[eid_i].copy_(torch.frombuffer(arr_dn, dtype=torch.float32).reshape(r_dn, c_dn).to(device=device, dtype=torch.bfloat16))
+        if has_shared:
+            sh_dec: Dict[int, torch.Tensor] = {}
+            for pk in (SCAR_MOE_PROJ_SHARED_GATE, SCAR_MOE_PROJ_SHARED_UP, SCAR_MOE_PROJ_SHARED_DOWN):
+                b_sh = shared_blobs[pk] if pk in shared_blobs else shared_futs[pk].result()
+                shared_blobs[pk] = b_sh
+                arr_sh, r_sh, c_sh = codec.decode_sc2d(b_sh)
+                sh_dec[pk] = torch.frombuffer(arr_sh, dtype=torch.float32).reshape(r_sh, c_sh).to(device=device, dtype=torch.bfloat16)
+            w_sgg_q = shared_gate_raw.detach().to(device=device, dtype=torch.float32) if shared_gate_raw is not None else None
+            shared_q_primary = (
+                sh_dec[SCAR_MOE_PROJ_SHARED_GATE],
+                sh_dec[SCAR_MOE_PROJ_SHARED_UP],
+                sh_dec[SCAR_MOE_PROJ_SHARED_DOWN],
+                w_sgg_q,
+            )
+        if sra_anchors_opt is not None and moe_gate_raw_gpu is not None:
+            x_sra_tr, y_sra_tr, x_sra_va, y_sra_va = sra_anchors_opt
+            w_gate_sra, sra_info = solve_router_alpha_sra_gpu(
+                x_sra_tr, y_sra_tr, x_sra_va, y_sra_va,
+                moe_gate_raw_gpu, primary_w_gu_q, primary_w_dn_q, moe_top_k,
+                shared_weights_opt=shared_q_primary,
+            )
+            w_gate_eff_primary = w_gate_sra
+            if sra_info.get("accepted", False):
+                raw_gp, rgp, cgp = _tensor_to_raw_bytes(w_gate_sra, SCAR_QW4_TKIND_RAW_FP16)
+                moe_gate_payload_primary = (rgp, cgp, raw_gp)
+
+    sra_str = ""
+    if sra_info is not None:
+        if sra_info.get("accepted", False):
+            sra_str = f" | SRA({primary_t})=alpha:{sra_info['alpha_star']:.2f}"
+        else:
+            sra_str = f" | SRA=1.00({sra_info.get('reason', 'base')})"
+
     # 4. Pipeline Layer L's slab sealing + POSIX disk append onto `write_pool(1)` (overlaps with Layer L+1 GPU!)
     if prev_write_fut is not None:
         prev_write_fut.result()
@@ -2202,8 +2428,12 @@ def _pack_single_layer_apex(
 
         if moe_gate_payload is not None:
             rg, cg, raw_g = moe_gate_payload
-            for w in writers.values():
-                w.append(l, SCAR_QW4_SUB_MOE_GATE, SCAR_QW4_TKIND_RAW_FP16, rg, cg, raw_g)
+            for tname, w in writers.items():
+                if tname == primary_t and moe_gate_payload_primary is not None:
+                    rgp, cgp, raw_gp = moe_gate_payload_primary
+                    w.append(l, SCAR_QW4_SUB_MOE_GATE, SCAR_QW4_TKIND_RAW_FP16, rgp, cgp, raw_gp)
+                else:
+                    w.append(l, SCAR_QW4_SUB_MOE_GATE, SCAR_QW4_TKIND_RAW_FP16, rg, cg, raw_g)
 
         if packed_blob_futs:
             resolved_blobs = {k: fut.result() for k, fut in packed_blob_futs.items()}
@@ -2228,10 +2458,18 @@ def _pack_single_layer_apex(
         print(
             f"  [Stage 1] Layer {l:2d}/{num_layers - 1} sealed in {time.perf_counter() - tl:.1f}s | "
             f"gu[{ldlq_gu_str}] dn[{ldlq_dn_str}] | down: {snr_str} | "
-            f"CD1=gu:{cd1_gu_acc_tot}/dn:{cd1_dn_acc_tot} Schur=gu:{int(schur_gu_acc_tot)}/dn:{int(schur_dn_acc_tot)}"
+            f"CD1=gu:{cd1_gu_acc_tot}/dn:{cd1_dn_acc_tot} Schur=gu:{int(schur_gu_acc_tot)}/dn:{int(schur_dn_acc_tot)}{sra_str}"
         )
 
-    return write_pool.submit(_finalize_and_write_layer)
+    wf = write_pool.submit(_finalize_and_write_layer)
+    if return_primary_mlp_q:
+        mlp_q_bundle = (
+            (w_gate_eff_primary, primary_w_gu_q, primary_w_dn_q, shared_q_primary, sra_info)
+            if (w_gate_eff_primary is not None and primary_w_gu_q is not None and primary_w_dn_q is not None)
+            else None
+        )
+        return wf, mlp_q_bundle
+    return wf
 
 
 def _validate_and_dedup_codecs(codec_names: Sequence[str]) -> List[str]:
@@ -2318,6 +2556,8 @@ def run_stage1_full_mode(
 ) -> Dict[str, str]:
     from transformers import AutoConfig, AutoModelForCausalLM, AutoTokenizer
 
+    if codec.runtime_v1_enabled():
+        raise RuntimeError("Sovereign Qw4 PoC requires SCAR_ENABLE_V1=0 (libscar_qw4 was built with V1=1)!")
     if not torch.cuda.is_available():
         raise RuntimeError("--mode full requires a CUDA GPU (use --mode streaming on CPU-only hosts).")
     t0 = time.perf_counter()
@@ -2344,15 +2584,10 @@ def run_stage1_full_mode(
     reader = _SafetensorsReader(snap_dir)
     widx = _index_safetensors_weights(reader, num_layers, num_experts, tie_word_embeddings=dims["tie_word_embeddings"])
     purge_hf_xet_cache(tag="Stage 1/full")
-    need_disk = estimate_targets_disk_gib(
-        codec_names, dims, lm_head_int4, hc_int4, scale_tile512, shared_scar_r8, rwf_target_wired_gib
-    ) + 2.0
-    post_dl_disk = free_disk_gib(out_dir if os.path.isdir(out_dir) else None)
-    if post_dl_disk < need_disk:
-        raise RuntimeError(
-            f"[Stage 1/full] Insufficient free disk AFTER model download ({post_dl_disk:.1f} GiB < "
-            f"{need_disk:.1f} GiB needed for {codec_names})!"
-        )
+    _check_disk_space(
+        out_dir, codec_names, dims, lm_head_int4, hc_int4, scale_tile512, shared_scar_r8, rwf_target_wired_gib,
+        tag="Stage 1/full",
+    )
 
     for l in range(num_layers):
         pl = _submod(model.model.layers[l], "ple")
@@ -2373,10 +2608,9 @@ def run_stage1_full_mode(
     batches, n_tr_batches = build_calibration_batches(tok, calib_tokens, seq_len, batch_size, hf_dataset=hf_dataset)
     n_batches = len(batches)
     n_va_batches = max(0, n_batches - n_tr_batches)
-    tr_anc_cap = int(round(0.8 * anchor_tokens_per_layer)) if n_va_batches > 0 else anchor_tokens_per_layer
-    va_anc_cap = max(0, anchor_tokens_per_layer - tr_anc_cap)
-    tr_anc_per_b = max(1, math.ceil(tr_anc_cap / max(1, n_tr_batches))) if tr_anc_cap > 0 else 0
-    va_anc_per_b = max(1, math.ceil(va_anc_cap / max(1, n_va_batches))) if (va_anc_cap > 0 and n_va_batches > 0) else 0
+    tr_anc_cap, va_anc_cap, tr_anc_per_b, va_anc_per_b = _compute_anchor_budget(
+        anchor_tokens_per_layer, n_tr_batches, n_va_batches
+    )
     print(
         f"[Stage 1/full] Calibration: {n_tr_batches} train + {n_va_batches} val batches x [{batch_size}, {seq_len}] = "
         f"{n_batches * batch_size * seq_len:,} tok (disjoint anchors={tr_anc_cap}tr/{va_anc_cap}va per layer)"
@@ -2616,6 +2850,7 @@ def run_stage1_full_mode(
         vitoria1_plan = compute_slot_rwf_plan(
             rwf_scores, d_model=d_model, moe_inter=moe_inter,
             target_wired_gib=rwf_target_wired_gib, backbone_wired_bytes=bb_wired, use_tile512=scale_tile512,
+            border_boost=1.25,
         )
         m7_c = int((vitoria1_plan == SCAR_SCI2D_CODEC_E8H_12B).sum().item())
         m9_c = int((vitoria1_plan == SCAR_SCI2D_CODEC_E8H_14B_PURE).sum().item())
@@ -2886,16 +3121,27 @@ def run_stage1_streaming_mode(
     cd1_damp: float = 0.15,
     damp_lm: float = 0.10,
     preset: str = "compact-v3",
+    fresq: bool = True,
 ) -> Dict[str, str]:
-    """Zero-OOM 1-Layer-at-a-Time Streaming Pipeline for A100 40 GB High-RAM (83.5 GiB RAM)."""
+    """
+    Zero-OOM 1-Layer-at-a-Time Streaming Pipeline for A100 40 GB & 80 GB / G4 96 GB:
+      - Bug B3 exact running `remaining_routed_bytes` RWF ledger with `border_boost=1.25`.
+      - When `fresq=True` (Compact v3.1 default): On-Policy closed-loop student propagation
+        (Pass 1 collects student Hessians + on-policy HF teacher MLP anchors -> packs layer + 1-DOF sovereign
+        `Tsallis-1.5` SRA on `target_names[0]` -> Pass 2 swaps ONLY `layer_m.mlp.forward` with quantized
+        sovereign MLP to advance `captured_h` -> unloads `layer_m`), plus Layer-39 `final_head_tsallis15.pt`!
+    """
     from transformers import AutoConfig, AutoModelForCausalLM, AutoTokenizer
 
+    if codec.runtime_v1_enabled():
+        raise RuntimeError("Sovereign Qw4 PoC requires SCAR_ENABLE_V1=0 (libscar_qw4 was built with V1=1)!")
     t0 = time.perf_counter()
     gpu_dev = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
     vram_gib = (torch.cuda.get_device_properties(0).total_memory / (1024 ** 3)) if torch.cuda.is_available() else 0.0
-    keep_h_on_gpu = torch.cuda.is_available() and vram_gib >= 16.0
+    # Under FreSQ + 131K tokens, 4-stream HC `captured_h` is ~2.0 GiB: keep on CPU BF16 when VRAM < 48 GiB (A100-40GB)!
+    keep_h_on_gpu = torch.cuda.is_available() and (vram_gib >= 48.0 if fresq else vram_gib >= 16.0)
 
-    print(f"[Stage 1/streaming] Resolving text-only snapshot for {model_id} ...")
+    print(f"[Stage 1/streaming] Resolving text-only snapshot for {model_id} (fresq={fresq}) ...")
     snap_dir = download_text_snapshot_dir(model_id)
     cfg = AutoConfig.from_pretrained(snap_dir, trust_remote_code=True)
     dims = _extract_qwen4_dims(cfg)
@@ -2907,33 +3153,29 @@ def run_stage1_streaming_mode(
     moe_top_k = dims["moe_top_k"]
     moe_inter = dims["moe_inter"]
 
-    need_disk = estimate_targets_disk_gib(
-        codec_names, dims, lm_head_int4, hc_int4, scale_tile512, shared_scar_r8, rwf_target_wired_gib
-    ) + 2.0
-    post_dl_disk = free_disk_gib(out_dir if os.path.isdir(out_dir) else None)
-    if post_dl_disk < need_disk:
-        raise RuntimeError(
-            f"[Stage 1/streaming] Insufficient free disk AFTER download ({post_dl_disk:.1f} GiB < "
-            f"{need_disk:.1f} GiB needed for {codec_names})!"
-        )
+    _check_disk_space(
+        out_dir, codec_names, dims, lm_head_int4, hc_int4, scale_tile512, shared_scar_r8, rwf_target_wired_gib,
+        tag="Stage 1/streaming",
+    )
 
     tok = AutoTokenizer.from_pretrained(snap_dir, trust_remote_code=True)
     batches, n_tr_batches = build_calibration_batches(tok, calib_tokens, seq_len, batch_size, hf_dataset=hf_dataset)
     n_batches = len(batches)
     n_va_batches = max(0, n_batches - n_tr_batches)
-    tr_anc_cap = int(round(0.8 * anchor_tokens_per_layer)) if n_va_batches > 0 else anchor_tokens_per_layer
-    va_anc_cap = max(0, anchor_tokens_per_layer - tr_anc_cap)
-    tr_anc_per_b = max(1, math.ceil(tr_anc_cap / max(1, n_tr_batches))) if tr_anc_cap > 0 else 0
-    va_anc_per_b = max(1, math.ceil(va_anc_cap / max(1, n_va_batches))) if (va_anc_cap > 0 and n_va_batches > 0) else 0
+    tr_anc_cap, va_anc_cap, tr_anc_per_b, va_anc_per_b = _compute_anchor_budget(
+        anchor_tokens_per_layer, n_tr_batches, n_va_batches
+    )
     print(
         f"[Stage 1/streaming] Calibration: {n_tr_batches} train + {n_va_batches} val batches x [{batch_size}, {seq_len}] = "
-        f"{n_batches * batch_size * seq_len:,} tok (disjoint anchors={tr_anc_cap}tr/{va_anc_cap}va per layer)"
+        f"{n_batches * batch_size * seq_len:,} tok (disjoint anchors={tr_anc_cap}tr/{va_anc_cap}va per layer, fresq={fresq})"
     )
 
     reader = _SafetensorsReader(snap_dir)
     widx = _index_safetensors_weights(reader, num_layers, num_experts, tie_word_embeddings=dims["tie_word_embeddings"])
     ctx = build_lattice_gpu_ctx(codec, gpu_dev)
     bb_wired = _estimate_backbone_wired_bytes(dims, lm_head_int4, hc_int4, shared_scar_r8)
+    remaining_routed_bytes = max(0, int(math.floor(float(rwf_target_wired_gib) * float(1024 ** 3))) - int(bb_wired))
+    total_rwf_used_bytes = 0
 
     with torch.device("meta"):
         model = AutoModelForCausalLM.from_config(text_cfg, trust_remote_code=True)
@@ -3081,6 +3323,8 @@ def run_stage1_streaming_mode(
                 h_sh_dn_l_gpu: Optional[torch.Tensor] = None
                 sh_w2_l_gpu: Optional[torch.Tensor] = None
                 sh_w4_l_gpu: Optional[torch.Tensor] = None
+                mlp_ret_meta: List[int] = [0, 1]  # [is_tuple (0/1), tuple_arity]
+                sh_gate_w_cpu: Optional[torch.Tensor] = None
                 if mlp is not None:
                     w_gu_mod = _extract_expert_gate_up_weight(mlp.experts, num_experts, d_model)
                     sh_w_mod = _extract_shared_expert_weights(mlp)
@@ -3089,12 +3333,19 @@ def run_stage1_streaming_mode(
                         h_sh_dn_l_gpu = torch.zeros((shi_l, shi_l), dtype=torch.float32, device=gpu_dev)
                         sh_w2_l_gpu = torch.zeros((), dtype=torch.float64, device=gpu_dev)
                         sh_w4_l_gpu = torch.zeros((), dtype=torch.float64, device=gpu_dev)
+                        if sh_w_mod[2] is not None:
+                            sh_gate_w_cpu = sh_w_mod[2].detach().cpu().clone()
 
                     def _mlp_hk(_m: Any, ins: Tuple[Any, ...], out_v: Any) -> None:
                         nonlocal gu_tok_total
                         assert w_gu_mod is not None
+                        if isinstance(out_v, tuple):
+                            mlp_ret_meta[0] = 1
+                            mlp_ret_meta[1] = len(out_v)
+                            yf = out_v[0].detach().reshape(-1, d_model)
+                        else:
+                            yf = out_v.detach().reshape(-1, d_model)
                         x_raw = ins[0].detach().reshape(-1, d_model)
-                        yf = (out_v[0] if isinstance(out_v, tuple) else out_v).detach().reshape(-1, d_model)
                         is_tr = train_flag_l[0]
                         nt, added = _accumulate_layer_mlp_hessians_gpu(
                             x_raw, yf, mlp.gate.weight, w_gu_mod,
@@ -3116,19 +3367,36 @@ def run_stage1_streaming_mode(
 
                 kw_src = kw_ple if (is_ple and kw_ple) else (kw_qsa if (is_qsa and kw_qsa) else kw_linear)
                 kw_on_cpu = is_ple or (not keep_h_on_gpu)
-                for bi in range(len(captured_h)):
-                    if bi == n_tr_batches:
-                        train_flag_l[0] = False
-                        val_start_idx[l] = anc_cnt_l[0]
-                    h_gpu = captured_h[bi] if keep_h_on_gpu else captured_h[bi].to(gpu_dev)
-                    ra, rk = kw_src[bi] if len(kw_src) == len(captured_h) else kw_src[0]
-                    ra_g = _move_tree(ra, gpu_dev) if kw_on_cpu else ra
-                    rk_g = _move_tree(rk, gpu_dev) if kw_on_cpu else rk
-                    out_l = layer_m(h_gpu, *ra_g, **rk_g)
-                    h_next = out_l[0] if isinstance(out_l, tuple) else out_l
-                    captured_h[bi] = h_next.detach() if keep_h_on_gpu else h_next.detach().cpu()
-                    _flush_pending_anchors_to_cpu(pending_l, anc_x_l, anc_y_l)
-                    del out_l, h_next
+
+                def _run_layer_batches(update_h: bool, is_pass1: bool = False) -> None:
+                    for bi in range(len(captured_h)):
+                        if is_pass1 and bi == n_tr_batches:
+                            train_flag_l[0] = False
+                            val_start_idx[l] = anc_cnt_l[0]
+                        # Guarantee a fresh copy when !update_h (FreSQ Pass 1 on A100-80GB, A100-40GB, AND CPU-only!)
+                        h_gpu = captured_h[bi].to(gpu_dev, copy=(not update_h))
+                        ra, rk = kw_src[bi] if len(kw_src) == len(captured_h) else kw_src[0]
+                        ra_g = _move_tree(ra, gpu_dev) if kw_on_cpu else ra
+                        rk_g = _move_tree(rk, gpu_dev) if kw_on_cpu else rk
+                        out_l = layer_m(h_gpu, *ra_g, **rk_g)
+                        h_next = out_l[0] if isinstance(out_l, tuple) else out_l
+                        if update_h:
+                            captured_h[bi] = h_next.detach() if keep_h_on_gpu else h_next.detach().cpu()
+                        if is_pass1:
+                            _flush_pending_anchors_to_cpu(pending_l, anc_x_l, anc_y_l)
+                        del out_l, h_next
+
+                def _release_layer_m() -> None:
+                    _unload_submodule_to_meta(layer_m)
+                    if l == last_ple_layer and kw_ple:
+                        kw_ple.clear()
+                    if is_ple:
+                        gc.collect()
+                    if torch.cuda.is_available():
+                        torch.cuda.empty_cache()
+
+                # Pass 1: Collect exact student Hessians + on-policy BF16 teacher MLP anchors!
+                _run_layer_batches(update_h=(not fresq), is_pass1=True)
                 if n_va_batches == 0:
                     val_start_idx[l] = anc_cnt_l[0]
 
@@ -3148,23 +3416,28 @@ def run_stage1_streaming_mode(
                     ):
                         preloaded_exp = (w_gu_p.detach(), w_dn_p.detach())
                 del hooks, w_gu_mod, sh_w_mod
-                _unload_submodule_to_meta(layer_m)
-                if l == last_ple_layer and kw_ple:
-                    kw_ple.clear()
-                if is_ple:
-                    gc.collect()
-                if torch.cuda.is_available():
+                if not fresq:
+                    _release_layer_m()
+                elif torch.cuda.is_available():
                     torch.cuda.empty_cache()
 
                 v1_plan_l: Optional[torch.Tensor] = None
                 if "vitoria1" in codec_names:
                     w_dn_ref = preloaded_exp[1] if preloaded_exp is not None else None
                     rwf_l = _compute_layer_rwf_scores_gpu(h_gu_gpu, h_dn_gpu, w_dn_ref, exp_w2_gpu, d_model, moe_inter, gpu_dev)
+                    budget_l = compute_streaming_layer_rwf_budget(
+                        remaining_routed_bytes, l, num_layers, num_experts, d_model, moe_inter,
+                        use_tile512=scale_tile512, border_boost=1.25,
+                    )
                     v1_plan_l = compute_slot_rwf_plan(
                         rwf_l, d_model=d_model, moe_inter=moe_inter,
                         target_wired_gib=rwf_target_wired_gib, backbone_wired_bytes=bb_wired,
                         use_tile512=scale_tile512, layer_idx_1d=l, total_layers_1d=num_layers,
+                        layer_budget_bytes_1d=budget_l, border_boost=1.25,
                     )
+                    used_l = compute_rwf_plan_bytes(v1_plan_l, d_model=d_model, moe_inter=moe_inter, use_tile512=scale_tile512)
+                    total_rwf_used_bytes += used_l
+                    remaining_routed_bytes = max(0, remaining_routed_bytes - used_l)
 
                 H_gu_n, H_gd_n, H_dn_n, n_eff_l = _normalize_layer_hessians(
                     h_gu_gpu, h_gu_diag_gpu, h_dn_gpu, float(gu_tok_total), exp_w2_gpu, exp_w4_gpu
@@ -3186,7 +3459,12 @@ def run_stage1_streaming_mode(
                 anchor_x_all.append(x_cat)
                 anchor_y_all.append(y_cat)
 
-                prev_wf = _pack_single_layer_apex(
+                sra_anc_l: Optional[Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]] = None
+                if fresq and val_start_idx[l] >= 32 and (int(x_cat.shape[0]) - val_start_idx[l]) >= 16:
+                    vs_l = val_start_idx[l]
+                    sra_anc_l = (x_cat[:vs_l], y_cat[:vs_l], x_cat[vs_l:], y_cat[vs_l:])
+
+                pack_ret = _pack_single_layer_apex(
                     l, num_layers, d_model, num_experts, moe_top_k, moe_inter,
                     codec, reader, widx, writers, codec_names, ctx,
                     dense_rms_l, H_gu_n, H_gd_n, H_dn_n, n_eff_l,
@@ -3197,55 +3475,178 @@ def run_stage1_streaming_mode(
                     vitoria1_layer_plan=v1_plan_l,
                     dense_full_h=dense_full_h_l, dense_full_counts=dense_full_counts,
                     H_sh_dn_l=H_sh_dn_n, sh_n_eff_l=sh_neff_l, gu_cnt_l=float(gu_tok_total),
+                    return_primary_mlp_q=fresq, sra_anchors_opt=sra_anc_l, shared_gate_raw=sh_gate_w_cpu,
                 )
-                del preloaded_exp, H_gu_n, H_gd_n, H_dn_n, n_eff_l, dense_full_h_l, H_sh_dn_n
+                del preloaded_exp, H_gu_n, H_gd_n, H_dn_n, n_eff_l, dense_full_h_l, H_sh_dn_n, sh_gate_w_cpu
+
+                if fresq:
+                    prev_wf, mlp_q_bundle = pack_ret
+                    del pack_ret
+                    # Pass 2 isolated in a local function scope so w_gate_q / w_gu_q / w_dn_q / sh_q (~1.61 GiB)
+                    # and `_quant_mlp_fwd` closure release 100% of VRAM BEFORE `_release_layer_m()`!
+                    def _run_fresq_pass2(bundle: Any) -> None:
+                        orig_mlp_fwd = None
+                        if mlp_u is not None and bundle is not None:
+                            w_gate_q, w_gu_q, w_dn_q, sh_q, _ = bundle
+                            orig_mlp_fwd = mlp_u.forward
+                            ret_is_tup = bool(mlp_ret_meta[0])
+                            ret_arity = int(mlp_ret_meta[1])
+
+                            def _quant_mlp_fwd(x_in: torch.Tensor, *_a: Any, **_kw: Any) -> Any:
+                                y_q = sovereign_moe_mlp_forward_gpu(
+                                    x_in, w_gate_q, w_gu_q, w_dn_q, moe_top_k, shared_weights_opt=sh_q,
+                                ).to(dtype=x_in.dtype)
+                                if ret_is_tup:
+                                    if ret_arity >= 2:
+                                        r_log = x_in.reshape(-1, d_model).to(torch.float32) @ w_gate_q.T
+                                        extra = (r_log,) + (None,) * max(0, ret_arity - 2)
+                                        return (y_q, *extra)
+                                    return (y_q,)
+                                return y_q
+
+                            mlp_u.forward = _quant_mlp_fwd
+                        try:
+                            _run_layer_batches(update_h=True, is_pass1=False)
+                        finally:
+                            if orig_mlp_fwd is not None and mlp_u is not None:
+                                mlp_u.forward = orig_mlp_fwd
+
+                    _run_fresq_pass2(mlp_q_bundle)
+                    del mlp_q_bundle
+                    _release_layer_m()
+                else:
+                    prev_wf = pack_ret
+                    del pack_ret
                 reader.clear_handles()
             if prev_wf is not None:
                 prev_wf.result()
+            if "vitoria1" in codec_names:
+                print(
+                    f"[Stage 1/streaming] Vitória #1 Ledger Final: routed={total_rwf_used_bytes / (1024 ** 3):.3f} GiB + "
+                    f"backbone={bb_wired / (1024 ** 3):.3f} GiB = {(total_rwf_used_bytes + bb_wired) / (1024 ** 3):.3f} GiB "
+                    f"(target={rwf_target_wired_gib:.2f} GiB)"
+                )
 
-            # Deferred train-only H_lm_gpu & calibrated INT4_BLK64 LDLQ lm_head in streaming mode!
-            if lm_head_int4:
-                norm_mod = _submod(model.model, "norm")
+            # Deferred train-only H_lm_gpu + Stage-2B `final_head_tsallis15.pt` extraction + calibrated INT4_BLK64 lm_head!
+            if lm_head_int4 or fresq:
+                norm_mod = _submod(model.model, "norm") if lm_head_int4 else None
                 if norm_mod is not None:
                     _load_submodule_from_safetensors(norm_mod, "model.norm", reader, gpu_dev, torch.bfloat16, text_cfg=text_cfg)
                 hc_mixer = _submod(model.model, "hyper_connection_mixer")
                 if hc_mixer is not None:
                     _load_submodule_from_safetensors(hc_mixer, "model.hyper_connection_mixer", reader, gpu_dev, torch.bfloat16, text_cfg=text_cfg)
-                H_lm_gpu = torch.zeros((d_model, d_model), dtype=torch.float32, device=gpu_dev)
+                H_lm_gpu = torch.zeros((d_model, d_model), dtype=torch.float32, device=gpu_dev) if lm_head_int4 else None
                 lm_tok_cnt = 0
-                for bi in range(n_tr_batches):
-                    h_fin = captured_h[bi].to(gpu_dev)
-                    if hc_mixer is not None and (h_fin.ndim == 4 or h_fin.shape[-1] != d_model):
-                        hc_out = hc_mixer(h_fin)
-                        h_fin = hc_out[0] if isinstance(hc_out, tuple) else hc_out
+                head_cap_total = 8192
+                h_tr_cap, _, h_tr_pb, h_va_pb = _compute_anchor_budget(head_cap_total, n_tr_batches, n_va_batches)
+                head_h_list: List[torch.Tensor] = []
+                head_cnt = 0
+                head_val_start = 0
+
+                for bi in range(len(captured_h)):
+                    if bi == n_tr_batches:
+                        head_val_start = head_cnt
+                    h_pre = captured_h[bi].to(gpu_dev)
+                    if hc_mixer is not None and (h_pre.ndim == 4 or h_pre.shape[-1] != d_model):
+                        hc_out = hc_mixer(h_pre)
+                        h_pre = hc_out[0] if isinstance(hc_out, tuple) else hc_out
                     elif hc_mixer is None:
-                        if h_fin.ndim == 4:
-                            h_fin = h_fin.mean(dim=-2)
-                        elif h_fin.shape[-1] > d_model and (h_fin.shape[-1] % d_model) == 0:
-                            h_fin = h_fin.reshape(*h_fin.shape[:-1], -1, d_model).mean(dim=-2)
-                    if norm_mod is not None:
-                        h_fin = norm_mod(h_fin)
-                    h_f = torch.nan_to_num(h_fin.reshape(-1, d_model).to(torch.float32), nan=0.0, posinf=0.0, neginf=0.0)
-                    H_lm_gpu.addmm_(h_f.T, h_f)
-                    lm_tok_cnt += int(h_f.shape[0])
-                    del h_fin, h_f
-                if lm_tok_cnt > 0:
+                        if h_pre.ndim == 4:
+                            h_pre = h_pre.mean(dim=-2)
+                        elif h_pre.shape[-1] > d_model and (h_pre.shape[-1] % d_model) == 0:
+                            h_pre = h_pre.reshape(*h_pre.shape[:-1], -1, d_model).mean(dim=-2)
+                    h_pre_2d = torch.nan_to_num(h_pre.reshape(-1, d_model).to(torch.float32), nan=0.0, posinf=0.0, neginf=0.0)
+                    is_tr_b = (bi < n_tr_batches)
+                    sel_h = _select_anchor_indices(
+                        int(h_pre_2d.shape[0]), head_cnt,
+                        h_tr_pb if is_tr_b else h_va_pb,
+                        h_tr_cap if is_tr_b else head_cap_total,
+                        gpu_dev,
+                    )
+                    if sel_h is not None:
+                        # Store pre-FINAL_NORM residual stream in BF16 (2 B/elem, ±3.4e38 range -> zero FP16 >65504 overflow!)
+                        head_h_list.append(h_pre_2d[sel_h].to(torch.bfloat16).cpu())
+                        head_cnt += int(sel_h.numel())
+                    if is_tr_b and H_lm_gpu is not None:
+                        h_fin = norm_mod(h_pre) if norm_mod is not None else h_pre
+                        h_f = torch.nan_to_num(h_fin.reshape(-1, d_model).to(torch.float32), nan=0.0, posinf=0.0, neginf=0.0)
+                        H_lm_gpu.addmm_(h_f.T, h_f)
+                        lm_tok_cnt += int(h_f.shape[0])
+                        del h_fin, h_f
+                    del h_pre, h_pre_2d
+                if n_va_batches == 0:
+                    head_val_start = head_cnt
+                if H_lm_gpu is not None and lm_tok_cnt > 0:
                     H_lm_gpu.div_(float(lm_tok_cnt))
-                # Release captured_h + norm/hc_mixer VRAM BEFORE quantizing 248320x2048 lm_head!
                 captured_h.clear()
+
+                # Save sparse Top-128 Tsallis-1.5 `final_head_tsallis15.pt` for Stage-2B FINAL_NORM [D] optimization!
+                lm_key_root = next(
+                    (nm for nm, _, sid in widx["root_items"] if sid == SCAR_QW4_SUB_LM_HEAD),
+                    next((nm for nm, _, sid in widx["root_items"] if sid == SCAR_QW4_SUB_EMBED_TOKENS), None),
+                )
+                fn_key_root = next((nm for nm, _, sid in widx["root_items"] if sid == SCAR_QW4_SUB_FINAL_NORM), None)
+                if head_h_list and lm_key_root is not None:
+                    h_head_cat = torch.cat(head_h_list, dim=0)
+                    del head_h_list
+                    w_lm_bf16 = reader.get_tensor(lm_key_root).to(device=gpu_dev, dtype=torch.bfloat16)
+                    w_fn_f32 = (
+                        reader.get_tensor(fn_key_root).to(device=gpu_dev, dtype=torch.float32).reshape(d_model)
+                        if fn_key_root is not None else torch.zeros((d_model,), dtype=torch.float32, device=gpu_dev)
+                    )
+                    N_hd = int(h_head_cat.shape[0])
+                    K_hd = min(128, vocab_size)
+                    pt_idx_all = torch.empty((N_hd, K_hd), dtype=torch.int32)
+                    pt_val_all = torch.empty((N_hd, K_hd), dtype=torch.float16)
+                    for t0_h in range(0, N_hd, 128):
+                        t1_h = min(N_hd, t0_h + 128)
+                        hb = h_head_cat[t0_h:t1_h].to(device=gpu_dev, dtype=torch.float32)
+                        ub = sat_inv_rms_2e_gpu(hb, w_add_one=w_fn_f32).to(torch.bfloat16)
+                        zb = (ub @ w_lm_bf16.T).to(torch.float32)
+                        pk_b, idx_b, _, _ = tsallis15_active_support_gpu(zb, dim=-1, min_k=K_hd)
+                        p_top = pk_b[:, :K_hd].to(torch.float64).clamp_min(0.0)
+                        p_top = p_top / p_top.sum(dim=-1, keepdim=True).clamp_min(1.0e-30)
+                        pt_idx_all[t0_h:t1_h].copy_(idx_b[:, :K_hd].to(torch.int32).cpu())
+                        pt_val_all[t0_h:t1_h].copy_(p_top.to(torch.float16).cpu())
+                        del hb, ub, zb, pk_b, idx_b, p_top
+                    os.makedirs(cache_dir, exist_ok=True)
+                    fh_path = os.path.join(cache_dir, FINAL_HEAD_TSALLIS15_FILE)
+                    torch.save(
+                        {
+                            "h_final_stud": h_head_cat,
+                            "p_teach_idx": pt_idx_all,
+                            "p_teach_val": pt_val_all,
+                            "val_start_idx": int(head_val_start),
+                            "primary_target": str(codec_names[0]),
+                            "fresq": bool(fresq),
+                            "d_model": int(d_model),
+                            "vocab_size": int(vocab_size),
+                        },
+                        fh_path,
+                    )
+                    print(
+                        f"[Stage 1/streaming] Saved Stage-2B head cache -> {fh_path} "
+                        f"(N={N_hd} [tr={head_val_start}/va={N_hd - head_val_start}], K={K_hd} Tsallis-1.5, primary={codec_names[0]})"
+                    )
+                    del w_lm_bf16, w_fn_f32, h_head_cat, pt_idx_all, pt_val_all
+                else:
+                    head_h_list.clear()
+
+                # Release norm/hc_mixer VRAM BEFORE quantizing 248320x2048 lm_head!
                 if norm_mod is not None:
                     _unload_submodule_to_meta(norm_mod)
                 if hc_mixer is not None:
                     _unload_submodule_to_meta(hc_mixer)
                 if torch.cuda.is_available():
                     torch.cuda.empty_cache()
-                _write_root_tensors(
-                    reader, widx, writers, codec=codec, lm_head_int4=True, hc_int4=hc_int4,
-                    H_lm_gpu=H_lm_gpu, device=gpu_dev, damp_lm=damp_lm, max_fb_energy=0.0,
-                    lm_n_eff=(float(lm_tok_cnt) if lm_tok_cnt > 0 else None),
-                    only_lm_head=True, tag="Stage 1/streaming",
-                )
-                del H_lm_gpu
+                if lm_head_int4 and H_lm_gpu is not None:
+                    _write_root_tensors(
+                        reader, widx, writers, codec=codec, lm_head_int4=True, hc_int4=hc_int4,
+                        H_lm_gpu=H_lm_gpu, device=gpu_dev, damp_lm=damp_lm, max_fb_energy=0.0,
+                        lm_n_eff=(float(lm_tok_cnt) if lm_tok_cnt > 0 else None),
+                        only_lm_head=True, tag="Stage 1/streaming",
+                    )
+                    del H_lm_gpu
 
         for w in writers.values():
             w.commit()
@@ -3407,9 +3808,15 @@ def run_stage1_self_test(lib_path: Optional[str] = None) -> None:
             prev_wf: Optional[Future] = None
             for l in range(L):
                 h_dn_packed = pack_sym_triu(torch.eye(inter, dtype=torch.float32).unsqueeze(0).expand(E, inter, inter).clone())
-                # Layer 0 tests mixed hot/cold/ultra-cold [256, 96, 32, 8]; Layer 1 tests ALL-dead [0, 0, 0, 0] ADV-1 firewall!
+                # Layer 0 tests mixed hot/cold/ultra-cold [256, 96, 32, 8] + return_primary_mlp_q/SRA;
+                # Layer 1 tests ALL-dead [0, 0, 0, 0] ADV-1 firewall!
                 neff_syn = torch.tensor([256.0, 96.0, 32.0, 8.0], dtype=torch.float32) if l == 0 else torch.zeros(E, dtype=torch.float32)
-                prev_wf = _pack_single_layer_apex(
+                sra_anc_syn = None
+                if l == 0:
+                    xs_syn = torch.sin(torch.arange(64 * D, dtype=torch.float32).reshape(64, D) * 0.11).to(torch.float16)
+                    ys_syn = torch.cos(torch.arange(64 * D, dtype=torch.float32).reshape(64, D) * 0.13).to(torch.float16)
+                    sra_anc_syn = (xs_syn[:40], ys_syn[:40], xs_syn[40:], ys_syn[40:])
+                pack_r = _pack_single_layer_apex(
                     l, L, D, E, K, inter, codec, reader, widx, writers, ("vitoria1", "vitoria2b-pure", "e8h-12b"), ctx,
                     dense_rms_syn,
                     H_gu_syn,
@@ -3421,7 +3828,16 @@ def run_stage1_self_test(lib_path: Optional[str] = None) -> None:
                     enable_cd1=True, cd1_damp=0.15, vitoria1_layer_plan=v1_plan[l],
                     dense_full_h=dense_full_syn, dense_full_counts=dense_full_cnt,
                     H_sh_dn_l=H_gu_syn, sh_n_eff_l=256.0, gu_cnt_l=256.0,
+                    return_primary_mlp_q=(l == 0), sra_anchors_opt=sra_anc_syn,
+                    shared_gate_raw=reader.get_tensor("model.layers.0.mlp.shared_expert_gate.weight") if l == 0 else None,
                 )
+                if l == 0:
+                    prev_wf, mlp_qb = pack_r
+                    assert mlp_qb is not None and mlp_qb[1].shape == (E, 2 * inter, D) and mlp_qb[2].shape == (E, D, inter)
+                    assert mlp_qb[3] is not None
+                    del mlp_qb
+                else:
+                    prev_wf = pack_r
             if prev_wf is not None:
                 prev_wf.result()
         for w in writers.values():
@@ -3450,7 +3866,7 @@ def run_stage1_self_test(lib_path: Optional[str] = None) -> None:
                     s_mv = mv_v1.memoryview_at(int(td_v1.byte_offset), int(td_v1.byte_len))
                     bmap_v1: Dict[Tuple[int, int], Any] = {}
                     try:
-                        _, _, bmap_v1 = validate_moe_slab_structure(s_mv, 0, E)
+                        _, _, bmap_v1 = validate_moe_slab_structure(codec, s_mv, 0, E)
                         h_sd = codec.parse_sc2d_header(bmap_v1[(E, SCAR_MOE_PROJ_SHARED_DOWN)])
                         assert int(h_sd["codec_mode"]) == SCAR_SCI2D_CODEC_INT4_BLK64
                         assert int(h_sd["scar_rank"]) == 0 and int(h_sd["num_spikes"]) == 0, f"shared.down: {h_sd}"
@@ -3493,16 +3909,18 @@ def main() -> None:
     ap.add_argument("--cache-dir", default="/content/stage1_distill_cache")
     ap.add_argument("--drive-dir", default="", help="Optional Google Drive dir to copy verified outputs + distill cache")
     ap.add_argument("--purge-hf-cache", action="store_true", help="Free ~114 GiB HF+Xet cache after CRC32 verify & before Drive copy")
-    ap.add_argument("--codecs", default="", help="Comma-separated targets (empty=preset default: vitoria1,vitoria2b-pure or triple-e8,race4-e8)")
+    ap.add_argument("--codecs", default="", help="Comma-separated targets (empty=preset default: vitoria1,vitoria2b-pure or triple-e8)")
+    ap.add_argument("--fresq", action=argparse.BooleanOptionalAction, default=None,
+                    help="On-Policy closed-loop FreSQ + 1-DOF sovereign SRA + Stage-2B head cache (default: True for compact-v3, False for apex)")
     ap.add_argument("--lm-head-int4", action=argparse.BooleanOptionalAction, default=None)
     ap.add_argument("--hc-int4", action=argparse.BooleanOptionalAction, default=None)
     ap.add_argument("--scale-tile512", action=argparse.BooleanOptionalAction, default=None)
     ap.add_argument("--shared-scar-r8", action=argparse.BooleanOptionalAction, default=False,
                     help="Force legacy C11 coupled-2 scar_rank=8 + sp=8 on shared_expert.down_proj (+1.67 MiB) instead of Wave-5 H-5D GPU LDLQ (default: False)")
     ap.add_argument("--cd1", action=argparse.BooleanOptionalAction, default=True,
-                    help="Stage-1.5A Damped Block-8 CD-1 on E8H gate_up_proj & down_proj (default: enabled)")
+                    help="Stage-1.5A Damped Block-8 CD-1 on Modes {6, 7, 9} gate_up_proj & down_proj (default: enabled)")
     ap.add_argument("--rwf-target-wired-gib", type=float, default=8.50, help="Target wired GiB for vitoria1 3-tier RWF (default 8.50)")
-    ap.add_argument("--calib-tokens", type=int, default=0, help="0 = auto (262144 in full, 65536 in streaming)")
+    ap.add_argument("--calib-tokens", type=int, default=0, help="0 = auto (262144 in full, 131072 in streaming)")
     ap.add_argument("--seq-len", type=int, default=0, help="0 = auto (2048 in full, 1024 in streaming)")
     ap.add_argument("--batch-size", type=int, default=2)
     ap.add_argument("--expert-batch", type=int, default=0, help="0 = auto (64 on >=70 GiB VRAM, 32 on >=36 GiB, 16 otherwise)")
@@ -3533,12 +3951,18 @@ def main() -> None:
         run_stage1_self_test(args.lib_path)
         return
 
+    # Instantiate C11 codec FIRST and enforce V1=0 fail-closed before preset/codec resolution!
+    codec = ScarCodecLib(args.lib_path)
+    if codec.runtime_v1_enabled():
+        raise RuntimeError("Sovereign Qw4 PoC requires SCAR_ENABLE_V1=0 (libscar_qw4 was built with V1=1)!")
+
     is_cv3 = (args.preset == "compact-v3")
+    fresq = is_cv3 if args.fresq is None else bool(args.fresq)
     lm_head_int4 = is_cv3 if args.lm_head_int4 is None else bool(args.lm_head_int4)
     hc_int4 = is_cv3 if args.hc_int4 is None else bool(args.hc_int4)
     scale_tile512 = is_cv3 if args.scale_tile512 is None else bool(args.scale_tile512)
     shared_scar_r8 = bool(args.shared_scar_r8)
-    raw_codecs = args.codecs.strip() or ("vitoria1,vitoria2b-pure" if is_cv3 else "triple-e8,race4-e8")
+    raw_codecs = args.codecs.strip() or ("vitoria1,vitoria2b-pure" if is_cv3 else "triple-e8")
 
     if args.drive_dir:
         verify_drive_mount(args.drive_dir, tag="Stage 1")
@@ -3567,13 +3991,13 @@ def main() -> None:
         raise ValueError(f"--max-fb-energy must be finite and >= 0, got {args.max_fb_energy}")
 
     gpu_name, vram_gib, ram_gib, disk_gib = detect_hardware_gb()
-    mode = resolve_execution_mode(args.mode, vram_gib, ram_gib)
-    calib_tokens = args.calib_tokens if args.calib_tokens > 0 else (262144 if mode == "full" else 65536)
+    mode = resolve_execution_mode(args.mode, vram_gib, ram_gib, fresq=fresq)
+    calib_tokens = args.calib_tokens if args.calib_tokens > 0 else (262144 if mode == "full" else 131072)
     seq_len = args.seq_len if args.seq_len > 0 else (2048 if mode == "full" else 1024)
     expert_batch = resolve_expert_batch(args.expert_batch, vram_gib)
     print(
         f"[Stage 1] Preset={args.preset} | GPU={gpu_name} ({vram_gib:.1f} GiB VRAM) | "
-        f"RAM={ram_gib:.1f} GiB | Free Disk={disk_gib:.1f} GiB | Mode={mode} | "
+        f"RAM={ram_gib:.1f} GiB | Free Disk={disk_gib:.1f} GiB | Mode={mode} | fresq={fresq} | "
         f"targets={codec_names} | calib_tokens={calib_tokens:,} (seq_len={seq_len}) | "
         f"lm_head_int4={lm_head_int4} hc_int4={hc_int4} tile512={scale_tile512} shared_r8={shared_scar_r8} "
         f"cd1={args.cd1} | damp_dn={args.damp_frac} damp_gu={args.damp_gu_frac} damp_lm={args.damp_lm} | "
@@ -3581,17 +4005,13 @@ def main() -> None:
     )
 
     est_qwen4_dims = {"num_layers": 40, "d_model": 2048, "vocab_size": 248320, "num_experts": 256, "moe_inter": 512}
-    min_out_gib = estimate_targets_disk_gib(
-        codec_names, est_qwen4_dims, lm_head_int4, hc_int4, scale_tile512, shared_scar_r8, args.rwf_target_wired_gib
+    _check_disk_space(
+        args.out_dir, codec_names, est_qwen4_dims, lm_head_int4, hc_int4, scale_tile512, shared_scar_r8,
+        args.rwf_target_wired_gib, tag="Stage 1",
     )
-    if disk_gib < min_out_gib + 2.0:
-        raise RuntimeError(
-            f"Insufficient free disk ({disk_gib:.1f} GiB < {min_out_gib + 2.0:.1f} GiB needed for {codec_names})!"
-        )
 
-    codec = ScarCodecLib(args.lib_path)
     dev = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
-    verify_gpu_math_against_c11(codec, dev)
+    verify_gpu_math_smoke_against_c11(codec, dev)
 
     if mode == "full":
         out_paths = run_stage1_full_mode(
@@ -3612,6 +4032,7 @@ def main() -> None:
             lm_head_int4=lm_head_int4, hc_int4=hc_int4, scale_tile512=scale_tile512,
             shared_scar_r8=shared_scar_r8, rwf_target_wired_gib=args.rwf_target_wired_gib,
             enable_cd1=args.cd1, cd1_damp=args.cd1_damp, damp_lm=args.damp_lm, preset=args.preset,
+            fresq=fresq,
         )
 
     if args.purge_hf_cache:

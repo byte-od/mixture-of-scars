@@ -34,6 +34,7 @@ import argparse
 import ctypes
 import math
 import os
+import struct
 import time
 import warnings
 from concurrent.futures import Future, ThreadPoolExecutor
@@ -43,6 +44,7 @@ import torch
 
 from scar_codec_bridge import (
     DISTILL_ANCHORS_FILE,
+    FINAL_HEAD_TSALLIS15_FILE,
     GPU_LATTICE_ALLOWED_SUBFLAGS,
     GPU_LATTICE_CODEC_MODES,
     SCAR_APEX_COL_IMP_ALPHA_F32,
@@ -51,11 +53,17 @@ from scar_codec_bridge import (
     SCAR_MOE_PROJ_SHARED_DOWN,
     SCAR_MOE_PROJ_SHARED_GATE,
     SCAR_MOE_PROJ_SHARED_UP,
+    SCAR_QW4_ROOT_LAYER,
+    SCAR_QW4_SUB_EMBED_TOKENS,
+    SCAR_QW4_SUB_FINAL_NORM,
+    SCAR_QW4_SUB_LM_HEAD,
     SCAR_QW4_SUB_MOE_GATE,
     SCAR_QW4_SUB_MOE_SHARED_GATE,
     SCAR_QW4_SUB_MOE_SLAB,
     SCAR_QW4_TKIND_LAYER_MOE_SLAB,
     SCAR_QW4_TKIND_RAW_FP16,
+    SCAR_QW4_TKIND_RAW_FP32,
+    SCAR_QW4_TKIND_SC2D_BLOB,
     SCAR_SCI2D_CODEC_INT4_BLK64,
     SCAR_SCI2D_SUBFLAG_BILATERAL_DEQ,
     SCAR_SCI2D_SUBFLAG_FP16_SCALES,
@@ -68,7 +76,7 @@ from scar_codec_bridge import (
     ScarCodecLib,
     ScarMoeExpertEntry,
     ScarMoeSlabHeaderV1,
-    _forge_qw4_outer_crcs,
+    assert_forged_qw4_rejected,
     backup_files_to_drive,
     purge_hf_hub_cache,
     scar_sci2d_fwht_wide_width,
@@ -87,11 +95,17 @@ from twisted_e8_gpu import (
     moe_route_topk_tsallis15_gpu,
     quantize_int4_blk64_ldlq_gpu,
     reconstruct_lattice_weight_gpu,
+    sat_inv_rms_2e_gpu,
     scale_solver_min_tokens,
+    solve_final_norm_tsallis15_stage2b_gpu,
     solve_frozen_codes_joint_scales_gpu,
     solve_frozen_codes_tile512_row_scales_gpu,
+    sovereign_shared_mlp_forward_gpu,
     TILE512_ROW_SCALE_MIN_TOKENS,
+    tsallis15_active_support_gpu,
+    unscale_2e_f16_gpu,
     verify_gpu_math_against_c11,
+    verify_gpu_math_smoke_against_c11,
 )
 
 _SLAB_HDR_BYTES = ctypes.sizeof(ScarMoeSlabHeaderV1)
@@ -169,12 +183,8 @@ def _unpack_sc2d_lattice_fields(
         rot_i16 = _from_ro_buffer(rot_mv, dtype=torch.int16).reshape(R, bpr).to(device) if rot_mv is not None else None
         scales_i16 = scales_cpu.reshape(R, n_sc_row).to(device)
 
-    row_scale = _sanitize_f32_c11(
-        torch.ldexp(row_m_i16.view(torch.float16).to(torch.float64), row_e_i16.to(torch.int64))
-    )
-    col_scale = _sanitize_f32_c11(
-        torch.ldexp(col_m_i16.view(torch.float16).to(torch.float64), col_e_i16.to(torch.int64))
-    )
+    row_scale = _sanitize_f32_c11(unscale_2e_f16_gpu(row_m_i16, row_e_i16, dtype=torch.float32))
+    col_scale = _sanitize_f32_c11(unscale_2e_f16_gpu(col_m_i16, col_e_i16, dtype=torch.float32))
 
     return {
         "hdr": hdr,
@@ -226,7 +236,7 @@ def _decode_expert_matrix_gpu(
         arr, r, c = codec.decode_sc2d(blob_mv)
         return torch.frombuffer(arr, dtype=torch.float32).to(device).reshape(r, c), None, None, None, 64
 
-    rad = build_sc2d_rademacher_signs_gpu(int(hdr["cols"]), fw, use_fw, device)
+    rad = build_sc2d_rademacher_signs_gpu(int(hdr["cols"]), fw, use_fw, device, codec=codec)
     Q_lat = decode_lattice_unscaled_q_gpu(f["codes_u8"], f["rot_i16"], int(hdr["codec_mode"]), ctx)
     W_mat = reconstruct_lattice_weight_gpu(
         Q_lat, f["scales_i16"], f["row_scale"], f["col_scale"], rad, fw, is_tile512=f["is_tile512"]
@@ -417,7 +427,7 @@ def _process_moe_slab_stage2a(
     f_dn_e: Optional[Dict[str, Any]] = None
     lat_seen = 0
     try:
-        sh, entries_meta, blob_map = validate_moe_slab_structure(slab_mv, l_idx, E)
+        sh, entries_meta, blob_map = validate_moe_slab_structure(codec, slab_mv, l_idx, E)
 
         xf = _sanitize_f32_c11(x_anc.to(device=device, dtype=torch.float32))
         yf = _sanitize_f32_c11(y_anc.to(device=device, dtype=torch.float32))
@@ -443,10 +453,12 @@ def _process_moe_slab_stage2a(
         topk_w, topk_i = moe_route_topk_tsallis15_gpu(xf @ wg.T, K)
         sum_w2_tok = (topk_w * topk_w).sum(dim=-1).clamp_min(1.0e-6)
 
-        # Parallel C11 Law-1 + CRC32 pre-validation of EVERY SC2DSCAR v2 blob in the slab!
+        # Parallel C11 Law-1 + CRC32 pre-validation + V1=0 codec-gate enforcement of EVERY SC2DSCAR v2 blob in the slab!
         hdr_futs = {key: pack_pool.submit(codec.parse_sc2d_header, b_mv, True) for key, b_mv in blob_map.items()}
         hdr_map: Dict[Tuple[int, int], Dict[str, Any]] = {key: fut.result() for key, fut in hdr_futs.items()}
         hdr_futs.clear()
+        for key, h_ent in hdr_map.items():
+            codec.assert_qw4_codec_enabled(int(h_ent["codec_mode"]), f"Layer {l_idx} LayerMoESlab{key}")
         validate_moe_slab_hdr_shapes(hdr_map, l_idx, D, E, has_shared_opt=int(sh.has_shared))
 
         y_base = torch.zeros_like(yf)
@@ -584,7 +596,7 @@ def _process_moe_slab_stage2a(
                     f_dn_e["col_scale"], rad_dn, fw_dn, sw_tr_w, y_e_tgt_w, ridge=ridge_scales,
                 )
                 if mse1 < mse0 * 0.999:
-                    rs_new = _sanitize_f32_c11(torch.ldexp(rm_new.view(torch.float16).to(torch.float64), re_new.to(torch.int64)))
+                    rs_new = _sanitize_f32_c11(unscale_2e_f16_gpu(rm_new, re_new, dtype=torch.float32))
                     W_dn_new = reconstruct_lattice_weight_gpu(
                         Q_lat, sc_new_i16, rs_new, f_dn_e["col_scale"], rad_dn, fw_dn, is_tile512=True
                     )
@@ -748,6 +760,107 @@ def _process_moe_slab_stage2a(
 
 
 @torch.no_grad()
+def _maybe_run_stage2b_final_norm(
+    codec: ScarCodecLib,
+    mv: Qw4MmapViewCtx,
+    descs: List[Any],
+    in_qw4: str,
+    cache_dir: str,
+    D: int,
+    V: int,
+    device: torch.device,
+) -> Tuple[Optional[bytes], Optional[Dict[str, Any]]]:
+    """
+    Upfront Stage-2B Strictly Convex Tsallis-1.5 Fenchel-Young pass on `FINAL_NORM [D]` (`8 KiB` `RAW_FP32`):
+      - Gracefully skipped if `final_head_tsallis15.pt` is absent (full backwards compatibility with Wave-5 caches!).
+      - Decodes `LM_HEAD` read-only onto GPU, runs `solve_final_norm_tsallis15_stage2b_gpu` with strict 3-way
+        unseen validation `L_FY` gate (`base`, `scalar_beta`, `beta_plus_norm`), validates the output `RAW_FP32`
+        bytes via C11 `validate_raw_tensor_bytes`, and frees `W_lm` immediately before streaming Stage-2A!
+    """
+    fh_path = os.path.join(cache_dir, FINAL_HEAD_TSALLIS15_FILE)
+    if not os.path.isfile(fh_path):
+        print(f"[Stage 2B] {FINAL_HEAD_TSALLIS15_FILE} not found in '{cache_dir}' — skipping Stage-2B FINAL_NORM.")
+        return None, None
+
+    t2b = time.perf_counter()
+    fh = torch.load(fh_path, map_location="cpu", weights_only=True)
+    prim_t = str(fh.get("primary_target", ""))
+    in_stem = os.path.basename(in_qw4).lower().replace("-", "_")
+    if prim_t and prim_t.lower().replace("-", "_") not in in_stem:
+        print(
+            f"[Stage 2B] NOTE: head cache primary_target='{prim_t}' differs from input '{os.path.basename(in_qw4)}'; "
+            f"unseen 3-way Tsallis-1.5 L_FY gate remains strictly fail-closed!"
+        )
+    if int(fh.get("d_model", D)) != D or int(fh.get("vocab_size", V)) != V:
+        raise ValueError(
+            f"Stage-2B head cache dims mismatch: cache=(D={fh.get('d_model')}, V={fh.get('vocab_size')}) vs qw4=(D={D}, V={V})"
+        )
+
+    fn_td = next((d for d in descs if int(d.layer_idx) == SCAR_QW4_ROOT_LAYER and int(d.sub_id) == SCAR_QW4_SUB_FINAL_NORM), None)
+    lm_td = next(
+        (d for d in descs if int(d.layer_idx) == SCAR_QW4_ROOT_LAYER and int(d.sub_id) == SCAR_QW4_SUB_LM_HEAD),
+        next((d for d in descs if int(d.layer_idx) == SCAR_QW4_ROOT_LAYER and int(d.sub_id) == SCAR_QW4_SUB_EMBED_TOKENS), None),
+    )
+    if fn_td is None or lm_td is None:
+        print("[Stage 2B] Root FINAL_NORM or LM_HEAD descriptor absent — skipping Stage-2B.")
+        return None, None
+    if int(fn_td.kind) != SCAR_QW4_TKIND_RAW_FP32 or int(fn_td.rows) * int(fn_td.cols) != D:
+        raise ValueError(f"Stage-2B unexpected FINAL_NORM descriptor kind={fn_td.kind} shape={fn_td.rows}x{fn_td.cols}")
+
+    fn_mv = mv.memoryview_at(int(fn_td.byte_offset), int(fn_td.byte_len))
+    try:
+        codec.validate_raw_tensor_bytes(fn_mv, int(fn_td.rows), int(fn_td.cols), SCAR_QW4_TKIND_RAW_FP32)
+        w_fn_0 = _from_ro_buffer(fn_mv, dtype=torch.float32).reshape(D).to(device=device, dtype=torch.float32).clone()
+    finally:
+        fn_mv.release()
+
+    lm_mv = mv.memoryview_at(int(lm_td.byte_offset), int(lm_td.byte_len))
+    try:
+        if int(lm_td.kind) == SCAR_QW4_TKIND_SC2D_BLOB:
+            lm_hdr = codec.parse_sc2d_header(lm_mv, verify_law1=True)
+            codec.assert_qw4_codec_enabled(int(lm_hdr["codec_mode"]), "Stage-2B LM_HEAD")
+            arr_lm, r_lm, c_lm = codec.decode_sc2d(lm_mv)
+            w_lm_f32 = torch.frombuffer(arr_lm, dtype=torch.float32).reshape(r_lm, c_lm).to(device=device, dtype=torch.float32)
+            del arr_lm
+        elif int(lm_td.kind) == SCAR_QW4_TKIND_RAW_FP16:
+            codec.validate_raw_tensor_bytes(lm_mv, int(lm_td.rows), int(lm_td.cols), SCAR_QW4_TKIND_RAW_FP16)
+            w_lm_f32 = _from_ro_buffer(lm_mv, dtype=torch.float16).reshape(int(lm_td.rows), int(lm_td.cols)).to(device=device, dtype=torch.float32)
+        else:
+            print(f"[Stage 2B] Unsupported LM_HEAD kind={lm_td.kind} — skipping Stage-2B.")
+            return None, None
+    finally:
+        lm_mv.release()
+
+    w_fn_opt, s2b_info = solve_final_norm_tsallis15_stage2b_gpu(
+        fh["h_final_stud"], fh["p_teach_idx"], fh["p_teach_val"], int(fh["val_start_idx"]),
+        w_fn_0, w_lm_f32, tok_chunk=128, max_iters=12,
+    )
+    del w_lm_f32, fh
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+
+    if not s2b_info.get("accepted", False):
+        print(
+            f"[Stage 2B] FINAL_NORM KEPT verbatim in {time.perf_counter() - t2b:.1f}s | "
+            f"unseen L_FY: base={s2b_info.get('va_lfy_base', float('nan')):.5e} "
+            f"beta={s2b_info.get('va_lfy_beta', float('nan')):.5e} "
+            f"norm={s2b_info.get('va_lfy_norm', float('nan')):.5e}"
+        )
+        return None, s2b_info
+
+    w_fn_cpu = _sanitize_f32_c11(w_fn_opt.detach().cpu()).reshape(D)
+    fn_bytes = struct.pack(f"<{D}f", *w_fn_cpu.tolist())
+    codec.validate_raw_tensor_bytes(fn_bytes, int(fn_td.rows), int(fn_td.cols), SCAR_QW4_TKIND_RAW_FP32)
+    va_win = s2b_info["va_lfy_beta"] if s2b_info["winner"] == "scalar_beta" else s2b_info["va_lfy_norm"]
+    print(
+        f"[Stage 2B] FINAL_NORM ACCEPTED [{s2b_info['winner']}] (beta*={s2b_info['beta_star']:.2f}) "
+        f"in {time.perf_counter() - t2b:.1f}s | unseen Tsallis-1.5 L_FY: "
+        f"{s2b_info['va_lfy_base']:.5e} -> {va_win:.5e}"
+    )
+    return fn_bytes, s2b_info
+
+
+@torch.no_grad()
 def run_stage2a_distill(
     codec: ScarCodecLib,
     in_qw4: str,
@@ -755,15 +868,20 @@ def run_stage2a_distill(
     cache_dir: str,
     ridge_scales: float = 1.0e-2,
     enable_shared_absorb: bool = True,
+    enable_stage2b_head: bool = True,
     device: Optional[torch.device] = None,
 ) -> str:
     """
-    Stage-2A Continuous-Parameter Refinement on frozen lattice codes (Modes 3..9, Block-64 & SCALE_TILE512!):
+    Stage-2A + Stage-2B Continuous-Parameter Refinement on frozen lattice codes (Modes 3..9, Block-64 & SCALE_TILE512!):
+      - Enforces `SCAR_ENABLE_V1=0` fail-closed at entry.
       - Upfront anchors-vs-header schema validation + input CRC32 + per-blob C11 Law-1 + raw validation.
-      - Honors exact disjoint `val_start_idx` from Stage-1 calibration.
+      - Optional Stage-2B strictly convex `Tsallis-1.5` Fenchel-Young on `FINAL_NORM [D]` (`8 KiB`) when
+        `final_head_tsallis15.pt` is present in `cache_dir` (3-way unseen validation `L_FY` gate).
       - Pass 2A (routed `down_proj` scales) + Pass 2B (`shared_expert.down_proj` FP64 thin-SVD GCV absorption)
         with strict 4-way post-C11 unseen validation monotonicity gate!
     """
+    if codec.runtime_v1_enabled():
+        raise RuntimeError("Sovereign Qw4 PoC requires SCAR_ENABLE_V1=0 (libscar_qw4 was built with V1=1)!")
     if device is None:
         device = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
     t0 = time.perf_counter()
@@ -791,8 +909,12 @@ def run_stage2a_distill(
         val_starts = anchors.get("val_start_idx", None)
         print(
             f"[Stage 2A] Verified CRC32 & opened {in_qw4} ({mv.byte_len / (1024 ** 3):.2f} GiB) | "
-            f"L={L} D={D} V={V} E={E} K={K} | shared_absorb={enable_shared_absorb}"
+            f"L={L} D={D} V={V} E={E} K={K} | shared_absorb={enable_shared_absorb} stage2b_head={enable_stage2b_head}"
         )
+
+        final_norm_override: Optional[bytes] = None
+        if enable_stage2b_head:
+            final_norm_override, _ = _maybe_run_stage2b_final_norm(codec, mv, descs, in_qw4, cache_dir, D, V, device)
 
         moe_gate_by_layer = {int(d.layer_idx): d for d in descs if int(d.sub_id) == SCAR_QW4_SUB_MOE_GATE}
         shared_gate_by_layer = {int(d.layer_idx): d for d in descs if int(d.sub_id) == SCAR_QW4_SUB_MOE_SHARED_GATE}
@@ -850,6 +972,13 @@ def run_stage2a_distill(
                                 pending_writes.append(write_pool.submit(
                                     writer.append, l_idx, sub_id, kind, int(td.rows), int(td.cols),
                                     mv.ptr_at(off, blen), int(td.aux0), blen, verify_inner=False,
+                                ))
+                                continue
+
+                            if l_idx == SCAR_QW4_ROOT_LAYER and sub_id == SCAR_QW4_SUB_FINAL_NORM and final_norm_override is not None:
+                                pending_writes.append(write_pool.submit(
+                                    writer.append, l_idx, sub_id, kind, int(td.rows), int(td.cols),
+                                    final_norm_override, int(td.aux0), verify_inner=False,
                                 ))
                                 continue
 
@@ -918,7 +1047,7 @@ def run_stage2a_self_test(lib_path: Optional[str] = None) -> None:
         wu_sh = tensors["model.layers.0.mlp.shared_expert.up_proj.weight"].to(torch.float32)
         wd_sh = tensors["model.layers.0.mlp.shared_expert.down_proj.weight"].to(torch.float32)
         w_sgg = tensors["model.layers.0.mlp.shared_expert_gate.weight"].to(torch.float32)
-        y_a = y_a + (c1_swiglu_2e_gpu(x_a @ wg_sh.T, x_a @ wu_sh.T) @ wd_sh.T) * c1_logistic_2e_gpu(x_a @ w_sgg.T)
+        y_a = y_a + sovereign_shared_mlp_forward_gpu(x_a, wg_sh, wu_sh, wd_sh, w_sgg)
         for e in range(E):
             m = (tids_a == e)
             pos = m.any(dim=-1).nonzero(as_tuple=False).flatten()
@@ -958,9 +1087,37 @@ def run_stage2a_self_test(lib_path: Optional[str] = None) -> None:
             "val_start_idx": [614],
         }, os.path.join(cache_dir, DISTILL_ANCHORS_FILE))
 
+        # Synthetic Stage-2B `final_head_tsallis15.pt` (teacher FINAL_NORM shifted by +0.06 -> must be accepted & sealed!)
+        h_fin_syn = _det_bf16_mat((160, D), 0.5).to(device=device, dtype=torch.float32)
+        w_lm_syn = tensors["lm_head.weight"].to(device=device, dtype=torch.float32)
+        w_fn_shift = torch.linspace(-0.06, 0.06, D, dtype=torch.float32, device=device)
+        z_t_syn = sat_inv_rms_2e_gpu(h_fin_syn, w_add_one=w_fn_shift) @ w_lm_syn.T
+        pk_syn, idx_syn, _, _ = tsallis15_active_support_gpu(z_t_syn, dim=-1, min_k=V)
+        torch.save({
+            "h_final_stud": h_fin_syn.to(torch.bfloat16).cpu(),
+            "p_teach_idx": idx_syn[:, :V].to(torch.int32).cpu(),
+            "p_teach_val": pk_syn[:, :V].to(torch.float16).cpu(),
+            "val_start_idx": 112,
+            "primary_target": "vitoria2b-pure",
+            "d_model": D,
+            "vocab_size": V,
+        }, os.path.join(cache_dir, FINAL_HEAD_TSALLIS15_FILE))
+
         out_s2 = os.path.join(td, "vitoria2b_distilled.qw4.scar")
-        run_stage2a_distill(codec, out_paths["vitoria2b-pure"], out_s2, cache_dir, enable_shared_absorb=True, device=device)
+        run_stage2a_distill(
+            codec, out_paths["vitoria2b-pure"], out_s2, cache_dir,
+            enable_shared_absorb=True, enable_stage2b_head=True, device=device,
+        )
         assert os.path.isfile(out_s2)
+        # Verify Stage-2B updated root FINAL_NORM away from all-zeros!
+        with Qw4MmapViewCtx(codec, out_s2, verify_crc=True) as mv_chk:
+            fn_td_chk = next(d for d in mv_chk.get_descs() if int(d.layer_idx) == SCAR_QW4_ROOT_LAYER and int(d.sub_id) == SCAR_QW4_SUB_FINAL_NORM)
+            fn_mv_chk = mv_chk.memoryview_at(int(fn_td_chk.byte_offset), int(fn_td_chk.byte_len))
+            try:
+                fn_out_t = _from_ro_buffer(fn_mv_chk, dtype=torch.float32).clone()
+            finally:
+                fn_mv_chk.release()
+            assert float(fn_out_t.abs().max().item()) > 1.0e-3, "Stage-2B did not update FINAL_NORM on shifted teacher!"
 
         # Explicitly verify BOTH Wave-5 H-5D (r=0, sp=0 GPU LDLQ) AND legacy (r=8, sp=8 C11 fallback) in Pass 2B!
         w_sd_syn = wd_sh.to(device)
@@ -985,10 +1142,9 @@ def run_stage2a_self_test(lib_path: Optional[str] = None) -> None:
         hleg = codec.parse_sc2d_header(b_leg)
         assert int(hleg["scar_rank"]) == 8 and int(hleg["num_spikes"]) == 8 and bool(torch.isfinite(w_leg).all().item())
 
-        # Forged-outer-CRC negative tests: outer Qw4MmapViewCtx passes, while BOTH verify_qw4_file AND Stage-2A reject!
+        # Forged-outer-CRC negative tests using single-source `assert_forged_qw4_rejected`!
         from scar_codec_bridge import (
             SCAR_QW4_SUB_PLE_KEY_PROJ,
-            SCAR_QW4_TKIND_SC2D_BLOB,
             ScarQw4HeaderV1,
             ScarQw4TensorDescV1,
             scar_qw4_make_tensor_id,
@@ -997,26 +1153,15 @@ def run_stage2a_self_test(lib_path: Optional[str] = None) -> None:
             clean_s1 = f_in.read()
         desc_sz = ctypes.sizeof(ScarQw4TensorDescV1)
 
-        def _assert_stage2a_forged_rejected(mut_buf: bytearray, tag: str, c_dir: str = cache_dir) -> None:
-            _forge_qw4_outer_crcs(mut_buf)
-            b_in = os.path.join(td, f"tampered_{tag}.qw4.scar")
+        def _assert_stage2a_forged_rejected(mut_buf: bytearray, tag: str, c_dir: str = cache_dir, check_outer_ok: bool = True) -> None:
             b_out = os.path.join(td, f"tampered_out_{tag}.qw4.scar")
-            with open(b_in, "wb") as bf:
-                bf.write(mut_buf)
-            with Qw4MmapViewCtx(codec, b_in, verify_crc=True):
-                pass
-            v_rej = False
-            try:
-                codec.verify_qw4_file(b_in, verify_crc=True)
-            except ValueError:
-                v_rej = True
-            assert v_rej, f"verify_qw4_file failed to reject forged case '{tag}'!"
-            s_rej = False
-            try:
-                run_stage2a_distill(codec, b_in, b_out, c_dir, device=device)
-            except ValueError:
-                s_rej = True
-            assert s_rej, f"Stage-2A failed to reject forged case '{tag}'!"
+            assert_forged_qw4_rejected(
+                codec, mut_buf, td, tag,
+                also_check_outer_valid=check_outer_ok,
+                extra_check_fn=lambda p: run_stage2a_distill(
+                    codec, p, b_out, c_dir, enable_shared_absorb=False, enable_stage2b_head=False, device=device
+                ),
+            )
             assert not os.path.exists(b_out), f"Failed Stage-2A run left partial output for '{tag}'!"
 
         # (a) Tampered inner dense SC2D_BLOB
@@ -1085,27 +1230,7 @@ def run_stage2a_self_test(lib_path: Optional[str] = None) -> None:
         del hb_nc
         _assert_stage2a_forged_rejected(b_nc, "slab_noncanon_subid")
 
-        # (e) Forged LayerMoESlab structural cases (bad magic, has_shared=2, dup entry, overlapping spans):
-        # C11 `scar_qw4_view_bind` ALREADY rejects these fail-closed (RuntimeError) before Stage-2A opens output,
-        # AND Python `validate_moe_slab_structure` rejects raw forged slabs directly with ValueError!
-        def _assert_structural_slab_forged_rejected(mut_buf: bytearray, tag: str) -> None:
-            _forge_qw4_outer_crcs(mut_buf)
-            b_in = os.path.join(td, f"tampered_{tag}.qw4.scar")
-            b_out = os.path.join(td, f"tampered_out_{tag}.qw4.scar")
-            with open(b_in, "wb") as bf:
-                bf.write(mut_buf)
-            for fn_name, fn_call in (
-                ("verify_qw4_file", lambda: codec.verify_qw4_file(b_in, verify_crc=True)),
-                ("run_stage2a_distill", lambda: run_stage2a_distill(codec, b_in, b_out, cache_dir, enable_shared_absorb=False, device=device)),
-            ):
-                rej = False
-                try:
-                    fn_call()
-                except (ValueError, RuntimeError):
-                    rej = True
-                assert rej, f"{fn_name} failed to reject forged structural slab '{tag}'!"
-            assert not os.path.exists(b_out), f"Failed Stage-2A run left partial output for '{tag}'!"
-
+        # (e) Forged LayerMoESlab structural cases (bad magic, has_shared=2, dup entry, overlapping spans)
         raw_slab_clean: Optional[bytes] = None
         hb_raw = ScarQw4HeaderV1.from_buffer_copy(clean_s1[:ctypes.sizeof(ScarQw4HeaderV1)])
         for di in range(int(hb_raw.num_descriptors)):
@@ -1118,16 +1243,14 @@ def run_stage2a_self_test(lib_path: Optional[str] = None) -> None:
         assert raw_slab_clean is not None
 
         def _mut_slab_and_check(f_tag: str, mut_slab_fn: Any) -> None:
-            # Direct unit check of validate_moe_slab_structure -> ValueError
             sb_raw = bytearray(raw_slab_clean)
             mut_slab_fn(sb_raw)
             py_rej = False
             try:
-                validate_moe_slab_structure(sb_raw, 0, E)
+                validate_moe_slab_structure(codec, sb_raw, 0, E)
             except ValueError:
                 py_rej = True
             assert py_rej, f"validate_moe_slab_structure failed to reject '{f_tag}'!"
-            # End-to-end container check -> fail-closed with zero partial output
             b_sh = bytearray(clean_s1)
             hb_sh = ScarQw4HeaderV1.from_buffer(b_sh, 0)
             for di in range(int(hb_sh.num_descriptors)):
@@ -1139,7 +1262,7 @@ def run_stage2a_self_test(lib_path: Optional[str] = None) -> None:
                     break
                 del td_sh
             del hb_sh
-            _assert_structural_slab_forged_rejected(b_sh, f_tag)
+            _assert_stage2a_forged_rejected(b_sh, f_tag, check_outer_ok=False)
 
         def _m_dup_s2(sb: bytearray) -> None:
             sh_d = ScarMoeSlabHeaderV1.from_buffer_copy(sb[:_SLAB_HDR_BYTES])
@@ -1162,11 +1285,11 @@ def run_stage2a_self_test(lib_path: Optional[str] = None) -> None:
         _mut_slab_and_check("slab_dup_entry", _m_dup_s2)
         _mut_slab_and_check("slab_overlap_span", _m_overlap_s2)
 
-    print("[stage2a_distill_apex] --self-test PASS (Modes 3..9 + SCALE_TILE512 + Pass 2A/2B 4-Way Gate + Law-1 CRC32 OK!)")
+    print("[stage2a_distill_apex] --self-test PASS (Modes 3..9 + SCALE_TILE512 + Stage-2B FINAL_NORM + Pass 2A/2B 4-Way Gate + Law-1 CRC32 OK!)")
 
 
 def main() -> None:
-    ap = argparse.ArgumentParser(description="Colab A100/G4 Stage-2A Frozen-Code Compact v3 / Apex Refinement")
+    ap = argparse.ArgumentParser(description="Colab A100/G4 Stage-2A + Stage-2B Frozen-Code Compact v3.1 Refinement")
     ap.add_argument("--self-test", action="store_true")
     ap.add_argument("--in-qw4", default="/content/apex_out/qwen4_35b_compact_v3_vitoria1.qw4.scar")
     ap.add_argument("--out-qw4", default="/content/apex_out/qwen4_35b_compact_v3_vitoria1_distilled.qw4.scar")
@@ -1176,6 +1299,8 @@ def main() -> None:
     ap.add_argument("--ridge-scales", type=float, default=1.0e-2)
     ap.add_argument("--shared-absorb", action=argparse.BooleanOptionalAction, default=True,
                     help="Pass 2B FP64 thin-SVD GCV residual absorption into shared_expert.down_proj (default: enabled)")
+    ap.add_argument("--stage2b-head", action=argparse.BooleanOptionalAction, default=True,
+                    help="Stage-2B strictly convex Tsallis-1.5 Fenchel-Young on FINAL_NORM [D] (default: enabled when head cache exists)")
     ap.add_argument("--lib-path", default=None)
     args = ap.parse_args()
 
@@ -1188,6 +1313,10 @@ def main() -> None:
         run_stage2a_self_test(args.lib_path)
         return
 
+    codec = ScarCodecLib(args.lib_path)
+    if codec.runtime_v1_enabled():
+        raise RuntimeError("Sovereign Qw4 PoC requires SCAR_ENABLE_V1=0 (libscar_qw4 was built with V1=1)!")
+
     if args.drive_dir:
         verify_drive_mount(args.drive_dir, tag="Stage 2A")
     for p_lbl, p_val in (("--in-qw4", args.in_qw4), ("--out-qw4", args.out_qw4)):
@@ -1199,13 +1328,13 @@ def main() -> None:
     if args.purge_hf_cache:
         purge_hf_hub_cache(tag="Stage 2A")
 
-    codec = ScarCodecLib(args.lib_path)
     dev = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
-    verify_gpu_math_against_c11(codec, dev)
+    verify_gpu_math_smoke_against_c11(codec, dev)
     out_p = run_stage2a_distill(
         codec, args.in_qw4, args.out_qw4, args.cache_dir,
         ridge_scales=args.ridge_scales,
         enable_shared_absorb=args.shared_absorb,
+        enable_stage2b_head=args.stage2b_head,
         device=dev,
     )
     if args.drive_dir:
