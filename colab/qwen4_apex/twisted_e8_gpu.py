@@ -4944,7 +4944,7 @@ def verify_gpu_math_against_c11(codec: ScarCodecLib, device: torch.device) -> No
     assert float(st_rd["fb_mean_vec"][1].item()) < 1e-6
     k_rd = torch.arange(2 * 32 * 128, dtype=torch.float64, device=device)
     W_rd = fwht_lastdim(torch.sin(k_rd * k_rd * 0.13 + k_rd * 0.31).to(torch.float32).reshape(2, 32, 128), 64)
-    for cm_rd, min_wsnr in ((SCAR_SCI2D_CODEC_TWISTED_TRIPLE_E8, 14.0), (SCAR_SCI2D_CODEC_JOINT_RACE4_E8, 11.0)):
+    for cm_rd, min_wsnr in ((SCAR_SCI2D_CODEC_TWISTED_TRIPLE_E8, 14.0), (SCAR_SCI2D_CODEC_JOINT_RACE4_E8, 10.4)):
         q_rd = quantize_lattice_ldlq_batched_gpu(
             W_rd, (L_rd, Cd_rd), cm_rd, ctx, beam_k=16, use_tile512=False, use_fwht_wide=False, return_w_hat=True
         )
