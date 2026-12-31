@@ -1,9 +1,9 @@
 /*
- * native/src/metal/scar_metal_common.metal.inc
+ * native/src/core/metal/scar_metal_common.metal.inc
  *
  * Single-Source Shared Apple Metal Shading Language (MSL) Foundation shared
- * across scar_codec_shaders.metal, scar_titan_shaders.metal, and
- * scar_qw4_shaders.metal (Phase 1 — 3 independent domain metallibs, zero duplication).
+ * across all 3 independent domain metallibs (codec, titan, and external-adapter
+ * inference — zero shader duplication).
  *
  * Compiled strictly with -fno-fast-math (AOT) / MTLMathModeSafe (JIT).
  * Zero PyTorch, Zero MPSGraph, Zero BNNS, Zero Autograd, Zero Gaussian.
@@ -97,6 +97,22 @@ inline float msl_unscale_bilateral_2e_f32(
     int ce
 ) {
     return scar_core_unscale_bilateral_2e_f32(eq_v, uint(rm_f16), uint(cm_f16), long(re) + long(ce));
+}
+/* 0.0-ULP guarded fast-or-2E row-only Ruiz unscaler (cm_f16 == 1.0, bit-exact to msl_unscale_bilateral_2e_f32):
+ * Fast path: |eq_v| in [2^-40, 2^40] & normal FP16 |rm| in [2^-14, 2^16) => |eq_v*rm| in [2^-54, 2^56)
+ * (strictly normal FP32, single RNE rounding); * 2^(re2+ce) with |re2+ce|<=60 stays in [2^-114, 2^116)
+ * (pure exponent shift, 0 FTZ, 0 overflow). Zero inputs (+-0.0f or rm==+-0.0h) return +0.0f bit-exact
+ * to msl_unscale_bilateral_2e_f32; negative underflow (E < -149) preserves -0.0f via fallback. */
+inline float msl_unscale_row_2e_f32(float eq_v, ushort rm_h, int re2, int ce) {
+    if ((as_type<uint>(eq_v) & 0x7FFFFFFFu) == 0u) return 0.0f;
+    ushort rm_mag = rm_h & ushort(SCAR_FP16_ABS_MASK);
+    long   tot_e  = long(re2) + long(ce);
+    if (rm_mag >= ushort(SCAR_FP16_NORM_MIN_BITS) && rm_mag < ushort(SCAR_FP16_EXP_MASK) &&
+        scar_core_f32_is_fast_normal(eq_v) != 0 &&
+        tot_e >= -60L && tot_e <= 60L) {
+        return (eq_v * float(as_type<half>(rm_h))) * msl_pow2_exact_f32(int(tot_e));
+    }
+    return msl_unscale_bilateral_2e_f32(eq_v, rm_h, re2, SCAR_FP16_ONE_BITS, ce);
 }
 /* Exact FTZ-immune 2^E scale extractor from non-negative IEEE-754 bit-max (immune down to 2^-149) */
 inline void msl_pow2_scales_from_amax_bits_2e(
@@ -286,7 +302,7 @@ inline float2 msl_tg_reduce_sum_dd(
 }
 #ifdef SCAR_MSL_NEED_INFER_COMMON
 /* ============================================================================
- * Shared Inference Helpers & .uscar v2 O(1) Query Kernel (Titan + Qw4; omitted by Codec)
+ * Shared Inference Helpers & .uscar v2 O(1) Query Kernel (omitted by Codec)
  * ============================================================================ */
 
 inline uint msl_num_simdgroups(uint tg_size) {
@@ -511,7 +527,7 @@ inline uint msl_tg_tsallis15_select_qmc_u32(
     return msl_tg_tsallis15_select_qmc_generic(probs, v_lo, V, u_qmc, s_red, s_idx, tid, tg_size);
 }
 /* Single-source zero-SRAM Top-8 insertion & cooperative margin helpers
- * (shared by msl_apply_cap_gain_and_zmax_dev, k_qw4_tsallis15_stage1, and msl_top8_margin_tg_top8). */
+ * (shared across all Tsallis-1.5 adaptive cap-margin readout stages). */
 inline void msl_top8_insert_f32(
     thread float loc_val[SCAR_CAP_MARGIN_TOP_K],
     thread uint& loc_cnt,
@@ -555,7 +571,7 @@ inline float msl_top8_extract_margin_f32(
     return scar_core_top8_margin_finish_f32(half_acc);
 }
 
-/* Shared .uscar v2 O(1) E8 Query Helpers & Kernel (Titan + Qw4) */
+/* Shared .uscar v2 O(1) E8 Query Helpers & Kernel */
 
 using ScarMslUscarQueryParams  = ScarGpuUscarQueryParams;
 using ScarMslUScarBucketDir    = ScarGpuUScarBucketDir;

@@ -1,6 +1,6 @@
 # Catálogo DRY — Core — IEEE-754, `2^E` Sterbenz–Dekker, Normas, `0-ULP`, Cholesky/Jacobi & `Ruiz`
 
-> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `CORE1`** · **`154` Estado 1 + `19` Estado 2 = `173` símbolos (`0` Estado 3)**
+> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `CORE1`** · **`157` Estado 1 + `19` Estado 2 = `176` símbolos (`0` Estado 3)**
 
 ### Estado 1 — Canônico Compartilhado (`>= 2` usos ativos)
 
@@ -28,6 +28,9 @@
 | `scar_core_rademacher_sign` | `native/include/core/scar_math_2e_core.inc` | All | Sinal determinístico Rademacher `±1.0f` (fonte única de `scar_rademacher_sign`) |
 | `SCAR_CAP_RES_DENOM_MIN_F32` | `native/include/core/scar_math_2e_core.inc` | All | Piso `1e-6f` do denominador `1 - kappa` na calota esférica $C^1$ |
 | `scar_core_isfinite_f32` | `native/include/core/scar_math_2e_core.inc` | All | Verificação IEEE-754 por bits (imune a `-ffast-math`) |
+| `SCAR_FAST_NORM_ABS_LO_BITS` | `native/include/core/scar_math_2e_core.inc` | All | Piso IEEE-754 `0x2B800000u` (`2^-40`) de magnitude normal segura em fast-path |
+| `SCAR_FAST_NORM_ABS_HI_BITS` | `native/include/core/scar_math_2e_core.inc` | All | Teto IEEE-754 `0x53800000u` (`2^+40`) de magnitude normal segura em fast-path |
+| `scar_core_f32_is_fast_normal` | `native/include/core/scar_math_2e_core.inc` | All | Predicado escalar normal-range `\|x\| \in \{\pm 0\} \cup [2^{-40}, 2^{40}]` rejeitando `NaN`/`Inf`/subnormais |
 | `scar_core_sanitize_f32` | `native/include/core/scar_math_2e_core.inc` | All | `NaN -> +0.0f`, `±Inf -> ±FLT_MAX` |
 | `scar_core_abs_f32` | `native/include/core/scar_math_2e_core.inc` | All | `\|x\|` por máscara de bit de sinal |
 | `scar_core_pow2_exact_f32` | `native/include/core/scar_math_2e_core.inc` | All | Potência normal FTZ-imune $2^e$ em FP32 (`[-126, +127]`) |

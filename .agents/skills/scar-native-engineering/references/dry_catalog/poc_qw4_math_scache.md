@@ -1,6 +1,6 @@
 # Catálogo DRY — PoC Qwen4 (Paper 2b) — `scar_qw4_math.inc` (`SCache MH`, `ScarRingBank`, `Biorth`, Exp 5 & 2^E Math)
 
-> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `POC1`** · **`221` Estado 1 + `20` Estado 2 = `241` símbolos (`0` Estado 3)**
+> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `POC1`** · **`220` Estado 1 + `20` Estado 2 = `240` símbolos (`0` Estado 3)**
 
 ### Estado 1 — Canônico Compartilhado (`>= 2` usos ativos)
 
@@ -17,7 +17,6 @@
 | `SCAR_QW4_RAW_ACT_C1_X_LOGISTIC` | `native/include/ai/poc/scar_qw4_math.inc` | All | Modo `2u` ativação $x \cdot \sigma_{C^1}(x)$ em GEMV/GEMM FP16 bruto |
 | `SCAR_QW4_RAW_ACT_TWO_C1_LOGISTIC` | `native/include/ai/poc/scar_qw4_math.inc` | All | Modo `3u` ativação $2 \cdot \sigma_{C^1}(x)$ em GEMV/GEMM FP16 bruto |
 | `SCAR_QW4_RAW_ACT_HC4_CONTRACT` | `native/include/ai/poc/scar_qw4_math.inc` | All | Modo `4u` de fusão `B=1` `hc_up + HC_CONTRACT` em `k_qw4_raw_f16_gemv` (`0` escrita/leitura `d_work_c`, `0.0-ULP`) |
-| `scar_core_qw4_f32_is_fast_normal` | `native/include/ai/poc/scar_qw4_math.inc` | All | Predicado escalar normal-range `\|x\| \in \{0\} \cup [2^{-40}, 2^{40}]` rejeitando `NaN`/`Inf`/subnormais |
 | `scar_core_qw4_hc4_contract_2e_f32` | `native/include/ai/poc/scar_qw4_math.inc` | All | Contração 4-streams Hyper-Connection `0.0-ULP` (fast-path associativo par-a-par + fallback `2^E` Sterbenz–Dekker FTZ-imune) |
 | `scar_core_qw4_apply_raw_act_f32` | `native/include/ai/poc/scar_qw4_math.inc` | All | Aplicador único de ativação `SCAR_QW4_RAW_ACT_*` |
 | `scar_core_qw4_deltanet_gates_f32` | `native/include/ai/poc/scar_qw4_math.inc` | All | Portas `DeltaNet` `alpha`/`beta` $C^1$ zero-`exp` |

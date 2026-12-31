@@ -176,10 +176,10 @@ SCAR_DEV void qw4_cu_int4_unpack16_u64(uint64_t w64, float4* q0, float4* q1, flo
 }
 
 SCAR_DEV int qw4_cu_f32x4_is_fast_normal(float4 v) {
-    return (scar_core_qw4_f32_is_fast_normal(v.x) &&
-            scar_core_qw4_f32_is_fast_normal(v.y) &&
-            scar_core_qw4_f32_is_fast_normal(v.z) &&
-            scar_core_qw4_f32_is_fast_normal(v.w)) ? 1 : 0;
+    return (scar_core_f32_is_fast_normal(v.x) &&
+            scar_core_f32_is_fast_normal(v.y) &&
+            scar_core_f32_is_fast_normal(v.z) &&
+            scar_core_f32_is_fast_normal(v.w)) ? 1 : 0;
 }
 
 /* Law-6 Pure-Block Cooperative 2^E Reductions (Fixed 256 or 128 threads, ZERO generic SMEM pointers) */
@@ -6640,6 +6640,9 @@ int scar_qw4_cuda_open(
 
     ScarMmapView qw4_mm = SCAR_MMAP_VIEW_INIT;
     ScarQw4View  qw4_view = {};
+    ScarQw4ParsedTopology topo = {};
+    topo.uscar_anchor_layer = UINT32_MAX;
+    topo.last_ple_layer     = UINT32_MAX;
     bool qw4_mm_open = false;
 
     cudaDeviceProp dev_prop;
@@ -6655,7 +6658,7 @@ int scar_qw4_cuda_open(
     (void)cudaDeviceSetLimit(cudaLimitStackSize, 16384u);
     (void)cudaGetLastError();
 
-    /* 1. Open & validate SCARQW41 via host mmap, check VRAM headroom, upload in 64 MiB chunks, then close weight mmap! */
+    /* 1. Open & validate SCARQW41 + metadata-only topology parse BEFORE HBM alloc/upload (fail-fast!) */
     if (scar_mmap_open(qw4_path, 0, &qw4_mm) != 0) goto fail;
     qw4_mm_open = true;
     if (scar_qw4_view_bind(static_cast<const uint8_t*>(qw4_mm.base_ptr),
@@ -6666,10 +6669,23 @@ int scar_qw4_cuda_open(
     eng->file_bytes = (uint64_t)qw4_mm.byte_len;
     {
         const ScarQw4HeaderV1* h = &eng->qw4_hdr;
-        if (h->num_layers == 0u || h->d_model == 0u || (h->d_model & 63u) != 0u ||
-            h->d_model > (UINT32_MAX / 4u) || h->vocab_size == 0u) {
+        scar_qw4_init_model_info_base(&eng->info, h, &cfg);
+
+        /* Stage SCARENG1 header before parse_topology (zero multi-GB CRC until topology & VRAM pass!) */
+        scar_engram_reader_init(&eng->eng_reader);
+        if (engram_path_opt != nullptr && engram_path_opt[0] != '\0') {
+            if (scar_engram_reader_stage_hdr(engram_path_opt, &eng->eng_reader) != 0) {
+                goto fail;
+            }
+            eng->has_engram      = true;
+            eng->info.has_engram = 1u;
+        }
+
+        if (scar_qw4_parse_topology(&qw4_view, eng->has_engram ? &eng->eng_reader.view.hdr : nullptr,
+                                    &eng->info, &topo) != 0) {
             goto fail;
         }
+
         size_t vfree = 0u, vtotal = 0u;
         if (cudaMemGetInfo(&vfree, &vtotal) != cudaSuccess || vfree <= qw4_mm.byte_len) {
             goto fail;
@@ -6682,17 +6698,12 @@ int scar_qw4_cuda_open(
             goto fail;
         }
 
-        scar_qw4_init_model_info_base(&eng->info, h, &cfg);
-
-        /* 2. Optional CPU-only SCARENG1 (unified O(1) ScarEngramReader; zero-lock mmap on 80GB CUDA servers, saves 3.2 GiB VRAM!) */
-        scar_engram_reader_init(&eng->eng_reader);
-        if (engram_path_opt != nullptr && engram_path_opt[0] != '\0') {
-            if (scar_engram_reader_open_ex(engram_path_opt, cfg.verify_crc ? 1 : 0,
-                                           UINT64_MAX, 0u, &eng->eng_reader) != 0) {
+        /* 2. Finalize optional CPU-only SCARENG1 (zero-lock mmap on 80GB CUDA servers, saves 3.2 GiB VRAM!) */
+        if (eng->has_engram) {
+            if (scar_engram_reader_finalize_open(&eng->eng_reader, cfg.verify_crc ? 1 : 0,
+                                                 UINT64_MAX, 0u) != 0) {
                 goto fail;
             }
-            eng->has_engram      = true;
-            eng->info.has_engram = 1u;
         }
 
         /* 3. Optional SCARBPE1 */
@@ -6734,21 +6745,16 @@ int scar_qw4_cuda_open(
             goto fail;
         }
 
-        /* 6. Bind all model descriptors with 64-bit HBM pointers & per-layer ScarGpuMoeExpertSlot[] tables */
+        /* 6. Data-driven bind of all descriptors from validated ScarQw4ParsedTopology */
         eng->layers.resize(h->num_layers);
         const int vc = cfg.verify_crc ? 1 : 0;
         uint32_t max_padded_cols     = (uint32_t)SCAR_ALIGN64_U64((uint64_t)h->d_model);
         uint32_t max_tiles_any       = max_padded_cols >> 6;
         uint32_t max_moe_padded_cols = max_padded_cols;
         uint32_t max_moe_tiles_any   = max_tiles_any;
-        uint32_t max_work_dim        = h->d_model * 4u;
+        uint32_t max_work_dim        = topo.base_max_work_dim;
         uint32_t max_moe_inter       = 64u;
-        uint32_t max_e_dim           = 64u;
-        if (eng->has_engram) {
-            uint64_t ed64 = (uint64_t)eng->eng_reader.view.hdr.num_heads * (uint64_t)eng->eng_reader.view.hdr.row_dim;
-            if (ed64 == 0ULL || ed64 > (uint64_t)UINT32_MAX) goto fail;
-            if ((uint32_t)ed64 > max_e_dim) max_e_dim = (uint32_t)ed64;
-        }
+        uint32_t max_e_dim           = topo.max_e_dim;
 
         auto track_gemv_only = [&](const Qw4CudaMatSlot& m) {
             if (m.is_raw_f16) return;
@@ -6763,379 +6769,250 @@ int scar_qw4_cuda_open(
             if (m.cols > max_work_dim) max_work_dim = m.cols;
         };
 
-        for (uint32_t i = 0u; i < h->num_descriptors; ++i) {
+        /* Bind root descriptors */
+        {
             ScarQw4TensorDescV1 td;
-            if (scar_qw4_view_get_desc(&qw4_view, i, &td) != 0) goto fail;
-            if (td.tensor_id != scar_qw4_make_tensor_id(td.layer_idx, td.sub_id)) goto fail;
-            size_t off  = (size_t)td.byte_offset;
-            size_t blen = (size_t)td.byte_len;
-
-            if (td.layer_idx == 0xFFFFFFFFu) {
-                if (td.sub_id == SCAR_QW4_SUB_EMBED_TOKENS) {
-                    if (qw4_cu_bind_mat_or_raw_f16(host_base, eng->d_qw4_blob, qw4_mm.byte_len,
-                                                   td, h->vocab_size, h->d_model, vc, &eng->embed_tokens) != 0) goto fail;
-                    track_gemv_only(eng->embed_tokens);
-                } else if (td.sub_id == SCAR_QW4_SUB_FINAL_NORM) {
-                    if (td.kind != SCAR_QW4_TKIND_RAW_FP32 || td.rows != h->d_model || td.cols != 1u ||
-                        qw4_cu_bind_raw(host_base, eng->d_qw4_blob, qw4_mm.byte_len, off, blen,
-                                        td.rows, td.cols, SCAR_QW4_TKIND_RAW_FP32, &eng->final_norm) != 0) goto fail;
-                } else if (td.sub_id == SCAR_QW4_SUB_FINAL_HC_NORM) {
-                    if (td.kind != SCAR_QW4_TKIND_RAW_FP32 || td.cols != 1u ||
-                        qw4_cu_bind_raw(host_base, eng->d_qw4_blob, qw4_mm.byte_len, off, blen,
-                                        td.rows, td.cols, SCAR_QW4_TKIND_RAW_FP32, &eng->final_hc_norm) != 0) goto fail;
-                } else if (td.sub_id == SCAR_QW4_SUB_FINAL_HC_DOWN) {
-                    if (qw4_cu_bind_mat_or_raw_f16(host_base, eng->d_qw4_blob, qw4_mm.byte_len,
-                                                   td, 0u, 0u, vc, &eng->final_hc_down) != 0) goto fail;
-                    track_mat(eng->final_hc_down);
-                } else if (td.sub_id == SCAR_QW4_SUB_FINAL_HC_UP) {
-                    if (qw4_cu_bind_mat_or_raw_f16(host_base, eng->d_qw4_blob, qw4_mm.byte_len,
-                                                   td, 0u, 0u, vc, &eng->final_hc_up) != 0) goto fail;
-                    track_mat(eng->final_hc_up);
-                } else if (td.sub_id == SCAR_QW4_SUB_LM_HEAD) {
-                    if (qw4_cu_bind_mat_or_raw_f16(host_base, eng->d_qw4_blob, qw4_mm.byte_len,
-                                                   td, h->vocab_size, h->d_model, vc, &eng->lm_head) != 0) goto fail;
-                    track_gemv_only(eng->lm_head);
-                } else {
-                    goto fail;
-                }
-                continue;
+            if (scar_qw4_view_get_desc(&qw4_view, topo.root_idx[SCAR_QW4_RSLOT_EMBED_TOKENS], &td) != 0 ||
+                qw4_cu_bind_mat_or_raw_f16(host_base, eng->d_qw4_blob, qw4_mm.byte_len,
+                                           td, h->vocab_size, h->d_model, vc, &eng->embed_tokens) != 0) goto fail;
+            track_gemv_only(eng->embed_tokens);
+            if (topo.root_idx[SCAR_QW4_RSLOT_FINAL_NORM] != SCAR_QW4_DESC_NONE) {
+                if (scar_qw4_view_get_desc(&qw4_view, topo.root_idx[SCAR_QW4_RSLOT_FINAL_NORM], &td) != 0 ||
+                    qw4_cu_bind_raw(host_base, eng->d_qw4_blob, qw4_mm.byte_len, (size_t)td.byte_offset, (size_t)td.byte_len,
+                                    td.rows, 1u, SCAR_QW4_TKIND_RAW_FP32, &eng->final_norm) != 0) goto fail;
             }
-            if (td.layer_idx >= h->num_layers) goto fail;
-            Qw4CudaLayer& ly = eng->layers[td.layer_idx];
-
-            switch (td.sub_id) {
-                case SCAR_QW4_SUB_INPUT_NORM:
-                    if (td.kind != SCAR_QW4_TKIND_RAW_FP32 || td.rows != h->d_model || td.cols != 1u ||
-                        qw4_cu_bind_raw(host_base, eng->d_qw4_blob, qw4_mm.byte_len, off, blen,
-                                        td.rows, 1u, SCAR_QW4_TKIND_RAW_FP32, &ly.input_norm) != 0) goto fail;
-                    break;
-                case SCAR_QW4_SUB_POST_ATTN_NORM:
-                    if (td.kind != SCAR_QW4_TKIND_RAW_FP32 || td.rows != h->d_model || td.cols != 1u ||
-                        qw4_cu_bind_raw(host_base, eng->d_qw4_blob, qw4_mm.byte_len, off, blen,
-                                        td.rows, 1u, SCAR_QW4_TKIND_RAW_FP32, &ly.post_attn_norm) != 0) goto fail;
-                    break;
-                case SCAR_QW4_SUB_DN_IN_QKV:
-                    if (td.kind != SCAR_QW4_TKIND_SC2D_BLOB ||
-                        qw4_cu_bind_mat(host_base, eng->d_qw4_blob, qw4_mm.byte_len, off, blen,
-                                        td.rows, td.cols, 0u, h->d_model, vc, &ly.dn_in_qkv) != 0) goto fail;
-                    track_mat(ly.dn_in_qkv); break;
-                case SCAR_QW4_SUB_DN_IN_Z:
-                    if (td.kind != SCAR_QW4_TKIND_SC2D_BLOB ||
-                        qw4_cu_bind_mat(host_base, eng->d_qw4_blob, qw4_mm.byte_len, off, blen,
-                                        td.rows, td.cols, 0u, h->d_model, vc, &ly.dn_in_z) != 0) goto fail;
-                    track_mat(ly.dn_in_z); break;
-                case SCAR_QW4_SUB_DN_IN_A:
-                    if (qw4_cu_bind_mat_or_raw_f16(host_base, eng->d_qw4_blob, qw4_mm.byte_len, td, 0u, h->d_model, vc, &ly.dn_in_a) != 0) goto fail;
-                    track_mat(ly.dn_in_a); break;
-                case SCAR_QW4_SUB_DN_IN_B:
-                    if (qw4_cu_bind_mat_or_raw_f16(host_base, eng->d_qw4_blob, qw4_mm.byte_len, td, 0u, h->d_model, vc, &ly.dn_in_b) != 0) goto fail;
-                    track_mat(ly.dn_in_b); break;
-                case SCAR_QW4_SUB_DN_OUT_PROJ:
-                    if (td.kind != SCAR_QW4_TKIND_SC2D_BLOB ||
-                        qw4_cu_bind_mat(host_base, eng->d_qw4_blob, qw4_mm.byte_len, off, blen,
-                                        td.rows, td.cols, h->d_model, 0u, vc, &ly.dn_out_proj) != 0) goto fail;
-                    track_mat(ly.dn_out_proj); break;
-                case SCAR_QW4_SUB_DN_CONV1D:
-                    if (td.kind != SCAR_QW4_TKIND_RAW_FP16 ||
-                        qw4_cu_bind_raw(host_base, eng->d_qw4_blob, qw4_mm.byte_len, off, blen,
-                                        td.rows, td.cols, SCAR_QW4_TKIND_RAW_FP16, &ly.dn_conv1d) != 0) goto fail;
-                    break;
-                case SCAR_QW4_SUB_DN_A_LOG:
-                    if (td.kind != SCAR_QW4_TKIND_RAW_FP32 || td.cols != 1u ||
-                        qw4_cu_bind_raw(host_base, eng->d_qw4_blob, qw4_mm.byte_len, off, blen,
-                                        td.rows, 1u, SCAR_QW4_TKIND_RAW_FP32, &ly.dn_a_log) != 0) goto fail;
-                    break;
-                case SCAR_QW4_SUB_DN_DT_BIAS:
-                    if (td.kind != SCAR_QW4_TKIND_RAW_FP32 || td.cols != 1u ||
-                        qw4_cu_bind_raw(host_base, eng->d_qw4_blob, qw4_mm.byte_len, off, blen,
-                                        td.rows, 1u, SCAR_QW4_TKIND_RAW_FP32, &ly.dn_dt_bias) != 0) goto fail;
-                    break;
-                case SCAR_QW4_SUB_DN_NORM:
-                    if (td.kind != SCAR_QW4_TKIND_RAW_FP32 || td.cols != 1u ||
-                        qw4_cu_bind_raw(host_base, eng->d_qw4_blob, qw4_mm.byte_len, off, blen,
-                                        td.rows, 1u, SCAR_QW4_TKIND_RAW_FP32, &ly.dn_norm) != 0) goto fail;
-                    break;
-                case SCAR_QW4_SUB_QSA_Q_PROJ:
-                    if (td.kind != SCAR_QW4_TKIND_SC2D_BLOB ||
-                        qw4_cu_bind_mat(host_base, eng->d_qw4_blob, qw4_mm.byte_len, off, blen,
-                                        td.rows, td.cols, 0u, h->d_model, vc, &ly.qsa_q) != 0) goto fail;
-                    track_mat(ly.qsa_q); break;
-                case SCAR_QW4_SUB_QSA_K_PROJ:
-                    if (qw4_cu_bind_mat_or_raw_f16(host_base, eng->d_qw4_blob, qw4_mm.byte_len, td, 0u, h->d_model, vc, &ly.qsa_k) != 0) goto fail;
-                    track_mat(ly.qsa_k); break;
-                case SCAR_QW4_SUB_QSA_V_PROJ:
-                    if (qw4_cu_bind_mat_or_raw_f16(host_base, eng->d_qw4_blob, qw4_mm.byte_len, td, 0u, h->d_model, vc, &ly.qsa_v) != 0) goto fail;
-                    track_mat(ly.qsa_v); break;
-                case SCAR_QW4_SUB_QSA_O_PROJ:
-                    if (td.kind != SCAR_QW4_TKIND_SC2D_BLOB ||
-                        qw4_cu_bind_mat(host_base, eng->d_qw4_blob, qw4_mm.byte_len, off, blen,
-                                        td.rows, td.cols, h->d_model, 0u, vc, &ly.qsa_o) != 0) goto fail;
-                    track_mat(ly.qsa_o); break;
-                case SCAR_QW4_SUB_QSA_Q_NORM:
-                    if (td.kind != SCAR_QW4_TKIND_RAW_FP32 || td.cols != 1u ||
-                        qw4_cu_bind_raw(host_base, eng->d_qw4_blob, qw4_mm.byte_len, off, blen,
-                                        td.rows, 1u, SCAR_QW4_TKIND_RAW_FP32, &ly.qsa_q_norm) != 0) goto fail;
-                    break;
-                case SCAR_QW4_SUB_QSA_K_NORM:
-                    if (td.kind != SCAR_QW4_TKIND_RAW_FP32 || td.cols != 1u ||
-                        qw4_cu_bind_raw(host_base, eng->d_qw4_blob, qw4_mm.byte_len, off, blen,
-                                        td.rows, 1u, SCAR_QW4_TKIND_RAW_FP32, &ly.qsa_k_norm) != 0) goto fail;
-                    break;
-                case SCAR_QW4_SUB_MOE_GATE:
-                    if (td.kind != SCAR_QW4_TKIND_RAW_FP16 || td.cols != h->d_model ||
-                        qw4_cu_bind_raw(host_base, eng->d_qw4_blob, qw4_mm.byte_len, off, blen,
-                                        td.rows, td.cols, SCAR_QW4_TKIND_RAW_FP16, &ly.moe_gate) != 0) goto fail;
-                    break;
-                case SCAR_QW4_SUB_MOE_SHARED_GATE:
-                    if (td.kind != SCAR_QW4_TKIND_RAW_FP16 ||
-                        !((td.rows == 1u && td.cols == h->d_model) || (td.rows == h->d_model && td.cols == 1u)) ||
-                        qw4_cu_bind_raw(host_base, eng->d_qw4_blob, qw4_mm.byte_len, off, blen,
-                                        1u, h->d_model, SCAR_QW4_TKIND_RAW_FP16, &ly.moe_shared_gate) != 0) goto fail;
-                    break;
-                case SCAR_QW4_SUB_MOE_SLAB: {
-                    if (td.kind != SCAR_QW4_TKIND_LAYER_MOE_SLAB || ly.moe_slab_present) goto fail;
-                    if (off > qw4_mm.byte_len || blen > qw4_mm.byte_len - off) goto fail;
-                    ScarMoeSlabHeaderV1 sh_hdr;
-                    if (scar_qw4_validate_moe_slab(host_base + off, blen, &sh_hdr) != 0) goto fail;
-                    uint32_t E  = sh_hdr.num_experts;
-                    uint32_t sh = sh_hdr.has_shared ? 1u : 0u;
-                    if (E == 0u || E != h->num_experts) goto fail;
-                    ly.moe_slab_present = true;
-                    ly.moe_num_experts  = E;
-                    ly.moe_has_shared   = sh;
-                    ly.d_moe_slab       = eng->d_qw4_blob + off;
-
-                    std::vector<ScarGpuMoeExpertSlot> slots((size_t)E * 2u);
-                    const uint8_t* slab_ptr = host_base + off;
-                    const uint8_t* ep_tbl   = slab_ptr + sh_hdr.entries_offset;
-                    for (uint32_t ei = 0u; ei < sh_hdr.num_entries; ++ei) {
-                        ScarMoeExpertEntry ent;
-                        memcpy(&ent, ep_tbl + (size_t)ei * sizeof(ent), sizeof(ent));
-                        if (ent.byte_len == 0u || (size_t)ent.rel_offset > blen ||
-                            (size_t)ent.byte_len > blen - (size_t)ent.rel_offset) {
-                            goto fail;
-                        }
-                        if (ent.proj_kind == 0u || ent.proj_kind == 1u) {
-                            if (ent.expert_id >= E) goto fail;
-                            size_t sidx = (size_t)ent.expert_id * 2u + (size_t)ent.proj_kind;
-                            if (slots[sidx].gemv.rows != 0u) goto fail;
-                            ScarGpuMoeExpertSlot sl = {};
-                            if (scar_qw4_validate_and_build_routed_slot(
-                                    slab_ptr + (size_t)ent.rel_offset, (size_t)ent.byte_len,
-                                    ent.expert_id, ent.proj_kind, h->d_model, 0u, 0u, 0u, ent.rel_offset, vc,
-                                    &ly.moe_inter, &sl) != 0) {
-                                goto fail;
-                            }
-                            uint32_t pc = sl.gemv.blocks_per_row << 6;
-                            uint32_t nt = scar_core_qw4_gemv_num_tiles(sl.gemv.blocks_per_row, sl.gemv.subflags2d, sl.gemv.fwht_width);
-                            if (pc > max_padded_cols) max_padded_cols = pc;
-                            if (nt > max_tiles_any)   max_tiles_any   = nt;
-                            if (pc > max_moe_padded_cols) max_moe_padded_cols = pc;
-                            if (nt > max_moe_tiles_any)   max_moe_tiles_any   = nt;
-                            if (ent.proj_kind == 0u) {
-                                if (nt > ly.moe_max_tiles_gu)  ly.moe_max_tiles_gu  = nt;
-                                if (pc > ly.moe_max_padded_gu) ly.moe_max_padded_gu = pc;
-                                if (sl.gemv.scar_rank > ly.moe_max_scar_gu) ly.moe_max_scar_gu = sl.gemv.scar_rank;
-                            } else {
-                                if (nt > ly.moe_max_tiles_dn)  ly.moe_max_tiles_dn  = nt;
-                                if (pc > ly.moe_max_padded_dn) ly.moe_max_padded_dn = pc;
-                                if (sl.gemv.scar_rank > ly.moe_max_scar_dn) ly.moe_max_scar_dn = sl.gemv.scar_rank;
-                            }
-                            slots[sidx] = sl;
-                        } else if (sh && ent.proj_kind >= 2u && ent.proj_kind <= 4u) {
-                            if (ent.expert_id != E) goto fail;
-                            uint32_t sk = ent.proj_kind - 2u;
-                            if (ly.moe_sh_mats[sk].present) goto fail;
-                            ScarBlockViewV6 sh_bv;
-                            ScarGpuBlockGemvParams sh_gp;
-                            if (scar_qw4_validate_shared_expert_blob(
-                                    slab_ptr + (size_t)ent.rel_offset, (size_t)ent.byte_len,
-                                    ent.proj_kind, h->d_model, vc, &ly.moe_sh_inter, &sh_bv, &sh_gp) != 0) {
-                                goto fail;
-                            }
-                            ly.moe_sh_mats[sk].present    = true;
-                            ly.moe_sh_mats[sk].is_raw_f16 = false;
-                            ly.moe_sh_mats[sk].d_ptr      = ly.d_moe_slab + (size_t)ent.rel_offset;
-                            ly.moe_sh_mats[sk].gp         = sh_gp;
-                            ly.moe_sh_mats[sk].rows       = sh_bv.rows;
-                            ly.moe_sh_mats[sk].cols       = sh_bv.cols;
-                            track_gemv_only(ly.moe_sh_mats[sk]);
-                        } else {
-                            goto fail;
-                        }
-                    }
-                    for (const ScarGpuMoeExpertSlot& sl_chk : slots) {
-                        if (sl_chk.gemv.rows == 0u) goto fail;
-                    }
-                    if (ly.moe_inter == 0u) goto fail;
-                    if (sh && (!ly.moe_sh_mats[0].present || !ly.moe_sh_mats[1].present || !ly.moe_sh_mats[2].present)) goto fail;
-                    {
-                        uint32_t d_al = (uint32_t)SCAR_ALIGN64_U64((uint64_t)h->d_model);
-                        uint32_t i_al = (uint32_t)SCAR_ALIGN64_U64((uint64_t)ly.moe_inter);
-                        if (d_al > ly.moe_max_padded_gu) ly.moe_max_padded_gu = d_al;
-                        if (i_al > ly.moe_max_padded_dn) ly.moe_max_padded_dn = i_al;
-                    }
-                    if (ly.moe_inter > max_moe_inter) max_moe_inter = ly.moe_inter;
-                    if (ly.moe_sh_inter > max_moe_inter) max_moe_inter = ly.moe_sh_inter;
-                    if (max_moe_inter > (UINT32_MAX / 2u)) goto fail;
-                    size_t sl_bytes = slots.size() * sizeof(ScarGpuMoeExpertSlot);
-                    if (cudaMalloc((void**)&ly.d_moe_slots, sl_bytes) != cudaSuccess ||
-                        cudaMemcpyAsync(ly.d_moe_slots, slots.data(), sl_bytes, cudaMemcpyHostToDevice, eng->stream) != cudaSuccess ||
-                        cudaStreamSynchronize(eng->stream) != cudaSuccess) {
-                        goto fail;
-                    }
-                    eng->vram_weights_bytes += (uint64_t)sl_bytes;
-                    break;
-                }
-                case SCAR_QW4_SUB_PLE_KEY_PROJ:
-                    if (td.kind != SCAR_QW4_TKIND_SC2D_BLOB ||
-                        qw4_cu_bind_mat(host_base, eng->d_qw4_blob, qw4_mm.byte_len, off, blen,
-                                        td.rows, td.cols, 0u, 0u, vc, &ly.ple_key_proj) != 0) goto fail;
-                    track_mat(ly.ple_key_proj);
-                    if (ly.ple_key_proj.cols > max_e_dim) max_e_dim = ly.ple_key_proj.cols;
-                    break;
-                case SCAR_QW4_SUB_PLE_VALUE_PROJ:
-                    if (td.kind != SCAR_QW4_TKIND_SC2D_BLOB ||
-                        qw4_cu_bind_mat(host_base, eng->d_qw4_blob, qw4_mm.byte_len, off, blen,
-                                        td.rows, td.cols, h->d_model, 0u, vc, &ly.ple_value_proj) != 0) goto fail;
-                    track_mat(ly.ple_value_proj); break;
-                case SCAR_QW4_SUB_PLE_CONV1D:
-                    if (td.kind != SCAR_QW4_TKIND_RAW_FP16 ||
-                        qw4_cu_bind_raw(host_base, eng->d_qw4_blob, qw4_mm.byte_len, off, blen,
-                                        td.rows, td.cols, SCAR_QW4_TKIND_RAW_FP16, &ly.ple_conv1d) != 0) goto fail;
-                    break;
-                case SCAR_QW4_SUB_PLE_NORM_KEY:
-                    if (td.kind != SCAR_QW4_TKIND_RAW_FP32 || td.cols != 1u ||
-                        qw4_cu_bind_raw(host_base, eng->d_qw4_blob, qw4_mm.byte_len, off, blen,
-                                        td.rows, 1u, SCAR_QW4_TKIND_RAW_FP32, &ly.ple_norm_key) != 0) goto fail;
-                    break;
-                case SCAR_QW4_SUB_PLE_NORM_QUERY:
-                    if (td.kind != SCAR_QW4_TKIND_RAW_FP32 || td.cols != 1u ||
-                        qw4_cu_bind_raw(host_base, eng->d_qw4_blob, qw4_mm.byte_len, off, blen,
-                                        td.rows, 1u, SCAR_QW4_TKIND_RAW_FP32, &ly.ple_norm_query) != 0) goto fail;
-                    break;
-                case SCAR_QW4_SUB_PLE_NORM_CONV:
-                    if (td.kind != SCAR_QW4_TKIND_RAW_FP32 || td.cols != 1u ||
-                        qw4_cu_bind_raw(host_base, eng->d_qw4_blob, qw4_mm.byte_len, off, blen,
-                                        td.rows, 1u, SCAR_QW4_TKIND_RAW_FP32, &ly.ple_norm_conv) != 0) goto fail;
-                    break;
-                case SCAR_QW4_SUB_PLE_MULTIPLIERS:
-                case SCAR_QW4_SUB_PLE_HEAD_OFFSETS:
-                case SCAR_QW4_SUB_PLE_HEAD_VOCABS:
-                    if (td.kind != SCAR_QW4_TKIND_RAW_I64 || td.rows == 0u || td.cols != 1u ||
-                        scar_qw4_validate_raw_tensor_bytes(host_base + off, blen, td.rows, 1u, SCAR_QW4_TKIND_RAW_I64) != 0) goto fail;
-                    break;
-                case SCAR_QW4_SUB_HC_ATTN_NORM:
-                    if (td.kind != SCAR_QW4_TKIND_RAW_FP32 || td.cols != 1u ||
-                        qw4_cu_bind_raw(host_base, eng->d_qw4_blob, qw4_mm.byte_len, off, blen,
-                                        td.rows, 1u, SCAR_QW4_TKIND_RAW_FP32, &ly.hc_attn_norm) != 0) goto fail;
-                    break;
-                case SCAR_QW4_SUB_HC_ATTN_DOWN:
-                    if (qw4_cu_bind_mat_or_raw_f16(host_base, eng->d_qw4_blob, qw4_mm.byte_len,
-                                                   td, 0u, 0u, vc, &ly.hc_attn_down) != 0) goto fail;
-                    track_mat(ly.hc_attn_down); break;
-                case SCAR_QW4_SUB_HC_ATTN_UP:
-                    if (qw4_cu_bind_mat_or_raw_f16(host_base, eng->d_qw4_blob, qw4_mm.byte_len,
-                                                   td, 0u, 0u, vc, &ly.hc_attn_up) != 0) goto fail;
-                    track_mat(ly.hc_attn_up); break;
-                case SCAR_QW4_SUB_HC_ATTN_INJECT:
-                    if (td.kind != SCAR_QW4_TKIND_RAW_FP16 ||
-                        qw4_cu_bind_raw(host_base, eng->d_qw4_blob, qw4_mm.byte_len, off, blen,
-                                        td.rows, td.cols, SCAR_QW4_TKIND_RAW_FP16, &ly.hc_attn_inject) != 0) goto fail;
-                    break;
-                case SCAR_QW4_SUB_HC_MLP_NORM:
-                    if (td.kind != SCAR_QW4_TKIND_RAW_FP32 || td.cols != 1u ||
-                        qw4_cu_bind_raw(host_base, eng->d_qw4_blob, qw4_mm.byte_len, off, blen,
-                                        td.rows, 1u, SCAR_QW4_TKIND_RAW_FP32, &ly.hc_mlp_norm) != 0) goto fail;
-                    break;
-                case SCAR_QW4_SUB_HC_MLP_DOWN:
-                    if (qw4_cu_bind_mat_or_raw_f16(host_base, eng->d_qw4_blob, qw4_mm.byte_len,
-                                                   td, 0u, 0u, vc, &ly.hc_mlp_down) != 0) goto fail;
-                    track_mat(ly.hc_mlp_down); break;
-                case SCAR_QW4_SUB_HC_MLP_UP:
-                    if (qw4_cu_bind_mat_or_raw_f16(host_base, eng->d_qw4_blob, qw4_mm.byte_len,
-                                                   td, 0u, 0u, vc, &ly.hc_mlp_up) != 0) goto fail;
-                    track_mat(ly.hc_mlp_up); break;
-                case SCAR_QW4_SUB_HC_MLP_INJECT:
-                    if (td.kind != SCAR_QW4_TKIND_RAW_FP16 ||
-                        qw4_cu_bind_raw(host_base, eng->d_qw4_blob, qw4_mm.byte_len, off, blen,
-                                        td.rows, td.cols, SCAR_QW4_TKIND_RAW_FP16, &ly.hc_mlp_inject) != 0) goto fail;
-                    break;
-                default:
-                    goto fail;
+            if (topo.root_idx[SCAR_QW4_RSLOT_FINAL_HC_NORM] != SCAR_QW4_DESC_NONE) {
+                if (scar_qw4_view_get_desc(&qw4_view, topo.root_idx[SCAR_QW4_RSLOT_FINAL_HC_NORM], &td) != 0 ||
+                    qw4_cu_bind_raw(host_base, eng->d_qw4_blob, qw4_mm.byte_len, (size_t)td.byte_offset, (size_t)td.byte_len,
+                                    td.rows, 1u, SCAR_QW4_TKIND_RAW_FP32, &eng->final_hc_norm) != 0) goto fail;
+            }
+            if (topo.root_idx[SCAR_QW4_RSLOT_FINAL_HC_DOWN] != SCAR_QW4_DESC_NONE) {
+                if (scar_qw4_view_get_desc(&qw4_view, topo.root_idx[SCAR_QW4_RSLOT_FINAL_HC_DOWN], &td) != 0 ||
+                    qw4_cu_bind_mat_or_raw_f16(host_base, eng->d_qw4_blob, qw4_mm.byte_len,
+                                               td, 0u, 0u, vc, &eng->final_hc_down) != 0) goto fail;
+                track_mat(eng->final_hc_down);
+            }
+            if (topo.root_idx[SCAR_QW4_RSLOT_FINAL_HC_UP] != SCAR_QW4_DESC_NONE) {
+                if (scar_qw4_view_get_desc(&qw4_view, topo.root_idx[SCAR_QW4_RSLOT_FINAL_HC_UP], &td) != 0 ||
+                    qw4_cu_bind_mat_or_raw_f16(host_base, eng->d_qw4_blob, qw4_mm.byte_len,
+                                               td, 0u, 0u, vc, &eng->final_hc_up) != 0) goto fail;
+                track_mat(eng->final_hc_up);
+            }
+            if (topo.has_separate_lm_head != 0) {
+                if (scar_qw4_view_get_desc(&qw4_view, topo.root_idx[SCAR_QW4_RSLOT_LM_HEAD], &td) != 0 ||
+                    qw4_cu_bind_mat_or_raw_f16(host_base, eng->d_qw4_blob, qw4_mm.byte_len,
+                                               td, h->vocab_size, h->d_model, vc, &eng->lm_head) != 0) goto fail;
+                track_gemv_only(eng->lm_head);
+            } else {
+                eng->lm_head = eng->embed_tokens;
             }
         }
 
-        if (!eng->embed_tokens.present) goto fail;
-        if (!eng->lm_head.present) eng->lm_head = eng->embed_tokens;
+        /* Pointer-to-member bind tables (ISO C++20, zero switch duplication) */
+        struct CudaRawBindSpec { uint8_t slot; Qw4CudaRawSlot Qw4CudaLayer::*mem; uint32_t kind; bool norm_1xd; };
+        struct CudaMatBindSpec { uint8_t slot; Qw4CudaMatSlot Qw4CudaLayer::*mem; bool allow_f16; };
+        static constexpr CudaRawBindSpec k_cu_raw_map[] = {
+            { SCAR_QW4_LSLOT_INPUT_NORM,      &Qw4CudaLayer::input_norm,      SCAR_QW4_TKIND_RAW_FP32, false },
+            { SCAR_QW4_LSLOT_POST_ATTN_NORM,  &Qw4CudaLayer::post_attn_norm,  SCAR_QW4_TKIND_RAW_FP32, false },
+            { SCAR_QW4_LSLOT_HC_ATTN_NORM,    &Qw4CudaLayer::hc_attn_norm,    SCAR_QW4_TKIND_RAW_FP32, false },
+            { SCAR_QW4_LSLOT_HC_ATTN_INJECT,  &Qw4CudaLayer::hc_attn_inject,  SCAR_QW4_TKIND_RAW_FP16, false },
+            { SCAR_QW4_LSLOT_HC_MLP_NORM,     &Qw4CudaLayer::hc_mlp_norm,     SCAR_QW4_TKIND_RAW_FP32, false },
+            { SCAR_QW4_LSLOT_HC_MLP_INJECT,   &Qw4CudaLayer::hc_mlp_inject,   SCAR_QW4_TKIND_RAW_FP16, false },
+            { SCAR_QW4_LSLOT_DN_CONV1D,       &Qw4CudaLayer::dn_conv1d,       SCAR_QW4_TKIND_RAW_FP16, false },
+            { SCAR_QW4_LSLOT_DN_A_LOG,        &Qw4CudaLayer::dn_a_log,        SCAR_QW4_TKIND_RAW_FP32, false },
+            { SCAR_QW4_LSLOT_DN_DT_BIAS,      &Qw4CudaLayer::dn_dt_bias,      SCAR_QW4_TKIND_RAW_FP32, false },
+            { SCAR_QW4_LSLOT_DN_NORM,         &Qw4CudaLayer::dn_norm,         SCAR_QW4_TKIND_RAW_FP32, false },
+            { SCAR_QW4_LSLOT_QSA_Q_NORM,      &Qw4CudaLayer::qsa_q_norm,      SCAR_QW4_TKIND_RAW_FP32, false },
+            { SCAR_QW4_LSLOT_QSA_K_NORM,      &Qw4CudaLayer::qsa_k_norm,      SCAR_QW4_TKIND_RAW_FP32, false },
+            { SCAR_QW4_LSLOT_MOE_GATE,        &Qw4CudaLayer::moe_gate,        SCAR_QW4_TKIND_RAW_FP16, false },
+            { SCAR_QW4_LSLOT_MOE_SHARED_GATE, &Qw4CudaLayer::moe_shared_gate, SCAR_QW4_TKIND_RAW_FP16, true  },
+            { SCAR_QW4_LSLOT_PLE_CONV1D,      &Qw4CudaLayer::ple_conv1d,      SCAR_QW4_TKIND_RAW_FP16, false },
+            { SCAR_QW4_LSLOT_PLE_NORM_KEY,    &Qw4CudaLayer::ple_norm_key,    SCAR_QW4_TKIND_RAW_FP32, false },
+            { SCAR_QW4_LSLOT_PLE_NORM_QUERY,  &Qw4CudaLayer::ple_norm_query,  SCAR_QW4_TKIND_RAW_FP32, false },
+            { SCAR_QW4_LSLOT_PLE_NORM_CONV,   &Qw4CudaLayer::ple_norm_conv,   SCAR_QW4_TKIND_RAW_FP32, false }
+        };
+        static constexpr CudaMatBindSpec k_cu_mat_map[] = {
+            { SCAR_QW4_LSLOT_HC_ATTN_DOWN,   &Qw4CudaLayer::hc_attn_down,   true  },
+            { SCAR_QW4_LSLOT_HC_ATTN_UP,     &Qw4CudaLayer::hc_attn_up,     true  },
+            { SCAR_QW4_LSLOT_HC_MLP_DOWN,    &Qw4CudaLayer::hc_mlp_down,    true  },
+            { SCAR_QW4_LSLOT_HC_MLP_UP,      &Qw4CudaLayer::hc_mlp_up,      true  },
+            { SCAR_QW4_LSLOT_DN_IN_QKV,      &Qw4CudaLayer::dn_in_qkv,      false },
+            { SCAR_QW4_LSLOT_DN_IN_Z,        &Qw4CudaLayer::dn_in_z,        false },
+            { SCAR_QW4_LSLOT_DN_IN_A,        &Qw4CudaLayer::dn_in_a,        true  },
+            { SCAR_QW4_LSLOT_DN_IN_B,        &Qw4CudaLayer::dn_in_b,        true  },
+            { SCAR_QW4_LSLOT_DN_OUT_PROJ,    &Qw4CudaLayer::dn_out_proj,    false },
+            { SCAR_QW4_LSLOT_QSA_Q_PROJ,     &Qw4CudaLayer::qsa_q,          false },
+            { SCAR_QW4_LSLOT_QSA_K_PROJ,     &Qw4CudaLayer::qsa_k,          true  },
+            { SCAR_QW4_LSLOT_QSA_V_PROJ,     &Qw4CudaLayer::qsa_v,          true  },
+            { SCAR_QW4_LSLOT_QSA_O_PROJ,     &Qw4CudaLayer::qsa_o,          false },
+            { SCAR_QW4_LSLOT_PLE_KEY_PROJ,   &Qw4CudaLayer::ple_key_proj,   false },
+            { SCAR_QW4_LSLOT_PLE_VALUE_PROJ, &Qw4CudaLayer::ple_value_proj, false }
+        };
+
+        for (uint32_t l = 0u; l < h->num_layers; ++l) {
+            const ScarQw4LayerTopology& tly = topo.layers[l];
+            Qw4CudaLayer& ly = eng->layers[l];
+            ScarQw4TensorDescV1 td;
+
+            for (const CudaRawBindSpec& rs : k_cu_raw_map) {
+                uint32_t idx = tly.desc_idx[rs.slot];
+                if (idx == SCAR_QW4_DESC_NONE) continue;
+                if (scar_qw4_view_get_desc(&qw4_view, idx, &td) != 0) goto fail;
+                uint32_t r_bind = rs.norm_1xd ? 1u : td.rows;
+                uint32_t c_bind = rs.norm_1xd ? h->d_model : td.cols;
+                if (qw4_cu_bind_raw(host_base, eng->d_qw4_blob, qw4_mm.byte_len,
+                                    (size_t)td.byte_offset, (size_t)td.byte_len,
+                                    r_bind, c_bind, rs.kind, &(ly.*(rs.mem))) != 0) goto fail;
+            }
+            for (const CudaMatBindSpec& ms : k_cu_mat_map) {
+                uint32_t idx = tly.desc_idx[ms.slot];
+                if (idx == SCAR_QW4_DESC_NONE) continue;
+                if (scar_qw4_view_get_desc(&qw4_view, idx, &td) != 0) goto fail;
+                Qw4CudaMatSlot& dst = ly.*(ms.mem);
+                if (ms.allow_f16) {
+                    if (qw4_cu_bind_mat_or_raw_f16(host_base, eng->d_qw4_blob, qw4_mm.byte_len,
+                                                   td, td.rows, td.cols, vc, &dst) != 0) goto fail;
+                } else {
+                    if (qw4_cu_bind_mat(host_base, eng->d_qw4_blob, qw4_mm.byte_len,
+                                        (size_t)td.byte_offset, (size_t)td.byte_len,
+                                        td.rows, td.cols, td.rows, td.cols, vc, &dst) != 0) goto fail;
+                }
+                track_mat(dst);
+            }
+
+            if (tly.desc_idx[SCAR_QW4_LSLOT_MOE_SLAB] != SCAR_QW4_DESC_NONE) {
+                if (scar_qw4_view_get_desc(&qw4_view, tly.desc_idx[SCAR_QW4_LSLOT_MOE_SLAB], &td) != 0) goto fail;
+                const size_t off  = (size_t)td.byte_offset;
+                const size_t blen = (size_t)td.byte_len;
+                if (ly.moe_slab_present || off > qw4_mm.byte_len || blen > qw4_mm.byte_len - off) goto fail;
+                ScarMoeSlabHeaderV1 sh_hdr;
+                if (scar_qw4_validate_moe_slab(host_base + off, blen, &sh_hdr) != 0) goto fail;
+                uint32_t E  = sh_hdr.num_experts;
+                uint32_t sh = sh_hdr.has_shared ? 1u : 0u;
+                if (E == 0u || E != h->num_experts) goto fail;
+                ly.moe_slab_present = true;
+                ly.moe_num_experts  = E;
+                ly.moe_has_shared   = sh;
+                ly.d_moe_slab       = eng->d_qw4_blob + off;
+
+                std::vector<ScarGpuMoeExpertSlot> slots((size_t)E * 2u);
+                const uint8_t* slab_ptr = host_base + off;
+                const uint8_t* ep_tbl   = slab_ptr + sh_hdr.entries_offset;
+                for (uint32_t ei = 0u; ei < sh_hdr.num_entries; ++ei) {
+                    ScarMoeExpertEntry ent;
+                    memcpy(&ent, ep_tbl + (size_t)ei * sizeof(ent), sizeof(ent));
+                    if (ent.byte_len == 0u || (size_t)ent.rel_offset > blen ||
+                        (size_t)ent.byte_len > blen - (size_t)ent.rel_offset) {
+                        goto fail;
+                    }
+                    if (ent.proj_kind == 0u || ent.proj_kind == 1u) {
+                        if (ent.expert_id >= E) goto fail;
+                        size_t sidx = (size_t)ent.expert_id * 2u + (size_t)ent.proj_kind;
+                        if (slots[sidx].gemv.rows != 0u) goto fail;
+                        ScarGpuMoeExpertSlot sl = {};
+                        if (scar_qw4_validate_and_build_routed_slot(
+                                slab_ptr + (size_t)ent.rel_offset, (size_t)ent.byte_len,
+                                ent.expert_id, ent.proj_kind, h->d_model, 0u, 0u, 0u, ent.rel_offset, vc,
+                                &ly.moe_inter, &sl) != 0) {
+                            goto fail;
+                        }
+                        uint32_t pc = sl.gemv.blocks_per_row << 6;
+                        uint32_t nt = scar_core_qw4_gemv_num_tiles(sl.gemv.blocks_per_row, sl.gemv.subflags2d, sl.gemv.fwht_width);
+                        if (pc > max_padded_cols) max_padded_cols = pc;
+                        if (nt > max_tiles_any)   max_tiles_any   = nt;
+                        if (pc > max_moe_padded_cols) max_moe_padded_cols = pc;
+                        if (nt > max_moe_tiles_any)   max_moe_tiles_any   = nt;
+                        if (ent.proj_kind == 0u) {
+                            if (nt > ly.moe_max_tiles_gu)  ly.moe_max_tiles_gu  = nt;
+                            if (pc > ly.moe_max_padded_gu) ly.moe_max_padded_gu = pc;
+                            if (sl.gemv.scar_rank > ly.moe_max_scar_gu) ly.moe_max_scar_gu = sl.gemv.scar_rank;
+                        } else {
+                            if (nt > ly.moe_max_tiles_dn)  ly.moe_max_tiles_dn  = nt;
+                            if (pc > ly.moe_max_padded_dn) ly.moe_max_padded_dn = pc;
+                            if (sl.gemv.scar_rank > ly.moe_max_scar_dn) ly.moe_max_scar_dn = sl.gemv.scar_rank;
+                        }
+                        slots[sidx] = sl;
+                    } else if (sh && ent.proj_kind >= 2u && ent.proj_kind <= 4u) {
+                        if (ent.expert_id != E) goto fail;
+                        uint32_t sk = ent.proj_kind - 2u;
+                        if (ly.moe_sh_mats[sk].present) goto fail;
+                        ScarBlockViewV6 sh_bv;
+                        ScarGpuBlockGemvParams sh_gp;
+                        if (scar_qw4_validate_shared_expert_blob(
+                                slab_ptr + (size_t)ent.rel_offset, (size_t)ent.byte_len,
+                                ent.proj_kind, h->d_model, vc, &ly.moe_sh_inter, &sh_bv, &sh_gp) != 0) {
+                            goto fail;
+                        }
+                        ly.moe_sh_mats[sk].present    = true;
+                        ly.moe_sh_mats[sk].is_raw_f16 = false;
+                        ly.moe_sh_mats[sk].d_ptr      = ly.d_moe_slab + (size_t)ent.rel_offset;
+                        ly.moe_sh_mats[sk].gp         = sh_gp;
+                        ly.moe_sh_mats[sk].rows       = sh_bv.rows;
+                        ly.moe_sh_mats[sk].cols       = sh_bv.cols;
+                        track_gemv_only(ly.moe_sh_mats[sk]);
+                    } else {
+                        goto fail;
+                    }
+                }
+                for (const ScarGpuMoeExpertSlot& sl_chk : slots) {
+                    if (sl_chk.gemv.rows == 0u) goto fail;
+                }
+                if (ly.moe_inter == 0u) goto fail;
+                if (sh && (!ly.moe_sh_mats[0].present || !ly.moe_sh_mats[1].present || !ly.moe_sh_mats[2].present)) goto fail;
+                {
+                    uint32_t d_al = (uint32_t)SCAR_ALIGN64_U64((uint64_t)h->d_model);
+                    uint32_t i_al = (uint32_t)SCAR_ALIGN64_U64((uint64_t)ly.moe_inter);
+                    if (d_al > ly.moe_max_padded_gu) ly.moe_max_padded_gu = d_al;
+                    if (i_al > ly.moe_max_padded_dn) ly.moe_max_padded_dn = i_al;
+                }
+                if (ly.moe_inter > max_moe_inter) max_moe_inter = ly.moe_inter;
+                if (ly.moe_sh_inter > max_moe_inter) max_moe_inter = ly.moe_sh_inter;
+                if (max_moe_inter > (UINT32_MAX / 2u)) goto fail;
+                size_t sl_bytes = slots.size() * sizeof(ScarGpuMoeExpertSlot);
+                if (cudaMalloc((void**)&ly.d_moe_slots, sl_bytes) != cudaSuccess ||
+                    cudaMemcpyAsync(ly.d_moe_slots, slots.data(), sl_bytes, cudaMemcpyHostToDevice, eng->stream) != cudaSuccess ||
+                    cudaStreamSynchronize(eng->stream) != cudaSuccess) {
+                    goto fail;
+                }
+                eng->vram_weights_bytes += (uint64_t)sl_bytes;
+            }
+        }
 
         /* Ensure weight upload completed before closing host SCARQW41 mmap! */
         if (cudaStreamSynchronize(eng->stream) != cudaSuccess) goto fail;
         scar_mmap_close(&qw4_mm);
         qw4_mm_open = false;
 
-        /* 7. Validate per-layer topology & allocate strictly O(1) GPU persistent state */
-        uint64_t state_bytes = 0ULL;
-        const uint32_t D = h->d_model;
-        uint32_t max_sc_kv_out = D;
-        uint32_t max_sc_n_kv   = 1u;
+        /* 7. Allocate strictly O(1) GPU persistent state from validated ScarQw4ParsedTopology */
+        uint64_t state_bytes         = 0ULL;
+        const uint32_t D             = h->d_model;
+        const uint32_t max_sc_kv_out = topo.max_sc_kv_out;
+        const uint32_t max_sc_n_kv   = topo.max_sc_n_kv;
+        const uint32_t max_sc_n_q    = topo.max_sc_n_q;
+
+        eng->has_final_hc       = (topo.has_final_hc != 0);
+        eng->any_ple            = (topo.any_ple != 0);
+        eng->last_ple_layer     = (topo.any_ple != 0) ? topo.last_ple_layer : 0u;
+        eng->uscar_anchor_layer = topo.uscar_anchor_layer;
 
         for (uint32_t l = 0u; l < h->num_layers; ++l) {
+            const ScarQw4LayerTopology& tly = topo.layers[l];
             Qw4CudaLayer& ly = eng->layers[l];
-            {
-                int has_hc_i = 0;
-                uint32_t r_hc = 0u;
-                if (scar_qw4_validate_hc_layer_geom(
-                        D, l,
-                        ly.hc_attn_norm.present ? 1 : 0,   ly.hc_attn_norm.rows,
-                        ly.hc_attn_down.present ? 1 : 0,   ly.hc_attn_down.rows,   ly.hc_attn_down.cols,
-                        ly.hc_attn_up.present ? 1 : 0,     ly.hc_attn_up.rows,     ly.hc_attn_up.cols,
-                        ly.hc_attn_inject.present ? 1 : 0, ly.hc_attn_inject.rows, ly.hc_attn_inject.cols,
-                        ly.hc_mlp_norm.present ? 1 : 0,    ly.hc_mlp_norm.rows,
-                        ly.hc_mlp_down.present ? 1 : 0,    ly.hc_mlp_down.rows,    ly.hc_mlp_down.cols,
-                        ly.hc_mlp_up.present ? 1 : 0,      ly.hc_mlp_up.rows,      ly.hc_mlp_up.cols,
-                        ly.hc_mlp_inject.present ? 1 : 0,  ly.hc_mlp_inject.rows,  ly.hc_mlp_inject.cols,
-                        &eng->info.hc_count, &has_hc_i, &r_hc) != 0) {
-                    goto fail;
-                }
-                if (has_hc_i != 0) {
-                    ly.has_hc = true;
-                    if (r_hc > max_work_dim) max_work_dim = r_hc;
-                }
-            }
 
-            bool any_qsa = ly.qsa_q.present || ly.qsa_k.present || ly.qsa_v.present ||
-                           ly.qsa_o.present || ly.qsa_q_norm.present || ly.qsa_k_norm.present;
-            int has_dn_i = 0;
-            uint32_t nk = 0u, kd = 0u, vd = 0u;
-            if (scar_qw4_validate_dn_layer_geom(
-                    any_qsa ? 1 : 0,
-                    ly.dn_in_qkv.present ? 1 : 0,  ly.dn_in_qkv.rows,
-                    ly.dn_in_z.present ? 1 : 0,    ly.dn_in_z.rows,
-                    ly.dn_in_a.present ? 1 : 0,    ly.dn_in_a.rows,
-                    ly.dn_in_b.present ? 1 : 0,    ly.dn_in_b.rows,
-                    ly.dn_out_proj.present ? 1 : 0,ly.dn_out_proj.cols,
-                    ly.dn_conv1d.present ? 1 : 0,  ly.dn_conv1d.rows, ly.dn_conv1d.cols,
-                    ly.dn_a_log.present ? 1 : 0,   ly.dn_a_log.rows,
-                    ly.dn_dt_bias.present ? 1 : 0, ly.dn_dt_bias.rows,
-                    ly.dn_norm.present ? 1 : 0,    ly.dn_norm.rows,
-                    &has_dn_i, &nk, &kd, &vd) != 0) {
-                goto fail;
-            }
-            if (has_dn_i != 0) {
-                const uint32_t nv      = ly.dn_a_log.rows;
-                const uint32_t qkv_tot = ly.dn_in_qkv.rows;
+            if (tly.has_hc != 0) ly.has_hc = true;
+
+            if (tly.has_deltanet != 0) {
                 ly.has_deltanet   = true;
-                ly.dn_num_k_heads = nk;
-                ly.dn_num_v_heads = nv;
-                ly.dn_k_dim       = kd;
-                ly.dn_v_dim       = vd;
-                ly.dn_conv_k      = ly.dn_conv1d.cols;
-                ly.dn_qkv_total   = qkv_tot;
+                ly.dn_num_k_heads = tly.dn_num_k_heads;
+                ly.dn_num_v_heads = tly.dn_num_v_heads;
+                ly.dn_k_dim       = tly.dn_k_dim;
+                ly.dn_v_dim       = tly.dn_v_dim;
+                ly.dn_conv_k      = tly.dn_conv_k;
+                ly.dn_qkv_total   = tly.dn_qkv_total;
 
                 size_t dn_s_elems = 0u;
-                if (scar_checked_mul3_sz((size_t)ly.dn_conv_k, (size_t)qkv_tot, sizeof(float), &ly.dn_conv_bytes) != 0 ||
-                    scar_checked_mul3_sz((size_t)nv, (size_t)kd, (size_t)vd, &dn_s_elems) != 0 ||
+                if (scar_checked_mul3_sz((size_t)ly.dn_conv_k, (size_t)ly.dn_qkv_total, sizeof(float), &ly.dn_conv_bytes) != 0 ||
+                    scar_checked_mul3_sz((size_t)ly.dn_num_v_heads, (size_t)ly.dn_k_dim, (size_t)ly.dn_v_dim, &dn_s_elems) != 0 ||
                     scar_checked_mul_sz(dn_s_elems, sizeof(float), &ly.dn_state_bytes) != 0) {
                     goto fail;
                 }
@@ -7144,30 +7021,18 @@ int scar_qw4_cuda_open(
                     goto fail;
                 }
                 state_bytes += (uint64_t)ly.dn_conv_bytes + (uint64_t)ly.dn_state_bytes;
-                eng->info.deltanet_layers++;
-            } else if (any_qsa) {
-                if (!ly.qsa_q.present || !ly.qsa_k.present || !ly.qsa_v.present || !ly.qsa_o.present) goto fail;
-                uint32_t o_in   = ly.qsa_o.cols;
-                uint32_t q_out  = ly.qsa_q.rows;
-                uint32_t kv_out = ly.qsa_k.rows;
-                uint32_t qnd = ly.qsa_q_norm.present ? ly.qsa_q_norm.rows : 0u;
-                uint32_t knd = ly.qsa_k_norm.present ? ly.qsa_k_norm.rows : 0u;
-                uint32_t has_gate = 0u, hd = 0u, n_q = 0u, n_kv = 0u, sub_d = 0u, h_kv_sub = 0u;
-                if (scar_qw4_validate_qsa_gqa_geom(D, q_out, kv_out, ly.qsa_v.rows, o_in, qnd, knd,
-                                                   &has_gate, &hd, &n_q, &n_kv, &sub_d, &h_kv_sub) != 0) {
-                    goto fail;
-                }
+            } else if (tly.has_scache != 0) {
                 ly.has_scache   = true;
-                ly.qsa_o_in     = o_in;
-                ly.qsa_kv_out   = kv_out;
-                ly.qsa_has_gate = has_gate;
-                ly.qsa_hd       = hd;
-                ly.qsa_n_q      = n_q;
-                ly.qsa_n_kv     = n_kv;
-                ly.qsa_sub_d    = sub_d;
-                ly.qsa_h_kv_sub = h_kv_sub;
+                ly.qsa_o_in     = tly.qsa_o_in;
+                ly.qsa_kv_out   = tly.qsa_kv_out;
+                ly.qsa_has_gate = tly.qsa_has_gate;
+                ly.qsa_hd       = tly.qsa_hd;
+                ly.qsa_n_q      = tly.qsa_n_q;
+                ly.qsa_n_kv     = tly.qsa_n_kv;
+                ly.qsa_sub_d    = tly.qsa_sub_d;
+                ly.qsa_h_kv_sub = tly.qsa_h_kv_sub;
 
-                if (scar_qw4_calc_scache_layer_sizes(kv_out, n_kv, sub_d, &cfg, 0u, &ly.sc_sizes) != 0) goto fail;
+                if (scar_qw4_calc_scache_layer_sizes(ly.qsa_kv_out, ly.qsa_n_kv, ly.qsa_sub_d, &cfg, 0u, &ly.sc_sizes) != 0) goto fail;
                 const ScarQw4ScacheLayerSizes& sz = ly.sc_sizes;
                 if (qw4_cu_alloc_zero((void**)&ly.d_sc_w_fast,          sz.w_fast_bytes,        eng->stream) != cudaSuccess ||
                     qw4_cu_alloc_zero((void**)&ly.d_sc_ring_k,          sz.ring_kv_bytes,       eng->stream) != cudaSuccess ||
@@ -7186,21 +7051,27 @@ int scar_qw4_cuda_open(
                     qw4_cu_alloc_zero((void**)&ly.d_sc_meta_buf,        sz.meta_bytes,          eng->stream) != cudaSuccess) {
                     goto fail;
                 }
-                if (qw4_cu_upload_bank_specs_async(ly.d_sc_meta_buf, n_kv,
+                if (qw4_cu_upload_bank_specs_async(ly.d_sc_meta_buf, ly.qsa_n_kv,
                                                    (cfg.biorth_buckets > 0u) ? cfg.biorth_buckets : 1u,
                                                    eng->cfg.ring_banks, cfg.num_ring_banks, eng->stream) != cudaSuccess) {
                     goto fail;
                 }
                 state_bytes += sz.total_layer_bytes;
-                if (q_out  > max_work_dim)  max_work_dim  = q_out;
-                if (o_in   > max_work_dim)  max_work_dim  = o_in;
-                if (kv_out > max_work_dim)  max_work_dim  = kv_out;
-                if (kv_out > max_sc_kv_out) max_sc_kv_out = kv_out;
-                if (n_kv   > max_sc_n_kv)   max_sc_n_kv   = n_kv;
-                eng->info.scache_layers++;
+                if (l == eng->uscar_anchor_layer && eng->has_uscar) {
+                    if (scar_qw4_calc_drain_ring_sizes(
+                            ly.qsa_n_kv, ly.qsa_hd, 0u,
+                            &ly.sc_drain_buf_bytes, &ly.sc_drain_meta_bytes) != 0) {
+                        goto fail;
+                    }
+                    if (qw4_cu_alloc_zero((void**)&ly.d_sc_drain_buf,  ly.sc_drain_buf_bytes,  eng->stream) != cudaSuccess ||
+                        qw4_cu_alloc_zero((void**)&ly.d_sc_drain_meta, ly.sc_drain_meta_bytes, eng->stream) != cudaSuccess) {
+                        goto fail;
+                    }
+                    state_bytes += (uint64_t)ly.sc_drain_buf_bytes + (uint64_t)ly.sc_drain_meta_bytes;
+                }
             }
 
-            {
+            if (tly.has_moe != 0) {
                 int has_moe_i = 0;
                 const int sh_ready = (ly.moe_sh_mats[0].present &&
                                       ly.moe_sh_mats[1].present &&
@@ -7209,92 +7080,27 @@ int scar_qw4_cuda_open(
                         ly.moe_gate.present ? 1 : 0, ly.moe_gate.rows,
                         ly.moe_slab_present ? 1 : 0, ly.moe_num_experts, h->moe_top_k,
                         ly.moe_shared_gate.present ? 1 : 0, ly.moe_has_shared != 0u ? 1 : 0, sh_ready,
-                        &has_moe_i) != 0) {
+                        &has_moe_i) != 0 || has_moe_i == 0) {
                     goto fail;
                 }
-                if (has_moe_i != 0) {
-                    if (ly.d_moe_slab == nullptr || ly.d_moe_slots == nullptr) goto fail;
-                    ly.has_moe = true;
-                    eng->info.moe_layers++;
-                }
+                if (ly.d_moe_slab == nullptr || ly.d_moe_slots == nullptr) goto fail;
+                ly.has_moe = true;
             }
 
-            {
-                int has_ple_i = 0;
-                uint32_t p_rows = 0u;
-                if (scar_qw4_validate_ple_layer_geom(
-                        D, eng->info.hc_count,
-                        ly.ple_key_proj.present ? 1 : 0,   ly.ple_key_proj.rows,   ly.ple_key_proj.cols,
-                        ly.ple_value_proj.present ? 1 : 0, ly.ple_value_proj.rows, ly.ple_value_proj.cols,
-                        ly.ple_conv1d.present ? 1 : 0,     ly.ple_conv1d.rows,     ly.ple_conv1d.cols,
-                        ly.ple_norm_key.present ? 1 : 0,   ly.ple_norm_key.rows,
-                        ly.ple_norm_query.present ? 1 : 0, ly.ple_norm_query.rows,
-                        ly.ple_norm_conv.present ? 1 : 0,  ly.ple_norm_conv.rows,
-                        eng->has_engram ? 1 : 0,
-                        eng->has_engram ? &eng->eng_reader.view.hdr : nullptr,
-                        &has_ple_i, &p_rows, &ly.ple_conv_k, &ly.ple_conv_dil, &ly.ple_conv_ring_len) != 0) {
-                    goto fail;
-                }
-                if (p_rows > 0u) eng->info.expects_engram = 1u;
-                if (has_ple_i != 0) {
-                    ly.has_ple          = true;
-                    eng->any_ple        = true;
-                    eng->last_ple_layer = l;
-                    if (ly.ple_conv_ring_len > 0u) {
-                        if (scar_checked_mul3_sz((size_t)ly.ple_conv_ring_len, (size_t)p_rows, sizeof(float), &ly.ple_conv_bytes) != 0) goto fail;
-                        if (qw4_cu_alloc_zero((void**)&ly.d_ple_conv_ring, ly.ple_conv_bytes, eng->stream) != cudaSuccess) goto fail;
-                        state_bytes += (uint64_t)ly.ple_conv_bytes;
-                    }
+            if (tly.has_ple != 0) {
+                ly.has_ple           = true;
+                ly.ple_conv_k        = tly.ple_conv_k;
+                ly.ple_conv_dil      = tly.ple_conv_dil;
+                ly.ple_conv_ring_len = tly.ple_conv_ring_len;
+                if (ly.ple_conv_ring_len > 0u) {
+                    if (scar_checked_mul3_sz((size_t)ly.ple_conv_ring_len, (size_t)tly.ple_p_rows, sizeof(float), &ly.ple_conv_bytes) != 0) goto fail;
+                    if (qw4_cu_alloc_zero((void**)&ly.d_ple_conv_ring, ly.ple_conv_bytes, eng->stream) != cudaSuccess) goto fail;
+                    state_bytes += (uint64_t)ly.ple_conv_bytes;
                 }
             }
         }
 
-        /* Anchor 3/4-depth SCache layer + fixed O(1) GPU Biorth drain ring */
-        eng->uscar_anchor_layer = UINT32_MAX;
-        if (eng->info.scache_layers > 0u) {
-            const uint32_t anchor_ord = scar_core_qw4_uscar_anchor_sc_ord(eng->info.scache_layers);
-            uint32_t cur_ord = 0u;
-            for (uint32_t l = 0u; l < h->num_layers; ++l) {
-                Qw4CudaLayer& ly = eng->layers[(size_t)l];
-                if (!ly.has_scache) continue;
-                if (cur_ord == anchor_ord) {
-                    eng->uscar_anchor_layer = l;
-                    if (eng->has_uscar) {
-                        if (scar_qw4_calc_drain_ring_sizes(
-                                ly.qsa_n_kv, ly.qsa_hd, 0u,
-                                &ly.sc_drain_buf_bytes, &ly.sc_drain_meta_bytes) != 0) {
-                            goto fail;
-                        }
-                        if (qw4_cu_alloc_zero((void**)&ly.d_sc_drain_buf,  ly.sc_drain_buf_bytes,  eng->stream) != cudaSuccess ||
-                            qw4_cu_alloc_zero((void**)&ly.d_sc_drain_meta, ly.sc_drain_meta_bytes, eng->stream) != cudaSuccess) {
-                            goto fail;
-                        }
-                        state_bytes += (uint64_t)ly.sc_drain_buf_bytes + (uint64_t)ly.sc_drain_meta_bytes;
-                    }
-                    break;
-                }
-                cur_ord++;
-            }
-        }
-
-        /* Validate root hyper_connection_mixer (FINAL_HC) vs final_norm AFTER hc_count is finalized */
-        {
-            int has_fhc = 0;
-            uint32_t r_fhc = 0u;
-            if (scar_qw4_validate_final_hc(
-                    D, eng->info.hc_count, eng->final_norm.present ? 1 : 0,
-                    eng->final_hc_norm.present ? 1 : 0, eng->final_hc_norm.rows, eng->final_hc_norm.cols,
-                    eng->final_hc_down.present ? 1 : 0, eng->final_hc_down.rows, eng->final_hc_down.cols,
-                    eng->final_hc_up.present   ? 1 : 0, eng->final_hc_up.rows,   eng->final_hc_up.cols,
-                    &has_fhc, &r_fhc) != 0) {
-                goto fail;
-            }
-            eng->has_final_hc = (has_fhc != 0);
-            if (eng->has_final_hc) {
-                if (r_fhc > max_work_dim) max_work_dim = r_fhc;
-                if (4u * D > max_work_dim) max_work_dim = 4u * D;
-            }
-        }
+        scar_qw4_parsed_topology_free(&topo);
 
         /* 8. Allocate fixed GPU global O(1) state, batched scratch & pinned host staging */
         uint32_t hc_tot = eng->info.hc_count * D;
@@ -7321,14 +7127,7 @@ int scar_qw4_cuda_open(
         size_t sc_work_bytes = 0u;
         size_t sc_rec_sc_bytes = 0u, sc_rec_nz_bytes = 0u;
         size_t uscar_buf_bytes = 0u;
-        uint32_t max_sc_n_q = 1u;
-        bool has_any_scache = false;
-        for (const Qw4CudaLayer& ly : eng->layers) {
-            if (ly.has_scache) {
-                has_any_scache = true;
-                if (ly.qsa_n_q > max_sc_n_q) max_sc_n_q = ly.qsa_n_q;
-            }
-        }
+        const bool     has_any_scache = (eng->info.scache_layers > 0u);
         const size_t   sc_jstr   = (size_t)cfg.ring_len + (size_t)cfg.sink_len + (size_t)cfg.biorth_slots;
         const size_t   sc_rec_nq = has_any_scache ? (size_t)max_sc_n_q : 0u;
         if (scar_checked_mul3_sz((size_t)B_max,      (size_t)max_padded_cols,      sizeof(float),   &sz_x_dense) != 0 ||
@@ -7445,6 +7244,7 @@ int scar_qw4_cuda_open(
     return 0;
 
 fail:
+    scar_qw4_parsed_topology_free(&topo);
     /* Sync & destroy GPU stream BEFORE unmapping host weight file (prevents async H2D DMA use-after-unmap!) */
     scar_qw4_cuda_close(eng);
     if (qw4_mm_open) scar_mmap_close(&qw4_mm);

@@ -1,6 +1,6 @@
 # Catálogo DRY — PoC Qwen4 (Paper 2b) — `scar_qw4_containers.h`, `scar_qw4_gpu_abi.inc` & `scar_qw4_math.inc` (SLAB/SGM/M2)
 
-> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `POC2`** · **`231` Estado 1 + `10` Estado 2 = `241` símbolos (`0` Estado 3)**
+> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `POC2`** · **`229` Estado 1 + `10` Estado 2 = `239` símbolos (`0` Estado 3)**
 
 ### Estado 1 — Canônico Compartilhado (`>= 2` usos ativos)
 
@@ -123,8 +123,6 @@
 | `SCAR_QW4_FAST_TILE_E_SPAN` | `native/include/ai/poc/scar_qw4_math.inc` | All | Amplitude binária `64` em `2^E` do fast-path GEMV |
 | `SCAR_QW4_FAST_BS_MIN_BITS` | `native/include/ai/poc/scar_qw4_math.inc` | All | Piso `0x38800000u` (`2^-14`) de escala FP16 normal |
 | `SCAR_QW4_FAST_PDOT_MAX_BITS` | `native/include/ai/poc/scar_qw4_math.inc` | All | Teto `0x67800000u` (`2^+80`) anti-overflow `FWHT_WIDE` |
-| `SCAR_QW4_RAW_FAST_ABS_LO_BITS` | `native/include/ai/poc/scar_qw4_math.inc` | All | Piso `0x2B800000u` (`2^-40`) fast-path FP16 |
-| `SCAR_QW4_RAW_FAST_ABS_HI_BITS` | `native/include/ai/poc/scar_qw4_math.inc` | All | Teto `0x53800000u` (`2^+40`) fast-path FP16 |
 | `SCAR_QW4_STATE_VERSION_V2` | `native/include/ai/poc/scar_qw4_containers.h` | C/C++ | Versão `2u` do container `SCARQW4S` com `ScarRingBank` particionado e omissão de bancos efêmeros |
 | `scar_qw4_state_v2_pack_rsv0` | `native/include/ai/poc/scar_qw4_containers.h` | C/C++ | Empacotador `reserved[0]` de `SCARQW4S v2` |
 | `scar_qw4_state_v2_num_banks` | `native/include/ai/poc/scar_qw4_containers.h` | C/C++ | Extrator de `num_banks` de `hdr.reserved[0]` em `SCARQW4S v2` |

@@ -1720,6 +1720,123 @@ static inline const char* scar_qw4_metal_override_env_name(int idx) {
     return (idx >= 0 && idx < SCAR_QW4_METAL_OVERRIDE_ENV_COUNT) ? k_vars[idx] : NULL;
 }
 
+/* Wave D2 DRY: Single-source metadata-only SCARQW41 descriptor & topology parser shared across
+ * C99 CPU, Apple Metal, and NVIDIA CUDA open() (0 payload page faults; preserves embed_host_pread & V1=1 LRU). */
+#define SCAR_QW4_DESC_NONE UINT32_MAX
+
+enum ScarQw4RootSlot {
+    SCAR_QW4_RSLOT_EMBED_TOKENS = 0,
+    SCAR_QW4_RSLOT_FINAL_NORM,
+    SCAR_QW4_RSLOT_FINAL_HC_NORM,
+    SCAR_QW4_RSLOT_FINAL_HC_DOWN,
+    SCAR_QW4_RSLOT_FINAL_HC_UP,
+    SCAR_QW4_RSLOT_LM_HEAD,
+    SCAR_QW4_RSLOT_COUNT
+};
+
+enum ScarQw4LayerSlot {
+    /* Raw slots (0..17) */
+    SCAR_QW4_LSLOT_INPUT_NORM = 0,
+    SCAR_QW4_LSLOT_POST_ATTN_NORM,
+    SCAR_QW4_LSLOT_HC_ATTN_NORM,
+    SCAR_QW4_LSLOT_HC_ATTN_INJECT,
+    SCAR_QW4_LSLOT_HC_MLP_NORM,
+    SCAR_QW4_LSLOT_HC_MLP_INJECT,
+    SCAR_QW4_LSLOT_DN_CONV1D,
+    SCAR_QW4_LSLOT_DN_A_LOG,
+    SCAR_QW4_LSLOT_DN_DT_BIAS,
+    SCAR_QW4_LSLOT_DN_NORM,
+    SCAR_QW4_LSLOT_QSA_Q_NORM,
+    SCAR_QW4_LSLOT_QSA_K_NORM,
+    SCAR_QW4_LSLOT_MOE_GATE,
+    SCAR_QW4_LSLOT_MOE_SHARED_GATE,
+    SCAR_QW4_LSLOT_PLE_CONV1D,
+    SCAR_QW4_LSLOT_PLE_NORM_KEY,
+    SCAR_QW4_LSLOT_PLE_NORM_QUERY,
+    SCAR_QW4_LSLOT_PLE_NORM_CONV,
+    /* Matrix slots (18..32) */
+    SCAR_QW4_LSLOT_HC_ATTN_DOWN,
+    SCAR_QW4_LSLOT_HC_ATTN_UP,
+    SCAR_QW4_LSLOT_HC_MLP_DOWN,
+    SCAR_QW4_LSLOT_HC_MLP_UP,
+    SCAR_QW4_LSLOT_DN_IN_QKV,
+    SCAR_QW4_LSLOT_DN_IN_Z,
+    SCAR_QW4_LSLOT_DN_IN_A,
+    SCAR_QW4_LSLOT_DN_IN_B,
+    SCAR_QW4_LSLOT_DN_OUT_PROJ,
+    SCAR_QW4_LSLOT_QSA_Q_PROJ,
+    SCAR_QW4_LSLOT_QSA_K_PROJ,
+    SCAR_QW4_LSLOT_QSA_V_PROJ,
+    SCAR_QW4_LSLOT_QSA_O_PROJ,
+    SCAR_QW4_LSLOT_PLE_KEY_PROJ,
+    SCAR_QW4_LSLOT_PLE_VALUE_PROJ,
+    /* Contiguous LayerMoESlab (33) */
+    SCAR_QW4_LSLOT_MOE_SLAB,
+    SCAR_QW4_LSLOT_COUNT
+};
+
+typedef struct {
+    uint32_t desc_idx[SCAR_QW4_LSLOT_COUNT]; /* SCAR_QW4_DESC_NONE if absent */
+    int      has_hc;
+    uint32_t hc_lowrank;
+    int      has_deltanet;
+    uint32_t dn_num_k_heads;
+    uint32_t dn_num_v_heads;
+    uint32_t dn_k_dim;
+    uint32_t dn_v_dim;
+    uint32_t dn_conv_k;
+    uint32_t dn_qkv_total;
+    int      has_scache;
+    uint32_t qsa_o_in;
+    uint32_t qsa_kv_out;
+    uint32_t qsa_has_gate;
+    uint32_t qsa_hd;
+    uint32_t qsa_n_q;
+    uint32_t qsa_n_kv;
+    uint32_t qsa_sub_d;
+    uint32_t qsa_h_kv_sub;
+    int      has_moe;
+    int      has_ple;       /* 1 iff PLE present AND eng_hdr_opt != NULL */
+    uint32_t ple_p_rows;    /* > 0 whenever PLE descriptors exist */
+    uint32_t ple_conv_k;
+    uint32_t ple_conv_dil;
+    uint32_t ple_conv_ring_len;
+} ScarQw4LayerTopology;
+
+typedef struct {
+    uint32_t              num_layers;
+    uint32_t              root_idx[SCAR_QW4_RSLOT_COUNT]; /* SCAR_QW4_DESC_NONE if absent */
+    int                   has_separate_lm_head; /* 1 iff explicit LM_HEAD descriptor present (never tied) */
+    int                   embed_is_raw_f16;
+    int                   has_final_hc;
+    uint32_t              final_hc_lowrank;
+    ScarQw4LayerTopology* layers;               /* [num_layers], owned by scar_qw4_parsed_topology_free */
+    uint32_t              hc_count;
+    uint32_t              deltanet_layers;
+    uint32_t              scache_layers;
+    uint32_t              moe_layers;
+    uint32_t              expects_engram;
+    uint32_t              uscar_anchor_layer;   /* UINT32_MAX when scache_layers == 0 */
+    uint32_t              last_ple_layer;       /* UINT32_MAX when any_ple == 0 */
+    int                   any_ple;
+    uint32_t              base_max_work_dim;    /* >= 4*D (non-MoE/non-vocab matrices, HC, DN, QSA, PLE) */
+    uint32_t              max_dn_nv2;           /* max(2*nv) across DeltaNet layers (CPU work_c) */
+    uint32_t              max_dn_kd;
+    uint32_t              max_sc_kv_out;
+    uint32_t              max_sc_hd;
+    uint32_t              max_sc_n_q;
+    uint32_t              max_sc_n_kv;
+    uint32_t              max_e_dim;            /* >= 64u, covers eng_hdr_opt & ple_key_proj.cols */
+} ScarQw4ParsedTopology;
+
+int  scar_qw4_parse_topology(
+    const ScarQw4View* view,
+    const ScarEngramHeaderV1* eng_hdr_opt,
+    ScarQw4ModelInfo* io_info_opt,
+    ScarQw4ParsedTopology* out_topo
+);
+void scar_qw4_parsed_topology_free(ScarQw4ParsedTopology* topo);
+
 #ifdef __cplusplus
 }
 #endif

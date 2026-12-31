@@ -6098,3 +6098,526 @@ int scar_qw4_calib_view_bind(
         : NULL;
     return 0;
 }
+
+/* ============================================================================
+ * 8. Single-Source Metadata-Only SCARQW41 Descriptor & Topology Parser (Wave D2)
+ * ============================================================================ */
+
+enum Qw4DescKindClass {
+    QW4_DK_RAW_FP32 = 0,
+    QW4_DK_RAW_FP16,
+    QW4_DK_RAW_I64,
+    QW4_DK_SC2D,
+    QW4_DK_MAT_OR_F16,
+    QW4_DK_MOE_SLAB
+};
+
+enum Qw4DimRule {
+    QW4_DIM_ANY = 0,        /* unconstrained (e.g. MOE_SLAB cols) */
+    QW4_DIM_POS,            /* > 0 */
+    QW4_DIM_ONE,            /* == 1 */
+    QW4_DIM_D,              /* == d_model */
+    QW4_DIM_VOCAB,          /* == vocab_size */
+    QW4_DIM_EXPERTS,        /* > 0 && == num_experts */
+    QW4_DIM_SHGATE          /* (1, d_model) || (d_model, 1) */
+};
+
+typedef struct {
+    uint8_t sub_id;
+    uint8_t slot_id;        /* ScarQw4RootSlot, ScarQw4LayerSlot, or ple_i64 bit [0..2] */
+    uint8_t is_root;
+    uint8_t kind_cls;
+    uint8_t row_rule;
+    uint8_t col_rule;
+} Qw4DescSpec;
+
+static const Qw4DescSpec k_qw4_desc_specs[] = {
+    /* 6 Root descriptors */
+    { SCAR_QW4_SUB_EMBED_TOKENS,     SCAR_QW4_RSLOT_EMBED_TOKENS,    1u, QW4_DK_MAT_OR_F16, QW4_DIM_VOCAB,   QW4_DIM_D      },
+    { SCAR_QW4_SUB_FINAL_NORM,       SCAR_QW4_RSLOT_FINAL_NORM,      1u, QW4_DK_RAW_FP32,   QW4_DIM_D,       QW4_DIM_ONE    },
+    { SCAR_QW4_SUB_FINAL_HC_NORM,    SCAR_QW4_RSLOT_FINAL_HC_NORM,   1u, QW4_DK_RAW_FP32,   QW4_DIM_POS,     QW4_DIM_ONE    },
+    { SCAR_QW4_SUB_FINAL_HC_DOWN,    SCAR_QW4_RSLOT_FINAL_HC_DOWN,   1u, QW4_DK_MAT_OR_F16, QW4_DIM_POS,     QW4_DIM_POS    },
+    { SCAR_QW4_SUB_FINAL_HC_UP,      SCAR_QW4_RSLOT_FINAL_HC_UP,     1u, QW4_DK_MAT_OR_F16, QW4_DIM_POS,     QW4_DIM_POS    },
+    { SCAR_QW4_SUB_LM_HEAD,          SCAR_QW4_RSLOT_LM_HEAD,         1u, QW4_DK_MAT_OR_F16, QW4_DIM_VOCAB,   QW4_DIM_D      },
+    /* 18 Per-layer raw descriptors */
+    { SCAR_QW4_SUB_INPUT_NORM,       SCAR_QW4_LSLOT_INPUT_NORM,      0u, QW4_DK_RAW_FP32,   QW4_DIM_D,       QW4_DIM_ONE    },
+    { SCAR_QW4_SUB_POST_ATTN_NORM,   SCAR_QW4_LSLOT_POST_ATTN_NORM,  0u, QW4_DK_RAW_FP32,   QW4_DIM_D,       QW4_DIM_ONE    },
+    { SCAR_QW4_SUB_HC_ATTN_NORM,     SCAR_QW4_LSLOT_HC_ATTN_NORM,    0u, QW4_DK_RAW_FP32,   QW4_DIM_POS,     QW4_DIM_ONE    },
+    { SCAR_QW4_SUB_HC_ATTN_INJECT,   SCAR_QW4_LSLOT_HC_ATTN_INJECT,  0u, QW4_DK_RAW_FP16,   QW4_DIM_POS,     QW4_DIM_POS    },
+    { SCAR_QW4_SUB_HC_MLP_NORM,      SCAR_QW4_LSLOT_HC_MLP_NORM,     0u, QW4_DK_RAW_FP32,   QW4_DIM_POS,     QW4_DIM_ONE    },
+    { SCAR_QW4_SUB_HC_MLP_INJECT,    SCAR_QW4_LSLOT_HC_MLP_INJECT,   0u, QW4_DK_RAW_FP16,   QW4_DIM_POS,     QW4_DIM_POS    },
+    { SCAR_QW4_SUB_DN_CONV1D,        SCAR_QW4_LSLOT_DN_CONV1D,       0u, QW4_DK_RAW_FP16,   QW4_DIM_POS,     QW4_DIM_POS    },
+    { SCAR_QW4_SUB_DN_A_LOG,         SCAR_QW4_LSLOT_DN_A_LOG,        0u, QW4_DK_RAW_FP32,   QW4_DIM_POS,     QW4_DIM_ONE    },
+    { SCAR_QW4_SUB_DN_DT_BIAS,       SCAR_QW4_LSLOT_DN_DT_BIAS,      0u, QW4_DK_RAW_FP32,   QW4_DIM_POS,     QW4_DIM_ONE    },
+    { SCAR_QW4_SUB_DN_NORM,          SCAR_QW4_LSLOT_DN_NORM,         0u, QW4_DK_RAW_FP32,   QW4_DIM_POS,     QW4_DIM_ONE    },
+    { SCAR_QW4_SUB_QSA_Q_NORM,       SCAR_QW4_LSLOT_QSA_Q_NORM,      0u, QW4_DK_RAW_FP32,   QW4_DIM_POS,     QW4_DIM_ONE    },
+    { SCAR_QW4_SUB_QSA_K_NORM,       SCAR_QW4_LSLOT_QSA_K_NORM,      0u, QW4_DK_RAW_FP32,   QW4_DIM_POS,     QW4_DIM_ONE    },
+    { SCAR_QW4_SUB_MOE_GATE,         SCAR_QW4_LSLOT_MOE_GATE,        0u, QW4_DK_RAW_FP16,   QW4_DIM_EXPERTS, QW4_DIM_D      },
+    { SCAR_QW4_SUB_MOE_SHARED_GATE,  SCAR_QW4_LSLOT_MOE_SHARED_GATE, 0u, QW4_DK_RAW_FP16,   QW4_DIM_SHGATE,  QW4_DIM_SHGATE },
+    { SCAR_QW4_SUB_PLE_CONV1D,       SCAR_QW4_LSLOT_PLE_CONV1D,      0u, QW4_DK_RAW_FP16,   QW4_DIM_POS,     QW4_DIM_POS    },
+    { SCAR_QW4_SUB_PLE_NORM_KEY,     SCAR_QW4_LSLOT_PLE_NORM_KEY,    0u, QW4_DK_RAW_FP32,   QW4_DIM_POS,     QW4_DIM_ONE    },
+    { SCAR_QW4_SUB_PLE_NORM_QUERY,   SCAR_QW4_LSLOT_PLE_NORM_QUERY,  0u, QW4_DK_RAW_FP32,   QW4_DIM_POS,     QW4_DIM_ONE    },
+    { SCAR_QW4_SUB_PLE_NORM_CONV,    SCAR_QW4_LSLOT_PLE_NORM_CONV,   0u, QW4_DK_RAW_FP32,   QW4_DIM_POS,     QW4_DIM_ONE    },
+    /* 15 Per-layer matrix descriptors */
+    { SCAR_QW4_SUB_HC_ATTN_DOWN,     SCAR_QW4_LSLOT_HC_ATTN_DOWN,    0u, QW4_DK_MAT_OR_F16, QW4_DIM_POS,     QW4_DIM_POS    },
+    { SCAR_QW4_SUB_HC_ATTN_UP,       SCAR_QW4_LSLOT_HC_ATTN_UP,      0u, QW4_DK_MAT_OR_F16, QW4_DIM_POS,     QW4_DIM_POS    },
+    { SCAR_QW4_SUB_HC_MLP_DOWN,      SCAR_QW4_LSLOT_HC_MLP_DOWN,     0u, QW4_DK_MAT_OR_F16, QW4_DIM_POS,     QW4_DIM_POS    },
+    { SCAR_QW4_SUB_HC_MLP_UP,        SCAR_QW4_LSLOT_HC_MLP_UP,       0u, QW4_DK_MAT_OR_F16, QW4_DIM_POS,     QW4_DIM_POS    },
+    { SCAR_QW4_SUB_DN_IN_QKV,        SCAR_QW4_LSLOT_DN_IN_QKV,       0u, QW4_DK_SC2D,       QW4_DIM_POS,     QW4_DIM_D      },
+    { SCAR_QW4_SUB_DN_IN_Z,          SCAR_QW4_LSLOT_DN_IN_Z,         0u, QW4_DK_SC2D,       QW4_DIM_POS,     QW4_DIM_D      },
+    { SCAR_QW4_SUB_DN_IN_A,          SCAR_QW4_LSLOT_DN_IN_A,         0u, QW4_DK_MAT_OR_F16, QW4_DIM_POS,     QW4_DIM_D      },
+    { SCAR_QW4_SUB_DN_IN_B,          SCAR_QW4_LSLOT_DN_IN_B,         0u, QW4_DK_MAT_OR_F16, QW4_DIM_POS,     QW4_DIM_D      },
+    { SCAR_QW4_SUB_DN_OUT_PROJ,      SCAR_QW4_LSLOT_DN_OUT_PROJ,     0u, QW4_DK_SC2D,       QW4_DIM_D,       QW4_DIM_POS    },
+    { SCAR_QW4_SUB_QSA_Q_PROJ,       SCAR_QW4_LSLOT_QSA_Q_PROJ,      0u, QW4_DK_SC2D,       QW4_DIM_POS,     QW4_DIM_D      },
+    { SCAR_QW4_SUB_QSA_K_PROJ,       SCAR_QW4_LSLOT_QSA_K_PROJ,      0u, QW4_DK_MAT_OR_F16, QW4_DIM_POS,     QW4_DIM_D      },
+    { SCAR_QW4_SUB_QSA_V_PROJ,       SCAR_QW4_LSLOT_QSA_V_PROJ,      0u, QW4_DK_MAT_OR_F16, QW4_DIM_POS,     QW4_DIM_D      },
+    { SCAR_QW4_SUB_QSA_O_PROJ,       SCAR_QW4_LSLOT_QSA_O_PROJ,      0u, QW4_DK_SC2D,       QW4_DIM_D,       QW4_DIM_POS    },
+    { SCAR_QW4_SUB_PLE_KEY_PROJ,     SCAR_QW4_LSLOT_PLE_KEY_PROJ,    0u, QW4_DK_SC2D,       QW4_DIM_POS,     QW4_DIM_POS    },
+    { SCAR_QW4_SUB_PLE_VALUE_PROJ,   SCAR_QW4_LSLOT_PLE_VALUE_PROJ,  0u, QW4_DK_SC2D,       QW4_DIM_D,       QW4_DIM_POS    },
+    /* 1 LayerMoESlab descriptor */
+    { SCAR_QW4_SUB_MOE_SLAB,         SCAR_QW4_LSLOT_MOE_SLAB,        0u, QW4_DK_MOE_SLAB,   QW4_DIM_EXPERTS, QW4_DIM_ANY    },
+    /* 3 Per-layer PLE I64 metadata descriptors (validated in-place, not bound by backends) */
+    { SCAR_QW4_SUB_PLE_MULTIPLIERS,  0u,                             0u, QW4_DK_RAW_I64,    QW4_DIM_POS,     QW4_DIM_ONE    },
+    { SCAR_QW4_SUB_PLE_HEAD_OFFSETS, 1u,                             0u, QW4_DK_RAW_I64,    QW4_DIM_POS,     QW4_DIM_ONE    },
+    { SCAR_QW4_SUB_PLE_HEAD_VOCABS,  2u,                             0u, QW4_DK_RAW_I64,    QW4_DIM_POS,     QW4_DIM_ONE    }
+};
+
+static const Qw4DescSpec* qw4_find_desc_spec(uint32_t sub_id, int is_root) {
+    const size_t n = sizeof(k_qw4_desc_specs) / sizeof(k_qw4_desc_specs[0]);
+    for (size_t i = 0u; i < n; ++i) {
+        if ((uint32_t)k_qw4_desc_specs[i].sub_id == sub_id &&
+            (int)k_qw4_desc_specs[i].is_root == is_root) {
+            return &k_qw4_desc_specs[i];
+        }
+    }
+    return NULL;
+}
+
+static int qw4_check_dim_rule(uint8_t rule, uint32_t val, const ScarQw4HeaderV1* h) {
+    switch (rule) {
+        case QW4_DIM_ANY:     return 1;
+        case QW4_DIM_POS:     return val > 0u;
+        case QW4_DIM_ONE:     return val == 1u;
+        case QW4_DIM_D:       return val == h->d_model;
+        case QW4_DIM_VOCAB:   return val == h->vocab_size;
+        case QW4_DIM_EXPERTS: return h->num_experts > 0u && h->num_experts <= SCAR_QW4_MAX_EXPERTS && val == h->num_experts;
+        default:              return 0;
+    }
+}
+
+static int qw4_get_slot_dims(
+    const ScarQw4View* view,
+    uint32_t idx,
+    int* out_present,
+    uint32_t* out_rows,
+    uint32_t* out_cols,
+    uint32_t* out_aux0_opt
+) {
+    *out_present = 0;
+    *out_rows    = 0u;
+    *out_cols    = 0u;
+    if (out_aux0_opt != NULL) *out_aux0_opt = 0u;
+    if (idx == SCAR_QW4_DESC_NONE) return 0;
+    ScarQw4TensorDescV1 td;
+    if (scar_qw4_view_get_desc(view, idx, &td) != 0) return -1;
+    *out_present = 1;
+    *out_rows    = td.rows;
+    *out_cols    = td.cols;
+    if (out_aux0_opt != NULL) *out_aux0_opt = td.aux0;
+    return 0;
+}
+
+void scar_qw4_parsed_topology_free(ScarQw4ParsedTopology* topo) {
+    if (topo == NULL) return;
+    free(topo->layers);
+    memset(topo, 0, sizeof(*topo));
+    for (uint32_t i = 0u; i < (uint32_t)SCAR_QW4_RSLOT_COUNT; ++i) {
+        topo->root_idx[i] = SCAR_QW4_DESC_NONE;
+    }
+    topo->uscar_anchor_layer = UINT32_MAX;
+    topo->last_ple_layer     = UINT32_MAX;
+}
+
+int scar_qw4_parse_topology(
+    const ScarQw4View* view,
+    const ScarEngramHeaderV1* eng_hdr_opt,
+    ScarQw4ModelInfo* io_info_opt,
+    ScarQw4ParsedTopology* out_topo
+) {
+    if (out_topo == NULL) return -1;
+    memset(out_topo, 0, sizeof(*out_topo));
+    for (uint32_t i = 0u; i < (uint32_t)SCAR_QW4_RSLOT_COUNT; ++i) {
+        out_topo->root_idx[i] = SCAR_QW4_DESC_NONE;
+    }
+    out_topo->uscar_anchor_layer = UINT32_MAX;
+    out_topo->last_ple_layer     = UINT32_MAX;
+
+    if (view == NULL || view->base_ptr == NULL || view->descs_ptr == NULL || view->byte_len < 64u) {
+        return -1;
+    }
+    const ScarQw4HeaderV1* h = &view->hdr;
+    if (memcmp(h->magic, SCAR_QW4_MAGIC, 8u) != 0 ||
+        h->version != SCAR_QW4_VERSION ||
+        (h->flags & ~SCAR_QW4_FLAG_KNOWN_MASK) != 0u ||
+        h->total_bytes != (uint64_t)view->byte_len ||
+        h->num_layers == 0u || h->num_layers > SCAR_QW4_MAX_LAYERS ||
+        h->d_model < 64u || (h->d_model & 63u) != 0u ||
+        h->d_model > SCAR_QW4_MAX_DIM || h->d_model > (UINT32_MAX / 4u) ||
+        h->vocab_size == 0u || h->vocab_size > 2000000u ||
+        h->num_experts > SCAR_QW4_MAX_EXPERTS ||
+        h->num_descriptors == 0u || h->num_descriptors > SCAR_QW4_MAX_TENSORS) {
+        return -1;
+    }
+    if (h->num_experts == 0u) {
+        if (h->moe_top_k != 0u) return -1;
+    } else if (h->moe_top_k == 0u || h->moe_top_k > h->num_experts || h->moe_top_k > SCAR_MOE_MAX_TOPK) {
+        return -1;
+    }
+
+    uint32_t max_e_dim = 64u;
+    if (eng_hdr_opt != NULL) {
+        uint64_t ed64 = (uint64_t)eng_hdr_opt->num_heads * (uint64_t)eng_hdr_opt->row_dim;
+        if (ed64 == 0ULL || ed64 > (uint64_t)UINT32_MAX) return -1;
+        if ((uint32_t)ed64 > max_e_dim) max_e_dim = (uint32_t)ed64;
+    }
+
+    ScarQw4LayerTopology* layers = (ScarQw4LayerTopology*)calloc((size_t)h->num_layers, sizeof(ScarQw4LayerTopology));
+    uint8_t* ple_i64_seen = (uint8_t*)calloc((size_t)h->num_layers, sizeof(uint8_t));
+    if (layers == NULL || ple_i64_seen == NULL) {
+        free(layers);
+        free(ple_i64_seen);
+        return -1;
+    }
+    for (uint32_t l = 0u; l < h->num_layers; ++l) {
+        memset(layers[l].desc_idx, 0xFF, sizeof(layers[l].desc_idx));
+    }
+    out_topo->num_layers = h->num_layers;
+    out_topo->layers     = layers;
+
+    const uint32_t D = h->d_model;
+    uint32_t base_max_work = 4u * D;
+
+    /* Pass 1 (strictly metadata-only): classify & schema-validate all descriptors via ScarQw4TensorDescV1[] */
+    for (uint32_t i = 0u; i < h->num_descriptors; ++i) {
+        ScarQw4TensorDescV1 td;
+        if (scar_qw4_view_get_desc(view, i, &td) != 0) goto fail;
+        if (td.tensor_id != scar_qw4_make_tensor_id(td.layer_idx, td.sub_id)) goto fail;
+        if (td.reserved[0] != 0ULL || td.reserved[1] != 0ULL) goto fail;
+        if (td.byte_len == 0ULL || td.byte_offset < 64ULL || (td.byte_offset & 63ULL) != 0ULL ||
+            !scar_u64_fits_size_t(td.byte_offset) || !scar_u64_fits_size_t(td.byte_len) ||
+            !scar_range_in_bounds_u64(td.byte_offset, td.byte_len, (uint64_t)view->byte_len)) {
+            goto fail;
+        }
+        const int is_root = (td.layer_idx == 0xFFFFFFFFu) ? 1 : 0;
+        if (!is_root && td.layer_idx >= h->num_layers) goto fail;
+
+        const Qw4DescSpec* sp = qw4_find_desc_spec(td.sub_id, is_root);
+        if (sp == NULL) goto fail;
+
+        /* Dimension validation */
+        if (sp->row_rule == QW4_DIM_SHGATE) {
+            if (!((td.rows == 1u && td.cols == D) || (td.rows == D && td.cols == 1u))) goto fail;
+        } else {
+            if (!qw4_check_dim_rule(sp->row_rule, td.rows, h) ||
+                !qw4_check_dim_rule(sp->col_rule, td.cols, h)) {
+                goto fail;
+            }
+        }
+
+        /* Kind & exact metadata byte-size validation (zero payload reads!) */
+        uint64_t elem_b = 0ULL;
+        if (sp->kind_cls == QW4_DK_RAW_FP32) {
+            if (td.kind != SCAR_QW4_TKIND_RAW_FP32) goto fail;
+            elem_b = 4ULL;
+        } else if (sp->kind_cls == QW4_DK_RAW_FP16) {
+            if (td.kind != SCAR_QW4_TKIND_RAW_FP16) goto fail;
+            elem_b = 2ULL;
+        } else if (sp->kind_cls == QW4_DK_RAW_I64) {
+            if (td.kind != SCAR_QW4_TKIND_RAW_I64) goto fail;
+            elem_b = 8ULL;
+        } else if (sp->kind_cls == QW4_DK_SC2D) {
+            if (td.kind != SCAR_QW4_TKIND_SC2D_BLOB || td.byte_len < 64ULL) goto fail;
+        } else if (sp->kind_cls == QW4_DK_MAT_OR_F16) {
+            if (td.kind == SCAR_QW4_TKIND_RAW_FP16) {
+                if (!scar_qw4_sub_allows_raw_f16_mat(td.sub_id)) goto fail;
+                elem_b = 2ULL;
+            } else if (td.kind == SCAR_QW4_TKIND_SC2D_BLOB) {
+                if (td.byte_len < 64ULL) goto fail;
+            } else {
+                goto fail;
+            }
+        } else { /* QW4_DK_MOE_SLAB */
+            if (td.kind != SCAR_QW4_TKIND_LAYER_MOE_SLAB ||
+                td.aux0 > 1u || td.byte_len < (uint64_t)sizeof(ScarMoeSlabHeaderV1) ||
+                td.byte_len > 0x7FFFFFFFULL) {
+                goto fail;
+            }
+        }
+        if (elem_b != 0ULL) {
+            uint64_t need_b = 0ULL;
+            if (scar_checked_mul3_u64((uint64_t)td.rows, (uint64_t)td.cols, elem_b, &need_b) != 0 ||
+                need_b != td.byte_len) {
+                goto fail;
+            }
+        }
+
+        /* Duplicate check & slot assignment */
+        if (is_root) {
+            if (out_topo->root_idx[sp->slot_id] != SCAR_QW4_DESC_NONE) goto fail;
+            out_topo->root_idx[sp->slot_id] = i;
+            if (sp->slot_id == SCAR_QW4_RSLOT_EMBED_TOKENS) {
+                out_topo->embed_is_raw_f16 = (td.kind == SCAR_QW4_TKIND_RAW_FP16) ? 1 : 0;
+            } else if (sp->slot_id == SCAR_QW4_RSLOT_LM_HEAD) {
+                out_topo->has_separate_lm_head = 1;
+            } else if (sp->slot_id == SCAR_QW4_RSLOT_FINAL_HC_DOWN ||
+                       sp->slot_id == SCAR_QW4_RSLOT_FINAL_HC_UP) {
+                if (td.rows > base_max_work) base_max_work = td.rows;
+                if (td.cols > base_max_work) base_max_work = td.cols;
+            }
+        } else if (sp->kind_cls == QW4_DK_RAW_I64) {
+            uint8_t bit = (uint8_t)(1u << sp->slot_id);
+            if ((ple_i64_seen[td.layer_idx] & bit) != 0u) goto fail;
+            ple_i64_seen[td.layer_idx] |= bit;
+        } else {
+            if (layers[td.layer_idx].desc_idx[sp->slot_id] != SCAR_QW4_DESC_NONE) goto fail;
+            layers[td.layer_idx].desc_idx[sp->slot_id] = i;
+            if (sp->slot_id >= (uint8_t)SCAR_QW4_LSLOT_HC_ATTN_DOWN &&
+                sp->slot_id <= (uint8_t)SCAR_QW4_LSLOT_PLE_VALUE_PROJ) {
+                if (td.rows > base_max_work) base_max_work = td.rows;
+                if (td.cols > base_max_work) base_max_work = td.cols;
+                if (sp->slot_id == (uint8_t)SCAR_QW4_LSLOT_PLE_KEY_PROJ && td.cols > max_e_dim) {
+                    max_e_dim = td.cols;
+                }
+            }
+        }
+    }
+
+    if (out_topo->root_idx[SCAR_QW4_RSLOT_EMBED_TOKENS] == SCAR_QW4_DESC_NONE) goto fail;
+
+    /* Pass 2: canonical per-layer topology validation (HC4, DeltaNet XOR QSA->SCache, MoE, PLE) */
+    uint32_t hc_count      = 1u;
+    uint32_t expects_eng   = ((h->flags & SCAR_QW4_FLAG_HAS_ENGRAM_EXT) != 0u) ? 1u : 0u;
+    uint32_t max_dn_nv2    = 0u;
+    uint32_t max_dn_kd     = 0u;
+    uint32_t max_sc_kv_out = D;
+    uint32_t max_sc_hd     = 64u;
+    uint32_t max_sc_n_q    = 1u;
+    uint32_t max_sc_n_kv   = 1u;
+
+    for (uint32_t l = 0u; l < h->num_layers; ++l) {
+        ScarQw4LayerTopology* ly = &layers[l];
+
+        /* Hyper-Connections */
+        {
+            int p_an, p_ad, p_au, p_ai, p_mn, p_md, p_mu, p_mi;
+            uint32_t r_an, c_an, r_ad, c_ad, r_au, c_au, r_ai, c_ai;
+            uint32_t r_mn, c_mn, r_md, c_md, r_mu, c_mu, r_mi, c_mi;
+            if (qw4_get_slot_dims(view, ly->desc_idx[SCAR_QW4_LSLOT_HC_ATTN_NORM],   &p_an, &r_an, &c_an, NULL) != 0 ||
+                qw4_get_slot_dims(view, ly->desc_idx[SCAR_QW4_LSLOT_HC_ATTN_DOWN],   &p_ad, &r_ad, &c_ad, NULL) != 0 ||
+                qw4_get_slot_dims(view, ly->desc_idx[SCAR_QW4_LSLOT_HC_ATTN_UP],     &p_au, &r_au, &c_au, NULL) != 0 ||
+                qw4_get_slot_dims(view, ly->desc_idx[SCAR_QW4_LSLOT_HC_ATTN_INJECT], &p_ai, &r_ai, &c_ai, NULL) != 0 ||
+                qw4_get_slot_dims(view, ly->desc_idx[SCAR_QW4_LSLOT_HC_MLP_NORM],    &p_mn, &r_mn, &c_mn, NULL) != 0 ||
+                qw4_get_slot_dims(view, ly->desc_idx[SCAR_QW4_LSLOT_HC_MLP_DOWN],    &p_md, &r_md, &c_md, NULL) != 0 ||
+                qw4_get_slot_dims(view, ly->desc_idx[SCAR_QW4_LSLOT_HC_MLP_UP],      &p_mu, &r_mu, &c_mu, NULL) != 0 ||
+                qw4_get_slot_dims(view, ly->desc_idx[SCAR_QW4_LSLOT_HC_MLP_INJECT],  &p_mi, &r_mi, &c_mi, NULL) != 0) {
+                goto fail;
+            }
+            if (scar_qw4_validate_hc_layer_geom(
+                    D, l,
+                    p_an, r_an, p_ad, r_ad, c_ad, p_au, r_au, c_au, p_ai, r_ai, c_ai,
+                    p_mn, r_mn, p_md, r_md, c_md, p_mu, r_mu, c_mu, p_mi, r_mi, c_mi,
+                    &hc_count, &ly->has_hc, &ly->hc_lowrank) != 0) {
+                goto fail;
+            }
+            if (ly->has_hc && ly->hc_lowrank > base_max_work) base_max_work = ly->hc_lowrank;
+        }
+
+        /* Attention / Recurrence: strictly DeltaNet XOR QSA->SCache MH */
+        {
+            int p_qq, p_qk, p_qv, p_qo, p_qqn, p_qkn;
+            uint32_t r_qq, c_qq, r_qk, c_qk, r_qv, c_qv, r_qo, c_qo, r_qqn, c_qqn, r_qkn, c_qkn;
+            int p_dqkv, p_dz, p_da, p_db, p_do, p_dc, p_dal, p_ddt, p_dn;
+            uint32_t r_dqkv, c_dqkv, r_dz, c_dz, r_da, c_da, r_db, c_db, r_do, c_do;
+            uint32_t r_dc, c_dc, r_dal, c_dal, r_ddt, c_ddt, r_dn, c_dn;
+            if (qw4_get_slot_dims(view, ly->desc_idx[SCAR_QW4_LSLOT_QSA_Q_PROJ],  &p_qq,  &r_qq,  &c_qq,  NULL) != 0 ||
+                qw4_get_slot_dims(view, ly->desc_idx[SCAR_QW4_LSLOT_QSA_K_PROJ],  &p_qk,  &r_qk,  &c_qk,  NULL) != 0 ||
+                qw4_get_slot_dims(view, ly->desc_idx[SCAR_QW4_LSLOT_QSA_V_PROJ],  &p_qv,  &r_qv,  &c_qv,  NULL) != 0 ||
+                qw4_get_slot_dims(view, ly->desc_idx[SCAR_QW4_LSLOT_QSA_O_PROJ],  &p_qo,  &r_qo,  &c_qo,  NULL) != 0 ||
+                qw4_get_slot_dims(view, ly->desc_idx[SCAR_QW4_LSLOT_QSA_Q_NORM],  &p_qqn, &r_qqn, &c_qqn, NULL) != 0 ||
+                qw4_get_slot_dims(view, ly->desc_idx[SCAR_QW4_LSLOT_QSA_K_NORM],  &p_qkn, &r_qkn, &c_qkn, NULL) != 0 ||
+                qw4_get_slot_dims(view, ly->desc_idx[SCAR_QW4_LSLOT_DN_IN_QKV],   &p_dqkv,&r_dqkv,&c_dqkv,NULL) != 0 ||
+                qw4_get_slot_dims(view, ly->desc_idx[SCAR_QW4_LSLOT_DN_IN_Z],     &p_dz,  &r_dz,  &c_dz,  NULL) != 0 ||
+                qw4_get_slot_dims(view, ly->desc_idx[SCAR_QW4_LSLOT_DN_IN_A],     &p_da,  &r_da,  &c_da,  NULL) != 0 ||
+                qw4_get_slot_dims(view, ly->desc_idx[SCAR_QW4_LSLOT_DN_IN_B],     &p_db,  &r_db,  &c_db,  NULL) != 0 ||
+                qw4_get_slot_dims(view, ly->desc_idx[SCAR_QW4_LSLOT_DN_OUT_PROJ], &p_do,  &r_do,  &c_do,  NULL) != 0 ||
+                qw4_get_slot_dims(view, ly->desc_idx[SCAR_QW4_LSLOT_DN_CONV1D],   &p_dc,  &r_dc,  &c_dc,  NULL) != 0 ||
+                qw4_get_slot_dims(view, ly->desc_idx[SCAR_QW4_LSLOT_DN_A_LOG],    &p_dal, &r_dal, &c_dal, NULL) != 0 ||
+                qw4_get_slot_dims(view, ly->desc_idx[SCAR_QW4_LSLOT_DN_DT_BIAS],  &p_ddt, &r_ddt, &c_ddt, NULL) != 0 ||
+                qw4_get_slot_dims(view, ly->desc_idx[SCAR_QW4_LSLOT_DN_NORM],     &p_dn,  &r_dn,  &c_dn,  NULL) != 0) {
+                goto fail;
+            }
+            const int any_qsa = (p_qq || p_qk || p_qv || p_qo || p_qqn || p_qkn) ? 1 : 0;
+            uint32_t nk = 0u, kd = 0u, vd = 0u;
+            if (scar_qw4_validate_dn_layer_geom(
+                    any_qsa,
+                    p_dqkv, r_dqkv, p_dz, r_dz, p_da, r_da, p_db, r_db, p_do, c_do,
+                    p_dc, r_dc, c_dc, p_dal, r_dal, p_ddt, r_ddt, p_dn, r_dn,
+                    &ly->has_deltanet, &nk, &kd, &vd) != 0) {
+                goto fail;
+            }
+            if (ly->has_deltanet) {
+                size_t conv_b = 0u, s_elems = 0u, s_bytes = 0u;
+                if (r_dal > (UINT32_MAX / 2u) ||
+                    scar_checked_mul3_sz((size_t)c_dc, (size_t)r_dqkv, sizeof(float), &conv_b) != 0 ||
+                    scar_checked_mul3_sz((size_t)r_dal, (size_t)kd, (size_t)vd, &s_elems) != 0 ||
+                    scar_checked_mul_sz(s_elems, sizeof(float), &s_bytes) != 0) {
+                    goto fail;
+                }
+                ly->dn_num_k_heads = nk;
+                ly->dn_num_v_heads = r_dal;
+                ly->dn_k_dim       = kd;
+                ly->dn_v_dim       = vd;
+                ly->dn_conv_k      = c_dc;
+                ly->dn_qkv_total   = r_dqkv;
+                out_topo->deltanet_layers++;
+                if (r_dqkv > base_max_work) base_max_work = r_dqkv;
+                if (c_do > base_max_work)   base_max_work = c_do;
+                if (kd > max_dn_kd)         max_dn_kd     = kd;
+                if (2u * r_dal > max_dn_nv2) max_dn_nv2   = 2u * r_dal;
+            } else if (any_qsa) {
+                if (!p_qq || !p_qk || !p_qv || !p_qo) goto fail;
+                uint32_t has_gate = 0u, hd = 0u, n_q = 0u, n_kv = 0u, sub_d = 0u, h_kv_sub = 0u;
+                if (scar_qw4_validate_qsa_gqa_geom(
+                        D, r_qq, r_qk, r_qv, c_qo, p_qqn ? r_qqn : 0u, p_qkn ? r_qkn : 0u,
+                        &has_gate, &hd, &n_q, &n_kv, &sub_d, &h_kv_sub) != 0) {
+                    goto fail;
+                }
+                ly->has_scache   = 1;
+                ly->qsa_o_in     = c_qo;
+                ly->qsa_kv_out   = r_qk;
+                ly->qsa_has_gate = has_gate;
+                ly->qsa_hd       = hd;
+                ly->qsa_n_q      = n_q;
+                ly->qsa_n_kv     = n_kv;
+                ly->qsa_sub_d    = sub_d;
+                ly->qsa_h_kv_sub = h_kv_sub;
+                out_topo->scache_layers++;
+                if (r_qq > base_max_work)  base_max_work = r_qq;
+                if (c_qo > base_max_work)  base_max_work = c_qo;
+                if (r_qk > base_max_work)  base_max_work = r_qk;
+                if (r_qk > max_sc_kv_out)  max_sc_kv_out = r_qk;
+                if (hd   > max_sc_hd)      max_sc_hd     = hd;
+                if (n_q  > max_sc_n_q)     max_sc_n_q    = n_q;
+                if (n_kv > max_sc_n_kv)    max_sc_n_kv   = n_kv;
+            }
+        }
+
+        /* MoE structural cross-consistency (backends also verify sh_mats_ready after binding slab payloads) */
+        {
+            int p_mg, p_msg, p_msl;
+            uint32_t r_mg, c_mg, r_msg, c_msg, r_msl, c_msl, a_msl;
+            if (qw4_get_slot_dims(view, ly->desc_idx[SCAR_QW4_LSLOT_MOE_GATE],        &p_mg,  &r_mg,  &c_mg,  NULL)   != 0 ||
+                qw4_get_slot_dims(view, ly->desc_idx[SCAR_QW4_LSLOT_MOE_SHARED_GATE], &p_msg, &r_msg, &c_msg, NULL)   != 0 ||
+                qw4_get_slot_dims(view, ly->desc_idx[SCAR_QW4_LSLOT_MOE_SLAB],        &p_msl, &r_msl, &c_msl, &a_msl) != 0) {
+                goto fail;
+            }
+            const int has_sh = (p_msl && a_msl != 0u) ? 1 : 0;
+            if (scar_qw4_validate_moe_layer_geom(
+                    p_mg, r_mg, p_msl, r_msl, h->moe_top_k, p_msg, has_sh, has_sh, &ly->has_moe) != 0) {
+                goto fail;
+            }
+            if (ly->has_moe) out_topo->moe_layers++;
+        }
+
+        /* PLE / Engram geometry (unconditionally validates dims even when eng_hdr_opt == NULL) */
+        {
+            int p_pk, p_pv, p_pc, p_pnk, p_pnq, p_pnc;
+            uint32_t r_pk, c_pk, r_pv, c_pv, r_pc, c_pc, r_pnk, c_pnk, r_pnq, c_pnq, r_pnc, c_pnc;
+            if (qw4_get_slot_dims(view, ly->desc_idx[SCAR_QW4_LSLOT_PLE_KEY_PROJ],   &p_pk,  &r_pk,  &c_pk,  NULL) != 0 ||
+                qw4_get_slot_dims(view, ly->desc_idx[SCAR_QW4_LSLOT_PLE_VALUE_PROJ], &p_pv,  &r_pv,  &c_pv,  NULL) != 0 ||
+                qw4_get_slot_dims(view, ly->desc_idx[SCAR_QW4_LSLOT_PLE_CONV1D],     &p_pc,  &r_pc,  &c_pc,  NULL) != 0 ||
+                qw4_get_slot_dims(view, ly->desc_idx[SCAR_QW4_LSLOT_PLE_NORM_KEY],   &p_pnk, &r_pnk, &c_pnk, NULL) != 0 ||
+                qw4_get_slot_dims(view, ly->desc_idx[SCAR_QW4_LSLOT_PLE_NORM_QUERY], &p_pnq, &r_pnq, &c_pnq, NULL) != 0 ||
+                qw4_get_slot_dims(view, ly->desc_idx[SCAR_QW4_LSLOT_PLE_NORM_CONV],  &p_pnc, &r_pnc, &c_pnc, NULL) != 0) {
+                goto fail;
+            }
+            if (scar_qw4_validate_ple_layer_geom(
+                    D, hc_count,
+                    p_pk, r_pk, c_pk, p_pv, r_pv, c_pv, p_pc, r_pc, c_pc,
+                    p_pnk, r_pnk, p_pnq, r_pnq, p_pnc, r_pnc,
+                    (eng_hdr_opt != NULL) ? 1 : 0, eng_hdr_opt,
+                    &ly->has_ple, &ly->ple_p_rows, &ly->ple_conv_k, &ly->ple_conv_dil, &ly->ple_conv_ring_len) != 0) {
+                goto fail;
+            }
+            if (ly->ple_p_rows > 0u) expects_eng = 1u;
+            if (ly->ple_p_rows > base_max_work) base_max_work = ly->ple_p_rows;
+            if (ly->has_ple) {
+                out_topo->any_ple        = 1;
+                out_topo->last_ple_layer = l;
+                if (c_pk > base_max_work) base_max_work = c_pk;
+            }
+        }
+    }
+
+    /* Canonical 3/4-depth anchor SCache layer (invariant across CPU, Metal & CUDA) */
+    if (out_topo->scache_layers > 0u) {
+        const uint32_t anchor_ord = scar_core_qw4_uscar_anchor_sc_ord(out_topo->scache_layers);
+        uint32_t cur_ord = 0u;
+        for (uint32_t l = 0u; l < h->num_layers; ++l) {
+            if (!layers[l].has_scache) continue;
+            if (cur_ord == anchor_ord) {
+                out_topo->uscar_anchor_layer = l;
+                break;
+            }
+            cur_ord++;
+        }
+    }
+
+    /* Root FINAL_HC vs final_norm validation AFTER hc_count is finalized */
+    {
+        int p_fn, p_fhn, p_fhd, p_fhu;
+        uint32_t r_fn, c_fn, r_fhn, c_fhn, r_fhd, c_fhd, r_fhu, c_fhu;
+        if (qw4_get_slot_dims(view, out_topo->root_idx[SCAR_QW4_RSLOT_FINAL_NORM],    &p_fn,  &r_fn,  &c_fn,  NULL) != 0 ||
+            qw4_get_slot_dims(view, out_topo->root_idx[SCAR_QW4_RSLOT_FINAL_HC_NORM], &p_fhn, &r_fhn, &c_fhn, NULL) != 0 ||
+            qw4_get_slot_dims(view, out_topo->root_idx[SCAR_QW4_RSLOT_FINAL_HC_DOWN], &p_fhd, &r_fhd, &c_fhd, NULL) != 0 ||
+            qw4_get_slot_dims(view, out_topo->root_idx[SCAR_QW4_RSLOT_FINAL_HC_UP],   &p_fhu, &r_fhu, &c_fhu, NULL) != 0) {
+            goto fail;
+        }
+        if (scar_qw4_validate_final_hc(
+                D, hc_count, p_fn,
+                p_fhn, r_fhn, c_fhn, p_fhd, r_fhd, c_fhd, p_fhu, r_fhu, c_fhu,
+                &out_topo->has_final_hc, &out_topo->final_hc_lowrank) != 0) {
+            goto fail;
+        }
+        if (out_topo->has_final_hc && out_topo->final_hc_lowrank > base_max_work) {
+            base_max_work = out_topo->final_hc_lowrank;
+        }
+    }
+
+    out_topo->hc_count          = hc_count;
+    out_topo->expects_engram    = expects_eng;
+    out_topo->base_max_work_dim = base_max_work;
+    out_topo->max_dn_nv2        = max_dn_nv2;
+    out_topo->max_dn_kd         = max_dn_kd;
+    out_topo->max_sc_kv_out     = max_sc_kv_out;
+    out_topo->max_sc_hd         = max_sc_hd;
+    out_topo->max_sc_n_q        = max_sc_n_q;
+    out_topo->max_sc_n_kv       = max_sc_n_kv;
+    out_topo->max_e_dim         = max_e_dim;
+
+    if (io_info_opt != NULL) {
+        io_info_opt->hc_count        = hc_count;
+        io_info_opt->deltanet_layers = out_topo->deltanet_layers;
+        io_info_opt->scache_layers   = out_topo->scache_layers;
+        io_info_opt->moe_layers      = out_topo->moe_layers;
+        io_info_opt->expects_engram |= expects_eng;
+    }
+
+    free(ple_i64_seen);
+    return 0;
+
+fail:
+    free(ple_i64_seen);
+    scar_qw4_parsed_topology_free(out_topo);
+    return -1;
+}

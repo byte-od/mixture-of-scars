@@ -18862,20 +18862,32 @@ static int test_gate41_wave2k2_gemv_hc4_engram_batch_and_spec_consensus(void) {
         free(blob);
     }
 
-    /* 41b: scar_core_qw4_f32_is_fast_normal & scar_core_qw4_hc4_contract_2e_f32 IEEE-754 & post-logistic FTZ safety */
+    /* 41b: scar_core_f32_is_fast_normal & scar_core_qw4_hc4_contract_2e_f32 IEEE-754 & post-logistic FTZ safety */
     {
         const float snan = scar_bits_to_f32(0x7F800001u);
         const float qnan = scar_bits_to_f32(0x7FC00000u);
         const float pinf = scar_bits_to_f32(0x7F800000u);
         const float ninf = scar_bits_to_f32(0xFF800000u);
-        CHECK_TRUE(scar_core_qw4_f32_is_fast_normal(0.0f)    == 1 &&
-                   scar_core_qw4_f32_is_fast_normal(-0.0f)   == 1 &&
-                   scar_core_qw4_f32_is_fast_normal(1.0f)    == 1 &&
-                   scar_core_qw4_f32_is_fast_normal(1.0e-42f) == 0 &&
-                   scar_core_qw4_f32_is_fast_normal(FLT_MAX) == 0 &&
-                   scar_core_qw4_f32_is_fast_normal(snan)    == 0 &&
-                   scar_core_qw4_f32_is_fast_normal(pinf)    == 0,
-                   "Gate 41b: scar_core_qw4_f32_is_fast_normal exact [2^-40, 2^40] U {+-0} bounds");
+        const float lo_m1 = scar_bits_to_f32(SCAR_FAST_NORM_ABS_LO_BITS - 1u);
+        const float lo_ex = scar_bits_to_f32(SCAR_FAST_NORM_ABS_LO_BITS);
+        const float hi_ex = scar_bits_to_f32(SCAR_FAST_NORM_ABS_HI_BITS);
+        const float hi_p1 = scar_bits_to_f32(SCAR_FAST_NORM_ABS_HI_BITS + 1u);
+        CHECK_TRUE(scar_core_f32_is_fast_normal(0.0f)    == 1 &&
+                   scar_core_f32_is_fast_normal(-0.0f)   == 1 &&
+                   scar_core_f32_is_fast_normal(1.0f)    == 1 &&
+                   scar_core_f32_is_fast_normal(lo_m1)   == 0 &&
+                   scar_core_f32_is_fast_normal(lo_ex)   == 1 &&
+                   scar_core_f32_is_fast_normal(-lo_ex)  == 1 &&
+                   scar_core_f32_is_fast_normal(hi_ex)   == 1 &&
+                   scar_core_f32_is_fast_normal(-hi_ex)  == 1 &&
+                   scar_core_f32_is_fast_normal(hi_p1)   == 0 &&
+                   scar_core_f32_is_fast_normal(1.0e-42f) == 0 &&
+                   scar_core_f32_is_fast_normal(FLT_MAX) == 0 &&
+                   scar_core_f32_is_fast_normal(snan)    == 0 &&
+                   scar_core_f32_is_fast_normal(qnan)    == 0 &&
+                   scar_core_f32_is_fast_normal(pinf)    == 0 &&
+                   scar_core_f32_is_fast_normal(ninf)    == 0,
+                   "Gate 41b: scar_core_f32_is_fast_normal exact [2^-40, 2^40] U {+-0} bounds");
 
         /* Normal-range pairwise reference */
         float n_val = scar_core_qw4_hc4_contract_2e_f32(1.5f, -2.0f, 0.75f, 4.0f, 0.5f, -1.0f, 2.0f, 0.0f);
@@ -18889,8 +18901,8 @@ static int test_gate41_wave2k2_gemv_hc4_engram_batch_and_spec_consensus(void) {
         /* Post-logistic tiny gate raw=-80.0f (0 < g < 2^-40) * fast-normal h=2^-20 -> exact non-zero subnormal 2^E result (FTZ-immune)! */
         float tiny_h = scar_core_pow2_exact_f32(-20); /* fast-normal! Only post-logistic g is < 2^-40! */
         float g_m80  = scar_core_c1_logistic_f32(-80.0f);
-        CHECK_TRUE(scar_core_qw4_f32_is_fast_normal(tiny_h) == 1 &&
-                   g_m80 > 0.0f && scar_core_qw4_f32_is_fast_normal(g_m80) == 0,
+        CHECK_TRUE(scar_core_f32_is_fast_normal(tiny_h) == 1 &&
+                   g_m80 > 0.0f && scar_core_f32_is_fast_normal(g_m80) == 0,
                    "Gate 41b: raw=-80 produces non-zero gate below 2^-40 fast-normal floor");
         float hc_m80  = scar_core_qw4_hc4_contract_2e_f32(1.0e20f, 0.0f, 0.0f, 0.0f, -80.0f, -500.0f, -500.0f, -500.0f);
         float hc_subn = scar_core_qw4_hc4_contract_2e_f32(tiny_h, 0.0f, 0.0f, 0.0f, -80.0f, -500.0f, -500.0f, -500.0f);
@@ -22920,7 +22932,303 @@ static int test_gate55_wave_u1_ux_bpe_cache_spec_and_2e_i64(void) {
                    "Gate 55e: scar_core_qw4_use_moe_small_b_grouped exact Full-ZC/E>=64/codec/LRU guards");
     }
 
-    printf("[PASS] Gate 55: Wave U1/U2 0.0-ULP Unscale, 61-bit BPE Cache, Visible Stop/Renewal Spec & Small-B Dispatch Guards\n");
+    /* 55f: Wave D2 single-source metadata-only SCARQW41 topology parser & anchor invariance */
+    {
+        CHECK_TRUE(scar_core_qw4_uscar_anchor_sc_ord(0u)  == 0u &&
+                   scar_core_qw4_uscar_anchor_sc_ord(1u)  == 0u &&
+                   scar_core_qw4_uscar_anchor_sc_ord(4u)  == 2u &&
+                   scar_core_qw4_uscar_anchor_sc_ord(10u) == 6u,
+                   "Gate 55f: scar_core_qw4_uscar_anchor_sc_ord exact 3/4-depth schedule");
+        CHECK_TRUE(SCAR_QW4_RSLOT_COUNT == 6 && SCAR_QW4_LSLOT_COUNT == 34,
+                   "Gate 55f: ScarQw4RootSlot / ScarQw4LayerSlot dense table counts");
+
+        /* Build a minimal in-memory metadata-only ScarQw4View (0 payload deref!) covering:
+         *   Layer 0: DeltaNet + MoE (MOE_SHARED_GATE in (D,1) shape + shared slab)
+         *   Layer 1: QSA->SCache + PLE (with 3 RAW_I64 metadata descriptors)
+         *   Root: RAW_FP16 EMBED_TOKENS + FINAL_NORM (tied lm_head -> has_separate_lm_head==0) */
+        const uint32_t D = 64u, V = 16u, E = 4u, L = 2u;
+        ScarQw4TensorDescV1 descs[32];
+        memset(descs, 0, sizeof(descs));
+        uint32_t nd = 0u;
+        uint64_t cur_off = 64ULL;
+        /* Helper macro to append synthetic 64B-aligned descriptors */
+        #define D2_ADD_DESC(lay, knd, sid, rr, cc, ax, blen) do { \
+            descs[nd].tensor_id   = scar_qw4_make_tensor_id((lay), (sid)); \
+            descs[nd].layer_idx   = (lay); \
+            descs[nd].kind        = (knd); \
+            descs[nd].sub_id      = (sid); \
+            descs[nd].rows        = (rr); \
+            descs[nd].cols        = (cc); \
+            descs[nd].aux0        = (ax); \
+            descs[nd].byte_offset = cur_off; \
+            descs[nd].byte_len    = (blen); \
+            cur_off += SCAR_ALIGN64_U64((blen)); \
+            nd++; \
+        } while (0)
+
+        /* Root (tied lm_head initially) */
+        D2_ADD_DESC(0xFFFFFFFFu, SCAR_QW4_TKIND_RAW_FP16, SCAR_QW4_SUB_EMBED_TOKENS, V, D, 0u, (uint64_t)V * D * 2ULL);
+        D2_ADD_DESC(0xFFFFFFFFu, SCAR_QW4_TKIND_RAW_FP32, SCAR_QW4_SUB_FINAL_NORM,   D, 1u, 0u, (uint64_t)D * 4ULL);
+        /* Layer 0: DeltaNet (nv=2, nk=1, kd=32, vd=32 => qkv=128, out_c=64) + MoE (E=4, has_shared=1) */
+        D2_ADD_DESC(0u, SCAR_QW4_TKIND_RAW_FP32,       SCAR_QW4_SUB_INPUT_NORM,       D,    1u, 0u, (uint64_t)D * 4ULL);
+        D2_ADD_DESC(0u, SCAR_QW4_TKIND_SC2D_BLOB,      SCAR_QW4_SUB_DN_IN_QKV,        128u, D,  0u, 128ULL);
+        D2_ADD_DESC(0u, SCAR_QW4_TKIND_RAW_FP16,       SCAR_QW4_SUB_DN_IN_A,          2u,   D,  0u, 2ULL * D * 2ULL);
+        D2_ADD_DESC(0u, SCAR_QW4_TKIND_RAW_FP16,       SCAR_QW4_SUB_DN_IN_B,          2u,   D,  0u, 2ULL * D * 2ULL);
+        D2_ADD_DESC(0u, SCAR_QW4_TKIND_SC2D_BLOB,      SCAR_QW4_SUB_DN_OUT_PROJ,      D,    64u,0u, 128ULL);
+        D2_ADD_DESC(0u, SCAR_QW4_TKIND_RAW_FP16,       SCAR_QW4_SUB_DN_CONV1D,        128u, 4u, 0u, 128ULL * 4ULL * 2ULL);
+        D2_ADD_DESC(0u, SCAR_QW4_TKIND_RAW_FP32,       SCAR_QW4_SUB_DN_A_LOG,         2u,   1u, 0u, 8ULL);
+        D2_ADD_DESC(0u, SCAR_QW4_TKIND_RAW_FP32,       SCAR_QW4_SUB_DN_DT_BIAS,       2u,   1u, 0u, 8ULL);
+        D2_ADD_DESC(0u, SCAR_QW4_TKIND_RAW_FP16,       SCAR_QW4_SUB_MOE_GATE,         E,    D,  0u, (uint64_t)E * D * 2ULL);
+        D2_ADD_DESC(0u, SCAR_QW4_TKIND_RAW_FP16,       SCAR_QW4_SUB_MOE_SHARED_GATE,  D,    1u, 0u, (uint64_t)D * 2ULL);
+        D2_ADD_DESC(0u, SCAR_QW4_TKIND_LAYER_MOE_SLAB, SCAR_QW4_SUB_MOE_SLAB,         E,    D,  1u, 256ULL);
+        /* Layer 1: QSA->SCache (n_q=2, n_kv=1, hd=32 => q=64, k=32, v=32, o_in=64) + PLE + 3x RAW_I64 */
+        D2_ADD_DESC(1u, SCAR_QW4_TKIND_SC2D_BLOB, SCAR_QW4_SUB_QSA_Q_PROJ,       64u, D,   0u, 128ULL);
+        D2_ADD_DESC(1u, SCAR_QW4_TKIND_RAW_FP16,  SCAR_QW4_SUB_QSA_K_PROJ,       32u, D,   0u, 32ULL * D * 2ULL);
+        D2_ADD_DESC(1u, SCAR_QW4_TKIND_RAW_FP16,  SCAR_QW4_SUB_QSA_V_PROJ,       32u, D,   0u, 32ULL * D * 2ULL);
+        D2_ADD_DESC(1u, SCAR_QW4_TKIND_SC2D_BLOB, SCAR_QW4_SUB_QSA_O_PROJ,       D,   64u, 0u, 128ULL);
+        D2_ADD_DESC(1u, SCAR_QW4_TKIND_SC2D_BLOB, SCAR_QW4_SUB_PLE_KEY_PROJ,     D,   128u,0u, 128ULL);
+        D2_ADD_DESC(1u, SCAR_QW4_TKIND_SC2D_BLOB, SCAR_QW4_SUB_PLE_VALUE_PROJ,   D,   128u,0u, 128ULL);
+        D2_ADD_DESC(1u, SCAR_QW4_TKIND_RAW_FP16,  SCAR_QW4_SUB_PLE_CONV1D,       D,   4u,  0u, (uint64_t)D * 4ULL * 2ULL);
+        D2_ADD_DESC(1u, SCAR_QW4_TKIND_RAW_I64,   SCAR_QW4_SUB_PLE_MULTIPLIERS,  2u,  1u,  0u, 16ULL);
+        D2_ADD_DESC(1u, SCAR_QW4_TKIND_RAW_I64,   SCAR_QW4_SUB_PLE_HEAD_OFFSETS, 2u,  1u,  0u, 16ULL);
+        D2_ADD_DESC(1u, SCAR_QW4_TKIND_RAW_I64,   SCAR_QW4_SUB_PLE_HEAD_VOCABS,  2u,  1u,  0u, 16ULL);
+        #undef D2_ADD_DESC
+
+        static const uint8_t k_dummy_base[64] = {0};
+        ScarQw4View qv;
+        memset(&qv, 0, sizeof(qv));
+        memcpy(qv.hdr.magic, SCAR_QW4_MAGIC, 8u);
+        qv.hdr.version         = SCAR_QW4_VERSION;
+        qv.hdr.flags           = SCAR_QW4_FLAG_HAS_SCACHE_10;
+        qv.hdr.d_model         = D;
+        qv.hdr.num_layers      = L;
+        qv.hdr.vocab_size      = V;
+        qv.hdr.num_experts     = E;
+        qv.hdr.moe_top_k       = 2u;
+        qv.hdr.num_descriptors = nd;
+        qv.hdr.total_bytes     = cur_off;
+        qv.base_ptr            = k_dummy_base; /* Intentionally 64B: proves zero payload deref! */
+        qv.byte_len            = (size_t)cur_off;
+        qv.descs_ptr           = (const uint8_t*)descs;
+
+        ScarEngramHeaderV1 eng_hdr;
+        memset(&eng_hdr, 0, sizeof(eng_hdr));
+        eng_hdr.num_heads  = 2u;
+        eng_hdr.row_dim    = 64u; /* e_dim = 128 == ple_key_proj.cols */
+        eng_hdr.ngram_size = 2u;
+
+        ScarQw4ModelInfo minfo;
+        memset(&minfo, 0, sizeof(minfo));
+        minfo.has_engram     = 1u;
+        minfo.has_uscar      = 1u;
+        minfo.moe_lru_active = 1u;
+
+        ScarQw4ParsedTopology topo;
+        CHECK_TRUE(scar_qw4_parse_topology(&qv, &eng_hdr, &minfo, &topo) == 0 &&
+                   topo.num_layers == L && topo.hc_count == 1u &&
+                   topo.deltanet_layers == 1u && topo.scache_layers == 1u && topo.moe_layers == 1u &&
+                   topo.has_separate_lm_head == 0 && topo.embed_is_raw_f16 == 1 &&
+                   topo.uscar_anchor_layer == 1u && topo.any_ple == 1 && topo.last_ple_layer == 1u &&
+                   topo.expects_engram == 1u && topo.max_e_dim == 128u &&
+                   topo.base_max_work_dim == 256u && topo.max_dn_nv2 == 4u &&
+                   topo.layers[0].has_deltanet == 1 && topo.layers[0].has_moe == 1 &&
+                   topo.layers[1].has_scache == 1 && topo.layers[1].has_ple == 1 &&
+                   topo.layers[1].ple_conv_ring_len == 7u &&
+                   minfo.has_engram == 1u && minfo.has_uscar == 1u && minfo.moe_lru_active == 1u &&
+                   minfo.deltanet_layers == 1u && minfo.scache_layers == 1u && minfo.moe_layers == 1u &&
+                   minfo.expects_engram == 1u,
+                   "Gate 55f: metadata-only parse_topology happy path + zero payload deref + zero info clobber");
+        scar_qw4_parsed_topology_free(&topo);
+        CHECK_TRUE(topo.layers == NULL && topo.uscar_anchor_layer == UINT32_MAX &&
+                   topo.root_idx[SCAR_QW4_RSLOT_EMBED_TOKENS] == SCAR_QW4_DESC_NONE,
+                   "Gate 55f: scar_qw4_parsed_topology_free idempotent cleanup");
+        scar_qw4_parsed_topology_free(&topo);
+
+        /* Without SCARENG1: expects_engram remains 1u, any_ple == 0, last_ple_layer == UINT32_MAX */
+        CHECK_TRUE(scar_qw4_parse_topology(&qv, NULL, NULL, &topo) == 0 &&
+                   topo.expects_engram == 1u && topo.any_ple == 0 && topo.last_ple_layer == UINT32_MAX &&
+                   topo.layers[1].has_ple == 0 && topo.layers[1].ple_p_rows == D,
+                   "Gate 55f: PLE without SCARENG1 keeps expects_engram=1 and any_ple=0");
+        scar_qw4_parsed_topology_free(&topo);
+
+        /* Adversarial fail-closed cases */
+        {
+            /* 1) d_model > SCAR_QW4_MAX_DIM / UINT32_MAX/4 */
+            ScarQw4View bad_qv = qv;
+            bad_qv.hdr.d_model = 0x40000000u;
+            CHECK_TRUE(scar_qw4_parse_topology(&bad_qv, &eng_hdr, NULL, &topo) != 0 && topo.layers == NULL,
+                       "Gate 55f: rejects d_model > UINT32_MAX/4");
+
+            /* 2) DeltaNet-only (scache_layers==0) must leave uscar_anchor_layer == UINT32_MAX */
+            ScarQw4View dn_only = qv;
+            dn_only.hdr.num_layers      = 1u;
+            dn_only.hdr.num_descriptors = 13u; /* root(2) + layer0(11) */
+            CHECK_TRUE(scar_qw4_parse_topology(&dn_only, NULL, NULL, &topo) == 0 &&
+                       topo.scache_layers == 0u && topo.uscar_anchor_layer == UINT32_MAX,
+                       "Gate 55f: DeltaNet-only sets uscar_anchor_layer=UINT32_MAX");
+            scar_qw4_parsed_topology_free(&topo);
+
+            /* 3) Duplicate RAW_I64 metadata descriptor */
+            ScarQw4TensorDescV1 dup_descs[32];
+            memcpy(dup_descs, descs, sizeof(descs));
+            dup_descs[nd - 1u].sub_id    = SCAR_QW4_SUB_PLE_MULTIPLIERS;
+            dup_descs[nd - 1u].tensor_id = scar_qw4_make_tensor_id(1u, SCAR_QW4_SUB_PLE_MULTIPLIERS);
+            ScarQw4View dup_qv = qv;
+            dup_qv.descs_ptr = (const uint8_t*)dup_descs;
+            CHECK_TRUE(scar_qw4_parse_topology(&dup_qv, &eng_hdr, NULL, &topo) != 0,
+                       "Gate 55f: rejects duplicate PLE RAW_I64 descriptor");
+
+            /* 4) Unknown sub_id */
+            ScarQw4TensorDescV1 unk_descs[32];
+            memcpy(unk_descs, descs, sizeof(descs));
+            unk_descs[2].sub_id    = 99u;
+            unk_descs[2].tensor_id = scar_qw4_make_tensor_id(0u, 99u);
+            ScarQw4View unk_qv = qv;
+            unk_qv.descs_ptr = (const uint8_t*)unk_descs;
+            CHECK_TRUE(scar_qw4_parse_topology(&unk_qv, &eng_hdr, NULL, &topo) != 0,
+                       "Gate 55f: rejects unknown sub_id");
+
+            /* 5) Missing EMBED_TOKENS (replace with LM_HEAD) */
+            ScarQw4TensorDescV1 noemb_descs[32];
+            memcpy(noemb_descs, descs, sizeof(descs));
+            noemb_descs[0].sub_id    = SCAR_QW4_SUB_LM_HEAD;
+            noemb_descs[0].tensor_id = scar_qw4_make_tensor_id(0xFFFFFFFFu, SCAR_QW4_SUB_LM_HEAD);
+            ScarQw4View noemb_qv = qv;
+            noemb_qv.descs_ptr = (const uint8_t*)noemb_descs;
+            CHECK_TRUE(scar_qw4_parse_topology(&noemb_qv, &eng_hdr, NULL, &topo) != 0,
+                       "Gate 55f: rejects missing EMBED_TOKENS");
+
+            /* 6) Incompatible SCARENG1 e_dim != ple_key_proj.cols */
+            ScarEngramHeaderV1 bad_eng = eng_hdr;
+            bad_eng.row_dim = 32u;
+            CHECK_TRUE(scar_qw4_parse_topology(&qv, &bad_eng, NULL, &topo) != 0,
+                       "Gate 55f: rejects incompatible SCARENG1 e_dim");
+
+            /* 7) DeltaNet + QSA on same layer rejected */
+            ScarQw4TensorDescV1 mix_descs[32];
+            memcpy(mix_descs, descs, sizeof(descs));
+            mix_descs[13].layer_idx = 0u; /* move QSA_Q_PROJ to DeltaNet layer 0 */
+            mix_descs[13].tensor_id = scar_qw4_make_tensor_id(0u, SCAR_QW4_SUB_QSA_Q_PROJ);
+            ScarQw4View mix_qv = qv;
+            mix_qv.descs_ptr = (const uint8_t*)mix_descs;
+            CHECK_TRUE(scar_qw4_parse_topology(&mix_qv, &eng_hdr, NULL, &topo) != 0,
+                       "Gate 55f: rejects DeltaNet + QSA on same layer");
+
+            /* 8) NULL pointer & empty view guards */
+            ScarQw4View null_base = qv;  null_base.base_ptr  = NULL;
+            ScarQw4View null_desc = qv;  null_desc.descs_ptr = NULL;
+            CHECK_TRUE(scar_qw4_parse_topology(NULL, NULL, NULL, &topo) != 0 &&
+                       scar_qw4_parse_topology(&qv, NULL, NULL, NULL) != 0 &&
+                       scar_qw4_parse_topology(&null_base, NULL, NULL, &topo) != 0 &&
+                       scar_qw4_parse_topology(&null_desc, NULL, NULL, &topo) != 0,
+                       "Gate 55f: rejects NULL view/out_topo/base_ptr/descs_ptr");
+
+            /* 9) num_experts == 0 with moe_top_k > 0 rejected */
+            ScarQw4View bad_ex = dn_only;
+            bad_ex.hdr.num_experts     = 0u;
+            bad_ex.hdr.moe_top_k       = 2u;
+            bad_ex.hdr.num_descriptors = 10u; /* strip MoE descs */
+            CHECK_TRUE(scar_qw4_parse_topology(&bad_ex, NULL, NULL, &topo) != 0,
+                       "Gate 55f: rejects num_experts==0 with moe_top_k>0");
+
+            /* 10) MOE_SLAB >= 2 GiB, aux0 > 1, td.reserved != 0, 64-bit byte_offset+byte_len wrap, bad RAW_I64 */
+            ScarQw4TensorDescV1 f_descs[32];
+            memcpy(f_descs, descs, sizeof(descs));
+            f_descs[12].byte_len = 0x80000000ULL; /* MOE_SLAB == 2 GiB (> 0x7FFFFFFFULL) */
+            ScarQw4View big_slab = qv;
+            big_slab.hdr.total_bytes = f_descs[12].byte_offset + f_descs[12].byte_len;
+            big_slab.byte_len        = (size_t)big_slab.hdr.total_bytes;
+            big_slab.descs_ptr       = (const uint8_t*)f_descs;
+            CHECK_TRUE(scar_qw4_parse_topology(&big_slab, &eng_hdr, NULL, &topo) != 0,
+                       "Gate 55f: rejects MOE_SLAB >= 2 GiB");
+
+            memcpy(f_descs, descs, sizeof(descs));
+            f_descs[12].aux0 = 2u;
+            ScarQw4View bad_aux = qv; bad_aux.descs_ptr = (const uint8_t*)f_descs;
+            CHECK_TRUE(scar_qw4_parse_topology(&bad_aux, &eng_hdr, NULL, &topo) != 0,
+                       "Gate 55f: rejects MOE_SLAB aux0 > 1");
+
+            memcpy(f_descs, descs, sizeof(descs));
+            f_descs[0].reserved[0] = 1ULL;
+            ScarQw4View bad_rsv = qv; bad_rsv.descs_ptr = (const uint8_t*)f_descs;
+            CHECK_TRUE(scar_qw4_parse_topology(&bad_rsv, &eng_hdr, NULL, &topo) != 0,
+                       "Gate 55f: rejects non-zero td.reserved[0]");
+
+            memcpy(f_descs, descs, sizeof(descs));
+            f_descs[0].byte_offset = UINT64_MAX - 63ULL;
+            f_descs[0].byte_len    = 128ULL;
+            ScarQw4View wrap_qv = qv; wrap_qv.descs_ptr = (const uint8_t*)f_descs;
+            CHECK_TRUE(scar_qw4_parse_topology(&wrap_qv, &eng_hdr, NULL, &topo) != 0,
+                       "Gate 55f: rejects 64-bit byte_offset+byte_len wrap");
+
+            memcpy(f_descs, descs, sizeof(descs));
+            f_descs[nd - 1u].byte_len = 8ULL; /* rows==2 expects 16ULL */
+            ScarQw4View bad_i64_len = qv; bad_i64_len.descs_ptr = (const uint8_t*)f_descs;
+            CHECK_TRUE(scar_qw4_parse_topology(&bad_i64_len, &eng_hdr, NULL, &topo) != 0,
+                       "Gate 55f: rejects RAW_I64 byte_len mismatch");
+
+            memcpy(f_descs, descs, sizeof(descs));
+            f_descs[nd - 1u].cols = 2u;
+            f_descs[nd - 1u].byte_len = 32ULL;
+            ScarQw4View bad_i64_col = qv; bad_i64_col.descs_ptr = (const uint8_t*)f_descs;
+            CHECK_TRUE(scar_qw4_parse_topology(&bad_i64_col, &eng_hdr, NULL, &topo) != 0,
+                       "Gate 55f: rejects RAW_I64 cols != 1");
+
+            /* 11) Happy path: HC4 + FINAL_HC + separate LM_HEAD */
+            const uint32_t H4 = 4u * D, r_hc = 32u;
+            ScarQw4TensorDescV1 hc_descs[16];
+            memset(hc_descs, 0, sizeof(hc_descs));
+            uint32_t hnd = 0u;
+            uint64_t hoff = 64ULL;
+            #define D2_ADD_HC(lay, knd, sid, rr, cc, blen) do { \
+                hc_descs[hnd].tensor_id   = scar_qw4_make_tensor_id((lay), (sid)); \
+                hc_descs[hnd].layer_idx   = (lay); \
+                hc_descs[hnd].kind        = (knd); \
+                hc_descs[hnd].sub_id      = (sid); \
+                hc_descs[hnd].rows        = (rr); \
+                hc_descs[hnd].cols        = (cc); \
+                hc_descs[hnd].byte_offset = hoff; \
+                hc_descs[hnd].byte_len    = (blen); \
+                hoff += SCAR_ALIGN64_U64((blen)); \
+                hnd++; \
+            } while (0)
+            D2_ADD_HC(0xFFFFFFFFu, SCAR_QW4_TKIND_RAW_FP16, SCAR_QW4_SUB_EMBED_TOKENS,  V,    D,    (uint64_t)V * D * 2ULL);
+            D2_ADD_HC(0xFFFFFFFFu, SCAR_QW4_TKIND_RAW_FP16, SCAR_QW4_SUB_LM_HEAD,       V,    D,    (uint64_t)V * D * 2ULL);
+            D2_ADD_HC(0xFFFFFFFFu, SCAR_QW4_TKIND_RAW_FP32, SCAR_QW4_SUB_FINAL_NORM,    D,    1u,   (uint64_t)D * 4ULL);
+            D2_ADD_HC(0xFFFFFFFFu, SCAR_QW4_TKIND_RAW_FP32, SCAR_QW4_SUB_FINAL_HC_NORM, H4,   1u,   (uint64_t)H4 * 4ULL);
+            D2_ADD_HC(0xFFFFFFFFu, SCAR_QW4_TKIND_RAW_FP16, SCAR_QW4_SUB_FINAL_HC_DOWN, r_hc, H4,   (uint64_t)r_hc * H4 * 2ULL);
+            D2_ADD_HC(0xFFFFFFFFu, SCAR_QW4_TKIND_RAW_FP16, SCAR_QW4_SUB_FINAL_HC_UP,   H4,   r_hc, (uint64_t)H4 * r_hc * 2ULL);
+            D2_ADD_HC(0u,          SCAR_QW4_TKIND_RAW_FP32, SCAR_QW4_SUB_HC_ATTN_NORM,  H4,   1u,   (uint64_t)H4 * 4ULL);
+            D2_ADD_HC(0u,          SCAR_QW4_TKIND_SC2D_BLOB,SCAR_QW4_SUB_HC_ATTN_DOWN,  r_hc, H4,   128ULL);
+            D2_ADD_HC(0u,          SCAR_QW4_TKIND_SC2D_BLOB,SCAR_QW4_SUB_HC_ATTN_UP,    H4,   r_hc, 128ULL);
+            D2_ADD_HC(0u,          SCAR_QW4_TKIND_RAW_FP16, SCAR_QW4_SUB_HC_ATTN_INJECT,4u,   H4,   4ULL * H4 * 2ULL);
+            D2_ADD_HC(0u,          SCAR_QW4_TKIND_RAW_FP32, SCAR_QW4_SUB_HC_MLP_NORM,   H4,   1u,   (uint64_t)H4 * 4ULL);
+            D2_ADD_HC(0u,          SCAR_QW4_TKIND_SC2D_BLOB,SCAR_QW4_SUB_HC_MLP_DOWN,   r_hc, H4,   128ULL);
+            D2_ADD_HC(0u,          SCAR_QW4_TKIND_SC2D_BLOB,SCAR_QW4_SUB_HC_MLP_UP,     H4,   r_hc, 128ULL);
+            D2_ADD_HC(0u,          SCAR_QW4_TKIND_RAW_FP16, SCAR_QW4_SUB_HC_MLP_INJECT, 4u,   H4,   4ULL * H4 * 2ULL);
+            #undef D2_ADD_HC
+            ScarQw4View hc_qv;
+            memset(&hc_qv, 0, sizeof(hc_qv));
+            memcpy(hc_qv.hdr.magic, SCAR_QW4_MAGIC, 8u);
+            hc_qv.hdr.version         = SCAR_QW4_VERSION;
+            hc_qv.hdr.d_model         = D;
+            hc_qv.hdr.num_layers      = 1u;
+            hc_qv.hdr.vocab_size      = V;
+            hc_qv.hdr.num_descriptors = hnd;
+            hc_qv.hdr.total_bytes     = hoff;
+            hc_qv.base_ptr            = k_dummy_base;
+            hc_qv.byte_len            = (size_t)hoff;
+            hc_qv.descs_ptr           = (const uint8_t*)hc_descs;
+            CHECK_TRUE(scar_qw4_parse_topology(&hc_qv, NULL, NULL, &topo) == 0 &&
+                       topo.hc_count == 4u && topo.has_final_hc == 1 && topo.final_hc_lowrank == r_hc &&
+                       topo.has_separate_lm_head == 1 && topo.layers[0].has_hc == 1 &&
+                       topo.layers[0].hc_lowrank == r_hc && topo.uscar_anchor_layer == UINT32_MAX,
+                       "Gate 55f: HC4 + FINAL_HC + separate LM_HEAD happy path");
+            scar_qw4_parsed_topology_free(&topo);
+        }
+    }
+
+    printf("[PASS] Gate 55: Wave U1/U2/D2 0.0-ULP Unscale, BPE Cache, Spec, Small-B Dispatch & Metadata-Only Topology Parser\n");
     return 0;
 }
 

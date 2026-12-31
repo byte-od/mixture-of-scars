@@ -1,6 +1,6 @@
 # Catálogo DRY — PoC Qwen4 (Paper 2b) — `scar_qw4_shaders.metal` (Metal MSL Helpers)
 
-> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `POC6`** · **`127` Estado 1 + `12` Estado 2 = `139` símbolos (`0` Estado 3)**
+> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `POC6`** · **`126` Estado 1 + `12` Estado 2 = `138` símbolos (`0` Estado 3)**
 
 ### Estado 1 — Canônico Compartilhado (`>= 2` usos ativos)
 
@@ -34,7 +34,7 @@
 | `msl_qw4_fwht_inv_sqrt` | `native/src/ai/poc/metal/scar_qw4_shaders.metal` | MSL | Fator de normalização FWHT-64/512/1024 |
 | `msl_qw4_block_accum_hybrid` | `native/src/ai/poc/metal/scar_qw4_shaders.metal` | MSL | Acumulador híbrido normal-range fast-path / fallback Law-7 `2^E` com `t_scale` pré-calculado |
 | `msl_qw4_merge_fast_acc_2e` | `native/src/ai/poc/metal/scar_qw4_shaders.metal` | MSL | Redução única `simd_sum(fast_acc)` + fusão em `(lane_m, lane_e)` apenas na `lane == 0u` compartilhada por `k_qw4_block_gemv` (`sub = 0..rps-1`) e `k_qw4_block_gemm` |
-| `msl_qw4_block_finalize_row_2e` | `native/src/ai/poc/metal/scar_qw4_shaders.metal` | MSL | Finalizador único de linha/token `fast_only` / `2^E` + `msl_qw4_unscale_row_2e_f32` |
+| `msl_qw4_block_finalize_row_2e` | `native/src/ai/poc/metal/scar_qw4_shaders.metal` | MSL | Finalizador único de linha/token `fast_only` / `2^E` + `msl_unscale_row_2e_f32` |
 | `msl_qw4_f32x4_is_fast_normal` | `native/src/ai/poc/metal/scar_qw4_shaders.metal` | MSL | Predicado vetorial único de faixa normal `|x| ∈ {0} ∪ [2^-40, 2^40]` |
 | `msl_qw4_raw_f16_vec4_chunk_step` | `native/src/ai/poc/metal/scar_qw4_shaders.metal` | MSL | Passo híbrido 128-col normal-range / Law-7 `2^E` (usando `simd_min`, zero `simd_all`) |
 | `msl_qw4_raw_f16_vec4_finalize` | `native/src/ai/poc/metal/scar_qw4_shaders.metal` | MSL | Finalizador único de fusão `fast_acc + (row_m, row_e)` |
@@ -114,7 +114,6 @@
 | `msl_qw4_scache_wfast_blend_cell` | `native/src/ai/poc/metal/scar_qw4_shaders.metal` | Metal | Mistura escalar `W_fast` + fallback Law-7 `2^E` (`msl_qw4_wfast_dot_2e`) compartilhada pelos caminhos rápido e escalar de `msl_qw4_scache_apply_wfast_gist` |
 | `msl_qw4_wfast_hw16_row_dot_f32` | `native/src/ai/poc/metal/scar_qw4_shaders.metal` | Metal | Produto interno coalescido `float4` de 16 lanes em linha `W_fast` compartilhado por `msl_qw4_scache_apply_wfast_gist` e `k_qw4_scache_mh_update` |
 | `SCAR_MSL_QW4_FAST_CANCEL_MIN_BITS` | `native/src/ai/poc/metal/scar_qw4_shaders.metal` | Metal | Piso `2^-66` (`0x1E800000u`) de guarda de cancelamento/FTZ compartilhado por `msl_qw4_fast_store_row_or_repair` e epílogo rápido `msl_qw4_block_gemm_i4_sgm_impl` |
-| `msl_qw4_unscale_row_2e_f32` | `native/src/ai/poc/metal/scar_qw4_shaders.metal` | Metal | Desescalador de linha Ruiz `0.0-ULP` (`cm=1`, fast-path 3-op IEEE-754 normal + fallback `msl_unscale_bilateral_2e_f32`) compartilhado por `msl_qw4_block_finalize_row_2e`, `msl_qw4_sgm_epilogue_scar_2e_cell` e `msl_qw4_block_gemm_i4_sgm_impl` |
 | `msl_qw4_sgm_epilogue_scar_2e_cell` | `native/src/ai/poc/metal/scar_qw4_shaders.metal` | Metal | Fallback exato `2^E` de célula scar+spike do epílogo SGM compartilhado pelos ramos cooperativo (`k_tot<=16`) e `k_tot>16` de `msl_qw4_block_gemm_i4_sgm_impl` |
 | `SCAR_MSL_SGM_W_STRIDE` | `native/src/ai/poc/metal/scar_qw4_shaders.metal` | Metal | Stride `72u` livre de bank-conflict para tiles `W`/`X` de `Qw4SgmI4Smem` e `msl_qw4_block_gemm_i4_sgm_impl` |
 | `SCAR_MSL_SGM_OUT_STRIDE` | `native/src/ai/poc/metal/scar_qw4_shaders.metal` | Metal | Stride `68u` (`17408 B <= 18432 B`) de saída epílogo para `Qw4SgmI4Smem` e `msl_qw4_block_gemm_i4_sgm_impl` |

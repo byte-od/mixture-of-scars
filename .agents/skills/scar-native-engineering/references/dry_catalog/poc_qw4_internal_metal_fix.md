@@ -1,6 +1,6 @@
 # Catálogo DRY — PoC Qwen4 (Paper 2b) — `scar_qw4_internal.h` & `scar_qw4_math.inc` (GPU ABI)
 
-> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `POC4`** · **`93` Estado 1 + `6` Estado 2 = `99` símbolos (`0` Estado 3)**
+> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `POC4`** · **`100` Estado 1 + `6` Estado 2 = `106` símbolos (`0` Estado 3)**
 
 ### Estado 1 — Canônico Compartilhado (`>= 2` usos ativos)
 
@@ -99,6 +99,13 @@
 | `scar_qw4_validate_moe_layer_geom` | `native/include/ai/poc/scar_qw4_internal.h` | C/C++/CUDA | Validador único fail-closed de consistência cruzada MoE gate/slab/shared (C99, Metal, CUDA) |
 | `SCAR_QW4_METAL_OVERRIDE_ENV_COUNT` | `native/include/ai/poc/scar_qw4_internal.h` | C/C++ | Constante `6` da tabela única de env vars `SCAR_METAL_*` isoladas por `ScarQw4SelfTestEnvGuard` e `ScopedLruEnv` |
 | `scar_qw4_metal_override_env_name` | `native/include/ai/poc/scar_qw4_internal.h` | C/C++ | Resolvedor único dos 6 nomes de env vars `SCAR_METAL_*` compartilhado por CLI `--self-test` e `test_metal_phase1.mm` |
+| `SCAR_QW4_DESC_NONE` | `native/include/ai/poc/scar_qw4_internal.h` | C/C++/CUDA | Sentinela `UINT32_MAX` de descritor ausente em `ScarQw4ParsedTopology` |
+| `SCAR_QW4_RSLOT_COUNT` | `native/include/ai/poc/scar_qw4_internal.h` | C/C++/CUDA | Contagem canônica `6` de slots raiz de `ScarQw4ParsedTopology` |
+| `SCAR_QW4_LSLOT_COUNT` | `native/include/ai/poc/scar_qw4_internal.h` | C/C++/CUDA | Contagem canônica `34` de slots por camada de `ScarQw4LayerTopology` |
+| `ScarQw4LayerTopology` | `native/include/ai/poc/scar_qw4_internal.h` | C/C++/CUDA | Geometria validada + tabela densa `desc_idx[34]` por camada `SCARQW41` (C99, Metal, CUDA) |
+| `ScarQw4ParsedTopology` | `native/include/ai/poc/scar_qw4_internal.h` | C/C++/CUDA | Topologia metadata-only unificada `SCARQW41` (0 page faults em payloads; C99, Metal, CUDA) |
+| `scar_qw4_parse_topology` | `native/include/ai/poc/scar_qw4_internal.h` | C/C++/CUDA | Parser/validador único metadata-only de descritores e topologia `SCARQW41` compartilhado por `open()` de CPU, Metal e CUDA |
+| `scar_qw4_parsed_topology_free` | `native/include/ai/poc/scar_qw4_internal.h` | C/C++/CUDA | Liberador idempotente `NULL`-safe de `ScarQw4ParsedTopology` (C99, Metal, CUDA) |
 
 ### Estado 2 — Uso Único em Header/Shader Compartilhado (`<= 1` consumidor ativo)
 

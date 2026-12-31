@@ -1055,13 +1055,13 @@ inline void msl_qw4_deltanet_gate_params(
     out_beta  = b_out;
 }
 
-/* Wave B2/B3: Scalar predicate uses canonical scar_core_qw4_f32_is_fast_normal (scar_qw4_math.inc);
+/* Wave B2/B3/D2: Scalar predicate uses canonical scar_core_f32_is_fast_normal (scar_math_2e_core.inc);
  * vector float4 fast-normal predicate shared by dot_2e, raw_f16 & SCache W_fast kernels. */
 inline bool msl_qw4_f32x4_is_fast_normal(float4 xv4) {
     uint4 ax = as_type<uint4>(xv4) & uint4(0x7FFFFFFFu);
     bool4 bad = (ax != uint4(0u)) &&
-                ((ax < uint4(SCAR_QW4_RAW_FAST_ABS_LO_BITS)) ||
-                 (ax > uint4(SCAR_QW4_RAW_FAST_ABS_HI_BITS)));
+                ((ax < uint4(SCAR_FAST_NORM_ABS_LO_BITS)) ||
+                 (ax > uint4(SCAR_FAST_NORM_ABS_HI_BITS)));
     return !any(bad);
 }
 
@@ -1672,23 +1672,6 @@ inline void msl_qw4_extra_accum_hybrid(
     scar_core_fma_2e_bits_exp(vu, zu, e_term, &lane_m, &lane_e);
 }
 
-/* Wave M5-E DRY: 0.0-ULP guarded fast-or-2E row-only Ruiz unscaler (cm_f16 == 1.0).
- * Proof: |eq_v| in [2^-40, 2^40] & normal FP16 |rm| in [2^-14, 2^16) => |eq_v*rm| in [2^-54, 2^56)
- * (strictly normal FP32, single RNE rounding); * 2^(re2+ce) with |re2+ce|<=60 stays in [2^-114, 2^116)
- * (exact exponent shift, 0-bit mantissa change, 0 FTZ, 0 overflow -> 0.0-ULP bit-identical to FP64). */
-inline float msl_qw4_unscale_row_2e_f32(float eq_v, ushort rm_h, int re2, int ce) {
-    if ((as_type<uint>(eq_v) & 0x7FFFFFFFu) == 0u) return 0.0f;
-    ushort rm_mag = rm_h & ushort(SCAR_FP16_ABS_MASK);
-    long   tot_e  = long(re2) + long(ce);
-    if (rm_mag >= ushort(SCAR_FP16_NORM_MIN_BITS) && rm_mag < ushort(SCAR_FP16_EXP_MASK) &&
-        scar_core_qw4_f32_is_fast_normal(eq_v) != 0 &&
-        tot_e >= -60L && tot_e <= 60L) {
-        return (eq_v * float(as_type<half>(rm_h))) * msl_pow2_exact_f32(int(tot_e));
-    }
-    return msl_sanitize_f32(
-        msl_unscale_bilateral_2e_f32(msl_sanitize_f32(eq_v), rm_h, re2, SCAR_FP16_ONE_BITS, ce));
-}
-
 /* Wave B1: Single-source row/token finalizer shared by k_qw4_block_gemv, k_qw4_block_gemm & SGM Step C. */
 inline float msl_qw4_block_finalize_row_2e(
     float  fast_acc,
@@ -1714,7 +1697,7 @@ inline float msl_qw4_block_finalize_row_2e(
         row_sum = simd_sum(msl_sanitize_f32(row_val));
     }
     if (lane == 0u && row_max_e > SCAR_QW4_EMPTY_EXP_FLOOR && row_sum != 0.0f) {
-        return msl_qw4_unscale_row_2e_f32(row_sum, rm_h, re2, row_max_e);
+        return msl_unscale_row_2e_f32(row_sum, rm_h, re2, row_max_e);
     }
     return 0.0f;
 }
@@ -5174,7 +5157,7 @@ inline bool msl_qw4_sgm_epilogue_scar_2e_cell(
             return false;
         }
     }
-    out_y_val = (acc_m != 0.0f) ? msl_qw4_unscale_row_2e_f32(acc_m, rm_h, re2, acc_e) : 0.0f;
+    out_y_val = (acc_m != 0.0f) ? msl_unscale_row_2e_f32(acc_m, rm_h, re2, acc_e) : 0.0f;
     return true;
 }
 
@@ -5740,7 +5723,7 @@ inline void msl_qw4_block_gemm_i4_sgm_impl(
                                 }
                                 if (has_src) {
                                     uint vu = as_type<uint>(vm) & 0x7FFFFFFFu;
-                                    if (scar_core_qw4_f32_is_fast_normal(vm) == 0) {
+                                    if (scar_core_f32_is_fast_normal(vm) == 0) {
                                         bad = 1u;
                                     } else if (vu != 0u) {
                                         long d_e = long(ve) - long(tmax);
@@ -5748,7 +5731,7 @@ inline void msl_qw4_block_gemm_i4_sgm_impl(
                                             bad = 1u;
                                         } else {
                                             val = vm * msl_pow2_exact_f32(int(d_e));
-                                            if (scar_core_qw4_f32_is_fast_normal(val) == 0) bad = 1u;
+                                            if (scar_core_f32_is_fast_normal(val) == 0) bad = 1u;
                                         }
                                     }
                                 }
@@ -5813,7 +5796,7 @@ inline void msl_qw4_block_gemm_i4_sgm_impl(
                                             continue;
                                         }
                                         if (sum_raw != 0.0f) {
-                                            y_val = msl_qw4_unscale_row_2e_f32(sum_raw, rm_h, re2, tmax);
+                                            y_val = msl_unscale_row_2e_f32(sum_raw, rm_h, re2, tmax);
                                         }
                                         done_ok = true;
                                     }
@@ -5860,7 +5843,7 @@ inline void msl_qw4_block_gemm_i4_sgm_impl(
                             continue;
                         }
                         if (tmax > SCAR_QW4_EMPTY_EXP_FLOOR && raw_v != 0.0f) {
-                            y_val = msl_qw4_unscale_row_2e_f32(raw_v, rm_h, re2, tmax);
+                            y_val = msl_unscale_row_2e_f32(raw_v, rm_h, re2, tmax);
                         }
                     } else if (HasScarOrSp) {
                         if (!scar_core_isfinite_f32(raw_v) ||
@@ -8343,7 +8326,7 @@ kernel void k_qw4_scache_mh_update(
                         ? s_ku[kv_dim + c]
                         : msl_qw4_ring_load_f32(ring_v, ev_row, c, hd, rl, gslot, is_fp16, true, ring_attn_q15, kvexp_off);
                     float p_s = msl_sanitize_f32(pred[c]);
-                    if (scar_core_qw4_f32_is_fast_normal(vo_c) != 0 && scar_core_qw4_f32_is_fast_normal(p_s) != 0) {
+                    if (scar_core_f32_is_fast_normal(vo_c) != 0 && scar_core_f32_is_fast_normal(p_s) != 0) {
                         pred[c] = msl_sanitize_f32(SCAR_QW4_WFAST_LR_F32 * (vo_c - p_s));
                     } else {
                         float sm = 0.0f;
@@ -8375,7 +8358,7 @@ kernel void k_qw4_scache_mh_update(
                                 ? msl_load_aligned_f32x4(s_ku + base, j4)
                                 : msl_load_aligned_f32x4(ku_kv + ulong(base), j4);
                             if (msl_qw4_f32x4_is_fast_normal(wf4) && msl_qw4_f32x4_is_fast_normal(ku4) &&
-                                scar_core_qw4_f32_is_fast_normal(sv_v) != 0) {
+                                scar_core_f32_is_fast_normal(sv_v) != 0) {
                                 w4_blk[rem4] = msl_qw4_sanitize_f32x4(alpha_u * wf4 + sv_v * ku4);
                             } else {
                                 float wf_a[4] = { wf4.x, wf4.y, wf4.z, wf4.w };

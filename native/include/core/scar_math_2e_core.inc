@@ -422,6 +422,18 @@ SCAR_M2E_FN int scar_core_isnan_f32(float x) {
     return b > (SCAR_M2E_U32)0x7F800000u;
 }
 
+/* Single-source IEEE-754 normal-range scalar guard: |x| in {+-0.0f} U [2^-40, 2^40].
+ * Rejects subnormals, +-Inf, qNaN and sNaN purely on integer magnitude bits (zero FP ops).
+ * Note: returns 1 for +-0.0f (does NOT guarantee x != 0 before division or sign-sensitive ops). */
+#define SCAR_FAST_NORM_ABS_LO_BITS 0x2B800000u /* 2^-40 */
+#define SCAR_FAST_NORM_ABS_HI_BITS 0x53800000u /* 2^+40 */
+SCAR_M2E_FN int scar_core_f32_is_fast_normal(float x) {
+    SCAR_M2E_U32 ax = SCAR_M2E_F32_BITS(x) & (SCAR_M2E_U32)0x7FFFFFFFu;
+    return (ax == (SCAR_M2E_U32)0u ||
+            (ax >= (SCAR_M2E_U32)SCAR_FAST_NORM_ABS_LO_BITS &&
+             ax <= (SCAR_M2E_U32)SCAR_FAST_NORM_ABS_HI_BITS)) ? 1 : 0;
+}
+
 SCAR_M2E_FN float scar_core_abs_f32(float x) {
     return SCAR_M2E_BITS_F32(SCAR_M2E_F32_BITS(x) & (SCAR_M2E_U32)0x7FFFFFFFu);
 }

@@ -21004,7 +21004,7 @@ int main(void) {
                         /* Gate 27az (Wave M5 — Apple Silicon Metal Prefill 4K-32K & Spec-Verify B=2..9 Roofline):
                          *   az1: M5-E (k_qw4_block_gemm_i4_sgm cooperative 64x-reuse INT4_SCAR & 2-bit ternary scar + COL_SPIKE,
                          *        B_cur=36 multi-tile >16 WAR & has_hi_t==true, R=70 tail, subnormal/NaN/OOB-cid/d_e<-40,
-                         *        r=18/sp=18 unhoisted fallback, k_qw4_block_gemm_i4_sgm_base 0.0-ULP + msl_qw4_unscale_row_2e_f32
+                         *        r=18/sp=18 unhoisted fallback, k_qw4_block_gemm_i4_sgm_base 0.0-ULP + msl_unscale_row_2e_f32
                          *        fallbacks, SRAM<=21840 B & maxThreads>=384) +
                          *        M5-F (k_qw4_scache_mh_update Qwen4-35B sub_d=256 + !cache_v_sram sub_d=128 + scalar sub_d=13 +
                          *        tail_len==0 + single-token !chunk_en hd%tg_size!=0 verifying surp_stash/INNOV device WAR!)
@@ -21092,7 +21092,7 @@ int main(void) {
                                             memcpy(blob.data() + v_off + (1u * (size_t)R + 1u) * 2u, &nan_h, 2u);
                                             memcpy(blob.data() + gp.spikes_offset + 7u * 4u, &bad_cid, 4u);
                                         } else if (ci == 3) {
-                                            /* Post-bind Law-7 deq patches exercising msl_qw4_unscale_row_2e_f32 fallback branches:
+                                            /* Post-bind Law-7 deq patches exercising msl_unscale_row_2e_f32 fallback branches:
                                              * r=0 subnormal rm_h=0x0001, r=1 re2=orig+65 (|tot_e|>60), r=2 re2=orig-65, r=3 rm_h=-0.0h! */
                                             uint16_t orig_rm0 = 0x3C00u, sub_rm = 0x0001u, neg0_rm = 0x8000u;
                                             int16_t  orig_re1 = 0, orig_re2 = 0;

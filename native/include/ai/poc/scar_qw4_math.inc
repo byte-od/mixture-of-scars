@@ -464,19 +464,10 @@ SCAR_M2E_FN int scar_core_qw4_use_moe_small_b_grouped(
 #define SCAR_QW4_FAST_BS_MIN_BITS       0x38800000u /* 2^-14 (normal FP16 scale floor) */
 #define SCAR_QW4_FAST_PDOT_MIN_BITS     0x33800000u /* 2^-24 (guarantees |term| >= 2^-102, ULP >= 2^-125 > 2^-126 -> 0 AGX FTZ even on 24b cancel!) */
 #define SCAR_QW4_FAST_PDOT_MAX_BITS     0x67800000u /* 2^+80 (guarantees |pdot*bs| < 2^96 << 2^128 even for unnormalized FWHT_WIDE) */
-#define SCAR_QW4_RAW_FAST_ABS_LO_BITS   0x2B800000u /* 2^-40 */
-#define SCAR_QW4_RAW_FAST_ABS_HI_BITS   0x53800000u /* 2^+40 (guarantees |w*x| in [2^-64,2^56], ULP >= 2^-87) */
 #define SCAR_QW4_SGM_HOLDER_REL_TOL_F32  5.0e-4f    /* ~2^-11 FP16 half-ULP: < 1e-3 Gate 27x bound, catches [2^-10, 260.5*2^-33] */
 #define SCAR_QW4_SGM_HOLDER_MIN_ABS_BITS 0x08800000u /* 2^-110: tol * 2^-110 > 2^-121 >> 2^-126 (100% AGX FTZ-immune) */
 #define SCAR_QW4_SGM_POST_SCAR_CANCEL_RATIO_F32 0.00390625f /* 2^-8: >=8-bit scar/spike cancellation delegates cell to exact 2^E Step C */
 #define SCAR_QW4_WFAST_DISP_GAIN_F32     0.25f
-/* Wave 2K-2 DRY: Single-source normal-range scalar check (|x| in {0} U [2^-40, 2^40], rejects NaN/Inf/subnormals). */
-SCAR_M2E_FN int scar_core_qw4_f32_is_fast_normal(float x) {
-    SCAR_M2E_U32 ax = SCAR_M2E_F32_BITS(x) & (SCAR_M2E_U32)0x7FFFFFFFu;
-    return (ax == (SCAR_M2E_U32)0u ||
-            (ax >= (SCAR_M2E_U32)SCAR_QW4_RAW_FAST_ABS_LO_BITS &&
-             ax <= (SCAR_M2E_U32)SCAR_QW4_RAW_FAST_ABS_HI_BITS)) ? 1 : 0;
-}
 /* Canonical Block-GEMV tile width (64 for standard Block-64, or fwht_width in {512,1024} when FWHT_WIDE). */
 SCAR_M2E_FN SCAR_M2E_U32 scar_core_qw4_gemv_tile_w(SCAR_M2E_U32 subflags2d, SCAR_M2E_U32 fwht_width) {
     if ((subflags2d & (SCAR_M2E_U32)SCAR_SCI2D_SUBFLAG_FWHT_WIDE) != (SCAR_M2E_U32)0u &&
@@ -1775,10 +1766,10 @@ SCAR_M2E_FN float scar_core_qw4_hc4_contract_2e_f32(
     float g1 = scar_core_c1_logistic_f32(scar_core_sanitize_f32(raw1_in));
     float g2 = scar_core_c1_logistic_f32(scar_core_sanitize_f32(raw2_in));
     float g3 = scar_core_c1_logistic_f32(scar_core_sanitize_f32(raw3_in));
-    if (scar_core_qw4_f32_is_fast_normal(h0) && scar_core_qw4_f32_is_fast_normal(h1) &&
-        scar_core_qw4_f32_is_fast_normal(h2) && scar_core_qw4_f32_is_fast_normal(h3) &&
-        scar_core_qw4_f32_is_fast_normal(g0) && scar_core_qw4_f32_is_fast_normal(g1) &&
-        scar_core_qw4_f32_is_fast_normal(g2) && scar_core_qw4_f32_is_fast_normal(g3)) {
+    if (scar_core_f32_is_fast_normal(h0) && scar_core_f32_is_fast_normal(h1) &&
+        scar_core_f32_is_fast_normal(h2) && scar_core_f32_is_fast_normal(h3) &&
+        scar_core_f32_is_fast_normal(g0) && scar_core_f32_is_fast_normal(g1) &&
+        scar_core_f32_is_fast_normal(g2) && scar_core_f32_is_fast_normal(g3)) {
         float s01 = h0 * g0 + h1 * g1;
         float s23 = h2 * g2 + h3 * g3;
         return scar_core_sanitize_f32((s01 + s23) * SCAR_QW4_HC4_MEAN_SCALE_F32);

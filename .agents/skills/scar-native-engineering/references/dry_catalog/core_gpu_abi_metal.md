@@ -1,6 +1,6 @@
 # Catálogo DRY — Core — `scar_gpu_abi_structs.inc`, `scar_metal_loader.h` & `scar_metal_common.metal.inc`
 
-> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `CORE6`** · **`91` Estado 1 + `4` Estado 2 = `95` símbolos (`0` Estado 3)**
+> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `CORE6`** · **`92` Estado 1 + `4` Estado 2 = `96` símbolos (`0` Estado 3)**
 
 ### Estado 1 — Canônico Compartilhado (`>= 2` usos ativos)
 
@@ -65,6 +65,7 @@
 | `msl_fwht64_load_norm_simd32` | `native/src/core/metal/scar_metal_common.metal.inc` | MSL | Carga + Rademacher + `FWHT-64` normalizado SIMD32 em tile SRAM |
 | `msl_e8_octad_dot8_generic` | `native/src/core/metal/scar_metal_common.metal.inc` | MSL | Produto interno de octade `Gosset E8` templated `<SanitizeSrc, SrcPtr>` |
 | `msl_unscale_bilateral_2e_f32` | `native/src/core/metal/scar_metal_common.metal.inc` | MSL | Unscale bilateral 0-ULP FP64-equivalente `uint64` puro |
+| `msl_unscale_row_2e_f32` | `native/src/core/metal/scar_metal_common.metal.inc` | MSL | Desescalador de linha Ruiz `0.0-ULP` (`cm=1`, fast-path 3-op IEEE-754 normal + fallback `msl_unscale_bilateral_2e_f32`) compartilhado por `core`/`codec`/`titan`/`poc` |
 | `msl_tg_cdf_tile_step` | `native/src/core/metal/scar_metal_common.metal.inc` | MSL | Passo cooperativo de varredura CDF por tile `Tsallis-1.5 + Noble-8 QMC` |
 | `SCAR_MTL_INTERNAL` | `native/src/core/metal/scar_metal_loader.h` | ObjC++ | Atributo `__attribute__((visibility("hidden")))` único para structs/helpers internos cross-TU dos 3 dylibs Metal |
 | `SCAR_METAL_RO_SHARED_OPTS` | `native/src/core/metal/scar_metal_loader.h` | ObjC++ | Opções `MTLResourceStorageModeShared \| MTLResourceHazardTrackingModeUntracked` para buffers imutáveis de pesos/LUTs Zero-Copy |
