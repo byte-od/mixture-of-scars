@@ -43,6 +43,8 @@ extern "C" {
 #define SCAR_QW4_AGENT_MAX_STRBUF              (16u * 1024u * 1024u)
 #define SCAR_QW4_USCAR_REMEMBER_MAX_BODY_BYTES 65536u
 #define SCAR_QW4_ADMIN_SMALL_MAX_BODY_BYTES    4096u
+#define SCAR_QW4_USER_ID_MAX_BYTES             256u
+#define SCAR_QW4_STATE_DIR_USCAR_FILENAME      "memory.uscar"
 #define SCAR_QW4_ZERO_TEMP_INV_TEMP_F32        16.0f /* High finite Tsallis-1.5 inv_temp (zero argmax!) */
 
 /* ============================================================================
@@ -282,6 +284,64 @@ void scar_qw4_prefix_cache_destroy(ScarQw4PrefixCache* cache);
 /* Configures intermediate disk-only stride checkpoint interval inside scar_qw4_cached_prefill_routed().
  * Accepts 0 (disabled, default on create) or [SCAR_QW4_MIN_PREFIX_STRIDE, SCAR_QW4_PREFIX_CACHE_MAX_TOKENS]. */
 int  scar_qw4_prefix_cache_set_stride(ScarQw4PrefixCache* cache, uint32_t stride_tokens);
+/* Wave 1B-A DRY: Stateless path-syntax predicate for --state-dir (rejects NULL, empty, root "/", >= 4000 trimmed
+ * bytes, > 255-byte segments, and any '.' or '..' segment; optionally outputs trailing-slash-trimmed byte length). */
+static inline int scar_qw4_state_dir_syntax_valid(
+    const char* dir_path,
+    size_t* out_trimmed_len_opt
+) {
+    if (out_trimmed_len_opt != NULL) *out_trimmed_len_opt = 0u;
+    if (dir_path == NULL || dir_path[0] == '\0') return 0;
+    size_t dlen = strlen(dir_path);
+    while (dlen > 1u && dir_path[dlen - 1u] == '/') dlen--;
+    if (dlen >= 4000u || (dlen == 1u && dir_path[0] == '/')) return 0;
+    size_t pi = 0u;
+    while (pi < dlen) {
+        while (pi < dlen && dir_path[pi] == '/') pi++;
+        if (pi >= dlen) break;
+        size_t ps = pi;
+        while (pi < dlen && dir_path[pi] != '/') pi++;
+        size_t clen = pi - ps;
+        if (clen > 255u ||
+            (clen == 1u && dir_path[ps] == '.') ||
+            (clen == 2u && dir_path[ps] == '.' && dir_path[ps + 1u] == '.')) {
+            return 0;
+        }
+    }
+    if (out_trimmed_len_opt != NULL) *out_trimmed_len_opt = dlen;
+    return 1;
+}
+
+/* Wave 1B-A DRY: Single-source Law-10 state-directory verifier/creator with optional pinned-FD (st_dev, st_ino)
+ * continuity check (rejects '.'/'..' segments & symlinked ancestors via component-wise O_DIRECTORY|O_NOFOLLOW walk ->
+ * mkdirat(0700) on ENOENT -> fstat dev/ino match, plus fstat match against pinned_dir_fd_opt when >= 0).
+ * When out_dir_fd_opt != NULL, transfers open directory fd ownership to caller; otherwise closes fd before returning 0. */
+int  scar_qw4_ensure_secure_state_dir_pinned(
+    const char* dir_path,
+    int pinned_dir_fd_opt,
+    int* out_dir_fd_opt
+);
+
+int  scar_qw4_ensure_secure_state_dir(const char* dir_path, int* out_dir_fd_opt);
+
+/* Wave 1B-A DRY: Deterministic domain-separated GDPR user-id -> non-zero .uscar v2 cartridge_hash.
+ * Guaranteed non-zero and strictly disjoint from reserved auto-RRR range [SCAR_QW4_RRR_DRAIN_HASH_BASE..+63].
+ * Note: .uscar v2 is a shared associative store (single active cartridge per cartridge_hash); this hash provides
+ * deterministic attribution & surgical <1 ms GDPR 0x00 erasure, NOT pre-wipe multi-tenant read isolation.
+ * Returns 0ULL on invalid input (NULL, len == 0, len > SCAR_QW4_USER_ID_MAX_BYTES, embedded NUL, or invalid UTF-8). */
+uint64_t scar_qw4_user_id_to_cartridge_hash(const char* user_id, size_t user_len);
+
+int  scar_qw4_prefix_cache_attach_disk_dir_pinned(
+    ScarQw4PrefixCache* cache,
+    const char* dir_path,
+    int pinned_dir_fd_opt,
+    uint32_t max_disk_entries,
+    uint64_t max_disk_bytes,
+    uint64_t expected_model_geom_hash,
+    uint64_t expected_uscar_fingerprint,
+    size_t expected_snap_len
+);
+
 int  scar_qw4_prefix_cache_attach_disk_dir(
     ScarQw4PrefixCache* cache,
     const char* dir_path,
@@ -372,6 +432,24 @@ typedef int (*ScarQw4PrefillStrideHookFn)(
     void* user_ctx
 );
 
+/* Wave 1B-B: Prefill variant returning raw pre-penalty, pre-temperature logits[vocab_size] from the final
+ * prompt token (required to constrain generation Token #0 under Tsallis-1.5 Grammar PDA; 0 overhead when NULL). */
+int scar_qw4_cached_prefill_routed_logits_ex(
+    const ScarQw4BackendOps* ops,
+    ScarQw4PrefixCache* cache_opt,
+    const uint32_t* tokens,
+    const uint8_t* route_ids_opt,
+    const uint32_t* route_tags_opt,
+    uint32_t n_tokens,
+    uint32_t sys_prefix_len_opt,
+    uint32_t save_prefix_len_opt,
+    uint32_t hook_stride_opt,
+    ScarQw4PrefillStrideHookFn hook_fn_opt,
+    void* hook_ctx_opt,
+    float* out_last_logits_opt,
+    ScarQw4PrefillResult* out_res
+);
+
 int scar_qw4_cached_prefill_routed_ex(
     const ScarQw4BackendOps* ops,
     ScarQw4PrefixCache* cache_opt,
@@ -458,24 +536,35 @@ typedef enum {
     SCAR_QW4_TOOL_CHOICE_NAMED    = 3
 } ScarQw4ToolChoiceMode;
 
+typedef enum {
+    SCAR_QW4_RESP_FMT_TEXT        = 0,
+    SCAR_QW4_RESP_FMT_JSON_OBJECT = 1,
+    SCAR_QW4_RESP_FMT_JSON_SCHEMA = 2
+} ScarQw4ResponseFormatMode;
+
 typedef struct {
-    ScarQw4ChatMessage*   messages;
-    uint32_t              num_messages;
-    char*                 tools_raw_json;   /* Optional raw JSON array from request "tools" */
-    ScarQw4ToolChoiceMode tool_choice_mode;
-    char*                 tool_choice_name; /* Non-NULL iff tool_choice_mode == SCAR_QW4_TOOL_CHOICE_NAMED */
-    char*                 stop_strings[SCAR_QW4_AGENT_MAX_STOP_STRINGS];
-    uint32_t              num_stop_strings;
-    uint32_t              max_tokens;
-    int                   stream;
-    int                   stream_include_usage;
-    int                   enable_thinking;
-    int                   has_temperature;
-    float                 temperature;
-    int                   has_vacuum_kappa;
-    float                 vacuum_kappa;
-    int                   has_anti_loop;
-    float                 anti_loop_pen;
+    ScarQw4ChatMessage*       messages;
+    uint32_t                  num_messages;
+    char*                     tools_raw_json;   /* Optional raw JSON array from request "tools" */
+    ScarQw4ToolChoiceMode     tool_choice_mode;
+    char*                     tool_choice_name; /* Non-NULL iff tool_choice_mode == SCAR_QW4_TOOL_CHOICE_NAMED */
+    ScarQw4ResponseFormatMode response_format_mode;
+    char*                     response_format_schema_json; /* Non-NULL iff response_format_mode == JSON_SCHEMA */
+    int                       response_format_strict;      /* 1 iff json_schema.strict == true */
+    char*                     stop_strings[SCAR_QW4_AGENT_MAX_STOP_STRINGS];
+    uint32_t                  num_stop_strings;
+    uint32_t                  max_tokens;
+    int                       stream;
+    int                       stream_include_usage;
+    int                       enable_thinking;
+    int                       has_temperature;
+    float                     temperature;
+    int                       has_vacuum_kappa;
+    float                     vacuum_kappa;
+    int                       has_anti_loop;
+    float                     anti_loop_pen;
+    /* Note: OpenAI "user" on /v1/chat/completions is validated in-place (<= 256 B, NUL-free, zero heap retention);
+     * GDPR .uscar v2 user attribution/wipe applies via /v1/scar/uscar/{remember,wipe}. */
 } ScarQw4ChatRequest;
 
 typedef struct {
@@ -563,8 +652,30 @@ int scar_qw4_parse_chat_request_json(
     size_t err_cap
 );
 
-/* Strictly parses POST /v1/scar/uscar/wipe JSON body: {"cartridge_hash": "0x..." | u64 (> 0)}.
- * Rejects unknown/duplicate keys, 0, floats/exponents, overflow, and trailing bytes fail-closed. */
+typedef enum {
+    SCAR_QW4_WIPE_TARGET_HASH     = 0,
+    SCAR_QW4_WIPE_TARGET_AUTO_RRR = 1
+} ScarQw4WipeTargetKind;
+
+typedef struct {
+    ScarQw4WipeTargetKind kind;
+    uint64_t              cartridge_hash; /* Non-zero when kind == SCAR_QW4_WIPE_TARGET_HASH, else 0ULL */
+} ScarQw4UscarWipeRequest;
+
+/* Wave 1B-A: Strictly parses POST /v1/scar/uscar/wipe JSON body accepting strictly XOR:
+ *   {"cartridge_hash": "0x..." | u64 (> 0)}
+ *   {"user": "<1..256B NUL-free UTF-8>"}        (mapped via scar_qw4_user_id_to_cartridge_hash)
+ *   {"scope": "auto_rrr"}                       (sweeps reserved auto-RRR range [BASE..+63])
+ * Rejects unknown/duplicate/combined keys, 0, floats/exponents, overflow, and trailing bytes fail-closed. */
+int scar_qw4_parse_uscar_wipe_request_json_ex(
+    const uint8_t* body,
+    size_t body_len,
+    ScarQw4UscarWipeRequest* out_req,
+    char* err_msg_opt,
+    size_t err_cap
+);
+
+/* Legacy single-hash wrapper accepting {"cartridge_hash": ...} or {"user": ...} (rejects scope:"auto_rrr"). */
 int scar_qw4_parse_uscar_wipe_request_json(
     const uint8_t* body,
     size_t body_len,
@@ -573,9 +684,9 @@ int scar_qw4_parse_uscar_wipe_request_json(
     size_t err_cap
 );
 
-/* Wave D1: Strictly parses POST /v1/scar/uscar/remember JSON body:
- * {"cartridge_hash":"0x..."|u64, "text":"...", "rank"?:1..16, "kappa"?:-0.5..0.99, "ridge_lambda"?:1e-5..10.0}.
- * Rejects 0ULL and reserved auto-RRR drain hash range [SCAR_QW4_RRR_DRAIN_HASH_BASE..+63]. */
+/* Wave D1 / Wave 1B-A: Strictly parses POST /v1/scar/uscar/remember JSON body:
+ * strictly XOR ("cartridge_hash":"0x..."|u64 | "user":"<1..256B>"), plus "text":"...", "rank"?:1..16,
+ * "kappa"?:-0.5..0.99, "ridge_lambda"?:1e-5..10.0. Rejects 0ULL and reserved auto-RRR drain hash range. */
 typedef struct {
     uint64_t cartridge_hash;
     char*    text;
@@ -875,6 +986,32 @@ static inline uint8_t scar_qw4_live_think_router_advance(
     return rt->ctx_bank;
 }
 
+static inline int scar_qw4_live_think_router_step_token_ex(
+    ScarQw4LiveThinkRouter* rt,
+    const ScarQw4BackendOps* ops,
+    uint32_t token_id,
+    const uint8_t* tok_bytes,
+    size_t tok_len,
+    float* out_logits_opt,
+    int* out_cleared_recent_opt,
+    ScarQw4StepMetrics* out_metrics
+) {
+    if (out_cleared_recent_opt != NULL) *out_cleared_recent_opt = 0;
+    if (ops == NULL || ops->ctx == NULL || ops->step_token_ex == NULL) return -1;
+    int clear_rec_around = 0;
+    uint8_t wbank = scar_qw4_live_think_router_advance(rt, tok_bytes, tok_len, &clear_rec_around);
+    uint32_t sflags = scar_qw4_step_flags_pack_route_bank((uint32_t)wbank);
+    if (clear_rec_around && ops->clear_recent_tokens != NULL) {
+        (void)ops->clear_recent_tokens(ops->ctx);
+    }
+    if (ops->step_token_ex(ops->ctx, token_id, sflags, out_logits_opt, out_metrics) != 0) return -1;
+    if (clear_rec_around && ops->clear_recent_tokens != NULL) {
+        (void)ops->clear_recent_tokens(ops->ctx);
+    }
+    if (out_cleared_recent_opt != NULL) *out_cleared_recent_opt = clear_rec_around;
+    return 0;
+}
+
 static inline int scar_qw4_live_think_router_step_token(
     ScarQw4LiveThinkRouter* rt,
     const ScarQw4BackendOps* ops,
@@ -883,18 +1020,7 @@ static inline int scar_qw4_live_think_router_step_token(
     size_t tok_len,
     ScarQw4StepMetrics* out_metrics
 ) {
-    if (ops == NULL || ops->ctx == NULL || ops->step_token_ex == NULL) return -1;
-    int clear_rec_around = 0;
-    uint8_t wbank = scar_qw4_live_think_router_advance(rt, tok_bytes, tok_len, &clear_rec_around);
-    uint32_t sflags = scar_qw4_step_flags_pack_route_bank((uint32_t)wbank);
-    if (clear_rec_around && ops->clear_recent_tokens != NULL) {
-        (void)ops->clear_recent_tokens(ops->ctx);
-    }
-    if (ops->step_token_ex(ops->ctx, token_id, sflags, NULL, out_metrics) != 0) return -1;
-    if (clear_rec_around && ops->clear_recent_tokens != NULL) {
-        (void)ops->clear_recent_tokens(ops->ctx);
-    }
-    return 0;
+    return scar_qw4_live_think_router_step_token_ex(rt, ops, token_id, tok_bytes, tok_len, NULL, NULL, out_metrics);
 }
 
 /* Stage 2D-3 / Wave 2L-2: Call AFTER step_token while more generation tokens remain. Returns 1 iff <think> budget
@@ -940,13 +1066,14 @@ static inline void scar_qw4_live_think_router_lock_closed(ScarQw4LiveThinkRouter
  * to ctx_bank, clears recent_tokens before & after, accumulates all step uscar_hits into out_metrics->batch_uscar_hits,
  * resets rt->sdec, and locks think_closed = think_brake_fired = 1.
  * Returns 1 if injected (*out_n_close in [1..max_emit_toks]), 0 if max_emit_toks == 0 or BPE cannot round-trip, -1 on error. */
-static inline int scar_qw4_live_think_router_force_close_think(
+static inline int scar_qw4_live_think_router_force_close_think_ex(
     ScarQw4LiveThinkRouter* rt,
     const ScarQw4BackendOps* ops,
     const ScarBpeView* bpe,
     uint32_t max_emit_toks,
     uint32_t out_close_toks[SCAR_QW4_THINK_CLOSE_MAX_TOKS],
     uint32_t* out_n_close,
+    float* out_last_logits_opt,
     ScarQw4StepMetrics* out_metrics
 ) {
     if (out_n_close != NULL) *out_n_close = 0u;
@@ -997,10 +1124,13 @@ static inline int scar_qw4_live_think_router_force_close_think(
         if (has_think_bank && step_wb == rt->think_bank) rt->live_think_touched = 1u;
         byte_off += (size_t)t_len;
         const uint32_t base_fl = scar_qw4_step_flags_pack_route_bank((uint32_t)step_wb);
-        const uint32_t sf      = base_fl | ((i + 1u < n_close) ? SCAR_QW4_STEP_SKIP_READOUT : 0u);
+        const int is_last      = (i + 1u == n_close) ? 1 : 0;
+        const uint32_t sf      = base_fl | (is_last ? 0u : SCAR_QW4_STEP_SKIP_READOUT);
         ScarQw4StepMetrics sm;
-        ScarQw4StepMetrics* mp = (i + 1u == n_close && out_metrics != NULL) ? out_metrics : &sm;
-        if (ops->step_token_ex(ops->ctx, out_close_toks[i], sf, NULL, mp) != 0) return -1;
+        ScarQw4StepMetrics* mp = (is_last && out_metrics != NULL) ? out_metrics : &sm;
+        if (ops->step_token_ex(ops->ctx, out_close_toks[i], sf, is_last ? out_last_logits_opt : NULL, mp) != 0) {
+            return -1;
+        }
         sum_hits += (uint64_t)mp->uscar_hits;
     }
     if (out_metrics != NULL) out_metrics->batch_uscar_hits = sum_hits;
@@ -1009,6 +1139,19 @@ static inline int scar_qw4_live_think_router_force_close_think(
     scar_qw4_live_think_router_lock_closed(rt);
     *out_n_close = n_close;
     return 1;
+}
+
+static inline int scar_qw4_live_think_router_force_close_think(
+    ScarQw4LiveThinkRouter* rt,
+    const ScarQw4BackendOps* ops,
+    const ScarBpeView* bpe,
+    uint32_t max_emit_toks,
+    uint32_t out_close_toks[SCAR_QW4_THINK_CLOSE_MAX_TOKS],
+    uint32_t* out_n_close,
+    ScarQw4StepMetrics* out_metrics
+) {
+    return scar_qw4_live_think_router_force_close_think_ex(
+        rt, ops, bpe, max_emit_toks, out_close_toks, out_n_close, NULL, out_metrics);
 }
 
 static inline void scar_qw4_live_think_router_wipe_ephemeral(
@@ -1076,6 +1219,52 @@ int scar_qw4_live_think_router_step_spec(
     ScarQw4StepMetrics out_step_metrics[SCAR_QW4_SPEC_MAX_BATCH],
     uint32_t* out_n_stepped,
     ScarQw4SpecStats* io_stats_opt
+);
+
+/* ============================================================================
+ * 6c. Wave 1B-B: Sovereign Constrained Grammar PDA (response_format json_object /
+ *     json_schema + tool_choice required / named Qwen4 XML <tool_call>) over
+ *     Exact Compact-Subspace Tsallis-1.5 + Noble-8 QMC + 0xFFFFFFFFu Vacuum
+ *     (Zero argmax, zero Softmax, zero -FLT_MAX full-V masking, O(1) in T)
+ * ============================================================================ */
+
+typedef struct ScarQw4GrammarSampler ScarQw4GrammarSampler;
+
+/* Returns 1 iff req activates grammar constraining (json_object, json_schema, or tool_choice required|named). */
+static inline int scar_qw4_chat_request_needs_grammar(const ScarQw4ChatRequest* req) {
+    if (req == NULL) return 0;
+    return (req->response_format_mode != SCAR_QW4_RESP_FMT_TEXT ||
+            req->tool_choice_mode == SCAR_QW4_TOOL_CHOICE_REQUIRED ||
+            req->tool_choice_mode == SCAR_QW4_TOOL_CHOICE_NAMED) ? 1 : 0;
+}
+
+/* Compiles a bounded static-arena byte-stepping PDA for req. Returns NULL on invalid/unsupported schema. */
+ScarQw4GrammarSampler* scar_qw4_grammar_create_for_request(
+    const ScarQw4ChatRequest* req,
+    uint32_t vocab_size,
+    float inv_temp,
+    float auto_cap_gain,
+    float vacuum_kappa,
+    float anti_loop_pen,
+    int reactive_anti_loop,
+    char* err_msg_opt,
+    size_t err_cap
+);
+
+void scar_qw4_grammar_destroy(ScarQw4GrammarSampler* gs);
+void scar_qw4_grammar_clear_recent(ScarQw4GrammarSampler* gs);
+void scar_qw4_grammar_push_recent(ScarQw4GrammarSampler* gs, uint32_t token_id);
+int  scar_qw4_grammar_accept_committed_token(
+    ScarQw4GrammarSampler* gs,
+    const ScarBpeView* bpe,
+    uint32_t token_id
+);
+int  scar_qw4_grammar_select_token_tsallis15(
+    ScarQw4GrammarSampler* gs,
+    const ScarBpeView* bpe,
+    const float* raw_logits,
+    uint32_t vocab_size,
+    ScarQw4StepMetrics* io_metrics
 );
 
 /* Maps an OpenAI temperature >= 0 onto a strictly finite positive Tsallis-1.5 inv_temp (zero argmax!). */

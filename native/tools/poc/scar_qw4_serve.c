@@ -202,6 +202,9 @@ typedef struct {
 
 static void serve_http_req_free(ServeHttpReq* r) {
     if (r == NULL) return;
+    if (r->body != NULL && r->body_len > 0u) {
+        scar_secure_zero_mem(r->body, r->body_len);
+    }
     free(r->body);
     memset(r, 0, sizeof(*r));
 }
@@ -224,28 +227,31 @@ static int serve_parse_content_length_span(const uint8_t* val, size_t vlen, size
     return 0;
 }
 
-/* Returns 0 on success, or positive HTTP status code (400/408/413/431/500/501) on rejection, or -1 on EOF/IO error. */
+/* Returns 0 on success, or positive HTTP status code (400/408/413/431/500/501) on rejection, or -1 on EOF/IO error.
+ * Unconditionally scrubs stack buffer hbuf[0..hgot) via scar_secure_zero_mem on every success and error exit. */
 static int serve_read_http_request(int fd, size_t max_body_bytes, ServeHttpReq* out_req) {
     memset(out_req, 0, sizeof(*out_req));
     uint8_t hbuf[SCAR_SERVE_MAX_HEADER_BYTES + 1u];
     size_t hgot = 0u;
     size_t hdr_end = 0u;
+    int rc = -1;
     const double deadline_ms = scar_monotonic_ms() + (double)SCAR_SERVE_IO_TIMEOUT_SEC * 1000.0;
 
     while (hdr_end == 0u) {
-        if (hgot >= SCAR_SERVE_MAX_HEADER_BYTES) return 431;
+        if (hgot >= SCAR_SERVE_MAX_HEADER_BYTES) { rc = 431; goto done; }
         int wrc = serve_wait_readable(fd, deadline_ms);
-        if (wrc == -2) return 408;
-        if (wrc != 0)  return -1;
+        if (wrc == -2) { rc = 408; goto done; }
+        if (wrc != 0)  { rc = -1;  goto done; }
         ssize_t n = recv(fd, hbuf + hgot, SCAR_SERVE_MAX_HEADER_BYTES - hgot, 0);
         if (n < 0) {
             if (errno == EINTR) {
-                if (g_serve_stop) return -1;
+                if (g_serve_stop) { rc = -1; goto done; }
                 continue;
             }
-            return -1;
+            rc = -1;
+            goto done;
         }
-        if (n == 0) return -1;
+        if (n == 0) { rc = -1; goto done; }
         size_t prev = hgot;
         hgot += (size_t)n;
         /* Scan newly arrived region for \r\n\r\n */
@@ -261,24 +267,24 @@ static int serve_read_http_request(int fd, size_t max_body_bytes, ServeHttpReq* 
 
     /* Reject embedded NUL bytes and bare CR / bare LF (HTTP/1.1 anti-smuggling!) */
     for (size_t i = 0u; i < hdr_end; ++i) {
-        if (hbuf[i] == 0u) return 400;
-        if (hbuf[i] == '\r' && (i + 1u >= hdr_end || hbuf[i + 1u] != '\n')) return 400;
-        if (hbuf[i] == '\n' && (i == 0u || hbuf[i - 1u] != '\r')) return 400;
+        if (hbuf[i] == 0u) { rc = 400; goto done; }
+        if (hbuf[i] == '\r' && (i + 1u >= hdr_end || hbuf[i + 1u] != '\n')) { rc = 400; goto done; }
+        if (hbuf[i] == '\n' && (i == 0u || hbuf[i - 1u] != '\r')) { rc = 400; goto done; }
     }
 
     /* Parse request line: METHOD SP PATH SP HTTP/1.[01]\r\n */
     size_t line_end = 0u;
     while (line_end + 1u < hdr_end && !(hbuf[line_end] == '\r' && hbuf[line_end + 1u] == '\n')) {
-        if (hbuf[line_end] < 0x20u || hbuf[line_end] == 0x7Fu) return 400;
+        if (hbuf[line_end] < 0x20u || hbuf[line_end] == 0x7Fu) { rc = 400; goto done; }
         line_end++;
     }
-    if (line_end == 0u || line_end + 1u >= hdr_end) return 400;
+    if (line_end == 0u || line_end + 1u >= hdr_end) { rc = 400; goto done; }
 
     size_t sp1 = 0u;
     while (sp1 < line_end && hbuf[sp1] != ' ') sp1++;
-    if (sp1 == 0u || sp1 >= sizeof(out_req->method) || sp1 >= line_end) return 400;
+    if (sp1 == 0u || sp1 >= sizeof(out_req->method) || sp1 >= line_end) { rc = 400; goto done; }
     for (size_t k = 0u; k < sp1; ++k) {
-        if (!serve_is_http_tchar(hbuf[k])) return 400;
+        if (!serve_is_http_tchar(hbuf[k])) { rc = 400; goto done; }
     }
     memcpy(out_req->method, hbuf, sp1);
     out_req->method[sp1] = '\0';
@@ -286,7 +292,7 @@ static int serve_read_http_request(int fd, size_t max_body_bytes, ServeHttpReq* 
     size_t p0 = sp1 + 1u;
     size_t sp2 = p0;
     while (sp2 < line_end && hbuf[sp2] != ' ') sp2++;
-    if (sp2 == p0 || (sp2 - p0) >= sizeof(out_req->path) || sp2 >= line_end) return 400;
+    if (sp2 == p0 || (sp2 - p0) >= sizeof(out_req->path) || sp2 >= line_end) { rc = 400; goto done; }
     memcpy(out_req->path, hbuf + p0, sp2 - p0);
     out_req->path[sp2 - p0] = '\0';
     /* Strip optional query string cleanly */
@@ -297,7 +303,8 @@ static int serve_read_http_request(int fd, size_t max_body_bytes, ServeHttpReq* 
     size_t vlen = line_end - v0;
     if (vlen != 8u || memcmp(hbuf + v0, "HTTP/1.", 7u) != 0 ||
         (hbuf[v0 + 7u] != '0' && hbuf[v0 + 7u] != '1')) {
-        return 400;
+        rc = 400;
+        goto done;
     }
 
     /* Parse headers line-by-line (RFC 9110 tchar field-names, zero obs-fold, zero CTLs, zero CL truncation) */
@@ -309,32 +316,33 @@ static int serve_read_http_request(int fd, size_t max_body_bytes, ServeHttpReq* 
         if (hbuf[pos] == '\r' && hbuf[pos + 1u] == '\n') break;
         size_t eol = pos;
         while (eol + 1u < hdr_end && !(hbuf[eol] == '\r' && hbuf[eol + 1u] == '\n')) eol++;
-        if (eol + 1u >= hdr_end) return 400;
+        if (eol + 1u >= hdr_end) { rc = 400; goto done; }
 
         size_t colon = pos;
         while (colon < eol && hbuf[colon] != ':') colon++;
-        if (colon == pos || colon >= eol) return 400;
+        if (colon == pos || colon >= eol) { rc = 400; goto done; }
 
         /* Strict RFC 9110 tchar validation rejects obs-fold, whitespace before ':', and header smuggling */
         for (size_t k = pos; k < colon; ++k) {
-            if (!serve_is_http_tchar(hbuf[k])) return 400;
+            if (!serve_is_http_tchar(hbuf[k])) { rc = 400; goto done; }
         }
         size_t nlen = colon - pos;
         size_t vstart = colon + 1u;
         size_t v_sz = eol - vstart;
         for (size_t k = 0u; k < v_sz; ++k) {
             uint8_t b = hbuf[vstart + k];
-            if ((b < 0x20u && b != '\t') || b == 0x7Fu) return 400;
+            if ((b < 0x20u && b != '\t') || b == 0x7Fu) { rc = 400; goto done; }
         }
 
         if (nlen == 14u && strncasecmp((const char*)(hbuf + pos), "Content-Length", 14u) == 0) {
-            if (seen_cl) return 400; /* Reject duplicate Content-Length smuggling */
+            if (seen_cl) { rc = 400; goto done; } /* Reject duplicate Content-Length smuggling */
             int cl_rc = serve_parse_content_length_span(hbuf + vstart, v_sz, max_body_bytes, &content_len);
-            if (cl_rc == -2) return 413;
-            if (cl_rc != 0)  return 400;
+            if (cl_rc == -2) { rc = 413; goto done; }
+            if (cl_rc != 0)  { rc = 400; goto done; }
             seen_cl = 1;
         } else if (nlen == 17u && strncasecmp((const char*)(hbuf + pos), "Transfer-Encoding", 17u) == 0) {
-            return 501; /* Reject chunked/TE smuggling cleanly */
+            rc = 501; /* Reject chunked/TE smuggling cleanly */
+            goto done;
         } else if (nlen == 6u && strncasecmp((const char*)(hbuf + pos), "Origin", 6u) == 0) {
             out_req->has_origin_hdr = 1;
         } else if (nlen == 14u && strncasecmp((const char*)(hbuf + pos), "Sec-Fetch-Site", 14u) == 0) {
@@ -351,7 +359,7 @@ static int serve_read_http_request(int fd, size_t max_body_bytes, ServeHttpReq* 
                 }
             }
         } else if (nlen == 12u && strncasecmp((const char*)(hbuf + pos), "Content-Type", 12u) == 0) {
-            if (out_req->has_ct_hdr) return 400; /* Reject duplicate Content-Type smuggling */
+            if (out_req->has_ct_hdr) { rc = 400; goto done; } /* Reject duplicate Content-Type smuggling */
             out_req->has_ct_hdr = 1;
             size_t vi = 0u;
             while (vi < v_sz && (hbuf[vstart + vi] == ' ' || hbuf[vstart + vi] == '\t')) vi++;
@@ -373,53 +381,67 @@ static int serve_read_http_request(int fd, size_t max_body_bytes, ServeHttpReq* 
     }
 
     if (content_len == 0u) {
-        return 0;
+        rc = 0;
+        goto done;
     }
 
     size_t already = hgot - hdr_end;
     if (already > content_len) already = content_len;
     if (expect_100 && already < content_len) {
         const char* cont = "HTTP/1.1 100 Continue\r\n\r\n";
-        if (serve_send_all(fd, cont, strlen(cont)) != 0) return -1;
+        if (serve_send_all(fd, cont, strlen(cont)) != 0) { rc = -1; goto done; }
     }
 
     out_req->body = (uint8_t*)malloc(content_len + 1u);
-    if (out_req->body == NULL) return 500;
+    if (out_req->body == NULL) { rc = 500; goto done; }
     if (already > 0u) {
         memcpy(out_req->body, hbuf + hdr_end, already);
     }
     size_t bgot = already;
+    out_req->body_len = bgot;
     while (bgot < content_len) {
         int wrc = serve_wait_readable(fd, deadline_ms);
         if (wrc == -2) {
             serve_http_req_free(out_req);
-            return 408;
+            rc = 408;
+            goto done;
         }
         if (wrc != 0) {
             serve_http_req_free(out_req);
-            return -1;
+            rc = -1;
+            goto done;
         }
         ssize_t n = recv(fd, out_req->body + bgot, content_len - bgot, 0);
         if (n < 0) {
             if (errno == EINTR) {
                 if (g_serve_stop) {
                     serve_http_req_free(out_req);
-                    return -1;
+                    rc = -1;
+                    goto done;
                 }
                 continue;
             }
             serve_http_req_free(out_req);
-            return -1;
+            rc = -1;
+            goto done;
         }
         if (n == 0) {
             serve_http_req_free(out_req);
-            return 400;
+            rc = 400;
+            goto done;
         }
         bgot += (size_t)n;
+        out_req->body_len = bgot;
     }
     out_req->body[content_len] = 0u;
     out_req->body_len          = content_len;
-    return 0;
+    rc = 0;
+
+done:
+    if (hgot > 0u) {
+        scar_secure_zero_mem(hbuf, hgot);
+    }
+    return rc;
 }
 
 /* ============================================================================
@@ -640,27 +662,57 @@ static int serve_handle_uscar_wipe(int cfd, ServeState* st, const ServeHttpReq* 
     if (!st->info.has_uscar) {
         return serve_send_error(cfd, 409, "Conflict", "no .uscar v2 cartridge mounted");
     }
-    uint64_t chash = 0ULL;
+    ScarQw4UscarWipeRequest wreq;
     char err_msg[256];
     err_msg[0] = '\0';
-    if (scar_qw4_parse_uscar_wipe_request_json(hreq->body, hreq->body_len, &chash, err_msg, sizeof(err_msg)) != 0) {
+    if (scar_qw4_parse_uscar_wipe_request_json_ex(hreq->body, hreq->body_len, &wreq, err_msg, sizeof(err_msg)) != 0) {
         return serve_send_error(cfd, 400, "Bad Request", err_msg[0] ? err_msg : "invalid wipe request");
     }
 
     uint64_t pre_fp = (st->ops.uscar_fingerprint != NULL) ? st->ops.uscar_fingerprint(st->ops.ctx) : 0ULL;
     double t0 = scar_monotonic_ms();
-    int wrc = st->ops.gdpr_wipe_0x00(st->ops.ctx, chash);
-    double wipe_ms = scar_monotonic_ms() - t0;
-    if (wrc != 0) {
-        uint64_t post_fp = (st->ops.uscar_fingerprint != NULL) ? st->ops.uscar_fingerprint(st->ops.ctx) : 0ULL;
-        if (post_fp == 0ULL || post_fp != pre_fp) {
-            (void)serve_sync_after_uscar_mutation(st);
-            return serve_send_error(cfd, 500, "Internal Server Error",
-                                    "GDPR wipe mutated in-memory store but persistence failed");
-        }
-        return serve_send_error(cfd, 404, "Not Found", "cartridge_hash not found or already wiped");
-    }
+    uint32_t wiped_cnt = 0u;
+    int persist_err = 0;
 
+    if (wreq.kind == SCAR_QW4_WIPE_TARGET_AUTO_RRR) {
+        uint64_t slot_fp = pre_fp;
+        for (uint32_t ri = 0u; ri < SCAR_QW4_RRR_DRAIN_RING_HASHES; ++ri) {
+            const uint64_t rh = SCAR_QW4_RRR_DRAIN_HASH_BASE + (uint64_t)ri;
+            int wrc = st->ops.gdpr_wipe_0x00(st->ops.ctx, rh);
+            uint64_t after_fp = (st->ops.uscar_fingerprint != NULL) ? st->ops.uscar_fingerprint(st->ops.ctx) : 0ULL;
+            if (wrc == 0) {
+                wiped_cnt++;
+                slot_fp = after_fp;
+            } else if (after_fp == 0ULL || after_fp != slot_fp) {
+                /* Fail-closed: RAM pages were zeroed on this slot but msync/persistence failed! */
+                persist_err = 1;
+                break;
+            }
+        }
+    } else {
+        int wrc = st->ops.gdpr_wipe_0x00(st->ops.ctx, wreq.cartridge_hash);
+        if (wrc == 0) {
+            wiped_cnt = 1u;
+        } else {
+            uint64_t post_fp = (st->ops.uscar_fingerprint != NULL) ? st->ops.uscar_fingerprint(st->ops.ctx) : 0ULL;
+            if (post_fp == 0ULL || post_fp != pre_fp) {
+                persist_err = 1;
+            }
+        }
+    }
+    double wipe_ms = scar_monotonic_ms() - t0;
+
+    if (persist_err) {
+        (void)serve_sync_after_uscar_mutation(st);
+        return serve_send_error(cfd, 500, "Internal Server Error",
+                                "GDPR wipe mutated in-memory store but persistence failed");
+    }
+    if (wiped_cnt == 0u) {
+        return serve_send_error(cfd, 404, "Not Found",
+                                (wreq.kind == SCAR_QW4_WIPE_TARGET_AUTO_RRR)
+                                    ? "no active auto-RRR cartridges to wipe"
+                                    : "cartridge_hash not found or already wiped");
+    }
     if (serve_sync_after_uscar_mutation(st) != 0) {
         return serve_send_error(cfd, 500, "Internal Server Error",
                                 "cartridge wiped but cache purge or fingerprint refresh failed");
@@ -669,12 +721,22 @@ static int serve_handle_uscar_wipe(int cfd, ServeState* st, const ServeHttpReq* 
     uint64_t sb = st->ops.state_bytes(st->ops.ctx);
     int64_t delta_b = (int64_t)sb - (int64_t)st->init_state_bytes;
     char body[384];
-    int n = snprintf(
-        body, sizeof(body),
-        "{\"status\":\"wiped\",\"cartridge_hash\":\"0x%016llx\","
-        "\"wipe_ms\":%.3f,\"uscar_epoch\":%llu,\"delta_bytes\":%lld}",
-        (unsigned long long)chash, wipe_ms,
-        (unsigned long long)st->uscar_epoch, (long long)delta_b);
+    int n = 0;
+    if (wreq.kind == SCAR_QW4_WIPE_TARGET_AUTO_RRR) {
+        n = snprintf(
+            body, sizeof(body),
+            "{\"status\":\"wiped\",\"scope\":\"auto_rrr\",\"wiped_count\":%u,"
+            "\"wipe_ms\":%.3f,\"uscar_epoch\":%llu,\"delta_bytes\":%lld}",
+            wiped_cnt, wipe_ms,
+            (unsigned long long)st->uscar_epoch, (long long)delta_b);
+    } else {
+        n = snprintf(
+            body, sizeof(body),
+            "{\"status\":\"wiped\",\"cartridge_hash\":\"0x%016llx\","
+            "\"wipe_ms\":%.3f,\"uscar_epoch\":%llu,\"delta_bytes\":%lld}",
+            (unsigned long long)wreq.cartridge_hash, wipe_ms,
+            (unsigned long long)st->uscar_epoch, (long long)delta_b);
+    }
     if (n <= 0 || (size_t)n >= sizeof(body)) {
         return serve_send_error(cfd, 500, "Internal Server Error", "format error");
     }
@@ -986,11 +1048,40 @@ static int serve_handle_chat_completions(int cfd, ServeState* st, const ServeHtt
         return serve_send_error(cfd, 400, "Bad Request", "invalid readout parameters");
     }
 
+    /* Wave 1B-B: Compile sovereign Tsallis-1.5 Grammar PDA upfront (fail-closed 400 BEFORE prefill!). */
+    const int want_grammar = scar_qw4_chat_request_needs_grammar(&req);
+    ScarQw4GrammarSampler* grammar = NULL;
+    float* logits_buf = NULL;
+    if (want_grammar) {
+        err_msg[0] = '\0';
+        grammar = scar_qw4_grammar_create_for_request(
+            &req, st->info.vocab_size, eff_inv_temp, st->auto_cap_gain, eff_vkappa,
+            eff_aloop, st->reactive_anti_loop, err_msg, sizeof(err_msg));
+        if (grammar == NULL) {
+            (void)st->ops.set_readout_params(st->ops.ctx, st->base_inv_temp, st->base_vacuum_kappa, st->base_anti_loop);
+            scar_qw4_chat_request_free(&req);
+            return serve_send_error(cfd, 400, "Bad Request",
+                                    err_msg[0] ? err_msg : "failed to compile response_format / tool_choice grammar");
+        }
+        size_t lbytes = 0u;
+        if (scar_checked_mul_sz((size_t)st->info.vocab_size, sizeof(float), &lbytes) == 0 && lbytes > 0u) {
+            logits_buf = (float*)malloc(lbytes);
+        }
+        if (logits_buf == NULL) {
+            scar_qw4_grammar_destroy(grammar);
+            (void)st->ops.set_readout_params(st->ops.ctx, st->base_inv_temp, st->base_vacuum_kappa, st->base_anti_loop);
+            scar_qw4_chat_request_free(&req);
+            return serve_send_error(cfd, 500, "Internal Server Error", "OOM allocating constrained logits buffer");
+        }
+    }
+
     ScarQw4PreparedChatPrompt prep;
     const int prep_rc = scar_qw4_tool_prepare_chat_prompt(
         &st->info, st->bpe, &req, (size_t)SCAR_QW4_PREFIX_CACHE_MAX_TOKENS,
         (st->cache != NULL) ? 1 : 0, 0, &prep);
     if (prep_rc != 0) {
+        free(logits_buf);
+        scar_qw4_grammar_destroy(grammar);
         (void)st->ops.set_readout_params(st->ops.ctx, st->base_inv_temp, st->base_vacuum_kappa, st->base_anti_loop);
         scar_qw4_chat_request_free(&req);
         if (prep_rc == -1) return serve_send_error(cfd, 400, "Bad Request", "failed to format ChatML prompt");
@@ -1016,13 +1107,16 @@ static int serve_handle_chat_completions(int cfd, ServeState* st, const ServeHtt
     pf_rrr.out_last_obs_opt   = &st->last_drain_obs;
 
     ScarQw4PrefillResult pf;
-    if (scar_qw4_cached_prefill_routed_ex(
+    if (scar_qw4_cached_prefill_routed_logits_ex(
             &st->ops, st->cache, ptoks, route_ids, route_tags, (uint32_t)n_tok_sz,
             sys_prefix_toks, turn_prefix_toks,
             want_auto_rrr ? SCAR_QW4_AUTO_RRR_PREFILL_STRIDE : 0u,
             want_auto_rrr ? scar_qw4_tool_prefill_rrr_hook : NULL,
             want_auto_rrr ? &pf_rrr : NULL,
+            logits_buf,
             &pf) != 0) {
+        free(logits_buf);
+        scar_qw4_grammar_destroy(grammar);
         scar_qw4_tool_prepared_chat_prompt_free(&prep);
         (void)st->ops.set_readout_params(st->ops.ctx, st->base_inv_temp, st->base_vacuum_kappa, st->base_anti_loop);
         scar_qw4_chat_request_free(&req);
@@ -1037,7 +1131,9 @@ static int serve_handle_chat_completions(int cfd, ServeState* st, const ServeHtt
     ServeSseCtx sse;
     memset(&sse, 0, sizeof(sse));
     ScarQw4StreamDecoder sdec;
-    scar_qw4_stream_decoder_init_ex(&sdec, 0, (req.tool_choice_mode == SCAR_QW4_TOOL_CHOICE_NONE) ? 1 : 0);
+    const int ignore_tc = (req.tool_choice_mode == SCAR_QW4_TOOL_CHOICE_NONE ||
+                           req.response_format_mode != SCAR_QW4_RESP_FMT_TEXT) ? 1 : 0;
+    scar_qw4_stream_decoder_init_ex(&sdec, 0, ignore_tc);
     ScarQw4LiveThinkRouter think_rt;
     scar_qw4_live_think_router_init(&think_rt, &roles, req.enable_thinking);
     const uint32_t eff_think_budget = scar_qw4_effective_think_budget(st->think_budget, req.max_tokens);
@@ -1051,6 +1147,8 @@ static int serve_handle_chat_completions(int cfd, ServeState* st, const ServeHtt
             "Connection: close\r\n"
             "\r\n";
         if (serve_send_all(cfd, sse_hdr, strlen(sse_hdr)) != 0) {
+            free(logits_buf);
+            scar_qw4_grammar_destroy(grammar);
             scar_qw4_tool_prepared_chat_prompt_free(&prep);
             (void)st->ops.set_readout_params(st->ops.ctx, st->base_inv_temp, st->base_vacuum_kappa, st->base_anti_loop);
             scar_qw4_chat_request_free(&req);
@@ -1065,6 +1163,8 @@ static int serve_handle_chat_completions(int cfd, ServeState* st, const ServeHtt
     size_t raw_cap = 4096u;
     char*  raw_init = (char*)malloc(raw_cap);
     if (raw_init == NULL) {
+        free(logits_buf);
+        scar_qw4_grammar_destroy(grammar);
         scar_qw4_tool_prepared_chat_prompt_free(&prep);
         (void)st->ops.set_readout_params(st->ops.ctx, st->base_inv_temp, st->base_vacuum_kappa, st->base_anti_loop);
         scar_qw4_chat_request_free(&req);
@@ -1083,7 +1183,7 @@ static int serve_handle_chat_completions(int cfd, ServeState* st, const ServeHtt
             if (sl > max_stop_len) max_stop_len = sl;
         }
     }
-    if (st->drafter != NULL && st->spec_draft > 0u) {
+    if (st->drafter != NULL && st->spec_draft > 0u && !want_grammar) {
         scar_qw4_token_drafter_reset(st->drafter);
         scar_qw4_token_drafter_push_batch(st->drafter, ptoks, n_tok_sz);
     }
@@ -1100,19 +1200,28 @@ static int serve_handle_chat_completions(int cfd, ServeState* st, const ServeHtt
 
     ScarQw4ToolGenParams gp;
     memset(&gp, 0, sizeof(gp));
-    gp.ops           = &st->ops;
-    gp.bpe_opt       = st->bpe;
-    gp.think_rt      = &think_rt;
-    gp.drafter_opt   = st->drafter;
-    gp.max_tokens    = req.max_tokens;
-    gp.spec_draft    = st->spec_draft;
-    gp.init_metrics  = pf.last_metrics;
-    gp.stop_flag_opt = &g_serve_stop;
-    gp.on_token      = serve_gen_on_token_cb;
-    gp.user_ctx      = &cb_ctx;
+    gp.ops            = &st->ops;
+    gp.bpe_opt        = st->bpe;
+    gp.think_rt       = &think_rt;
+    gp.drafter_opt    = want_grammar ? NULL : st->drafter;
+    gp.grammar_opt    = grammar;
+    gp.logits_buf_opt = logits_buf;
+    gp.vocab_size          = st->info.vocab_size;
+    gp.has_last_prompt_tok = (prep.n_toks > 0u && prep.ptoks != NULL) ? 1 : 0;
+    gp.last_prompt_tok     = (prep.n_toks > 0u && prep.ptoks != NULL) ? prep.ptoks[prep.n_toks - 1u] : 0u;
+    gp.max_tokens          = req.max_tokens;
+    gp.spec_draft     = want_grammar ? 0u : st->spec_draft;
+    gp.init_metrics   = pf.last_metrics;
+    gp.stop_flag_opt  = &g_serve_stop;
+    gp.on_token       = serve_gen_on_token_cb;
+    gp.user_ctx       = &cb_ctx;
 
     ScarQw4ToolGenStats gst;
     const int gen_rc = scar_qw4_tool_generate_loop(&gp, &gst);
+    free(logits_buf);
+    logits_buf = NULL;
+    scar_qw4_grammar_destroy(grammar);
+    grammar = NULL;
 
     /* Unconditionally merge per-turn speculative decode telemetry into server /health counters. */
     st->spec_stats.spec_rounds         += gst.spec_stats.spec_rounds;
@@ -1184,7 +1293,8 @@ static int serve_handle_chat_completions(int cfd, ServeState* st, const ServeHtt
     }
 
     ScarQw4ParsedOutput parsed;
-    int allow_tc = (req.tool_choice_mode != SCAR_QW4_TOOL_CHOICE_NONE) ? 1 : 0;
+    int allow_tc = (req.tool_choice_mode != SCAR_QW4_TOOL_CHOICE_NONE &&
+                    req.response_format_mode == SCAR_QW4_RESP_FMT_TEXT) ? 1 : 0;
     if (scar_qw4_parse_assistant_output_opts(raw_out, raw_len, req.tools_raw_json, allow_tc, &parsed) != 0) {
         free(sse.wire_content);
         free(gen_toks);
@@ -1629,6 +1739,96 @@ static void* serve_selftest_client_thread(void* arg) {
             strstr(resp, "\"ring_profile\":\"agent-pro\"") == NULL ||
             strstr(resp, "\"ring_fp16\":true") == NULL) {
             fprintf(stderr, "scar-qw4-serve --self-test: Phase 7 expected disk_cache_hits==1: %s\n", resp);
+            ca->done = 1;
+            return NULL;
+        }
+        ca->passed = 1;
+        ca->done = 1;
+        return NULL;
+    }
+
+    if (ca->phase == 10) {
+        /* Phase 10 (Wave 1B-A & 1B-B): Co-located <state-dir>/memory.uscar + GDPR "user" remember/wipe +
+         * scope:"auto_rrr" wipe + constrained response_format:json_object + fail-closed 400 strict schema */
+        char hreq[2048];
+        /* 1. Reject ambiguous remember with both user and cartridge_hash */
+        const char* r_both = "{\"user\":\"alice\",\"cartridge_hash\":\"0x1234\",\"text\":\"x\"}";
+        (void)snprintf(hreq, sizeof(hreq),
+                       "POST /v1/scar/uscar/remember HTTP/1.1\r\nHost: localhost\r\n"
+                       "Content-Type: application/json\r\nContent-Length: %zu\r\n\r\n%s",
+                       strlen(r_both), r_both);
+        if (st_http_roundtrip(ca->port, hreq, resp, sizeof(resp)) != 0 ||
+            strstr(resp, "400 Bad Request") == NULL) {
+            fprintf(stderr, "scar-qw4-serve --self-test Phase 10: remember both user+hash not 400: %s\n", resp);
+            ca->done = 1;
+            return NULL;
+        }
+        /* 2. Remember via "user" */
+        const char* r_usr = "{\"user\":\"alice@wave1b\",\"text\":\"Wave 1B Orion 9981\",\"rank\":2}";
+        (void)snprintf(hreq, sizeof(hreq),
+                       "POST /v1/scar/uscar/remember HTTP/1.1\r\nHost: localhost\r\n"
+                       "Content-Type: application/json\r\nContent-Length: %zu\r\n\r\n%s",
+                       strlen(r_usr), r_usr);
+        if (st_http_roundtrip(ca->port, hreq, resp, sizeof(resp)) != 0 ||
+            strstr(resp, "200 OK") == NULL || strstr(resp, "\"status\":\"remembered\"") == NULL ||
+            strstr(resp, "\"delta_bytes\":0") == NULL) {
+            fprintf(stderr, "scar-qw4-serve --self-test Phase 10: remember by user failed: %s\n", resp);
+            ca->done = 1;
+            return NULL;
+        }
+        /* 3. Wipe via "user" (<1 ms GDPR 0x00) */
+        const char* w_usr = "{\"user\":\"alice@wave1b\"}";
+        (void)snprintf(hreq, sizeof(hreq),
+                       "POST /v1/scar/uscar/wipe HTTP/1.1\r\nHost: localhost\r\n"
+                       "Content-Type: application/json\r\nContent-Length: %zu\r\n\r\n%s",
+                       strlen(w_usr), w_usr);
+        if (st_http_roundtrip(ca->port, hreq, resp, sizeof(resp)) != 0 ||
+            strstr(resp, "200 OK") == NULL || strstr(resp, "\"status\":\"wiped\"") == NULL ||
+            strstr(resp, "\"delta_bytes\":0") == NULL) {
+            fprintf(stderr, "scar-qw4-serve --self-test Phase 10: wipe by user failed: %s\n", resp);
+            ca->done = 1;
+            return NULL;
+        }
+        /* 4. Wipe scope:"auto_rrr" when none active -> 404 */
+        const char* w_rrr = "{\"scope\":\"auto_rrr\"}";
+        (void)snprintf(hreq, sizeof(hreq),
+                       "POST /v1/scar/uscar/wipe HTTP/1.1\r\nHost: localhost\r\n"
+                       "Content-Type: application/json\r\nContent-Length: %zu\r\n\r\n%s",
+                       strlen(w_rrr), w_rrr);
+        if (st_http_roundtrip(ca->port, hreq, resp, sizeof(resp)) != 0 ||
+            strstr(resp, "404 Not Found") == NULL) {
+            fprintf(stderr, "scar-qw4-serve --self-test Phase 10: wipe auto_rrr empty not 404: %s\n", resp);
+            ca->done = 1;
+            return NULL;
+        }
+        /* 5. Constrained response_format: json_object (enable_thinking=false -> Token #0 MUST start with '{' or ws+'{'!) */
+        const char* c_json =
+            "{\"messages\":[{\"role\":\"user\",\"content\":\"Emit json\"}],"
+            "\"user\":\"bob@wave1b\",\"enable_thinking\":false,\"max_tokens\":8,\"temperature\":0,"
+            "\"response_format\":{\"type\":\"json_object\"}}";
+        (void)snprintf(hreq, sizeof(hreq),
+                       "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\n"
+                       "Content-Type: application/json\r\nContent-Length: %zu\r\n\r\n%s",
+                       strlen(c_json), c_json);
+        if (st_http_roundtrip(ca->port, hreq, resp, sizeof(resp)) != 0 ||
+            strstr(resp, "200 OK") == NULL || strstr(resp, "\"delta_bytes\":0") == NULL ||
+            strstr(resp, "\"content\":\"{") == NULL) {
+            fprintf(stderr, "scar-qw4-serve --self-test Phase 10: constrained json_object failed: %s\n", resp);
+            ca->done = 1;
+            return NULL;
+        }
+        /* 6. Reject strict json_schema missing additionalProperties:false with 400 BEFORE prefill */
+        const char* c_bad_s =
+            "{\"messages\":[{\"role\":\"user\",\"content\":\"x\"}],\"response_format\":"
+            "{\"type\":\"json_schema\",\"json_schema\":{\"name\":\"s\",\"strict\":true,"
+            "\"schema\":{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"integer\"}}}}}}";
+        (void)snprintf(hreq, sizeof(hreq),
+                       "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\n"
+                       "Content-Type: application/json\r\nContent-Length: %zu\r\n\r\n%s",
+                       strlen(c_bad_s), c_bad_s);
+        if (st_http_roundtrip(ca->port, hreq, resp, sizeof(resp)) != 0 ||
+            strstr(resp, "400 Bad Request") == NULL) {
+            fprintf(stderr, "scar-qw4-serve --self-test Phase 10: invalid strict schema not 400: %s\n", resp);
             ca->done = 1;
             return NULL;
         }
@@ -2478,7 +2678,199 @@ done:
     return pair_ok;
 }
 
+typedef struct {
+    uint32_t recent[16];
+    uint32_t n_rec;
+    uint32_t vocab_size;
+    float    anti_loop_pen;
+    uint32_t post_close_tok;
+    int      saw_close_readout;
+} ServeR2MockCtx;
+
+static int serve_r2_mock_clear_recent(void* ctx) {
+    ServeR2MockCtx* m = (ServeR2MockCtx*)ctx;
+    m->n_rec = 0u;
+    return 0;
+}
+
+static int serve_r2_mock_step_ex(
+    void* ctx,
+    uint32_t token_id,
+    uint32_t flags,
+    float* out_logits_opt,
+    ScarQw4StepMetrics* out_m
+) {
+    ServeR2MockCtx* m = (ServeR2MockCtx*)ctx;
+    if (m->n_rec < 16u) m->recent[m->n_rec++] = token_id;
+    if (out_m != NULL) memset(out_m, 0, sizeof(*out_m));
+    if ((flags & SCAR_QW4_STEP_SKIP_READOUT) != 0u) return 0;
+    if (out_logits_opt != NULL) {
+        for (uint32_t t = 0u; t < m->vocab_size; ++t) out_logits_opt[t] = -100.0f;
+        if (token_id == 259u) {
+            out_logits_opt[(uint32_t)'x'] = 10.0f;
+            if (out_m != NULL) { out_m->chosen_token = (uint32_t)'x'; out_m->support_size = 1u; out_m->max_prob = 1.0f; }
+        } else {
+            m->saw_close_readout = 1;
+            out_logits_opt[(uint32_t)'<'] = 5.0f;
+            out_logits_opt[(uint32_t)' '] = 4.0f;
+            int lt_in_rec = 0;
+            for (uint32_t i = 0u; i < m->n_rec; ++i) {
+                if (m->recent[i] == (uint32_t)'<') { lt_in_rec = 1; break; }
+            }
+            const float lt_s = 5.0f - (lt_in_rec ? m->anti_loop_pen : 0.0f);
+            if (out_m != NULL) {
+                out_m->chosen_token = (lt_s >= 4.0f) ? (uint32_t)'<' : (uint32_t)' ';
+                out_m->support_size = 1u;
+                out_m->max_prob     = 1.0f;
+            }
+        }
+    }
+    return 0;
+}
+
+static int serve_r2_mock_on_tok(
+    uint32_t token_id,
+    const uint8_t* bytes,
+    uint32_t n_bytes,
+    int is_forced,
+    const ScarQw4StepMetrics* m,
+    void* user_ctx
+) {
+    (void)bytes; (void)n_bytes; (void)m;
+    ServeR2MockCtx* ctx = (ServeR2MockCtx*)user_ctx;
+    if (!is_forced && token_id != 259u) ctx->post_close_tok = token_id;
+    return 0;
+}
+
+static int serve_selftest_r2_hardening(void) {
+    /* 1. R2-2: Partial HTTP body (header tail + recv chunk) followed by premature EOF -> 400 + scrubbed free */
+    int sv[2] = { -1, -1 };
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0) return 0;
+    const char* p1 =
+        "POST /v1/scar/uscar/remember HTTP/1.1\r\nHost: localhost\r\n"
+        "Content-Type: application/json\r\nContent-Length: 64\r\n\r\n{\"secret\":";
+    const char* p2 = "\"ORION7749\"";
+    if (serve_send_all(sv[0], p1, strlen(p1)) != 0 || serve_send_all(sv[0], p2, strlen(p2)) != 0) {
+        close(sv[0]); close(sv[1]); return 0;
+    }
+    close(sv[0]);
+    ServeHttpReq preq;
+    int prc = serve_read_http_request(sv[1], 4096u, &preq);
+    close(sv[1]);
+    if (prc != 400 || preq.body != NULL || preq.body_len != 0u) {
+        serve_http_req_free(&preq);
+        fprintf(stderr, "scar-qw4-serve --self-test: R2-2 partial HTTP body EOF test failed (rc=%d)\n", prc);
+        return 0;
+    }
+
+    /* 1b. R3-3: Oversized Content-Length (413) with inline GDPR secret in header packet scrubs hbuf & fails closed */
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0) return 0;
+    const char* p413 =
+        "POST /v1/scar/uscar/remember HTTP/1.1\r\nHost: localhost\r\n"
+        "Content-Type: application/json\r\nContent-Length: 999999\r\n\r\n"
+        "{\"user\":\"alice@gdpr\",\"text\":\"ORION_SECRET_413\"}";
+    if (serve_send_all(sv[0], p413, strlen(p413)) != 0) {
+        close(sv[0]); close(sv[1]); return 0;
+    }
+    close(sv[0]);
+    ServeHttpReq req413;
+    int rc413 = serve_read_http_request(sv[1], 4096u, &req413);
+    close(sv[1]);
+    if (rc413 != 413 || req413.body != NULL || req413.body_len != 0u) {
+        serve_http_req_free(&req413);
+        fprintf(stderr, "scar-qw4-serve --self-test: R3-3 413 inline-body scrub test failed (rc=%d)\n", rc413);
+        return 0;
+    }
+
+    /* 2. R2-1: force_close_think_ex with use_grammar pushes ALL close_toks[0..n_close-1] (incl. close_toks[0]=='<') */
+    const uint32_t V = 260u;
+    static const char* const kSp[4] = { "<|im_start|>", "<|im_end|>", "<|endoftext|>", "<think>" };
+    uint32_t offs[261];
+    uint8_t  strs[512];
+    uint32_t cur = 0u;
+    for (uint32_t i = 0u; i < V; ++i) {
+        offs[i] = cur;
+        if (i < 256u) {
+            strs[cur++] = (uint8_t)i;
+        } else {
+            const char* sp = kSp[i - 256u];
+            uint32_t sl = (uint32_t)strlen(sp);
+            memcpy(strs + cur, sp, sl);
+            cur += sl;
+        }
+    }
+    offs[V] = cur;
+    size_t bsz = scar_bpe_pack_to_buf(V, 0u, 256u, 257u, offs, strs, cur, NULL, NULL, 0u);
+    uint8_t* bbuf = (uint8_t*)malloc(bsz);
+    if (bbuf == NULL) return 0;
+    ScarBpeView bpe;
+    if (scar_bpe_pack_to_buf(V, 0u, 256u, 257u, offs, strs, cur, NULL, bbuf, bsz) != bsz ||
+        scar_bpe_view_bind(bbuf, bsz, 1, &bpe) != 0) {
+        free(bbuf);
+        return 0;
+    }
+    const char* req_j =
+        "{\"messages\":[{\"role\":\"user\",\"content\":\"call\"}],\"enable_thinking\":true,"
+        "\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"ping\",\"parameters\":{}}}],"
+        "\"tool_choice\":\"required\"}";
+    ScarQw4ChatRequest creq;
+    if (scar_qw4_parse_chat_request_json((const uint8_t*)req_j, strlen(req_j), 16u, &creq, NULL, 0u) != 0) {
+        free(bbuf);
+        return 0;
+    }
+    ScarQw4GrammarSampler* gs = scar_qw4_grammar_create_for_request(&creq, V, 16.0f, 0.0f, 0.0f, 3.0f, 0, NULL, 0u);
+    if (gs == NULL) {
+        scar_qw4_chat_request_free(&creq);
+        free(bbuf);
+        return 0;
+    }
+    ServeR2MockCtx mctx;
+    memset(&mctx, 0, sizeof(mctx));
+    mctx.vocab_size    = V;
+    mctx.anti_loop_pen = 3.0f;
+    ScarQw4BackendOps mops;
+    memset(&mops, 0, sizeof(mops));
+    mops.ctx                 = &mctx;
+    mops.step_token_ex       = serve_r2_mock_step_ex;
+    mops.clear_recent_tokens = serve_r2_mock_clear_recent;
+
+    ScarQw4LiveThinkRouter trt;
+    scar_qw4_live_think_router_init(&trt, NULL, 1);
+    scar_qw4_live_think_router_configure_brake(&trt, 1u, 0, 1);
+
+    float lbuf[260];
+    for (uint32_t t = 0u; t < V; ++t) lbuf[t] = -100.0f;
+    lbuf[259u] = 10.0f; /* Token #0: <think> */
+    ScarQw4ToolGenParams gp;
+    memset(&gp, 0, sizeof(gp));
+    gp.ops                        = &mops;
+    gp.bpe_opt                    = &bpe;
+    gp.think_rt                   = &trt;
+    gp.max_tokens                 = 12u; /* 1 (<think>) + 10 (</think>\n\n) + 1 (post-close) */
+    gp.init_metrics.chosen_token  = 259u;
+    gp.init_metrics.support_size  = 1u;
+    gp.init_metrics.max_prob      = 1.0f;
+    gp.grammar_opt                = gs;
+    gp.logits_buf_opt             = lbuf;
+    gp.vocab_size                 = V;
+    gp.on_token                   = serve_r2_mock_on_tok;
+    gp.user_ctx                   = &mctx;
+
+    ScarQw4ToolGenStats gst;
+    int grc = scar_qw4_tool_generate_loop(&gp, &gst);
+    scar_qw4_grammar_destroy(gs);
+    scar_qw4_chat_request_free(&creq);
+    free(bbuf);
+    if (grc != 0 || gst.think_brake_fired != 1u || !mctx.saw_close_readout || mctx.post_close_tok != (uint32_t)' ') {
+        fprintf(stderr, "scar-qw4-serve --self-test: R2-1 force_close_think_ex grammar recent_tokens sync failed "
+                "(rc=%d brake=%u post=%u)\n", grc, gst.think_brake_fired, mctx.post_close_tok);
+        return 0;
+    }
+    return 1;
+}
+
 static int serve_run_self_test(void) {
+    if (!serve_selftest_r2_hardening()) return 1;
     const unsigned long pid = (unsigned long)getpid();
     char p_model[512], p_bpe[512], p_uscar[512], p_uscar3[512], p_uscar9[512], p_sdir[512], p_sdir4[512], p_sdir6[512];
     if (scar_fmt_tmp_path(p_model,  sizeof(p_model),  "scar_qw4_serve_st_%lu.qw4.scar", pid) != 0 ||
@@ -2728,6 +3120,53 @@ static int serve_run_self_test(void) {
         }
     }
 
+    /* Phase 10 (Wave 1B-A & 1B-B): Auto co-located <state-dir>/memory.uscar + GDPR "user" + Grammar PDA HTTP E2E */
+    if (ok) {
+        ok = 0;
+        char p_sdir10[256], p_mem10[320];
+        if (scar_fmt_tmp_path(p_sdir10, sizeof(p_sdir10), "scar_qw4_srv_sdir10_%lu", (unsigned long)getpid()) == 0 &&
+            snprintf(p_mem10, sizeof(p_mem10), "%s/%s", p_sdir10, SCAR_QW4_STATE_DIR_USCAR_FILENAME) < (int)sizeof(p_mem10)) {
+            (void)unlink(p_mem10);
+            (void)rmdir(p_sdir10);
+            ScarQw4ToolEngine te10;
+            memset(&te10, 0, sizeof(te10));
+            ScarQw4ToolOpts opts10;
+            scar_qw4_tool_opts_init(&opts10);
+            opts10.model_path           = p_model;
+            opts10.bpe_path             = p_bpe;
+            opts10.state_dir            = p_sdir10;
+            opts10.auto_state_dir_uscar = 1;
+            opts10.cfg.ring_len         = 32u;
+            opts10.cfg.biorth_slots     = 8u;
+            opts10.cfg.sink_len         = 2u;
+            if (scar_qw4_tool_open_engine("scar-qw4-serve:", &opts10, &te10) == 0) {
+                ScarQw4PrefixCache* cache10 = NULL;
+                if (scar_qw4_tool_open_prefix_cache("scar-qw4-serve:", &opts10, &te10, 4u, 64u, &cache10) == 0) {
+                    ServeState st10;
+                    memset(&st10, 0, sizeof(st10));
+                    st10.ops                = te10.ops;
+                    (void)st10.ops.get_info(st10.ops.ctx, &st10.info);
+                    st10.bpe                = st10.ops.get_bpe(st10.ops.ctx);
+                    st10.cache              = cache10;
+                    st10.model_name         = "qwen4-selftest";
+                    st10.default_max_tokens = 16u;
+                    st10.max_body_bytes     = 65536u;
+                    st10.base_inv_temp      = 1.0f;
+                    st10.think_cycle_brake  = opts10.think_cycle_brake;
+                    st10.init_state_bytes   = st10.ops.state_bytes(st10.ops.ctx);
+                    if (st10.info.has_uscar != 0u) {
+                        ok = serve_selftest_run_phase(lfd, port, &st10, 10);
+                    }
+                    (void)scar_qw4_prefix_cache_purge(cache10, 0, 0, 0ULL, 0ULL);
+                    scar_qw4_prefix_cache_destroy(cache10);
+                }
+                scar_qw4_tool_close_engine(&te10);
+            }
+            (void)unlink(p_mem10);
+            (void)rmdir(p_sdir10);
+        }
+    }
+
 cleanup:
     if (lfd >= 0) close(lfd);
     if (cache != NULL) {
@@ -2759,9 +3198,11 @@ int main(int argc, char** argv) {
 
     ScarQw4ToolOpts opts;
     scar_qw4_tool_opts_init(&opts);
-    /* Wave S2 (B6.1): Server defaults to THINK multi-bank profile + 2048 think budget (overrideable via CLI) */
-    opts.ring_profile = SCAR_QW4_RING_PROFILE_THINK;
-    opts.think_budget = SCAR_QW4_DEFAULT_SERVE_THINK_BUDGET;
+    /* Wave S2 (B6.1) + Wave 1B-A: Server defaults to THINK multi-bank profile, 1536 think budget, and
+     * co-located <state-dir>/memory.uscar when --state-dir is provided without explicit --uscar. */
+    opts.ring_profile         = SCAR_QW4_RING_PROFILE_THINK;
+    opts.think_budget         = SCAR_QW4_DEFAULT_SERVE_THINK_BUDGET;
+    opts.auto_state_dir_uscar = 1;
     const char* host_str      = "127.0.0.1";
     uint32_t port_u32         = 8080u;
     const char* model_name    = "qwen4-35b-scache";
@@ -2884,10 +3325,18 @@ int main(int argc, char** argv) {
     st.base_anti_loop     = opts.cfg.anti_loop_pen;
     st.auto_cap_gain      = opts.cfg.auto_cap_gain;
     st.think_budget       = opts.think_budget;
-    /* Wave 1A: Auto-enable lossless FP32 speculative verification (--spec-draft 7, B=8, 1.70x code-edit speedup,
-     * 0.0% novel-prose overhead, 100% byte-identical) on Metal Full-ZC when --spec-draft is not explicitly set
-     * and no .uscar v2 is attached (explicit --spec-draft 0 opts out cleanly). */
-    if (!opts.spec_draft_set && te.use_metal && st.info.moe_lru_active == 0u && st.info.has_uscar == 0u &&
+    /* Wave 1A + Wave 1B-A: Auto-enable lossless FP32 speculative verification (--spec-draft 7, B=8, 1.70x code-edit
+     * speedup, 0.0% novel-prose overhead, 100% byte-identical) on Metal Full-ZC when --spec-draft is not explicitly
+     * set and no active .uscar v2 cartridges exist (empty co-located <state-dir>/memory.uscar stays batched GPU!). */
+    int has_active_uscar = 0;
+    if (st.info.has_uscar != 0u && st.ops.uscar_get_stats != NULL) {
+        UScarStatsV2 us_boot;
+        memset(&us_boot, 0, sizeof(us_boot));
+        if (st.ops.uscar_get_stats(st.ops.ctx, &us_boot) != 0 || us_boot.active_cartridges > 0u) {
+            has_active_uscar = 1;
+        }
+    }
+    if (!opts.spec_draft_set && te.use_metal && st.info.moe_lru_active == 0u && !has_active_uscar &&
         st.ops.spec_verify_tokens != NULL) {
         opts.spec_draft = 7u;
     }

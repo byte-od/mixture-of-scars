@@ -23315,7 +23315,875 @@ static int test_gate55_wave_u1_ux_bpe_cache_spec_and_2e_i64(void) {
         }
     }
 
-    printf("[PASS] Gate 55: Wave U1/U2/D2/1A/1A-2 0.0-ULP Unscale, BPE Cache, Spec, Small-B Dispatch, Topology, Vacuum & Multi-TG W_fast\n");
+    /* 55i. Wave 1B-A & 1B-B: GDPR "user" Hash, XOR Wipe/Remember, Secure State Dir,
+     *      Constrained Grammar PDA (json_object / json_schema / Qwen4 XML <tool_call>)
+     *      over Exact Compact-Subspace Tsallis-1.5 + Noble-8 QMC + 0xFFFFFFFFu Vacuum */
+    {
+        /* 55i-1: Deterministic GDPR "user" -> cartridge_hash (non-zero, outside auto-RRR [BASE..+63]) */
+        const uint64_t h_alice1 = scar_qw4_user_id_to_cartridge_hash("alice@corp.io", 13u);
+        const uint64_t h_alice2 = scar_qw4_user_id_to_cartridge_hash("alice@corp.io", 13u);
+        const uint64_t h_bob    = scar_qw4_user_id_to_cartridge_hash("bob@corp.io", 11u);
+        char long_uid[SCAR_QW4_USER_ID_MAX_BYTES + 4u];
+        memset(long_uid, 'x', sizeof(long_uid));
+        CHECK_TRUE(h_alice1 != 0ULL && h_alice1 == h_alice2 && h_alice1 != h_bob &&
+                   (h_alice1 & SCAR_QW4_RRR_DRAIN_HASH_MASK) != SCAR_QW4_RRR_DRAIN_HASH_BASE &&
+                   scar_qw4_user_id_to_cartridge_hash(NULL, 5u) == 0ULL &&
+                   scar_qw4_user_id_to_cartridge_hash("", 0u) == 0ULL &&
+                   scar_qw4_user_id_to_cartridge_hash("a\0b", 3u) == 0ULL &&
+                   scar_qw4_user_id_to_cartridge_hash(long_uid, SCAR_QW4_USER_ID_MAX_BYTES + 1u) == 0ULL,
+                   "Gate 55i: scar_qw4_user_id_to_cartridge_hash determinism & bounds");
+
+        /* 55i-2: Strict XOR wipe & remember JSON parsers */
+        ScarQw4UscarWipeRequest wreq;
+        uint64_t wh = 0ULL;
+        const char* w_u = "{\"user\":\"alice@corp.io\"}";
+        const char* w_s = "{\"scope\":\"auto_rrr\"}";
+        const char* w_both = "{\"user\":\"alice\",\"cartridge_hash\":\"0x1234\"}";
+        const char* w_bad_s = "{\"scope\":\"all\"}";
+        CHECK_TRUE(scar_qw4_parse_uscar_wipe_request_json_ex((const uint8_t*)w_u, strlen(w_u), &wreq, NULL, 0u) == 0 &&
+                   wreq.kind == SCAR_QW4_WIPE_TARGET_HASH && wreq.cartridge_hash == h_alice1 &&
+                   scar_qw4_parse_uscar_wipe_request_json((const uint8_t*)w_u, strlen(w_u), &wh, NULL, 0u) == 0 &&
+                   wh == h_alice1 &&
+                   scar_qw4_parse_uscar_wipe_request_json_ex((const uint8_t*)w_s, strlen(w_s), &wreq, NULL, 0u) == 0 &&
+                   wreq.kind == SCAR_QW4_WIPE_TARGET_AUTO_RRR &&
+                   scar_qw4_parse_uscar_wipe_request_json((const uint8_t*)w_s, strlen(w_s), &wh, NULL, 0u) != 0 &&
+                   scar_qw4_parse_uscar_wipe_request_json_ex((const uint8_t*)w_both, strlen(w_both), &wreq, NULL, 0u) != 0 &&
+                   scar_qw4_parse_uscar_wipe_request_json_ex((const uint8_t*)w_bad_s, strlen(w_bad_s), &wreq, NULL, 0u) != 0,
+                   "Gate 55i: wipe request XOR (cartridge_hash | user | scope:auto_rrr)");
+
+        ScarQw4UscarRememberRequest rreq;
+        const char* r_u    = "{\"user\":\"alice@corp.io\",\"text\":\"Project Vega\"}";
+        const char* r_both = "{\"user\":\"alice\",\"cartridge_hash\":\"0x1234\",\"text\":\"x\"}";
+        const char* r_none = "{\"text\":\"x\"}";
+        CHECK_TRUE(scar_qw4_parse_uscar_remember_request_json((const uint8_t*)r_u, strlen(r_u), &rreq, NULL, 0u) == 0 &&
+                   rreq.cartridge_hash == h_alice1 && strcmp(rreq.text, "Project Vega") == 0,
+                   "Gate 55i: remember request with 'user' resolves deterministic hash");
+        scar_qw4_uscar_remember_request_free(&rreq);
+        CHECK_TRUE(scar_qw4_parse_uscar_remember_request_json((const uint8_t*)r_both, strlen(r_both), &rreq, NULL, 0u) != 0 &&
+                   scar_qw4_parse_uscar_remember_request_json((const uint8_t*)r_none, strlen(r_none), &rreq, NULL, 0u) != 0,
+                   "Gate 55i: remember request rejects both/neither user+cartridge_hash");
+
+        /* 55i-3: scar_qw4_ensure_secure_state_dir (creates 0700 dir, rejects symlink fail-closed) */
+        {
+            char d_ok[256], d_sym[256];
+            CHECK_TRUE(scar_fmt_tmp_path(d_ok, sizeof(d_ok), "g55i_sdir_%lu", (unsigned long)getpid()) == 0 &&
+                       scar_fmt_tmp_path(d_sym, sizeof(d_sym), "g55i_ssym_%lu", (unsigned long)getpid()) == 0,
+                       "Gate 55i: fmt temp state dir paths");
+            (void)unlink(d_sym);
+            (void)rmdir(d_ok);
+            int dfd = -1;
+            CHECK_TRUE(scar_qw4_ensure_secure_state_dir(d_ok, &dfd) == 0 && dfd >= 0,
+                       "Gate 55i: ensure_secure_state_dir creates dir and returns verified fd");
+            close(dfd);
+            CHECK_TRUE(symlink(d_ok, d_sym) == 0 &&
+                       scar_qw4_ensure_secure_state_dir(d_sym, NULL) != 0,
+                       "Gate 55i: ensure_secure_state_dir rejects symlinked directory fail-closed");
+            {
+                char d_sym_slash[520];
+                (void)snprintf(d_sym_slash, sizeof(d_sym_slash), "%s/", d_sym);
+                CHECK_TRUE(scar_qw4_ensure_secure_state_dir(d_sym_slash, NULL) != 0,
+                           "Gate 55i: ensure_secure_state_dir rejects trailing-slash symlinked directory");
+            }
+            (void)unlink(d_sym);
+            (void)rmdir(d_ok);
+        }
+
+        /* 55i-4: Chat request response_format + user + cross-validation fail-closed */
+        {
+            ScarQw4ChatRequest creq;
+            const char* j_ok =
+                "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],"
+                "\"user\":\"alice@corp.io\",\"enable_thinking\":false,"
+                "\"response_format\":{\"type\":\"json_schema\",\"json_schema\":{"
+                "\"name\":\"res\",\"strict\":true,\"schema\":{\"type\":\"object\","
+                "\"properties\":{\"ok\":{\"type\":\"boolean\"},\"n\":{\"type\":\"integer\"},"
+                "\"tag\":{\"enum\":[\"a\",\"ab\",1,10]}},"
+                "\"required\":[\"ok\",\"n\"],\"additionalProperties\":false}}}}";
+            const char* j_bad_u =
+                "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"user\":\"\"}";
+            CHECK_TRUE(scar_qw4_parse_chat_request_json((const uint8_t*)j_bad_u, strlen(j_bad_u), 64u, &creq, NULL, 0u) != 0,
+                       "Gate 55i: chat request rejects empty 'user'");
+            CHECK_TRUE(scar_qw4_parse_chat_request_json((const uint8_t*)j_ok, strlen(j_ok), 64u, &creq, NULL, 0u) == 0 &&
+                       creq.response_format_mode == SCAR_QW4_RESP_FMT_JSON_SCHEMA &&
+                       creq.response_format_strict == 1 &&
+                       scar_qw4_chat_request_needs_grammar(&creq) == 1,
+                       "Gate 55i: parse response_format json_schema + validated user");
+
+            /* Synthetic BPE: 0..255 raw bytes + specials 256..263 + multi-byte tokens 264..267 */
+            const uint32_t V = 268u;
+            static const char* const kSp[12] = {
+                "<|im_start|>", "<|im_end|>", "<|endoftext|>", "<think>",
+                "</think>", "<tool_call>", "</tool_call>", "<tool_response>",
+                "\": ", "\", ", "\"ok\"", "</think>\n\n{"
+            };
+            uint32_t offs[269];
+            uint8_t  strs[1024];
+            uint32_t cur = 0u;
+            for (uint32_t i = 0u; i < V; ++i) {
+                offs[i] = cur;
+                if (i < 256u) {
+                    strs[cur++] = (uint8_t)i;
+                } else {
+                    const char* sp = kSp[i - 256u];
+                    uint32_t sl = (uint32_t)strlen(sp);
+                    memcpy(strs + cur, sp, sl);
+                    cur += sl;
+                }
+            }
+            offs[V] = cur;
+            size_t bsz = scar_bpe_pack_to_buf(V, 0u, 256u, 257u, offs, strs, cur, NULL, NULL, 0u);
+            uint8_t* bbuf = (uint8_t*)malloc(bsz);
+            ScarBpeView bpe;
+            CHECK_TRUE(bbuf != NULL &&
+                       scar_bpe_pack_to_buf(V, 0u, 256u, 257u, offs, strs, cur, NULL, bbuf, bsz) == bsz &&
+                       scar_bpe_view_bind(bbuf, bsz, 1, &bpe) == 0,
+                       "Gate 55i: build synthetic BPE for Grammar PDA");
+
+            ScarQw4GrammarSampler* gs = scar_qw4_grammar_create_for_request(
+                &creq, V, 16.0f, 0.0f, 0.0f, 0.0f, 0, NULL, 0u);
+            CHECK_TRUE(gs != NULL, "Gate 55i: compile strict json_schema PDA");
+
+            /* Adversarial logits: peak on forbidden prose 'H', control 0x01, invalid UTF-8 0xC0, <|im_end|>,
+             * while valid JSON sequence {"ok": true, "n": 42, "tag": 10} has lower finite logits! */
+            float logits[268];
+            const char* target_seq = "{\"ok\":true,\"n\":42,\"tag\":10}";
+            char out_json[128];
+            size_t out_len = 0u;
+            for (size_t step = 0u; step < strlen(target_seq) + 1u; ++step) {
+                for (uint32_t t = 0u; t < V; ++t) logits[t] = -10.0f;
+                /* Adversarial high-logit distractors */
+                logits[(uint32_t)'H']   = 50.0f;
+                logits[1u]              = 50.0f;  /* control byte */
+                logits[0xC0u]           = 50.0f;  /* illegal UTF-8 lead */
+                logits[256u]            = 50.0f;  /* <|im_start|> */
+                logits[259u]            = 50.0f;  /* <think> (banned when enable_thinking=0!) */
+                logits[257u]            = (step == strlen(target_seq)) ? 5.0f : 40.0f; /* <|im_end|> premature! */
+                if (step < strlen(target_seq)) {
+                    logits[(uint8_t)target_seq[step]] = 5.0f;
+                }
+                ScarQw4StepMetrics m;
+                memset(&m, 0, sizeof(m));
+                m.chosen_token = (uint32_t)'H';
+                m.support_size = 1u;
+                m.max_prob     = 1.0f;
+                m.step_idx     = (uint64_t)step;
+                CHECK_TRUE(scar_qw4_grammar_select_token_tsallis15(gs, &bpe, logits, V, &m) == 0 &&
+                           m.is_vacuum == 0u,
+                           "Gate 55i: grammar_select_token_tsallis15 succeeds");
+                if (step == strlen(target_seq)) {
+                    CHECK_TRUE(m.chosen_token == 257u, "Gate 55i: <|im_end|> accepted ONLY after root JSON closes");
+                } else {
+                    CHECK_TRUE(m.chosen_token == (uint8_t)target_seq[step] &&
+                               scar_qw4_grammar_accept_committed_token(gs, &bpe, m.chosen_token) == 0,
+                               "Gate 55i: strict schema step forces valid RFC-8259 token & rejects distractors");
+                    out_json[out_len++] = (char)m.chosen_token;
+                }
+            }
+            out_json[out_len] = '\0';
+            CHECK_TRUE(strcmp(out_json, target_seq) == 0, "Gate 55i: generated strict JSON exact match");
+
+            /* Law-9 Vacuum precedence: unconstrained is_vacuum=1 MUST NEVER be overridden! */
+            {
+                ScarQw4StepMetrics mv;
+                memset(&mv, 0, sizeof(mv));
+                mv.chosen_token = SCAR_QW4_VACUUM_TOKEN_SENTINEL;
+                mv.is_vacuum    = 1u;
+                CHECK_TRUE(scar_qw4_grammar_select_token_tsallis15(gs, &bpe, logits, V, &mv) == 0 &&
+                           mv.is_vacuum == 1u && mv.chosen_token == SCAR_QW4_VACUUM_TOKEN_SENTINEL,
+                           "Gate 55i: Law-9 unconstrained vacuum precedence preserved");
+            }
+
+            /* All-NaN logits -> fail-closed 0xFFFFFFFFu vacuum (never invalid syntax!) */
+            {
+                float nan_l[268];
+                for (uint32_t t = 0u; t < V; ++t) nan_l[t] = (float)NAN;
+                ScarQw4StepMetrics mn;
+                memset(&mn, 0, sizeof(mn));
+                mn.chosen_token = 0u;
+                mn.support_size = 2u;
+                CHECK_TRUE(scar_qw4_grammar_select_token_tsallis15(gs, &bpe, nan_l, V, &mn) == 0 &&
+                           mn.is_vacuum == 1u && mn.chosen_token == SCAR_QW4_VACUUM_TOKEN_SENTINEL,
+                           "Gate 55i: all-NaN logits emit 0xFFFFFFFFu vacuum fail-closed");
+            }
+            scar_qw4_grammar_destroy(gs);
+            scar_qw4_chat_request_free(&creq);
+
+            /* 55i-5: FP32 absorption stress (|z|=1e8f) + Wave 1A raw T=1.0 Top-8 vacuum gate under inv_temp=16 + non-IIA */
+            {
+                ScarQw4ChatRequest r_obj;
+                const char* j_obj =
+                    "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],"
+                    "\"enable_thinking\":false,\"response_format\":{\"type\":\"json_object\"}}";
+                CHECK_TRUE(scar_qw4_parse_chat_request_json((const uint8_t*)j_obj, strlen(j_obj), 32u, &r_obj, NULL, 0u) == 0,
+                           "Gate 55i: parse json_object request");
+                ScarQw4GrammarSampler* g_abs = scar_qw4_grammar_create_for_request(
+                    &r_obj, V, 1.0f, 0.0f, 0.0f, 0.0f, 0, NULL, 0u);
+                CHECK_TRUE(g_abs != NULL, "Gate 55i: create json_object PDA");
+                float l_huge[268];
+                for (uint32_t t = 0u; t < V; ++t) l_huge[t] = -1.0e8f;
+                l_huge[(uint32_t)'{'] = 1.0e8f;
+                ScarQw4StepMetrics mh;
+                memset(&mh, 0, sizeof(mh));
+                mh.chosen_token = (uint32_t)'A';
+                mh.support_size = 2u;
+                CHECK_TRUE(scar_qw4_grammar_select_token_tsallis15(g_abs, &bpe, l_huge, V, &mh) == 0 &&
+                           mh.is_vacuum == 0u && mh.chosen_token == (uint32_t)'{',
+                           "Gate 55i: FP64 shifted window immune to |z|=1e8f FP32 absorption");
+                scar_qw4_grammar_destroy(g_abs);
+
+                /* Wave 1A raw T=1.0 vacuum gate under inv_temp=16.0f & vacuum_kappa=0.6f on flat admissible logits */
+                ScarQw4GrammarSampler* g_vac = scar_qw4_grammar_create_for_request(
+                    &r_obj, V, 16.0f, 0.0f, 0.6f, 0.0f, 0, NULL, 0u);
+                CHECK_TRUE(g_vac != NULL, "Gate 55i: create vacuum json_object PDA");
+                CHECK_TRUE(scar_qw4_grammar_accept_committed_token(g_vac, &bpe, (uint32_t)'{') == 0 &&
+                           scar_qw4_grammar_accept_committed_token(g_vac, &bpe, (uint32_t)'"') == 0,
+                           "Gate 55i: advance into JSON key string");
+                float l_flat[268];
+                for (uint32_t t = 0u; t < V; ++t) l_flat[t] = 0.0f;
+                l_flat[(uint32_t)'a'] = 0.05f;
+                l_flat[(uint32_t)'b'] = 0.04f;
+                l_flat[(uint32_t)'c'] = 0.03f;
+                l_flat[(uint32_t)'d'] = 0.02f;
+                ScarQw4StepMetrics mfv;
+                memset(&mfv, 0, sizeof(mfv));
+                mfv.chosen_token = (uint32_t)'a';
+                mfv.support_size = 2u; /* >1 so exact constrained check runs */
+                CHECK_TRUE(scar_qw4_grammar_select_token_tsallis15(g_vac, &bpe, l_flat, V, &mfv) == 0 &&
+                           mfv.is_vacuum == 1u && mfv.chosen_token == SCAR_QW4_VACUUM_TOKEN_SENTINEL,
+                           "Gate 55i: Wave 1A raw T=1.0 vacuum gate fires under inv_temp=16 on flat admissible set");
+                scar_qw4_grammar_destroy(g_vac);
+                scar_qw4_chat_request_free(&r_obj);
+            }
+
+            /* 55i-6: tool_choice: named Qwen4 native XML <tool_call> with enable_thinking=1 + output parser parity */
+            {
+                ScarQw4ChatRequest r_tc;
+                const char* j_tc =
+                    "{\"messages\":[{\"role\":\"user\",\"content\":\"calc\"}],"
+                    "\"enable_thinking\":true,"
+                    "\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"calc\","
+                    "\"parameters\":{\"type\":\"object\",\"properties\":{\"x\":{\"type\":\"integer\"}},"
+                    "\"required\":[\"x\"],\"additionalProperties\":false}}}],"
+                    "\"tool_choice\":{\"type\":\"function\",\"function\":{\"name\":\"calc\"}}}";
+                CHECK_TRUE(scar_qw4_parse_chat_request_json((const uint8_t*)j_tc, strlen(j_tc), 64u, &r_tc, NULL, 0u) == 0 &&
+                           scar_qw4_chat_request_needs_grammar(&r_tc) == 1,
+                           "Gate 55i: parse tool_choice named request");
+                ScarQw4GrammarSampler* g_tc = scar_qw4_grammar_create_for_request(
+                    &r_tc, V, 16.0f, 0.0f, 0.0f, 0.0f, 0, NULL, 0u);
+                CHECK_TRUE(g_tc != NULL, "Gate 55i: compile Qwen4 XML <tool_call> PDA");
+                const char* xml_seq = "<think>ok</think>\n<tool_call>\n<function=calc>\n<parameter=x>\n42\n</parameter>\n</function>\n</tool_call>";
+                for (size_t i = 0u; i < strlen(xml_seq); ++i) {
+                    CHECK_TRUE(scar_qw4_grammar_accept_committed_token(g_tc, &bpe, (uint8_t)xml_seq[i]) == 0,
+                               "Gate 55i: XML <tool_call> PDA accepts valid think + native Qwen4 XML");
+                }
+                CHECK_TRUE(scar_qw4_grammar_accept_committed_token(g_tc, &bpe, 257u) == 0,
+                           "Gate 55i: XML <tool_call> PDA accepts <|im_end|> after </tool_call>");
+                ScarQw4ParsedOutput po;
+                CHECK_TRUE(scar_qw4_parse_assistant_output_opts(xml_seq, strlen(xml_seq), r_tc.tools_raw_json, 1, &po) == 0 &&
+                           po.num_tool_calls == 1u && strcmp(po.tool_calls[0].name, "calc") == 0 &&
+                           strstr(po.tool_calls[0].arguments_json, "\"x\":42") != NULL,
+                           "Gate 55i: XML <tool_call> output round-trips cleanly through parse_assistant_output_opts");
+                scar_qw4_parsed_output_free(&po);
+                scar_qw4_grammar_destroy(g_tc);
+                scar_qw4_chat_request_free(&r_tc);
+            }
+
+            /* 55i-7: Fail-closed invalid/conflicting response_format & unsupported schema keywords */
+            {
+                ScarQw4ChatRequest bad;
+                const char* c1 = "{\"messages\":[{\"role\":\"user\",\"content\":\"x\"}],\"response_format\":{\"type\":\"json_object\"},\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"f\"}}],\"tool_choice\":\"required\"}";
+                const char* c2 = "{\"messages\":[{\"role\":\"user\",\"content\":\"x\"}],\"response_format\":{\"type\":\"json_schema\",\"json_schema\":{\"name\":\"s\",\"strict\":true,\"schema\":{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"integer\"}}}}}}";
+                const char* c3 = "{\"messages\":[{\"role\":\"user\",\"content\":\"x\"}],\"response_format\":{\"type\":\"json_schema\",\"json_schema\":{\"name\":\"s\",\"schema\":{\"$ref\":\"#/defs/a\"}}}}";
+                CHECK_TRUE(scar_qw4_parse_chat_request_json((const uint8_t*)c1, strlen(c1), 32u, &bad, NULL, 0u) != 0,
+                           "Gate 55i: rejects json_object + tool_choice:required conflict");
+                CHECK_TRUE(scar_qw4_parse_chat_request_json((const uint8_t*)c2, strlen(c2), 32u, &bad, NULL, 0u) == 0 &&
+                           scar_qw4_grammar_create_for_request(&bad, V, 1.0f, 0.0f, 0.0f, 0.0f, 0, NULL, 0u) == NULL,
+                           "Gate 55i: strict json_schema missing additionalProperties:false rejected");
+                scar_qw4_chat_request_free(&bad);
+                CHECK_TRUE(scar_qw4_parse_chat_request_json((const uint8_t*)c3, strlen(c3), 32u, &bad, NULL, 0u) == 0 &&
+                           scar_qw4_grammar_create_for_request(&bad, V, 1.0f, 0.0f, 0.0f, 0.0f, 0, NULL, 0u) == NULL,
+                           "Gate 55i: unsupported $ref schema keyword rejected fail-closed");
+                scar_qw4_chat_request_free(&bad);
+            }
+
+            /* 55i-8: Post-review hardening — FP64 shifted auto_cap_gain at |z|=2^24, Stage-2 Wave-1A repulsion vacuum,
+             * XML anti-smuggling in QW4_XP_PARAM_JSON, XML string enum + nullable string + zero-arg {} + ':' param +
+             * duplicate declared property reject + depth-16 clean close */
+            {
+                /* 8a: FP64 shifted auto_cap_gain at |z|=2^24 (zero FP32 absorption!) */
+                ScarQw4ChatRequest r_cg;
+                const char* j_cg =
+                    "{\"messages\":[{\"role\":\"user\",\"content\":\"x\"}],\"enable_thinking\":false,"
+                    "\"response_format\":{\"type\":\"json_object\"}}";
+                CHECK_TRUE(scar_qw4_parse_chat_request_json((const uint8_t*)j_cg, strlen(j_cg), 32u, &r_cg, NULL, 0u) == 0,
+                           "Gate 55i-8a: parse json_object");
+                ScarQw4GrammarSampler* g_cg = scar_qw4_grammar_create_for_request(
+                    &r_cg, V, 1.0f, 2.0f, 0.0f, 0.0f, 0, NULL, 0u);
+                CHECK_TRUE(g_cg != NULL && scar_qw4_grammar_accept_committed_token(g_cg, &bpe, (uint32_t)'{') == 0,
+                           "Gate 55i-8a: enter json_object");
+                for (uint32_t t = 0u; t < V; ++t) logits[t] = -1000.0f;
+                logits[(uint32_t)'}'] = 16777216.0f;
+                logits[(uint32_t)'"'] = 16777215.0f;
+                ScarQw4StepMetrics mcg;
+                memset(&mcg, 0, sizeof(mcg));
+                mcg.chosen_token = (uint32_t)'}';
+                mcg.support_size = 2u;
+                CHECK_TRUE(scar_qw4_grammar_select_token_tsallis15(g_cg, &bpe, logits, V, &mcg) == 0 &&
+                           mcg.is_vacuum == 0u && mcg.support_size == 2u,
+                           "Gate 55i-8a: FP64 shifted auto_cap_gain preserves exact support_size==2 at |z|=2^24");
+                scar_qw4_grammar_destroy(g_cg);
+
+                /* 8b: Stage 2 fast-accept MUST NOT bypass Wave 1A raw T=1.0 Top-8 vacuum under repulsion! */
+                ScarQw4GrammarSampler* g_rep = scar_qw4_grammar_create_for_request(
+                    &r_cg, V, 16.0f, 0.0f, 0.6f, 2.0f, 0, NULL, 0u);
+                CHECK_TRUE(g_rep != NULL &&
+                           scar_qw4_grammar_accept_committed_token(g_rep, &bpe, (uint32_t)'{') == 0 &&
+                           scar_qw4_grammar_accept_committed_token(g_rep, &bpe, (uint32_t)'"') == 0,
+                           "Gate 55i-8b: enter JSON key string");
+                scar_qw4_grammar_push_recent(g_rep, 1u); /* non-admissible control byte 0x01 repulsed */
+                for (uint32_t t = 0u; t < V; ++t) logits[t] = -100.0f;
+                logits[1u] = 10.0f; /* non-admissible raw peak (demoted by repulsion) */
+                logits[(uint32_t)'a'] = 9.0f;
+                for (uint32_t k = 0u; k < 7u; ++k) logits[(uint32_t)('b' + k)] = 8.85f;
+                ScarQw4StepMetrics mrep;
+                memset(&mrep, 0, sizeof(mrep));
+                mrep.chosen_token = (uint32_t)'a';
+                mrep.support_size = 1u; /* Unconstrained had supp==1 after repulsing 0x01 */
+                mrep.max_prob     = 1.0f;
+                CHECK_TRUE(scar_qw4_grammar_select_token_tsallis15(g_rep, &bpe, logits, V, &mrep) == 0 &&
+                           mrep.is_vacuum == 1u && mrep.chosen_token == SCAR_QW4_VACUUM_TOKEN_SENTINEL,
+                           "Gate 55i-8b: Stage-2 repulsion guard fires Wave-1A raw T=1.0 vacuum on uncertain A_t");
+                scar_qw4_grammar_destroy(g_rep);
+
+                /* 8c: Depth-16 object closes cleanly with '}' without dead-ending on '"' */
+                ScarQw4GrammarSampler* g_d16 = scar_qw4_grammar_create_for_request(
+                    &r_cg, V, 16.0f, 0.0f, 0.0f, 0.0f, 0, NULL, 0u);
+                CHECK_TRUE(g_d16 != NULL, "Gate 55i-8c: create json_object for depth-16 test");
+                for (int d = 0; d < 15; ++d) {
+                    const char* seg = "{\"a\":";
+                    for (size_t k = 0u; k < strlen(seg); ++k) {
+                        CHECK_TRUE(scar_qw4_grammar_accept_committed_token(g_d16, &bpe, (uint8_t)seg[k]) == 0,
+                                   "Gate 55i-8c: descend to depth 15");
+                    }
+                }
+                CHECK_TRUE(scar_qw4_grammar_accept_committed_token(g_d16, &bpe, (uint32_t)'{') == 0 &&
+                           scar_qw4_grammar_accept_committed_token(g_d16, &bpe, (uint32_t)'"') != 0 &&
+                           scar_qw4_grammar_accept_committed_token(g_d16, &bpe, (uint32_t)'}') == 0,
+                           "Gate 55i-8c: depth-16 object rejects '\"' (no ':' dead-end) and closes cleanly with '}'");
+                scar_qw4_grammar_destroy(g_d16);
+                scar_qw4_chat_request_free(&r_cg);
+
+                /* 8d: Duplicate declared property rejected when additionalProperties:true */
+                ScarQw4ChatRequest r_dup;
+                const char* j_dup =
+                    "{\"messages\":[{\"role\":\"user\",\"content\":\"x\"}],\"enable_thinking\":false,"
+                    "\"response_format\":{\"type\":\"json_schema\",\"json_schema\":{\"name\":\"d\","
+                    "\"schema\":{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"integer\"}},"
+                    "\"required\":[\"a\"],\"additionalProperties\":true}}}}";
+                CHECK_TRUE(scar_qw4_parse_chat_request_json((const uint8_t*)j_dup, strlen(j_dup), 32u, &r_dup, NULL, 0u) == 0,
+                           "Gate 55i-8d: parse open-add schema");
+                ScarQw4GrammarSampler* g_dup = scar_qw4_grammar_create_for_request(
+                    &r_dup, V, 16.0f, 0.0f, 0.0f, 0.0f, 0, NULL, 0u);
+                CHECK_TRUE(g_dup != NULL, "Gate 55i-8d: compile open-add schema");
+                const char* dup_prefix = "{\"a\":1,\"a";
+                for (size_t k = 0u; k < strlen(dup_prefix); ++k) {
+                    CHECK_TRUE(scar_qw4_grammar_accept_committed_token(g_dup, &bpe, (uint8_t)dup_prefix[k]) == 0,
+                               "Gate 55i-8d: accept prefix before duplicate closing quote");
+                }
+                CHECK_TRUE(scar_qw4_grammar_accept_committed_token(g_dup, &bpe, (uint32_t)'"') != 0,
+                           "Gate 55i-8d: reject duplicate declared key \"a\" even when additionalProperties:true");
+                scar_qw4_grammar_destroy(g_dup);
+                scar_qw4_chat_request_free(&r_dup);
+
+                /* 8e: XML anti-smuggling in QW4_XP_PARAM_JSON, unquoted string enum, ["string","null"],
+                 * non-alnum XML ident "foo:bar", and zero-arg "parameters": {} */
+                ScarQw4ChatRequest r_x;
+                const char* j_x =
+                    "{\"messages\":[{\"role\":\"user\",\"content\":\"run\"}],\"enable_thinking\":false,"
+                    "\"tools\":["
+                    "{\"type\":\"function\",\"function\":{\"name\":\"get_time\",\"parameters\":{}}},"
+                    "{\"type\":\"function\",\"function\":{\"name\":\"wx\",\"parameters\":{\"type\":\"object\","
+                    "\"properties\":{\"unit\":{\"type\":\"string\",\"enum\":[\"celsius\",\"fahrenheit\"]},"
+                    "\"q\":{\"type\":[\"string\",\"null\"]},"
+                    "\"foo:bar\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}}},"
+                    "\"required\":[\"unit\",\"q\",\"foo:bar\"]}}}],"
+                    "\"tool_choice\":\"required\"}";
+                CHECK_TRUE(scar_qw4_parse_chat_request_json((const uint8_t*)j_x, strlen(j_x), 64u, &r_x, NULL, 0u) == 0,
+                           "Gate 55i-8e: parse rich XML tools request");
+                ScarQw4GrammarSampler* g_x = scar_qw4_grammar_create_for_request(
+                    &r_x, V, 16.0f, 0.0f, 0.0f, 0.0f, 0, NULL, 0u);
+                CHECK_TRUE(g_x != NULL, "Gate 55i-8e: compile zero-arg {} + string enum + nullable string + foo:bar");
+                const char* x_good =
+                    "<tool_call>\n<function=wx>\n<parameter=unit>\ncelsius\n</parameter>\n"
+                    "<parameter=q>\nnull\n</parameter>\n<parameter=foo:bar>\n[\"ok\"]\n</parameter>\n"
+                    "</function>\n</tool_call>";
+                for (size_t k = 0u; k < strlen(x_good); ++k) {
+                    CHECK_TRUE(scar_qw4_grammar_accept_committed_token(g_x, &bpe, (uint8_t)x_good[k]) == 0,
+                               "Gate 55i-8e: accept unquoted enum + null + foo:bar array");
+                }
+                CHECK_TRUE(scar_qw4_grammar_accept_committed_token(g_x, &bpe, 257u) == 0,
+                           "Gate 55i-8e: accept <|im_end|>");
+                ScarQw4ParsedOutput pox;
+                CHECK_TRUE(scar_qw4_parse_assistant_output_opts(x_good, strlen(x_good), r_x.tools_raw_json, 1, &pox) == 0 &&
+                           pox.num_tool_calls == 1u &&
+                           strstr(pox.tool_calls[0].arguments_json, "\"unit\":\"celsius\"") != NULL &&
+                           strstr(pox.tool_calls[0].arguments_json, "\"q\":null") != NULL &&
+                           strstr(pox.tool_calls[0].arguments_json, "\"foo:bar\":[\"ok\"]") != NULL,
+                           "Gate 55i-8e: XML enum/nullable/array round-trips with zero double-quoting");
+                scar_qw4_parsed_output_free(&pox);
+                scar_qw4_grammar_destroy(g_x);
+
+                /* Smuggling attempt inside QW4_XP_PARAM_JSON MUST be blocked on '>' of </parameter> */
+                ScarQw4GrammarSampler* g_smug = scar_qw4_grammar_create_for_request(
+                    &r_x, V, 16.0f, 0.0f, 0.0f, 0.0f, 0, NULL, 0u);
+                CHECK_TRUE(g_smug != NULL, "Gate 55i-8e: create smuggling probe PDA");
+                const char* smug_pre = "<tool_call><function=wx><parameter=foo:bar>[\"</parameter";
+                for (size_t k = 0u; k < strlen(smug_pre); ++k) {
+                    CHECK_TRUE(scar_qw4_grammar_accept_committed_token(g_smug, &bpe, (uint8_t)smug_pre[k]) == 0,
+                               "Gate 55i-8e: smuggling prefix accepted up to '>'");
+                }
+                CHECK_TRUE(scar_qw4_grammar_accept_committed_token(g_smug, &bpe, (uint32_t)'>') != 0,
+                           "Gate 55i-8e: XML </parameter> smuggling inside QW4_XP_PARAM_JSON blocked!");
+                scar_qw4_grammar_destroy(g_smug);
+                scar_qw4_chat_request_free(&r_x);
+
+                /* 8f (R2-3): Canonical RFC-8259 key-escape bijection when allow_add == 1 && nd->count > 0:
+                 * reject \/, \u0061, extra_\u0061, \u000a, \u001F, \u00e9; accept declared "k\u0001" & "a/b" */
+                ScarQw4ChatRequest r_esc;
+                const char* j_esc =
+                    "{\"messages\":[{\"role\":\"user\",\"content\":\"x\"}],\"enable_thinking\":false,"
+                    "\"response_format\":{\"type\":\"json_schema\",\"json_schema\":{\"name\":\"esc\","
+                    "\"schema\":{\"type\":\"object\",\"properties\":{"
+                    "\"a/b\":{\"type\":\"integer\"},\"k\\u0001\":{\"type\":\"integer\"},"
+                    "\"extra_a\":{\"type\":\"integer\"}},"
+                    "\"required\":[\"a/b\",\"k\\u0001\"],\"additionalProperties\":true}}}}";
+                CHECK_TRUE(scar_qw4_parse_chat_request_json((const uint8_t*)j_esc, strlen(j_esc), 32u, &r_esc, NULL, 0u) == 0,
+                           "Gate 55i-8f: parse canonical key-escape schema");
+                static const char* const kBadKeys[7] = {
+                    "{\"a\\/",
+                    "{\"\\u006",
+                    "{\"extra_\\u006",
+                    "{\"k\\u000a",
+                    "{\"k\\u001F",
+                    "{\"\\u00e",
+                    "{\"k\\u0001\":1,\"k\\u0001\""
+                };
+                for (size_t bi = 0u; bi < 7u; ++bi) {
+                    ScarQw4GrammarSampler* g_bk = scar_qw4_grammar_create_for_request(
+                        &r_esc, V, 16.0f, 0.0f, 0.0f, 0.0f, 0, NULL, 0u);
+                    CHECK_TRUE(g_bk != NULL, "Gate 55i-8f: create canonical key-escape probe PDA");
+                    const char* bk = kBadKeys[bi];
+                    const size_t bl = strlen(bk);
+                    for (size_t k = 0u; k + 1u < bl; ++k) {
+                        CHECK_TRUE(scar_qw4_grammar_accept_committed_token(g_bk, &bpe, (uint8_t)bk[k]) == 0,
+                                   "Gate 55i-8f: accept prefix before non-canonical key escape byte");
+                    }
+                    CHECK_TRUE(scar_qw4_grammar_accept_committed_token(g_bk, &bpe, (uint8_t)bk[bl - 1u]) != 0,
+                               "Gate 55i-8f: reject non-canonical key escape aliasing byte");
+                    scar_qw4_grammar_destroy(g_bk);
+                }
+                ScarQw4GrammarSampler* g_ok_esc = scar_qw4_grammar_create_for_request(
+                    &r_esc, V, 16.0f, 0.0f, 0.0f, 0.0f, 0, NULL, 0u);
+                CHECK_TRUE(g_ok_esc != NULL, "Gate 55i-8f: create valid canonical key-escape PDA");
+                const char* ok_esc_json = "{\"a/b\":1,\"k\\u0001\":2,\"z\\u001f\":\"ok\"}";
+                for (size_t k = 0u; k < strlen(ok_esc_json); ++k) {
+                    CHECK_TRUE(scar_qw4_grammar_accept_committed_token(g_ok_esc, &bpe, (uint8_t)ok_esc_json[k]) == 0,
+                               "Gate 55i-8f: accept declared \"a/b\", declared \"k\\u0001\", and additional \"z\\u001f\"");
+                }
+                CHECK_TRUE(scar_qw4_grammar_accept_committed_token(g_ok_esc, &bpe, 257u) == 0,
+                           "Gate 55i-8f: accept <|im_end|> after canonical key-escape object");
+                scar_qw4_grammar_destroy(g_ok_esc);
+                scar_qw4_chat_request_free(&r_esc);
+
+                /* 8g (R2-4): XML tool enum/const compile fail-closed (\r, mixed string+prim, ["null",null],
+                 * conflicting explicit type) + untyped enum/const runtime string/null preservation */
+                static const char* const kBadXmlSchemas[8] = {
+                    "{\"type\":\"string\",\"enum\":[\"\\rfoo\"]}",
+                    "{\"type\":\"string\",\"enum\":[\"foo\\r\"]}",
+                    "{\"enum\":[\"123\",456]}",
+                    "{\"enum\":[\"null\",null]}",
+                    "{\"type\":[\"string\",\"null\"],\"enum\":[\"a\",\"null\"]}",
+                    "{\"type\":[\"string\",\"null\"],\"const\":\"null\"}",
+                    "{\"type\":\"integer\",\"enum\":[\"123\"]}",
+                    "{\"type\":\"string\",\"enum\":[123]}"
+                };
+                for (size_t si = 0u; si < 8u; ++si) {
+                    char jb[512];
+                    int jbl = snprintf(
+                        jb, sizeof(jb),
+                        "{\"messages\":[{\"role\":\"user\",\"content\":\"x\"}],\"enable_thinking\":false,"
+                        "\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"fx\",\"parameters\":"
+                        "{\"type\":\"object\",\"properties\":{\"p\":%s}}}}],\"tool_choice\":\"required\"}",
+                        kBadXmlSchemas[si]);
+                    ScarQw4ChatRequest r_bx;
+                    CHECK_TRUE(jbl > 0 && (size_t)jbl < sizeof(jb) &&
+                               scar_qw4_parse_chat_request_json((const uint8_t*)jb, (size_t)jbl, 16u, &r_bx, NULL, 0u) == 0,
+                               "Gate 55i-8g: parse bad XML enum request");
+                    ScarQw4GrammarSampler* g_bx = scar_qw4_grammar_create_for_request(
+                        &r_bx, V, 16.0f, 0.0f, 0.0f, 0.0f, 0, NULL, 0u);
+                    CHECK_TRUE(g_bx == NULL, "Gate 55i-8g: reject invalid XML tool enum/type combination fail-closed");
+                    scar_qw4_chat_request_free(&r_bx);
+                }
+
+                ScarQw4ChatRequest r_ux;
+                const char* j_ux =
+                    "{\"messages\":[{\"role\":\"user\",\"content\":\"run\"}],\"enable_thinking\":false,"
+                    "\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"fx\",\"parameters\":{\"type\":\"object\","
+                    "\"properties\":{"
+                    "\"e1\":{\"enum\":[\"123\",\"true\"]},"
+                    "\"e2\":{\"enum\":[\"123\",\"true\"]},"
+                    "\"n1\":{\"enum\":[\"123\",null]},"
+                    "\"n2\":{\"enum\":[\"123\",null]},"
+                    "\"c1\":{\"const\":\"123\"}},"
+                    "\"required\":[\"e1\",\"e2\",\"n1\",\"n2\",\"c1\"]}}}],"
+                    "\"tool_choice\":\"required\"}";
+                CHECK_TRUE(scar_qw4_parse_chat_request_json((const uint8_t*)j_ux, strlen(j_ux), 64u, &r_ux, NULL, 0u) == 0,
+                           "Gate 55i-8g: parse untyped XML enum/const request");
+                ScarQw4GrammarSampler* g_ux = scar_qw4_grammar_create_for_request(
+                    &r_ux, V, 16.0f, 0.0f, 0.0f, 0.0f, 0, NULL, 0u);
+                CHECK_TRUE(g_ux != NULL, "Gate 55i-8g: compile untyped XML enum/const PDA");
+                const char* ux_out =
+                    "<tool_call>\n<function=fx>\n"
+                    "<parameter=e1>\n123\n</parameter>\n"
+                    "<parameter=e2>\ntrue\n</parameter>\n"
+                    "<parameter=n1>\n123\n</parameter>\n"
+                    "<parameter=n2>\nnull\n</parameter>\n"
+                    "<parameter=c1>\n123\n</parameter>\n"
+                    "</function>\n</tool_call>";
+                for (size_t k = 0u; k < strlen(ux_out); ++k) {
+                    CHECK_TRUE(scar_qw4_grammar_accept_committed_token(g_ux, &bpe, (uint8_t)ux_out[k]) == 0,
+                               "Gate 55i-8g: accept untyped XML enum/const output");
+                }
+                CHECK_TRUE(scar_qw4_grammar_accept_committed_token(g_ux, &bpe, 257u) == 0,
+                           "Gate 55i-8g: accept <|im_end|> after untyped XML enum/const call");
+                ScarQw4ParsedOutput poux;
+                CHECK_TRUE(scar_qw4_parse_assistant_output_opts(ux_out, strlen(ux_out), r_ux.tools_raw_json, 1, &poux) == 0 &&
+                           poux.num_tool_calls == 1u &&
+                           strstr(poux.tool_calls[0].arguments_json, "\"e1\":\"123\"") != NULL &&
+                           strstr(poux.tool_calls[0].arguments_json, "\"e2\":\"true\"") != NULL &&
+                           strstr(poux.tool_calls[0].arguments_json, "\"n1\":\"123\"") != NULL &&
+                           strstr(poux.tool_calls[0].arguments_json, "\"n2\":null") != NULL &&
+                           strstr(poux.tool_calls[0].arguments_json, "\"c1\":\"123\"") != NULL,
+                           "Gate 55i-8g: untyped XML enum/const round-trips preserving strings & null");
+                scar_qw4_parsed_output_free(&poux);
+                scar_qw4_grammar_destroy(g_ux);
+
+                /* 8h (R2-1): Multi-token force_close_think_ex close_toks[0..n_close-1] recent_tokens parity */
+                ScarQw4GrammarSampler* g_fc = scar_qw4_grammar_create_for_request(
+                    &r_ux, V, 16.0f, 0.0f, 0.0f, 3.0f, 0, NULL, 0u);
+                CHECK_TRUE(g_fc != NULL, "Gate 55i-8h: create XML PDA for multi-token close_toks parity");
+                /* Push all 10 byte tokens of "</think>\n\n" (note close_toks[0] == '<', close_toks[9] == '\n') */
+                const char* fc_seq = "</think>\n\n";
+                scar_qw4_grammar_clear_recent(g_fc);
+                for (size_t k = 0u; k < strlen(fc_seq); ++k) {
+                    scar_qw4_grammar_push_recent(g_fc, (uint8_t)fc_seq[k]);
+                }
+                for (uint32_t t = 0u; t < V; ++t) logits[t] = -100.0f;
+                logits[(uint32_t)'<'] = 5.0f; /* repulsed by 3.0 -> 2.0 because close_toks[0] == '<' is in recent */
+                logits[(uint32_t)' '] = 4.0f;
+                ScarQw4StepMetrics mfc;
+                memset(&mfc, 0, sizeof(mfc));
+                mfc.chosen_token = (uint32_t)' ';
+                mfc.support_size = 1u;
+                mfc.max_prob     = 1.0f;
+                CHECK_TRUE(scar_qw4_grammar_select_token_tsallis15(g_fc, &bpe, logits, V, &mfc) == 0 &&
+                           mfc.is_vacuum == 0u && mfc.chosen_token == (uint32_t)' ',
+                           "Gate 55i-8h: multi-token close_toks[0..n-1] repulses early close_toks[0] '<'");
+                scar_qw4_grammar_destroy(g_fc);
+                scar_qw4_chat_request_free(&r_ux);
+            }
+
+            /* 55i-9: Round 3 5/5 Hardening — >4096 diffuse zero-heap static arena, Stage-2 NaN/+Inf vacuum guard,
+             * symlink/. & sub/.. & symlink/child & pinned-FD continuity, RFC-3629 UTF-8 boundaries, UTF-16 surrogates,
+             * bounded finite numbers (1e500), {} quoted XML string + ["foo","foobar"] prefix, & XML open-add <=64 unique */
+            {
+                /* 9a: vocab_size > SCAR_BPE_MAX_VOCAB rejected + >4096 diffuse candidates zero-heap static arena decode */
+                ScarQw4ChatRequest r_9j;
+                const char* j_9j =
+                    "{\"messages\":[{\"role\":\"user\",\"content\":\"x\"}],\"enable_thinking\":false,"
+                    "\"response_format\":{\"type\":\"json_object\"}}";
+                CHECK_TRUE(scar_qw4_parse_chat_request_json((const uint8_t*)j_9j, strlen(j_9j), 16u, &r_9j, NULL, 0u) == 0,
+                           "Gate 55i-9a: parse json_object");
+                CHECK_TRUE(scar_qw4_grammar_create_for_request(
+                               &r_9j, SCAR_BPE_MAX_VOCAB + 1u, 1.0f, 0.0f, 0.0f, 0.0f, 0, NULL, 0u) == NULL,
+                           "Gate 55i-9a: reject vocab_size > SCAR_BPE_MAX_VOCAB fail-closed");
+                const uint32_t V_big = 5600u;
+                uint32_t* offs_b = (uint32_t*)malloc((size_t)(V_big + 1u) * sizeof(uint32_t));
+                uint8_t*  strs_b = (uint8_t*)malloc((size_t)V_big * 2u);
+                float*    l_big  = (float*)malloc((size_t)V_big * sizeof(float));
+                CHECK_TRUE(offs_b != NULL && strs_b != NULL && l_big != NULL, "Gate 55i-9a: alloc 5600-tok synthetic BPE");
+                uint32_t cur_b = 0u;
+                for (uint32_t i = 0u; i < V_big; ++i) {
+                    offs_b[i] = cur_b;
+                    if (i < 256u) {
+                        strs_b[cur_b++] = (uint8_t)i;
+                    } else {
+                        uint32_t k = i - 256u;
+                        strs_b[cur_b++] = (uint8_t)('a' + (k % 26u));
+                        strs_b[cur_b++] = (uint8_t)('a' + ((k / 26u) % 26u));
+                    }
+                }
+                offs_b[V_big] = cur_b;
+                size_t bsz_b = scar_bpe_pack_to_buf(V_big, 0u, 1u, 2u, offs_b, strs_b, cur_b, NULL, NULL, 0u);
+                uint8_t* bbuf_b = (uint8_t*)malloc(bsz_b);
+                ScarBpeView bpe_b;
+                CHECK_TRUE(bbuf_b != NULL &&
+                           scar_bpe_pack_to_buf(V_big, 0u, 1u, 2u, offs_b, strs_b, cur_b, NULL, bbuf_b, bsz_b) == bsz_b &&
+                           scar_bpe_view_bind(bbuf_b, bsz_b, 1, &bpe_b) == 0,
+                           "Gate 55i-9a: bind 5600-tok synthetic BPE");
+                ScarQw4GrammarSampler* g_big = scar_qw4_grammar_create_for_request(
+                    &r_9j, V_big, 1.0f, 0.0f, 0.0f, 0.0f, 0, NULL, 0u);
+                CHECK_TRUE(g_big != NULL &&
+                           scar_qw4_grammar_accept_committed_token(g_big, &bpe_b, (uint32_t)'{') == 0 &&
+                           scar_qw4_grammar_accept_committed_token(g_big, &bpe_b, (uint32_t)'"') == 0,
+                           "Gate 55i-9a: enter JSON key on 5600-tok static-arena PDA");
+                for (uint32_t i = 0u; i < V_big; ++i) l_big[i] = (i >= 256u && i < 5256u) ? 1.0f : -100.0f;
+                ScarQw4StepMetrics mbig;
+                memset(&mbig, 0, sizeof(mbig));
+                mbig.chosen_token = 256u;
+                mbig.support_size = 5000u;
+                CHECK_TRUE(scar_qw4_grammar_select_token_tsallis15(g_big, &bpe_b, l_big, V_big, &mbig) == 0 &&
+                           mbig.is_vacuum == 0u && mbig.support_size == 5000u &&
+                           mbig.chosen_token >= 256u && mbig.chosen_token < 5256u,
+                           "Gate 55i-9a: >4096 (5000) diffuse admissible candidates decoded in 0-heap static arena");
+                scar_qw4_grammar_destroy(g_big);
+                free(bbuf_b); free(l_big); free(strs_b); free(offs_b);
+
+                /* 9b: Stage-2 fast-accept MUST reject NaN / +INFINITY raw_logits[chosen_token] -> 0xFFFFFFFFu vacuum */
+                for (int mode = 0; mode < 2; ++mode) {
+                    ScarQw4GrammarSampler* g_s2 = scar_qw4_grammar_create_for_request(
+                        &r_9j, V, 1.0f, 0.0f, 0.5f, 0.0f, 0, NULL, 0u);
+                    CHECK_TRUE(g_s2 != NULL &&
+                               scar_qw4_grammar_accept_committed_token(g_s2, &bpe, (uint32_t)'{') == 0 &&
+                               scar_qw4_grammar_accept_committed_token(g_s2, &bpe, (uint32_t)'"') == 0,
+                               "Gate 55i-9b: enter JSON key string");
+                    for (uint32_t t = 0u; t < V; ++t) logits[t] = -100.0f;
+                    logits[(uint32_t)'a'] = (mode == 0) ? (float)NAN : (float)INFINITY;
+                    for (uint32_t k = 0u; k < 8u; ++k) logits[(uint32_t)('b' + k)] = -5.0f;
+                    ScarQw4StepMetrics ms2;
+                    memset(&ms2, 0, sizeof(ms2));
+                    ms2.chosen_token = (uint32_t)'a';
+                    ms2.support_size = 1u;
+                    ms2.max_prob     = 1.0f;
+                    CHECK_TRUE(scar_qw4_grammar_select_token_tsallis15(g_s2, &bpe, logits, V, &ms2) == 0 &&
+                               ms2.is_vacuum == 1u && ms2.chosen_token == SCAR_QW4_VACUUM_TOKEN_SENTINEL,
+                               "Gate 55i-9b: Stage-2 rejects NaN/+Inf chosen_token and emits 0xFFFFFFFFu vacuum");
+                    scar_qw4_grammar_destroy(g_s2);
+                }
+
+                /* 9c: Law-10 --state-dir rejects symlink/., symlink/./, sub/.., symlink/child & verifies pinned FD */
+                char d_r9[256], d_o9[256], d_s9[256], p_probe[320];
+                CHECK_TRUE(scar_fmt_tmp_path(d_r9, sizeof(d_r9), "g55i9_real_%lu", (unsigned long)getpid()) == 0 &&
+                           scar_fmt_tmp_path(d_o9, sizeof(d_o9), "g55i9_oth_%lu",  (unsigned long)getpid()) == 0 &&
+                           scar_fmt_tmp_path(d_s9, sizeof(d_s9), "g55i9_sym_%lu",  (unsigned long)getpid()) == 0,
+                           "Gate 55i-9c: fmt temp dirs");
+                (void)unlink(d_s9); (void)rmdir(d_r9); (void)rmdir(d_o9);
+                int fd_r9 = -1, fd_o9 = -1;
+                CHECK_TRUE(scar_qw4_ensure_secure_state_dir(d_r9, &fd_r9) == 0 && fd_r9 >= 0 &&
+                           scar_qw4_ensure_secure_state_dir(d_o9, &fd_o9) == 0 && fd_o9 >= 0 &&
+                           symlink(d_r9, d_s9) == 0,
+                           "Gate 55i-9c: setup real + symlinked state dirs");
+                (void)snprintf(p_probe, sizeof(p_probe), "%s/.", d_s9);
+                CHECK_TRUE(scar_qw4_ensure_secure_state_dir(p_probe, NULL) != 0,
+                           "Gate 55i-9c: reject symlink/. fail-closed");
+                (void)snprintf(p_probe, sizeof(p_probe), "%s/./", d_s9);
+                CHECK_TRUE(scar_qw4_ensure_secure_state_dir(p_probe, NULL) != 0,
+                           "Gate 55i-9c: reject symlink/./ fail-closed");
+                (void)snprintf(p_probe, sizeof(p_probe), "%s/..", d_r9);
+                CHECK_TRUE(scar_qw4_ensure_secure_state_dir(p_probe, NULL) != 0,
+                           "Gate 55i-9c: reject real/.. fail-closed");
+                (void)snprintf(p_probe, sizeof(p_probe), "%s/child", d_s9);
+                CHECK_TRUE(scar_qw4_ensure_secure_state_dir(p_probe, NULL) != 0,
+                           "Gate 55i-9c: reject symlink/child ancestor traversal fail-closed");
+                CHECK_TRUE(!scar_qw4_state_dir_syntax_valid("/", NULL) &&
+                           !scar_qw4_state_dir_syntax_valid("/tmp/a/./b", NULL) &&
+                           !scar_qw4_state_dir_syntax_valid("/tmp/a/../b", NULL) &&
+                           scar_qw4_state_dir_syntax_valid(d_r9, NULL) &&
+                           scar_qw4_ensure_secure_state_dir_pinned(d_r9, fd_o9, NULL) != 0 &&
+                           scar_qw4_ensure_secure_state_dir_pinned(d_r9, fd_r9, NULL) == 0,
+                           "Gate 55i-9c: single-source state_dir_syntax_valid & ensure_secure_state_dir_pinned");
+                ScarQw4PrefixCache* pc9 = scar_qw4_prefix_cache_create(0u, 0ULL);
+                CHECK_TRUE(pc9 != NULL &&
+                           scar_qw4_prefix_cache_attach_disk_dir_pinned(
+                               pc9, d_r9, fd_o9, 4u, 1024ULL * 1024ULL, 0x1234ULL, 0ULL, 512u) != 0 &&
+                           scar_qw4_prefix_cache_attach_disk_dir_pinned(
+                               pc9, d_r9, fd_r9, 4u, 1024ULL * 1024ULL, 0x1234ULL, 0ULL, 512u) == 0,
+                           "Gate 55i-9c: attach_disk_dir_pinned rejects mismatched dev/ino & accepts pinned FD");
+                scar_qw4_prefix_cache_destroy(pc9);
+                close(fd_r9); close(fd_o9);
+                (void)unlink(d_s9); (void)rmdir(d_r9); (void)rmdir(d_o9);
+
+                /* 9d: Strict RFC-3629 UTF-8 rejection on user, remember.text, json_schema, and XML tool names */
+                CHECK_TRUE(scar_qw4_user_id_to_cartridge_hash("\xFF", 1u) == 0ULL &&
+                           scar_qw4_user_id_to_cartridge_hash("\xC0\x80", 2u) == 0ULL &&
+                           scar_qw4_user_id_to_cartridge_hash("\xED\xA0\x80", 3u) == 0ULL &&
+                           scar_qw4_user_id_to_cartridge_hash("\xF4\x90\x80\x80", 4u) == 0ULL &&
+                           scar_qw4_user_id_to_cartridge_hash("\xC3", 1u) == 0ULL,
+                           "Gate 55i-9d: user_id_to_cartridge_hash rejects malformed UTF-8");
+                const char bad_u_chat[] = "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"user\":\"a\xFF\"}";
+                ScarQw4ChatRequest r_bu;
+                CHECK_TRUE(scar_qw4_parse_chat_request_json((const uint8_t*)bad_u_chat, sizeof(bad_u_chat) - 1u, 16u, &r_bu, NULL, 0u) != 0,
+                           "Gate 55i-9d: chat request rejects non-UTF-8 user");
+                const char bad_rem_txt[] = "{\"user\":\"alice\",\"text\":\"bad\xFF\"}";
+                ScarQw4UscarRememberRequest r_br;
+                CHECK_TRUE(scar_qw4_parse_uscar_remember_request_json((const uint8_t*)bad_rem_txt, sizeof(bad_rem_txt) - 1u, &r_br, NULL, 0u) != 0,
+                           "Gate 55i-9d: remember request rejects non-UTF-8 text");
+                const char bad_sch_k[] =
+                    "{\"messages\":[{\"role\":\"user\",\"content\":\"x\"}],\"response_format\":{\"type\":\"json_schema\","
+                    "\"json_schema\":{\"name\":\"s\",\"schema\":{\"type\":\"object\","
+                    "\"properties\":{\"a\xFF\":{\"type\":\"integer\"}},\"required\":[\"a\xFF\"]}}}}";
+                CHECK_TRUE(scar_qw4_parse_chat_request_json((const uint8_t*)bad_sch_k, sizeof(bad_sch_k) - 1u, 16u, &r_bu, NULL, 0u) == 0,
+                           "Gate 55i-9d: parse raw schema carrier");
+                CHECK_TRUE(scar_qw4_grammar_create_for_request(&r_bu, V, 16.0f, 0.0f, 0.0f, 0.0f, 0, NULL, 0u) == NULL,
+                           "Gate 55i-9d: reject non-UTF-8 property/required in json_schema");
+                scar_qw4_chat_request_free(&r_bu);
+                const char bad_tl_u8[] =
+                    "{\"messages\":[{\"role\":\"user\",\"content\":\"x\"}],"
+                    "\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"fn\xFF\",\"parameters\":{}}}],"
+                    "\"tool_choice\":\"required\"}";
+                CHECK_TRUE(scar_qw4_parse_chat_request_json((const uint8_t*)bad_tl_u8, sizeof(bad_tl_u8) - 1u, 16u, &r_bu, NULL, 0u) == 0,
+                           "Gate 55i-9d: parse raw tool carrier");
+                CHECK_TRUE(scar_qw4_grammar_create_for_request(&r_bu, V, 16.0f, 0.0f, 0.0f, 0.0f, 0, NULL, 0u) == NULL,
+                           "Gate 55i-9d: reject non-UTF-8 tool function.name");
+                scar_qw4_chat_request_free(&r_bu);
+
+                /* 9e: UTF-16 surrogates (\uDEAD lone low rejected, \uD800 unpaired high rejected, \uD83D\uDE00 pair accepted) */
+                static const char* const kBadSurr[2] = { "{\"k\":\"\\uDE", "{\"k\":\"\\uD800\"" };
+                for (size_t si = 0u; si < 2u; ++si) {
+                    ScarQw4GrammarSampler* g_sr = scar_qw4_grammar_create_for_request(
+                        &r_9j, V, 16.0f, 0.0f, 0.0f, 0.0f, 0, NULL, 0u);
+                    CHECK_TRUE(g_sr != NULL, "Gate 55i-9e: create surrogate probe PDA");
+                    const char* bs = kBadSurr[si];
+                    size_t bsl = strlen(bs);
+                    for (size_t k = 0u; k + 1u < bsl; ++k) {
+                        CHECK_TRUE(scar_qw4_grammar_accept_committed_token(g_sr, &bpe, (uint8_t)bs[k]) == 0,
+                                   "Gate 55i-9e: accept prefix before bad surrogate byte");
+                    }
+                    CHECK_TRUE(scar_qw4_grammar_accept_committed_token(g_sr, &bpe, (uint8_t)bs[bsl - 1u]) != 0,
+                               "Gate 55i-9e: reject lone/unpaired UTF-16 surrogate");
+                    scar_qw4_grammar_destroy(g_sr);
+                }
+                ScarQw4GrammarSampler* g_sp = scar_qw4_grammar_create_for_request(
+                    &r_9j, V, 16.0f, 0.0f, 0.0f, 0.0f, 0, NULL, 0u);
+                const char* ok_surr = "{\"k\":\"\\uD83D\\uDE00\"}";
+                CHECK_TRUE(g_sp != NULL, "Gate 55i-9e: create valid surrogate-pair PDA");
+                for (size_t k = 0u; k < strlen(ok_surr); ++k) {
+                    CHECK_TRUE(scar_qw4_grammar_accept_committed_token(g_sp, &bpe, (uint8_t)ok_surr[k]) == 0,
+                               "Gate 55i-9e: accept valid UTF-16 surrogate pair \\uD83D\\uDE00");
+                }
+                ScarJsonCursor sj = { (const uint8_t*)ok_surr, strlen(ok_surr), 0u };
+                CHECK_TRUE(scar_json_skip_value(&sj, 0) == 0 && sj.pos == strlen(ok_surr),
+                           "Gate 55i-9e: surrogate-pair JSON validates cleanly under scar_json_skip_value");
+                scar_qw4_grammar_destroy(g_sp);
+                scar_qw4_chat_request_free(&r_9j);
+
+                /* 9f: Bounded finite numbers (1e500 rejected, 1e50 round-trips as number), {} quoted XML string
+                 * (no double-quoting), XML ["foo","foobar"] shorter prefix, & internal \n / < XML enum rejection */
+                static const char* const kBadXmlEnum9[2] = {
+                    "{\"type\":\"string\",\"enum\":[\"a\",\"a\\nb\"]}",
+                    "{\"type\":\"string\",\"enum\":[\"a\",\"a<b\"]}"
+                };
+                for (size_t ei = 0u; ei < 2u; ++ei) {
+                    char jb9[512];
+                    int jn9 = snprintf(jb9, sizeof(jb9),
+                                       "{\"messages\":[{\"role\":\"user\",\"content\":\"x\"}],"
+                                       "\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"fx\",\"parameters\":"
+                                       "{\"type\":\"object\",\"properties\":{\"p\":%s}}}}],\"tool_choice\":\"required\"}",
+                                       kBadXmlEnum9[ei]);
+                    ScarQw4ChatRequest rx9;
+                    CHECK_TRUE(jn9 > 0 && scar_qw4_parse_chat_request_json((const uint8_t*)jb9, (size_t)jn9, 16u, &rx9, NULL, 0u) == 0,
+                               "Gate 55i-9f: parse internal-delim XML enum probe");
+                    CHECK_TRUE(scar_qw4_grammar_create_for_request(&rx9, V, 16.0f, 0.0f, 0.0f, 0.0f, 0, NULL, 0u) == NULL,
+                               "Gate 55i-9f: reject internal \\n / < in XML string enum fail-closed");
+                    scar_qw4_chat_request_free(&rx9);
+                }
+
+                ScarQw4ChatRequest r_iso;
+                const char* j_iso =
+                    "{\"messages\":[{\"role\":\"user\",\"content\":\"run\"}],\"enable_thinking\":false,"
+                    "\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"fx2\",\"parameters\":{\"type\":\"object\","
+                    "\"properties\":{\"num\":{\"type\":\"number\"},\"val\":{},"
+                    "\"en\":{\"type\":\"string\",\"enum\":[\"foo\",\"foobar\"]}},"
+                    "\"required\":[\"num\",\"val\",\"en\"]}}}],\"tool_choice\":\"required\"}";
+                CHECK_TRUE(scar_qw4_parse_chat_request_json((const uint8_t*)j_iso, strlen(j_iso), 64u, &r_iso, NULL, 0u) == 0,
+                           "Gate 55i-9f: parse XML isomorphism request");
+                ScarQw4GrammarSampler* g_iso = scar_qw4_grammar_create_for_request(
+                    &r_iso, V, 16.0f, 0.0f, 0.0f, 0.0f, 0, NULL, 0u);
+                CHECK_TRUE(g_iso != NULL, "Gate 55i-9f: compile XML isomorphism PDA");
+                const char* pre_num = "<tool_call>\n<function=fx2>\n<parameter=num>\n1e50";
+                for (size_t k = 0u; k < strlen(pre_num); ++k) {
+                    CHECK_TRUE(scar_qw4_grammar_accept_committed_token(g_iso, &bpe, (uint8_t)pre_num[k]) == 0,
+                               "Gate 55i-9f: accept 1e50 prefix");
+                }
+                CHECK_TRUE(scar_qw4_grammar_accept_committed_token(g_iso, &bpe, (uint32_t)'0') != 0,
+                           "Gate 55i-9f: reject overflowing 1e500 exponent digit!");
+                const char* post_num = "\n</parameter>\n<parameter=val>\n\"hello\"\n</parameter>\n<parameter=en>\nfoo\n</parameter>\n</function>\n</tool_call>";
+                for (size_t k = 0u; k < strlen(post_num); ++k) {
+                    CHECK_TRUE(scar_qw4_grammar_accept_committed_token(g_iso, &bpe, (uint8_t)post_num[k]) == 0,
+                               "Gate 55i-9f: accept 1e50 + {} \"hello\" + shorter enum prefix \"foo\"");
+                }
+                char full_iso[512];
+                (void)snprintf(full_iso, sizeof(full_iso), "%s%s", pre_num, post_num);
+                ScarQw4ParsedOutput po_iso;
+                CHECK_TRUE(scar_qw4_parse_assistant_output_opts(full_iso, strlen(full_iso), r_iso.tools_raw_json, 1, &po_iso) == 0 &&
+                           po_iso.num_tool_calls == 1u &&
+                           strstr(po_iso.tool_calls[0].arguments_json, "\"num\":1e50") != NULL &&
+                           strstr(po_iso.tool_calls[0].arguments_json, "\"val\":\"hello\"") != NULL &&
+                           strstr(po_iso.tool_calls[0].arguments_json, "\"en\":\"foo\"") != NULL,
+                           "Gate 55i-9f: XML number, {} quoted string, and shorter prefix enum round-trip cleanly");
+                scar_qw4_parsed_output_free(&po_iso);
+                scar_qw4_grammar_destroy(g_iso);
+                scar_qw4_chat_request_free(&r_iso);
+
+                /* 9g: Qwen4 XML open additionalProperties rejects duplicate undeclared param & caps at 64 params */
+                ScarQw4ChatRequest r_oa;
+                const char* j_oa =
+                    "{\"messages\":[{\"role\":\"user\",\"content\":\"run\"}],\"enable_thinking\":false,"
+                    "\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"ping\",\"parameters\":{}}}],"
+                    "\"tool_choice\":\"required\"}";
+                CHECK_TRUE(scar_qw4_parse_chat_request_json((const uint8_t*)j_oa, strlen(j_oa), 64u, &r_oa, NULL, 0u) == 0,
+                           "Gate 55i-9g: parse open-add XML tool");
+                ScarQw4GrammarSampler* g_oa = scar_qw4_grammar_create_for_request(
+                    &r_oa, V, 16.0f, 0.0f, 0.0f, 0.0f, 0, NULL, 0u);
+                CHECK_TRUE(g_oa != NULL, "Gate 55i-9g: compile open-add XML tool");
+                const char* dup_u = "<tool_call><function=ping><parameter=a>1</parameter><parameter=a";
+                for (size_t k = 0u; k < strlen(dup_u); ++k) {
+                    CHECK_TRUE(scar_qw4_grammar_accept_committed_token(g_oa, &bpe, (uint8_t)dup_u[k]) == 0,
+                               "Gate 55i-9g: accept prefix before duplicate undeclared '>'");
+                }
+                CHECK_TRUE(scar_qw4_grammar_accept_committed_token(g_oa, &bpe, (uint32_t)'>') != 0,
+                           "Gate 55i-9g: reject duplicate undeclared XML parameter <parameter=a>!");
+                scar_qw4_grammar_destroy(g_oa);
+
+                ScarQw4GrammarSampler* g_64 = scar_qw4_grammar_create_for_request(
+                    &r_oa, V, 16.0f, 0.0f, 0.0f, 0.0f, 0, NULL, 0u);
+                CHECK_TRUE(g_64 != NULL, "Gate 55i-9g: compile 64-cap XML tool PDA");
+                const char* open_64 = "<tool_call><function=ping>";
+                for (size_t k = 0u; k < strlen(open_64); ++k) {
+                    CHECK_TRUE(scar_qw4_grammar_accept_committed_token(g_64, &bpe, (uint8_t)open_64[k]) == 0,
+                               "Gate 55i-9g: open ping function");
+                }
+                for (uint32_t pi = 0u; pi < 64u; ++pi) {
+                    char pblk[48];
+                    (void)snprintf(pblk, sizeof(pblk), "<parameter=p%u>0</parameter>", pi);
+                    for (size_t k = 0u; k < strlen(pblk); ++k) {
+                        CHECK_TRUE(scar_qw4_grammar_accept_committed_token(g_64, &bpe, (uint8_t)pblk[k]) == 0,
+                                   "Gate 55i-9g: accept undeclared XML parameter 0..63");
+                    }
+                }
+                CHECK_TRUE(scar_qw4_grammar_accept_committed_token(g_64, &bpe, (uint32_t)'<') == 0 &&
+                           scar_qw4_grammar_accept_committed_token(g_64, &bpe, (uint32_t)'p') != 0 &&
+                           scar_qw4_grammar_accept_committed_token(g_64, &bpe, (uint32_t)'/') == 0,
+                           "Gate 55i-9g: 65th XML <parameter= rejected while </function> accepted");
+                scar_qw4_grammar_destroy(g_64);
+                scar_qw4_chat_request_free(&r_oa);
+            }
+
+            free(bbuf);
+        }
+    }
+
+    printf("[PASS] Gate 55: Wave U1/U2/D2/1A/1A-2/1B 0.0-ULP Unscale, BPE Cache, Spec, Topology, Vacuum, Multi-TG W_fast & Grammar PDA\n");
     return 0;
 }
 

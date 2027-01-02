@@ -2,7 +2,7 @@
 
 > [!IMPORTANT]
 > **Consulta Obrigatória no Passo 0b (`AGENTS.md §4.1` & `SKILL.md §5`):**
-> Antes de escrever, corrigir ou otimizar qualquer constante, struct ABI, validador, redução GPU, solver, primitiva matemática ou helper em `native/`, localize o shard correspondente nas tabelas abaixo (todos os 16 shards têm `< 44 KiB` e cabem em **1 única leitura**):
+> Antes de escrever, corrigir ou otimizar qualquer constante, struct ABI, validador, redução GPU, solver, primitiva matemática ou helper em `native/`, localize o shard correspondente nas tabelas abaixo (todos os 17 shards têm `< 44 KiB` e cabem em **1 única leitura**):
 > 1. **Estado 1 — Canônico Compartilhado (`>= 2` usos ativos não-comentário):** reuso **obrigatório**, **zero bypass** (jamais escreva fórmula/constante/loop manual local).
 > 2. **Estado 2 — Uso Único em Header/Shader Compartilhado (`<= 1` consumidor ativo em `.h`/`.inc`/`.cuh` ou helper MSL `msl_*`/`Msl*`/`SCAR_MSL_*` em `scar_metal_common.metal.inc` / `scar_{codec,titan,qw4}_shaders.metal`):** ao surgir o **2º consumidor**, mova para o Estado 1 na mesma entrega.
 > 3. **Estado 3 — Dívida DRY Aberta:** deve permanecer **`0` itens**. Validado automaticamente em [verify_native_gates.sh](../scripts/verify_native_gates.sh) (**Gate 3/5**, fail-closed + verificação de afinidade por camada `core`/`codec`/`titan`/`poc`). Após editar qualquer shard, execute `zsh .agents/skills/scar-native-engineering/scripts/sync_dry_catalog_index.sh`.
@@ -13,7 +13,7 @@
 
 ---
 
-## 1. Índice Rápido por Categoria (`16` Shards · `2240` E1 + `403` E2 = `2643` Símbolos · `0` E3)
+## 1. Índice Rápido por Categoria (`17` Shards · `2260` E1 + `405` E2 = `2665` Símbolos · `0` E3)
 
 | Cat | Shard | E1 | E2 | E3 | Total | Escopo & Palavras-Chave |
 | :--- | :--- | :---: | :---: | :---: | :---: | :--- |
@@ -26,14 +26,15 @@
 | `CORE6` | [`dry_catalog/core_gpu_abi_metal.md`](./dry_catalog/core_gpu_abi_metal.md) | `92` | `4` | `0` | `96` | Core — `scar_gpu_abi_structs.inc`, `scar_metal_loader.h` & `scar_metal_common.metal.inc` |
 | `CORE1` | [`dry_catalog/core_math_ieee754.md`](./dry_catalog/core_math_ieee754.md) | `157` | `19` | `0` | `176` | Core — IEEE-754, `2^E` Sterbenz–Dekker, Normas, `0-ULP`, Cholesky/Jacobi & `Ruiz` |
 | `CORE3` | [`dry_catalog/core_scache_biorth.md`](./dry_catalog/core_scache_biorth.md) | `144` | `32` | `0` | `176` | Core — `SCache` $\mathcal{O}(1)$, `Chunkwise WY`, `Biorthogonal`, `Behrens–Scharf`, `GoldenSlice` & `Ghost-Jump` |
+| `POC7` | [`dry_catalog/poc_qw4_agent_tools.md`](./dry_catalog/poc_qw4_agent_tools.md) | `140` | `5` | `0` | `145` | PoC Qwen4 (Paper 2b) — `scar_qw4_agent.h` & `scar_qw4_tool_common.h` |
 | `POC2` | [`dry_catalog/poc_qw4_containers_abi.md`](./dry_catalog/poc_qw4_containers_abi.md) | `229` | `10` | `0` | `239` | PoC Qwen4 (Paper 2b) — `scar_qw4_containers.h`, `scar_qw4_gpu_abi.inc` & `scar_qw4_math.inc` (SLAB/SGM/M2) |
-| `POC3` | [`dry_catalog/poc_qw4_engine_agent_tools.md`](./dry_catalog/poc_qw4_engine_agent_tools.md) | `244` | `4` | `0` | `248` | PoC Qwen4 (Paper 2b) — `scar_qw4_engine.h`, `scar_qw4_agent.h` & `scar_qw4_tool_common.h` |
+| `POC3` | [`dry_catalog/poc_qw4_engine_agent_tools.md`](./dry_catalog/poc_qw4_engine_agent_tools.md) | `124` | `1` | `0` | `125` | PoC Qwen4 (Paper 2b) — `scar_qw4_engine.h` |
 | `POC4` | [`dry_catalog/poc_qw4_internal_metal_fix.md`](./dry_catalog/poc_qw4_internal_metal_fix.md) | `100` | `6` | `0` | `106` | PoC Qwen4 (Paper 2b) — `scar_qw4_internal.h` & `scar_qw4_math.inc` (GPU ABI) |
 | `POC1` | [`dry_catalog/poc_qw4_math_scache.md`](./dry_catalog/poc_qw4_math_scache.md) | `229` | `21` | `0` | `250` | PoC Qwen4 (Paper 2b) — `scar_qw4_math.inc` (`SCache MH`, `ScarRingBank`, `Biorth`, Exp 5 & 2^E Math) |
 | `POC5` | [`dry_catalog/poc_qw4_metal_priv_fix.md`](./dry_catalog/poc_qw4_metal_priv_fix.md) | `64` | `9` | `0` | `73` | PoC Qwen4 (Paper 2b) — `scar_qw4_metal_priv.h` & `scar_qw4_test_fixture.h` |
 | `POC6` | [`dry_catalog/poc_qw4_metal_shaders.md`](./dry_catalog/poc_qw4_metal_shaders.md) | `129` | `13` | `0` | `142` | PoC Qwen4 (Paper 2b) — `scar_qw4_shaders.metal` (Metal MSL Helpers) |
 | `TITAN` | [`dry_catalog/titan_layout_cli_metal.md`](./dry_catalog/titan_layout_cli_metal.md) | `77` | `19` | `0` | `96` | Titan (Paper 2a) — `scar_model_layout.h` (`SCARFD10`, `HEAD_SCALARS`, CLI Treino) & `scar_titan_shaders.metal` |
-| **Total** | **`16` shards em `./dry_catalog/`** | **`2240`** | **`403`** | **`0`** | **`2643`** | Todos `< 44 KiB` (leitura em 1 passo) |
+| **Total** | **`17` shards em `./dry_catalog/`** | **`2260`** | **`405`** | **`0`** | **`2665`** | Todos `< 44 KiB` (leitura em 1 passo) |
 
 ---
 
@@ -43,7 +44,7 @@ Ao editar qualquer arquivo em `native/`, abra diretamente o(s) shard(s) listado(
 
 | Arquivo-Fonte em `native/` | Shards (contagem `E1/E2`) | Total |
 | :--- | :--- | :---: |
-| `native/include/ai/poc/scar_qw4_agent.h` | [`POC3`](./dry_catalog/poc_qw4_engine_agent_tools.md) (`92/2`) | `94` |
+| `native/include/ai/poc/scar_qw4_agent.h` | [`POC7`](./dry_catalog/poc_qw4_agent_tools.md) (`112/4`) | `116` |
 | `native/include/ai/poc/scar_qw4_containers.h` | [`POC2`](./dry_catalog/poc_qw4_containers_abi.md) (`107/1`) | `108` |
 | `native/include/ai/poc/scar_qw4_engine.h` | [`POC3`](./dry_catalog/poc_qw4_engine_agent_tools.md) (`124/1`) | `125` |
 | `native/include/ai/poc/scar_qw4_gpu_abi.inc` | [`POC2`](./dry_catalog/poc_qw4_containers_abi.md) (`10/0`) | `10` |
@@ -69,7 +70,7 @@ Ao editar qualquer arquivo em `native/`, abra diretamente o(s) shard(s) listado(
 | `native/src/core/metal/scar_metal_loader.h` | [`CORE6`](./dry_catalog/core_gpu_abi_metal.md) (`31/1`) | `32` |
 | `native/tests/core/scar_test_common.h` | [`CORE5`](./dry_catalog/core_containers_io_cli.md) (`23/5`) | `28` |
 | `native/tests/poc/scar_qw4_test_fixture.h` | [`POC5`](./dry_catalog/poc_qw4_metal_priv_fix.md) (`22/0`) | `22` |
-| `native/tools/poc/scar_qw4_tool_common.h` | [`POC3`](./dry_catalog/poc_qw4_engine_agent_tools.md) (`28/1`) | `29` |
+| `native/tools/poc/scar_qw4_tool_common.h` | [`POC7`](./dry_catalog/poc_qw4_agent_tools.md) (`28/1`) | `29` |
 
 ---
 

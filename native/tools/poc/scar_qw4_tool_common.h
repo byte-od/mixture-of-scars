@@ -23,6 +23,7 @@
 #include "scar_codec_internal.h"
 
 #include <errno.h>
+#include <fcntl.h>
 #include <math.h>
 #include <signal.h>
 #include <stdint.h>
@@ -66,6 +67,7 @@ typedef struct {
     int                 ring_profile_set;
     int                 think_budget_set;
     int                 spec_draft_set;
+    int                 auto_state_dir_uscar; /* Wave 1B-A: opt-in co-located <state-dir>/memory.uscar when --uscar omitted (default 1 in serve, 0 in infer) */
 } ScarQw4ToolOpts;
 
 /* Wave 2M-2 DRY: Single-source effective CLI ring_len. Preserves exact 512 default for single-bank & explicit
@@ -343,6 +345,8 @@ static inline int scar_qw4_tool_parse_common_opt(
 typedef struct {
     int                 use_metal;
     int                 use_cuda;
+    int                 has_sdir_pin;
+    int                 sdir_pin_fd;
     ScarQw4CpuEngine*   cpu_eng;
     ScarQw4MetalEngine* mtl_eng;
     ScarQw4CudaEngine*  cuda_eng;
@@ -351,6 +355,11 @@ typedef struct {
 
 static inline void scar_qw4_tool_close_engine(ScarQw4ToolEngine* te) {
     if (te == NULL) return;
+    if (te->has_sdir_pin && te->sdir_pin_fd >= 0) {
+        close(te->sdir_pin_fd);
+        te->sdir_pin_fd  = -1;
+        te->has_sdir_pin = 0;
+    }
 #ifdef SCAR_HAS_METAL
     if (te->mtl_eng != NULL) {
         scar_qw4_metal_close(te->mtl_eng);
@@ -454,9 +463,15 @@ static inline int scar_qw4_tool_open_engine(
     }
     /* Centralized NULL-safe Law-10 --state-dir validation & anti-aliasing across ALL 7 model/IO paths
      * BEFORE --uscar-create, engine open, or --gdpr-wipe (zero disk side effects on invalid CLI pair!). */
+    size_t sdir_trimmed_len = 0u;
     if (o->state_dir != NULL) {
         if (o->disk_cache_entries == 0u || o->disk_cache_mb == 0u) {
             fprintf(stderr, "%s --state-dir requires --disk-cache-entries >= 1 and --disk-cache-mb >= 1\n", prog_tag);
+            return -1;
+        }
+        if (!scar_qw4_state_dir_syntax_valid(o->state_dir, &sdir_trimmed_len)) {
+            fprintf(stderr, "%s invalid --state-dir '%s' (empty, '/', too long, or contains '.'/'..' segments)\n",
+                    prog_tag, o->state_dir);
             return -1;
         }
         const char* all_paths[7] = {
@@ -471,37 +486,92 @@ static inline int scar_qw4_tool_open_engine(
         }
     }
 
+    /* Wave 1B-A: Optional co-located <state-dir>/memory.uscar when --uscar is omitted (enabled by default in
+     * scar-qw4-serve or when --state-dir is combined with --auto-rrr/--uscar-create; explicit --uscar always
+     * remains subject to strict 7-path anti-aliasing above, and infer plain --state-dir stays prefix-only). */
+    const int want_auto_sdir_uscar =
+        ((o->uscar_path == NULL || o->uscar_path[0] == '\0') &&
+         o->state_dir != NULL && o->state_dir[0] != '\0' &&
+         (o->auto_state_dir_uscar != 0 || o->auto_rrr_drain != 0 || o->uscar_create != 0)) ? 1 : 0;
+
     /* Centralized Law-10 fail-closed --auto-rrr validation (symmetrical across infer & serve) */
-    if (o->auto_rrr_drain && (o->uscar_path == NULL || o->uscar_path[0] == '\0')) {
-        fprintf(stderr, "%s --auto-rrr requires --uscar <path>\n", prog_tag);
+    if (o->auto_rrr_drain && !want_auto_sdir_uscar && (o->uscar_path == NULL || o->uscar_path[0] == '\0')) {
+        fprintf(stderr, "%s --auto-rrr requires --uscar <path> (or --state-dir <dir>)\n", prog_tag);
         return -1;
     }
 
-    /* Wave D1 / Wave L2 (L-A/R2): Law-10 fail-closed --uscar-create (reads model d_model, rejects symlinks, O_EXCL create on ENOENT) */
-    if (o->uscar_create) {
-        if (o->uscar_path == NULL || o->uscar_path[0] == '\0') {
-            fprintf(stderr, "%s --uscar-create requires --uscar <path>\n", prog_tag);
+    char auto_uscar_buf[4096];
+    auto_uscar_buf[0] = '\0';
+    const char* eff_uscar_path = o->uscar_path;
+    int sdir_pin_fd = -1;
+    char sdir_norm[4096];
+    sdir_norm[0] = '\0';
+
+    if (want_auto_sdir_uscar) {
+        if (sdir_trimmed_len == 0u || sdir_trimmed_len >= sizeof(sdir_norm)) {
+            fprintf(stderr, "%s --state-dir path too long\n", prog_tag);
+            return -1;
+        }
+        memcpy(sdir_norm, o->state_dir, sdir_trimmed_len);
+        sdir_norm[sdir_trimmed_len] = '\0';
+        int an = snprintf(auto_uscar_buf, sizeof(auto_uscar_buf), "%s/%s",
+                          sdir_norm, SCAR_QW4_STATE_DIR_USCAR_FILENAME);
+        if (an <= 0 || (size_t)an >= sizeof(auto_uscar_buf)) {
+            fprintf(stderr, "%s --state-dir path too long for co-located %s\n",
+                    prog_tag, SCAR_QW4_STATE_DIR_USCAR_FILENAME);
+            return -1;
+        }
+        /* Law-10 hard-link anti-aliasing on derived <state-dir>/memory.uscar BEFORE creating or opening! */
+        const char* out_names2[2] = { "--state-dir/memory.uscar", "--save-state" };
+        const char* out_paths2[2] = { auto_uscar_buf, o->save_state_path };
+        const char* in_names2[5]  = { "--model", "--engram", "--bpe", "--load-state", "--prompt-file" };
+        const char* in_paths2[5]  = { o->model_path, o->engram_path, o->bpe_path, o->load_state_path, o->prompt_file_path };
+        if (scar_cli_check_path_aliasing(prog_tag, out_names2, out_paths2, 2u, in_names2, in_paths2, 5u) != 0) {
+            return -1;
+        }
+        eff_uscar_path = auto_uscar_buf;
+    }
+
+    if (want_auto_sdir_uscar || o->uscar_create) {
+        /* Law-10 fail-closed verify/create (reads model d_model FIRST, pins state-dir FD via zero-symlink walk, O_EXCL on ENOENT). */
+        if (eff_uscar_path == NULL || eff_uscar_path[0] == '\0') {
+            fprintf(stderr, "%s --uscar-create requires --uscar <path> (or --state-dir <dir>)\n", prog_tag);
             return -1;
         }
         if (o->model_path == NULL || o->model_path[0] == '\0') {
-            fprintf(stderr, "%s --uscar-create requires --model <path>\n", prog_tag);
+            fprintf(stderr, "%s %s requires --model <path>\n", prog_tag,
+                    want_auto_sdir_uscar ? "--state-dir co-located .uscar" : "--uscar-create");
             return -1;
         }
         uint32_t model_d = 0u;
         if (scar_qw4_tool_read_model_d_model(prog_tag, o->model_path, &model_d) != 0) {
             return -1;
         }
+        if (want_auto_sdir_uscar) {
+            if (scar_qw4_ensure_secure_state_dir(sdir_norm, &sdir_pin_fd) != 0 || sdir_pin_fd < 0) {
+                fprintf(stderr, "%s invalid or symlinked --state-dir '%s'\n", prog_tag, o->state_dir);
+                return -1;
+            }
+        }
         int vrc = uscar_v2_verify_or_create_for_dim(
-            o->uscar_path, model_d, model_d,
+            eff_uscar_path, model_d, model_d,
             16u, 16u, SCAR_QW4_USCAR_DEFAULT_RANK, 1, 1);
         if (vrc == -4) {
-            fprintf(stderr, "%s --uscar-create: existing '%s' has mismatched d_world/d_bus (expected %u)\n",
-                    prog_tag, o->uscar_path, model_d);
+            if (sdir_pin_fd >= 0) close(sdir_pin_fd);
+            fprintf(stderr, "%s existing '%s' has mismatched d_world/d_bus (expected %u)\n",
+                    prog_tag, eff_uscar_path, model_d);
             return -1;
         }
         if (vrc != 0) {
-            fprintf(stderr, "%s --uscar-create failed to verify/create regular .uscar v2 '%s' (d=%u)\n",
-                    prog_tag, o->uscar_path, model_d);
+            if (sdir_pin_fd >= 0) close(sdir_pin_fd);
+            fprintf(stderr, "%s failed to verify/create regular .uscar v2 '%s' (d=%u)\n",
+                    prog_tag, eff_uscar_path, model_d);
+            return -1;
+        }
+        if (sdir_pin_fd >= 0 &&
+            scar_qw4_ensure_secure_state_dir_pinned(sdir_norm, sdir_pin_fd, NULL) != 0) {
+            close(sdir_pin_fd);
+            fprintf(stderr, "%s --state-dir '%s' changed during co-located .uscar setup\n", prog_tag, o->state_dir);
             return -1;
         }
     }
@@ -511,6 +581,7 @@ static inline int scar_qw4_tool_open_engine(
 #ifdef SCAR_HAS_METAL
     if (strcmp(o->backend_str, "metal") == 0) {
         if (!scar_qw4_metal_is_available()) {
+            if (sdir_pin_fd >= 0) close(sdir_pin_fd);
             fprintf(stderr, "%s Metal backend requested but no Apple GPU available\n", prog_tag);
             return -1;
         }
@@ -520,6 +591,7 @@ static inline int scar_qw4_tool_open_engine(
     }
 #else
     if (strcmp(o->backend_str, "metal") == 0) {
+        if (sdir_pin_fd >= 0) close(sdir_pin_fd);
         fprintf(stderr, "%s Metal backend not compiled into this binary\n", prog_tag);
         return -1;
     }
@@ -528,6 +600,7 @@ static inline int scar_qw4_tool_open_engine(
 #ifdef SCAR_HAS_CUDA
     if (strcmp(o->backend_str, "cuda") == 0) {
         if (!scar_qw4_cuda_is_available()) {
+            if (sdir_pin_fd >= 0) close(sdir_pin_fd);
             fprintf(stderr, "%s CUDA backend requested but no NVIDIA GPU available\n", prog_tag);
             return -1;
         }
@@ -538,6 +611,7 @@ static inline int scar_qw4_tool_open_engine(
     }
 #else
     if (strcmp(o->backend_str, "cuda") == 0) {
+        if (sdir_pin_fd >= 0) close(sdir_pin_fd);
         fprintf(stderr, "%s CUDA backend not compiled into this binary\n", prog_tag);
         return -1;
     }
@@ -547,9 +621,10 @@ static inline int scar_qw4_tool_open_engine(
     out_te->use_cuda  = use_cuda;
     if (use_metal) {
 #ifdef SCAR_HAS_METAL
-        if (scar_qw4_metal_open(o->model_path, o->engram_path, o->bpe_path, o->uscar_path,
+        if (scar_qw4_metal_open(o->model_path, o->engram_path, o->bpe_path, eff_uscar_path,
                                 &cfg, &out_te->mtl_eng) != 0 ||
             scar_qw4_backend_init_metal(out_te->mtl_eng, &out_te->ops) != 0) {
+            if (sdir_pin_fd >= 0) close(sdir_pin_fd);
             fprintf(stderr, "%s failed to open Metal engine on '%s'\n", prog_tag, o->model_path);
             scar_qw4_tool_close_engine(out_te);
             return -1;
@@ -557,22 +632,39 @@ static inline int scar_qw4_tool_open_engine(
 #endif
     } else if (use_cuda) {
 #ifdef SCAR_HAS_CUDA
-        if (scar_qw4_cuda_open(o->model_path, o->engram_path, o->bpe_path, o->uscar_path,
+        if (scar_qw4_cuda_open(o->model_path, o->engram_path, o->bpe_path, eff_uscar_path,
                                &cfg, &out_te->cuda_eng) != 0 ||
             scar_qw4_backend_init_cuda(out_te->cuda_eng, &out_te->ops) != 0) {
+            if (sdir_pin_fd >= 0) close(sdir_pin_fd);
             fprintf(stderr, "%s failed to open CUDA engine on '%s'\n", prog_tag, o->model_path);
             scar_qw4_tool_close_engine(out_te);
             return -1;
         }
 #endif
     } else {
-        if (scar_qw4_cpu_open(o->model_path, o->engram_path, o->bpe_path, o->uscar_path,
+        if (scar_qw4_cpu_open(o->model_path, o->engram_path, o->bpe_path, eff_uscar_path,
                               &cfg, &out_te->cpu_eng) != 0 ||
             scar_qw4_backend_init_cpu(out_te->cpu_eng, &out_te->ops) != 0) {
+            if (sdir_pin_fd >= 0) close(sdir_pin_fd);
             fprintf(stderr, "%s failed to open C99 engine on '%s'\n", prog_tag, o->model_path);
             scar_qw4_tool_close_engine(out_te);
             return -1;
         }
+    }
+
+    if (sdir_pin_fd >= 0) {
+        /* Re-walk --state-dir via single-source pinned verifier and retain sdir_pin_fd in out_te so
+         * scar_qw4_tool_open_prefix_cache verifies exact (st_dev, st_ino) continuity! */
+        if (scar_qw4_ensure_secure_state_dir_pinned(sdir_norm, sdir_pin_fd, NULL) != 0) {
+            close(sdir_pin_fd);
+            sdir_pin_fd = -1;
+            fprintf(stderr, "%s --state-dir '%s' swapped during engine open\n", prog_tag, o->state_dir);
+            scar_qw4_tool_close_engine(out_te);
+            return -1;
+        }
+        out_te->has_sdir_pin = 1;
+        out_te->sdir_pin_fd  = sdir_pin_fd;
+        sdir_pin_fd          = -1;
     }
 
     if (o->load_state_path != NULL) {
@@ -658,8 +750,10 @@ static inline int scar_qw4_tool_open_prefix_cache(
         return -1;
     }
     if (want_disk) {
-        if (scar_qw4_prefix_cache_attach_disk_dir(
-                cache, o->state_dir, o->disk_cache_entries,
+        if (scar_qw4_prefix_cache_attach_disk_dir_pinned(
+                cache, o->state_dir,
+                (te->has_sdir_pin && te->sdir_pin_fd >= 0) ? te->sdir_pin_fd : -1,
+                o->disk_cache_entries,
                 (uint64_t)o->disk_cache_mb * 1024ULL * 1024ULL,
                 te->ops.state_geom_hash(te->ops.ctx),
                 te->ops.uscar_fingerprint(te->ops.ctx),
@@ -1240,6 +1334,11 @@ typedef struct {
     const ScarBpeView*           bpe_opt;
     ScarQw4LiveThinkRouter*      think_rt;
     ScarQw4TokenDrafter*         drafter_opt;
+    ScarQw4GrammarSampler*       grammar_opt;    /* Wave 1B-B: optional sovereign Tsallis-1.5 Grammar PDA */
+    float*                       logits_buf_opt; /* Reusable [vocab_size] raw logits scratch (filled by prefill for token #0) */
+    uint32_t                     vocab_size;
+    int                          has_last_prompt_tok;
+    uint32_t                     last_prompt_tok; /* Last stepped prompt token (for exact Token #0 recent-ring mirror) */
     uint32_t                     max_tokens;
     uint32_t                     spec_draft;
     ScarQw4StepMetrics           init_metrics;
@@ -1276,7 +1375,21 @@ static inline int scar_qw4_tool_generate_loop(
     memset(out_st, 0, sizeof(*out_st));
 
     ScarQw4StepMetrics last_m     = p->init_metrics;
-    ScarQw4StepMetrics cur_pred_m = p->init_metrics;
+    const int use_grammar = (p->grammar_opt != NULL && p->logits_buf_opt != NULL &&
+                             p->bpe_opt != NULL && p->vocab_size > 0u) ? 1 : 0;
+    if (use_grammar) {
+        /* Mirror engine prefill readout semantics: clear -> push(last_prompt_tok) -> select -> clear */
+        scar_qw4_grammar_clear_recent(p->grammar_opt);
+        if (p->has_last_prompt_tok) {
+            scar_qw4_grammar_push_recent(p->grammar_opt, p->last_prompt_tok);
+        }
+        if (scar_qw4_grammar_select_token_tsallis15(
+                p->grammar_opt, p->bpe_opt, p->logits_buf_opt, p->vocab_size, &last_m) != 0) {
+            return -1;
+        }
+        scar_qw4_grammar_clear_recent(p->grammar_opt);
+    }
+    ScarQw4StepMetrics cur_pred_m = last_m;
     uint32_t           cur_tok    = last_m.chosen_token;
     uint32_t           cur_vac    = last_m.is_vacuum;
     out_st->m8_sum                = (double)last_m.cap_margin_m8;
@@ -1311,7 +1424,13 @@ static inline int scar_qw4_tool_generate_loop(
             if (cb_rc < 0) { rc = -2; break; }
             if (cb_rc > 0) cb_stop = 1;
         }
-        if (p->drafter_opt != NULL) scar_qw4_token_drafter_push(p->drafter_opt, cur_tok);
+        if (use_grammar) {
+            if (scar_qw4_grammar_accept_committed_token(p->grammar_opt, p->bpe_opt, cur_tok) != 0) {
+                rc = -1;
+                break;
+            }
+        }
+        if (p->drafter_opt != NULL && !use_grammar) scar_qw4_token_drafter_push(p->drafter_opt, cur_tok);
         out_st->gen_tokens++;
         if (cb_stop != 0) break;
 
@@ -1323,7 +1442,31 @@ static inline int scar_qw4_tool_generate_loop(
             uint32_t           stepped_toks[SCAR_QW4_SPEC_MAX_BATCH];
             ScarQw4StepMetrics stepped_m[SCAR_QW4_SPEC_MAX_BATCH];
             uint32_t           n_stepped = 0u;
-            if (scar_qw4_live_think_router_step_spec(
+            if (use_grammar) {
+                int cleared_rec = 0;
+                if (scar_qw4_live_think_router_step_token_ex(
+                        p->think_rt, p->ops, cur_tok, ptr, (size_t)tlen,
+                        p->logits_buf_opt, &cleared_rec, &stepped_m[0]) != 0) {
+                    rc = -1;
+                    break;
+                }
+                if (cleared_rec) {
+                    /* Engine ran clear -> step(cur_tok) [samples with cur_tok in recent_tokens] -> clear */
+                    scar_qw4_grammar_clear_recent(p->grammar_opt);
+                    scar_qw4_grammar_push_recent(p->grammar_opt, cur_tok);
+                } else {
+                    scar_qw4_grammar_push_recent(p->grammar_opt, cur_tok);
+                }
+                if (scar_qw4_grammar_select_token_tsallis15(
+                        p->grammar_opt, p->bpe_opt, p->logits_buf_opt, p->vocab_size, &stepped_m[0]) != 0) {
+                    rc = -1;
+                    break;
+                }
+                if (cleared_rec) scar_qw4_grammar_clear_recent(p->grammar_opt);
+                stepped_toks[0] = cur_tok;
+                n_stepped       = 1u;
+                out_st->spec_stats.fallback_steps++;
+            } else if (scar_qw4_live_think_router_step_spec(
                     p->think_rt, p->ops, p->bpe_opt, p->drafter_opt, p->spec_draft,
                     p->max_tokens - out_st->gen_tokens, cur_tok, ptr, (size_t)tlen, &last_m,
                     stepped_toks, stepped_m, &n_stepped, &out_st->spec_stats) != 0 || n_stepped == 0u) {
@@ -1372,12 +1515,34 @@ static inline int scar_qw4_tool_generate_loop(
                 uint32_t close_toks[SCAR_QW4_THINK_CLOSE_MAX_TOKS];
                 uint32_t n_close = 0u;
                 const uint32_t rem_budget = p->max_tokens - out_st->gen_tokens;
-                const int brc = scar_qw4_live_think_router_force_close_think(
-                    p->think_rt, p->ops, p->bpe_opt, rem_budget, close_toks, &n_close, &last_m);
+                const int brc = scar_qw4_live_think_router_force_close_think_ex(
+                    p->think_rt, p->ops, p->bpe_opt, rem_budget, close_toks, &n_close,
+                    use_grammar ? p->logits_buf_opt : NULL, &last_m);
                 if (brc < 0) { rc = -1; break; }
                 if (brc > 0) {
                     out_st->think_brake_fired = 1u;
                     out_st->stepped_gen += n_close;
+                    if (use_grammar) {
+                        for (uint32_t ci = 0u; ci < n_close; ++ci) {
+                            if (scar_qw4_grammar_accept_committed_token(p->grammar_opt, p->bpe_opt, close_toks[ci]) != 0) {
+                                rc = -1;
+                                break;
+                            }
+                        }
+                        if (rc != 0) break;
+                        scar_qw4_grammar_clear_recent(p->grammar_opt);
+                        /* All 3 engine backends push token_id into recent_tokens even when SCAR_QW4_STEP_SKIP_READOUT
+                         * is set, so at close_toks[n_close - 1] readout recent_tokens holds close_toks[0..n_close - 1]. */
+                        for (uint32_t ci = 0u; ci < n_close; ++ci) {
+                            scar_qw4_grammar_push_recent(p->grammar_opt, close_toks[ci]);
+                        }
+                        if (scar_qw4_grammar_select_token_tsallis15(
+                                p->grammar_opt, p->bpe_opt, p->logits_buf_opt, p->vocab_size, &last_m) != 0) {
+                            rc = -1;
+                            break;
+                        }
+                        scar_qw4_grammar_clear_recent(p->grammar_opt);
+                    }
                     if (last_m.delta_bytes != 0) out_st->max_delta_bytes = last_m.delta_bytes;
                     if (last_m.cap_margin_m8 < out_st->m8_min) out_st->m8_min = last_m.cap_margin_m8;
                     out_st->m8_sum += (double)last_m.cap_margin_m8;
@@ -1393,7 +1558,7 @@ static inline int scar_qw4_tool_generate_loop(
                             if (cb_rc < 0) { rc = -2; early_stop = 1; break; }
                             if (cb_rc > 0) c_cb_stop = 1;
                         }
-                        if (p->drafter_opt != NULL) scar_qw4_token_drafter_push(p->drafter_opt, close_toks[ci]);
+                        if (p->drafter_opt != NULL && !use_grammar) scar_qw4_token_drafter_push(p->drafter_opt, close_toks[ci]);
                         out_st->gen_tokens++;
                         if (c_cb_stop != 0) { early_stop = 1; break; }
                     }
